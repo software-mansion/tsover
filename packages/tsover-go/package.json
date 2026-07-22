@@ -1,0 +1,18 @@
+{
+  "name": "tsover-go",
+  "version": "7.0.2",
+  "private": true,
+  "description": "Build workspace for the TypeScript 7+ native tsover distribution",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/software-mansion/tsover.git",
+    "directory": "packages/tsover-go"
+  },
+  "scripts": {
+    "patch": "bun scripts/patch.ts typescript/v7.0.2",
+    "patch:only": "bun scripts/patch.ts typescript/v7.0.2 --patch-only",
+    "build": "bun scripts/patch.ts typescript/v7.0.2",
+    "test": "bun scripts/patch.ts typescript/v7.0.2 --patch-only"
+  }
+}
