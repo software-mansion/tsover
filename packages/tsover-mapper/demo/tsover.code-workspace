@@ -1,0 +1,16 @@
+{
+  "folders": [{ "path": "." }],
+  "settings": {
+    "js/ts.experimental.useTsgo": true,
+    "js/ts.tsdk.path": "node_modules/typescript",
+    "js/ts.contentMappers.enabled": true,
+    "editor.semanticHighlighting.enabled": true,
+    "files.associations": {
+      "*.tsover": "typescript",
+      "*.gpu": "typescript",
+    },
+  },
+  "extensions": {
+    "recommendations": ["TypeScriptTeam.native-preview"],
+  },
+}

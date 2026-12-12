@@ -1,0 +1,95 @@
+'use tsover';
+
+// A global script without tsover-runtime: only plain primitives, no operator
+// symbols on SymbolConstructor. Results must match the builtin operators.
+// Everything lives in blocks so the two copies don't redeclare each other.
+
+{
+  type Equal<A, B> =
+    (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+  const assert = <T extends true>(_?: T) => {};
+
+  enum E {
+    A = 1,
+    B = 2,
+  }
+  enum S {
+    A = 'a',
+  }
+  const n = 1 as number;
+  const s = '' as string;
+  const b = 1n as bigint;
+  const a = 0 as any;
+  const u = undefined as undefined;
+  const nl = null as null;
+  const lit = 1 as 1 | 2;
+  const sym = Symbol() as symbol;
+  const uk = 0 as unknown;
+  const bo = true as boolean;
+
+  // Same result types as the native operators.
+  const r1 = n + n;
+  assert<Equal<typeof r1, number>>();
+  const r2 = s + n;
+  assert<Equal<typeof r2, string>>();
+  const r3 = n + s;
+  assert<Equal<typeof r3, string>>();
+  const r4 = b * b;
+  assert<Equal<typeof r4, bigint>>();
+  const r5 = a + n;
+  assert<Equal<typeof r5, any>>();
+  const r6 = a + s;
+  assert<Equal<typeof r6, string>>();
+  const r7 = a - a;
+  assert<Equal<typeof r7, number>>();
+  const r8 = a - b;
+  assert<Equal<typeof r8, bigint>>();
+  const r9 = E.A ** lit;
+  assert<Equal<typeof r9, number>>();
+  const r10 = S.A + u;
+  assert<Equal<typeof r10, string>>();
+  const r11 = (`x${n}` as const) + nl;
+  assert<Equal<typeof r11, string>>();
+  const r12 = lit % E.B;
+  assert<Equal<typeof r12, number>>();
+
+  // Unions are checked per member, like the patched checker (vanilla TS
+  // rejects `(number | string) + number`).
+  const r13 = (n as number | string) + n;
+  assert<Equal<typeof r13, string | number>>();
+
+  // Invalid operands are reported on the operator argument.
+  // @ts-expect-error
+  s - n;
+  // @ts-expect-error
+  n + b;
+  // @ts-expect-error
+  b * n;
+  // @ts-expect-error
+  s + sym;
+  // @ts-expect-error
+  n + u;
+  // @ts-expect-error
+  uk + n;
+  // @ts-expect-error
+  bo + n;
+  // @ts-expect-error
+  a - s;
+  // @ts-expect-error
+  (n as number | bigint) / n;
+
+  let acc = 0;
+  acc += 2;
+  let text = '';
+  text += acc;
+  // @ts-expect-error
+  acc += text;
+
+  // Generic operands resolve through their constraint.
+  const gen = <T extends number, U extends string>(t: T, u: U) => [t * t, t + u] as const;
+  assert<Equal<ReturnType<typeof gen>, readonly [number, string]>>();
+}
+
+// The helper must not turn this file into a module: top-level `var` stays global.
+var scriptGlobal = 1;
+globalThis.scriptGlobal satisfies number;

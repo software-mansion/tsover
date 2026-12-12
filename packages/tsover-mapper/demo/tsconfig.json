@@ -1,0 +1,11 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "target": "esnext",
+    "module": "esnext",
+    "noEmit": true,
+    "types": []
+  },
+  "contentMappers": [{ "package": "tsover-mapper", "extensions": [".tsover", ".gpu"] }],
+  "include": ["*", "tests/*.tsover"]
+}

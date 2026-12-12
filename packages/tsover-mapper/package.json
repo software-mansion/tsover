@@ -1,0 +1,13 @@
+{
+  "name": "tsover-mapper",
+  "version": "0.1.0",
+  "private": true,
+  "types": "./src/operators.d.ts",
+  "typescript": {
+    "contentMapper": {
+      "exec": [
+        "./target/release/tsover-mapper"
+      ]
+    }
+  }
+}

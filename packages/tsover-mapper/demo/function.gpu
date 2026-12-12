@@ -1,0 +1,7 @@
+import type { Vector } from './vector';
+
+export function accumulate(a: Vector, b: Vector) {
+  'use gpu';
+  a += 2 * b;
+  return a;
+}

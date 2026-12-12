@@ -1,0 +1,38 @@
+'use tsover';
+
+import { Operator } from '../../../tsover-runtime/src/index';
+
+interface Scalar {
+  [Operator.plus](a: Scalar, b: Scalar): Scalar;
+  [Operator.minus](a: Scalar, b: Scalar): Scalar;
+  [Operator.star](a: Scalar, b: Scalar): Scalar;
+  [Operator.slash](a: Scalar, b: Scalar): Scalar;
+  [Operator.percent](a: Scalar, b: Scalar): Scalar;
+  [Operator.starStar](a: Scalar, b: Scalar): Scalar;
+}
+
+declare let a: Scalar;
+declare const b: Scalar;
+
+a += a + b;
+a -= a - b;
+a *= a * b;
+a /= a / b;
+a %= a % b;
+a **= a ** b;
+
+const value = a + (((b * (a - b) ** b) / a) % a);
+type Assert<T extends true> = T;
+type IsScalar<T> = 0 extends 1 & T
+  ? false
+  : [T] extends [Scalar]
+    ? [Scalar] extends [T]
+      ? true
+      : false
+    : false;
+export type CheckInference = Assert<IsScalar<typeof value>>;
+
+// @ts-expect-error No Scalar + number overload.
+a + 1;
+// @ts-expect-error Can't mix number and bigint.
+1 + 1n;

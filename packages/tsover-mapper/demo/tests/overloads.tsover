@@ -1,0 +1,145 @@
+'use tsover';
+
+// A module using tsover-runtime's operator symbols.
+import { Operator } from '../../../tsover-runtime/src/index';
+
+type Equal<A, B> =
+  (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+const assert = <T extends true>(_?: T) => {};
+
+class Vec {
+  constructor(
+    public x: number,
+    public y: number,
+  ) {}
+
+  [Operator.plus](a: Vec, b: Vec): Vec {
+    return new Vec(a.x + b.x, a.y + b.y);
+  }
+
+  // Multiple signatures, tried in declaration order.
+  [Operator.star](a: Vec, b: number): Vec;
+  [Operator.star](a: number, b: Vec): Vec;
+  [Operator.star](a: Vec, b: Vec): number;
+  [Operator.star](a: Vec | number, b: Vec | number): Vec | number {
+    return typeof a === 'number' ? b : a;
+  }
+}
+
+const v = new Vec(1, 2);
+const n = 2 as number;
+
+// Left operand overload.
+const r1 = v + v;
+assert<Equal<typeof r1, Vec>>();
+const r2 = v * n;
+assert<Equal<typeof r2, Vec>>();
+const r3 = v * v;
+assert<Equal<typeof r3, number>>();
+
+// Right operand overload, when the left has none.
+const r4 = n * v;
+assert<Equal<typeof r4, Vec>>();
+
+// No `-` overload, so the builtin operator rejects it.
+// @ts-expect-error
+v - v;
+// A left overload that does not match does not fall through to the right one
+// (same as the checker), so this is the builtin `+` and fails.
+// @ts-expect-error
+v + n;
+// ...unless the builtin operator accepts it.
+const r5 = v + 'px';
+assert<Equal<typeof r5, string>>();
+
+let w = new Vec(0, 0);
+w += v;
+// @ts-expect-error
+w *= v;
+
+// Symbol.deferOperation hands the operation to the right operand.
+class Scalar {
+  [Operator.star](a: Scalar, b: Scalar): Scalar;
+  [Operator.star](a: Scalar, b: unknown): typeof Operator.deferOperation;
+  [Operator.star](): unknown {
+    return Operator.deferOperation;
+  }
+}
+class Mat {
+  [Operator.star](a: Scalar, b: Mat): Mat;
+  [Operator.star](a: Mat, b: Mat): Mat;
+  [Operator.star](): Mat {
+    return this;
+  }
+}
+const k = new Scalar();
+const m = new Mat();
+const r6 = k * k;
+assert<Equal<typeof r6, Scalar>>();
+const r7 = k * m;
+assert<Equal<typeof r7, Mat>>();
+// Deferred by the left and unmatched by the right: builtin, which fails.
+// @ts-expect-error
+k * v;
+
+// Branded numbers keep their overloads (tests/branded-numbers.test.ts).
+type F32 = F32Class & number;
+class F32Class {
+  [Operator.plus](lhs: F32, rhs: F32): F32;
+  [Operator.plus](lhs: F32, rhs: number): F32;
+  [Operator.plus](_lhs: F32, _rhs: number): F32 {
+    return new F32Class() as F32;
+  }
+}
+const f = new F32Class() as F32;
+const r8 = f + 1;
+assert<Equal<typeof r8, F32>>();
+const r9 = 1 + f;
+assert<Equal<typeof r9, number>>();
+// No `-` overload: the builtin numeric operator applies.
+const r10 = f - f;
+assert<Equal<typeof r10, number>>();
+
+// Unions are expanded into every operand pair; primitive pairs use the builtin.
+const u = v as Vec | number;
+const r11 = u * n;
+assert<Equal<typeof r11, Vec | number>>();
+const r12 = u * u;
+assert<Equal<typeof r12, Vec | number>>();
+// Every pair must be valid: `Vec + number` is not.
+// @ts-expect-error
+u + v;
+
+// `any` operands follow the builtin rules, but overloads on the other side still apply.
+const a = 0 as any;
+const r13 = a + v;
+assert<Equal<typeof r13, Vec>>();
+const r14 = a - 1;
+assert<Equal<typeof r14, number>>();
+
+// Narrowed generics (tests/fixtures/no-directive-primitive-intersection).
+interface Box {
+  [Operator.plus](lhs: Box, rhs: Box): Box;
+}
+export function foo<T extends number | Box>(t: T) {
+  if (typeof t === 'number') {
+    const r = t + 1;
+    assert<Equal<typeof r, number>>();
+  }
+  return t;
+}
+
+// Generic overloaded operands produce a deferred type, which still type-checks
+// against the operand type.
+export function bar<T extends Vec>(t: T): Vec {
+  return t + t;
+}
+
+// The helper must not turn a module into a global script.
+const moduleLocal = 1;
+// @ts-expect-error
+globalThis.moduleLocal;
+export { moduleLocal };
+
+// @ts-expect-error Invalid primitive pair even with operator symbols in scope.
+a - 'foo';

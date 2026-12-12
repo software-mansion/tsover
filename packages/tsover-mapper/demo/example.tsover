@@ -1,0 +1,8 @@
+'use tsover';
+
+import { Vector } from './vector';
+
+const a = new Vector(1, 2);
+const b = new Vector(3, 4);
+export const sum = a + b;
+export const scaled = 2 * (a + b);
