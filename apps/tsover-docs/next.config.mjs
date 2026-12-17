@@ -8,6 +8,9 @@ const withMDX = createMDX();
 const config = {
   output: 'export',
   basePath: '/tsover',
+  // Emit docs/index.html instead of docs.html: GitHub Pages then serves /docs/
+  // and 301s /docs to it, where docs.html left /docs/ a 404.
+  trailingSlash: true,
   serverExternalPackages: ['typescript', 'twoslash'],
   reactStrictMode: true,
 };
