@@ -126,6 +126,51 @@ impl SpanMap {
         (i64::from(virtual_offset) - delta) as u32
     }
 
+    /// A [`to_original`](Self::to_original) for offsets in increasing order,
+    /// in one pass over the edits instead of one per offset.
+    pub fn original_cursor(&self) -> OriginalCursor<'_> {
+        OriginalCursor {
+            segments: &self.segments,
+            next: 0,
+            delta: 0,
+        }
+    }
+
+    /// The map after `len` bytes of virtual text were inserted at
+    /// `virtual_offset`, standing for the original offset `original`, in
+    /// front of any text already inserted there.
+    pub fn with_insertion(&self, original: u32, virtual_offset: u32, len: u32) -> Self {
+        let mut segments = Vec::with_capacity(self.segments.len() + 1);
+        let mut inserted = false;
+        for segment in &self.segments {
+            if !inserted && segment.virtual_start >= virtual_offset {
+                segments.push(Segment {
+                    kind: EditKind::Prefix,
+                    original_start: original,
+                    original_len: 0,
+                    virtual_start: virtual_offset,
+                    virtual_len: len,
+                });
+                inserted = true;
+            }
+            let mut segment = segment.clone();
+            if inserted {
+                segment.virtual_start += len;
+            }
+            segments.push(segment);
+        }
+        if !inserted {
+            segments.push(Segment {
+                kind: EditKind::Prefix,
+                original_start: original,
+                original_len: 0,
+                virtual_start: virtual_offset,
+                virtual_len: len,
+            });
+        }
+        Self::new(segments)
+    }
+
     /// Maps a virtual range back to the original text.
     ///
     /// The end is mapped as "the end of the last covered character", which
@@ -222,6 +267,32 @@ impl SpanMap {
             })
             .collect();
         Self::new(segments)
+    }
+}
+
+/// See [`SpanMap::original_cursor`].
+pub struct OriginalCursor<'a> {
+    segments: &'a [Segment],
+    /// The first edit not entirely behind the last offset.
+    next: usize,
+    /// How much longer the virtual text is than the original up to `next`.
+    delta: i64,
+}
+
+impl OriginalCursor<'_> {
+    /// Same as [`SpanMap::to_original`]. Offsets must not decrease.
+    pub fn next_original(&mut self, virtual_offset: u32) -> u32 {
+        while let Some(segment) = self.segments.get(self.next) {
+            if segment.virtual_start > virtual_offset {
+                break;
+            }
+            if virtual_offset < segment.virtual_end() {
+                return segment.original_start;
+            }
+            self.delta += i64::from(segment.virtual_len) - i64::from(segment.original_len);
+            self.next += 1;
+        }
+        (i64::from(virtual_offset) - self.delta) as u32
     }
 }
 
@@ -501,25 +572,48 @@ impl LineIndex {
     }
 
     pub fn position(&self, text: &str, offset: u32) -> Position {
+        let (line, start, end) = self.locate(text, offset);
+        Position {
+            line,
+            character: self.units(&text[start..end]),
+        }
+    }
+
+    /// Like [`position`](Self::position) for offsets that mostly increase:
+    /// a column is counted from the previous offset when it is on the same
+    /// line, not from the start of the line, so a long line costs its length
+    /// once rather than once per offset.
+    pub fn positions<'a>(&'a self, text: &'a str) -> Positions<'a> {
+        Positions {
+            index: self,
+            text,
+            last: None,
+        }
+    }
+
+    /// The line of `offset`, where that line starts, and where its column
+    /// ends: clamped to the line's text and to a character boundary, so it
+    /// never points between the two halves of a CRLF or of a character.
+    fn locate(&self, text: &str, offset: u32) -> (u32, usize, usize) {
         let offset = offset.min(self.len);
         let line = match self.line_starts.binary_search(&offset) {
             Ok(line) => line,
             Err(next) => next - 1,
         };
         let start = self.line_starts[line] as usize;
-        // Never point between the two halves of a CRLF.
         let line_end = start + self.line_text(text, line as u32).len();
         let mut end = (offset as usize).min(line_end);
         while !text.is_char_boundary(end) {
             end -= 1;
         }
-        let character = match self.encoding {
-            Encoding::Utf16 => text[start..end].encode_utf16().count() as u32,
-            Encoding::Utf8 => (end - start) as u32,
-        };
-        Position {
-            line: line as u32,
-            character,
+        (line as u32, start, end)
+    }
+
+    /// The length of `text` in this index's column units.
+    fn units(&self, text: &str) -> u32 {
+        match self.encoding {
+            Encoding::Utf16 => text.encode_utf16().count() as u32,
+            Encoding::Utf8 => text.len() as u32,
         }
     }
 
@@ -540,6 +634,32 @@ impl LineIndex {
             };
         }
         (start + line.len()) as u32
+    }
+}
+
+/// See [`LineIndex::positions`].
+pub struct Positions<'a> {
+    index: &'a LineIndex,
+    text: &'a str,
+    /// The previous position, and the byte offset its column ends at.
+    last: Option<(Position, usize)>,
+}
+
+impl Positions<'_> {
+    pub fn position(&mut self, offset: u32) -> Position {
+        let (line, start, end) = self.index.locate(self.text, offset);
+        let (from, before) = match self.last {
+            Some((last, last_end)) if last.line == line && last_end <= end => {
+                (last_end, last.character)
+            }
+            _ => (start, 0),
+        };
+        let position = Position {
+            line,
+            character: before + self.index.units(&self.text[from..end]),
+        };
+        self.last = Some((position, end));
+        position
     }
 }
 
@@ -624,6 +744,53 @@ mod tests {
         assert!(map.is_synthesized(5, 9));
         assert!(!map.is_synthesized(2, 3));
         assert!(!map.is_synthesized(21, 22));
+    }
+
+    #[test]
+    fn the_cursor_agrees_with_to_original() {
+        let map = map();
+        let mut cursor = map.original_cursor();
+        for offset in 0..30 {
+            assert_eq!(
+                cursor.next_original(offset),
+                map.to_original(offset),
+                "{offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_insertion_shifts_what_follows() {
+        // `a+b` with `;x;` inserted in front of everything.
+        let map = map().with_insertion(0, 0, 3);
+        assert_eq!(map.to_original(1), 0, "inside the insertion");
+        assert_eq!(map.to_original(5), 0, "`a` after the prefix");
+        assert_eq!(map.to_original(24), 1, "the comma");
+        assert_eq!(map.to_original(27), 3, "the end");
+        assert_eq!(map.to_virtual(0), 5, "start of `a`");
+        // At the end of the text.
+        let map = SpanMap::default().with_insertion(3, 3, 2);
+        assert_eq!(map.to_original(4), 3);
+        assert_eq!(map.to_virtual(1), 1);
+    }
+
+    #[test]
+    fn positions_agree_with_position() {
+        let text = "let ż = '😀' + a;\r\nb\n\nconst c = 'é';";
+        for encoding in [Encoding::Utf16, Encoding::Utf8] {
+            let index = LineIndex::with_encoding(text, encoding);
+            let mut positions = index.positions(text);
+            // Forwards, through the middle of characters and CRLFs, then
+            // jumping back.
+            let offsets = (0..=text.len() as u32 + 2).chain([3, 0, 20, 9]);
+            for offset in offsets {
+                assert_eq!(
+                    positions.position(offset),
+                    index.position(text, offset),
+                    "{offset} {encoding:?}"
+                );
+            }
+        }
     }
 
     #[test]

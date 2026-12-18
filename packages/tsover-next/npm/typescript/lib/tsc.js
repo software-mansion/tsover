@@ -4,7 +4,7 @@
 // process with it. That executable is tsover, which acts as `tsc` because of
 // its name and runs the stock compiler it depends on.
 
-import { execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import module from 'node:module';
 import path from 'node:path';
@@ -37,12 +37,33 @@ if (process.platform !== 'win32' && typeof process.execve === 'function') {
   }
 }
 
-try {
-  execFileSync(exe, process.argv.slice(2), { stdio: 'inherit', windowsHide: true });
-} catch (error) {
-  if (error.status) {
-    process.exitCode = error.status;
-  } else {
-    throw error;
+runChild(exe, process.argv.slice(2), {});
+
+/**
+ * Runs `command` as a child that lives and dies with this process: termination
+ * signals sent to this process are passed on (a process manager or an
+ * editor stopping a watch or a language server signals only this one), and
+ * the child's exit status or signal becomes this process's.
+ */
+function runChild(command, argv, options) {
+  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK'];
+  const child = spawn(command, argv, { ...options, stdio: 'inherit', windowsHide: true });
+  const forward = (signal) => child.kill(signal);
+  for (const signal of signals) {
+    process.on(signal, forward);
   }
+  child.on('error', (error) => {
+    console.error(`tsover: cannot run ${command}: ${error.message}`);
+    process.exit(1);
+  });
+  child.on('exit', (code, signal) => {
+    for (const name of signals) {
+      process.off(name, forward);
+    }
+    if (signal) {
+      process.kill(process.pid, signal);
+    } else {
+      process.exitCode = code ?? 1;
+    }
+  });
 }

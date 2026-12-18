@@ -21,17 +21,22 @@
 //! 4. The same, searched from the working directory: a development build, or a
 //!    project that installs stock `typescript` next to tsover.
 //!
-//! Where a store holds several versions, the newest `7.1.x` wins.
+//! The closest compiler of the supported release (`7.1.x`) wins, so one of
+//! another release never shadows it. Where a store holds several versions,
+//! the newest `7.1.x` comes first. Only when no `7.1.x` is found anywhere is
+//! another release used, for the version check to report.
 //!
 //! # Building the overlay
 //!
 //! Overlays live in the user's cache directory (`TSOVER_CACHE_DIR` overrides
 //! it), with the system temp directory as a fallback when that is not
-//! writable. One is built in a private staging directory, marked complete as
-//! its last step, and moved into place with a rename, so concurrent processes
-//! never see half of one. Its name hashes the compiler's path and the size and
-//! time of its executable and lib files, so a compiler upgraded in place gets
-//! a new overlay, and the superseded one is deleted.
+//! writable. A cache directory is only used if no other user can change what
+//! is in it, because the overlay holds the executable tsover runs. An overlay
+//! is built in a private staging directory, marked complete as its last step,
+//! and moved into place with a rename, so concurrent processes never see half
+//! of one. Its name hashes the compiler's path and the size and time of its
+//! executable and lib files, so a compiler upgraded in place gets a new
+//! overlay. The superseded one is deleted once no running process uses it.
 
 use std::collections::hash_map::DefaultHasher;
 use std::env;
@@ -123,10 +128,9 @@ pub fn find_compiler() -> Result<PathBuf, String> {
 
     let package = platform_package();
     let starts = own_dir.into_iter().chain(env::current_dir().ok());
-    for start in starts {
-        if let Some(exe) = search(&start, &package, EXE_NAME) {
-            return Ok(exe);
-        }
+    let found = starts.flat_map(|start| candidates(&start, &package, EXE_NAME));
+    if let Some(exe) = pick(found) {
+        return Ok(exe);
     }
 
     Err(format!(
@@ -136,13 +140,54 @@ pub fn find_compiler() -> Result<PathBuf, String> {
     ))
 }
 
-/// Searches `start` and its ancestors for the stock compiler, the way Node
-/// resolves `@typescript/<package>` from a file in `start`, plus the package
-/// stores that resolution cannot see into.
+/// A stock compiler found while searching.
+struct Candidate {
+    exe: PathBuf,
+    /// The version its platform package declares.
+    version: Option<(u64, u64, u64)>,
+}
+
+impl Candidate {
+    fn preferred(&self) -> bool {
+        self.version
+            .is_some_and(|(major, minor, _)| (major, minor) == PREFERRED)
+    }
+}
+
+/// The compiler to use among candidates in search order: the first of the
+/// supported release, else the first at all, so that a compiler of another
+/// release found closer never shadows a supported one further away.
+fn pick(candidates: impl IntoIterator<Item = Candidate>) -> Option<PathBuf> {
+    let mut first = None;
+    for candidate in candidates {
+        if candidate.preferred() {
+            return Some(candidate.exe);
+        }
+        first.get_or_insert(candidate.exe);
+    }
+    first
+}
+
+/// Searches `start` and its ancestors for the stock compiler and picks one.
+#[cfg(test)]
 fn search(start: &Path, package: &str, exe_name: &str) -> Option<PathBuf> {
-    let executable = |package_dir: &Path| {
+    pick(candidates(start, package, exe_name))
+}
+
+/// Every stock compiler visible from `start` and its ancestors, closest
+/// first: where Node resolves `@typescript/<package>` from a file in
+/// `start`, plus the package stores that resolution cannot see into. A
+/// package without its executable is skipped.
+fn candidates(start: &Path, package: &str, exe_name: &str) -> Vec<Candidate> {
+    let mut found = Vec::new();
+    let mut add = |package_dir: &Path| {
         let exe = package_dir.join("lib").join(exe_name);
-        exe.is_file().then_some(exe)
+        if exe.is_file() {
+            found.push(Candidate {
+                exe,
+                version: package_version(package_dir),
+            });
+        }
     };
     for dir in start.ancestors() {
         if dir.file_name().is_some_and(|name| name == "node_modules") {
@@ -150,33 +195,26 @@ fn search(start: &Path, package: &str, exe_name: &str) -> Option<PathBuf> {
         }
         let node_modules = dir.join("node_modules");
 
-        if let Some(exe) = executable(&node_modules.join("@typescript").join(package)) {
-            return Some(exe);
-        }
+        add(&node_modules.join("@typescript").join(package));
 
         // A stock `typescript` package here brings its platform package along:
         // nested inside it (npm without hoisting), or beside its real location
         // (pnpm and bun link packages out of a store).
         let typescript = node_modules.join("typescript");
         if is_stock_typescript(&typescript) {
-            if let Some(exe) = executable(
-                &typescript
-                    .join("node_modules")
-                    .join("@typescript")
-                    .join(package),
-            ) {
-                return Some(exe);
-            }
+            add(&typescript
+                .join("node_modules")
+                .join("@typescript")
+                .join(package));
             if let Ok(real) = fs::canonicalize(&typescript) {
                 if real != typescript {
                     let beside = real
                         .ancestors()
                         .skip(1)
-                        .filter(|dir| dir.file_name().is_some_and(|name| name == "node_modules"))
-                        .map(|dir| dir.join("@typescript").join(package))
-                        .next();
-                    if let Some(exe) = beside.as_deref().and_then(executable) {
-                        return Some(exe);
+                        .find(|dir| dir.file_name().is_some_and(|name| name == "node_modules"))
+                        .map(|dir| dir.join("@typescript").join(package));
+                    if let Some(beside) = beside {
+                        add(&beside);
                     }
                 }
             }
@@ -186,11 +224,8 @@ fn search(start: &Path, package: &str, exe_name: &str) -> Option<PathBuf> {
         // node_modules/.pnpm/@typescript+<package>@<version>/node_modules/@typescript/<package>
         for store in [".pnpm", ".bun"] {
             let prefix = format!("@typescript+{package}@");
-            let found = newest(&node_modules.join(store), &prefix, |entry| {
-                entry.join("node_modules").join("@typescript").join(package)
-            });
-            if let Some(exe) = found.as_deref().and_then(executable) {
-                return Some(exe);
+            for entry in by_rank(&node_modules.join(store), &prefix) {
+                add(&entry.join("node_modules").join("@typescript").join(package));
             }
         }
 
@@ -198,28 +233,25 @@ fn search(start: &Path, package: &str, exe_name: &str) -> Option<PathBuf> {
         // unplugs, which the stock platform package asks for:
         // .yarn/unplugged/@typescript-<package>-npm-<version>-<hash>/node_modules/@typescript/<package>
         let prefix = format!("@typescript-{package}-npm-");
-        let found = newest(&dir.join(".yarn").join("unplugged"), &prefix, |entry| {
-            entry.join("node_modules").join("@typescript").join(package)
-        });
-        if let Some(exe) = found.as_deref().and_then(executable) {
-            return Some(exe);
+        for entry in by_rank(&dir.join(".yarn").join("unplugged"), &prefix) {
+            add(&entry.join("node_modules").join("@typescript").join(package));
         }
     }
-    None
+    found
+}
+
+fn manifest(package_dir: &Path) -> Option<serde_json::Value> {
+    let text = fs::read_to_string(package_dir.join("package.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn package_version(package_dir: &Path) -> Option<(u64, u64, u64)> {
+    parse_version(manifest(package_dir)?["version"].as_str()?)
 }
 
 fn is_stock_typescript(package_dir: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(package_dir.join("package.json")) else {
-        return false;
-    };
-    let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return false;
-    };
-    manifest["name"] == "typescript"
-        && manifest["version"]
-            .as_str()
-            .and_then(parse_version)
-            .is_some_and(|(major, _, _)| major >= 7)
+    manifest(package_dir).is_some_and(|manifest| manifest["name"] == "typescript")
+        && package_version(package_dir).is_some_and(|(major, _, _)| major >= 7)
 }
 
 /// `7.1.2` or `7.1.2-dev.20260101` as `(7, 1, 2)`.
@@ -229,25 +261,23 @@ fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
     Some((parts.next()??, parts.next()??, parts.next()??))
 }
 
-/// Orders candidates: the preferred release first, then by version.
-type Rank = (bool, (u64, u64, u64));
-
-/// Picks the best of the store entries named `<prefix><version>...`: the
-/// newest of the preferred release, else the newest of all. `package_dir`
-/// turns an entry into the package directory inside it.
-fn newest(store: &Path, prefix: &str, package_dir: impl Fn(&Path) -> PathBuf) -> Option<PathBuf> {
-    let entries = fs::read_dir(store).ok()?;
-    let mut candidates: Vec<(Rank, PathBuf)> = entries
+/// The store entries named `<prefix><version>...`, best first: the preferred
+/// release, newest first, then the others, newest first.
+fn by_rank(store: &Path, prefix: &str) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(store) else {
+        return Vec::new();
+    };
+    let mut ranked: Vec<_> = entries
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             let version = parse_version(name.strip_prefix(prefix)?)?;
             let preferred = (version.0, version.1) == PREFERRED;
-            Some(((preferred, version), package_dir(&entry.path())))
+            Some(((preferred, version), entry.path()))
         })
         .collect();
-    candidates.sort_by_key(|candidate| candidate.0);
-    candidates.pop().map(|(_, path)| path)
+    ranked.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    ranked.into_iter().map(|(_, path)| path).collect()
 }
 
 // --- The lib overlay ----------------------------------------------------------
@@ -471,9 +501,11 @@ fn prepare_in(root: &Path, compiler: &Path, key: &str) -> io::Result<Upstream> {
 }
 
 /// Deletes what earlier runs left behind: overlays of a compiler that has
-/// since been upgraded or removed, and staging directories of runs that died
-/// more than an hour ago. Best effort. Overlays another tsover version made
-/// for a compiler that is still there are left alone: they are in use.
+/// since been upgraded or removed, unless a process still uses them, and
+/// staging directories of runs that died more than an hour ago. Best effort.
+/// Overlays another tsover version made for a compiler that is still there are
+/// left alone: they are in use. Anything not named the way tsover names its
+/// directories is not tsover's and is never touched.
 fn remove_stale(root: &Path, key: &str) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -484,7 +516,16 @@ fn remove_stale(root: &Path, key: &str) {
         if name == key {
             continue;
         }
-        if name.starts_with('.') && (name.ends_with(".tmp") || name.ends_with(".old")) {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            // The lock of an overlay that is gone.
+            if let Some(overlay) = lock_owner(&name) {
+                if overlay != key && !root.join(overlay).exists() {
+                    retire(root, overlay);
+                }
+            }
+            continue;
+        }
+        if is_leftover_name(&name) {
             let old = entry
                 .metadata()
                 .and_then(|metadata| metadata.modified())
@@ -496,6 +537,9 @@ fn remove_stale(root: &Path, key: &str) {
             }
             continue;
         }
+        if !is_key(&name) {
+            continue;
+        }
         let Ok(marker) = fs::read_to_string(path.join(MARKER)) else {
             continue;
         };
@@ -504,9 +548,187 @@ fn remove_stale(root: &Path, key: &str) {
             continue;
         };
         if file_stamp(Path::new(source)) != stamp {
-            let _ = fs::remove_dir_all(&path);
+            retire(root, &name);
         }
     }
+}
+
+/// Whether `name` is an overlay's: an [`overlay_key`].
+fn is_key(name: &str) -> bool {
+    name.len() == 16 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Whether `name` is one [`unique_name`] made: `.<key>.<pid>.<nanos>.<n>.tmp`
+/// or `.old`.
+fn is_leftover_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.') else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('.').collect();
+    let [key, pid, nanos, counter, suffix] = parts[..] else {
+        return false;
+    };
+    let number = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    is_key(key)
+        && number(pid)
+        && number(nanos)
+        && number(counter)
+        && matches!(suffix, "tmp" | "old")
+}
+
+// --- Overlays in use ---------------------------------------------------------
+//
+// A process holds a shared lock on an overlay's lock file for as long as it
+// runs. Deleting an overlay takes the exclusive lock first, so an overlay a
+// running `--watch` or language server still reads is kept until it exits.
+
+/// The lock file of the overlay `key`. It lives beside the overlay rather
+/// than in it, so the overlay can be deleted while it is held.
+fn lock_path(root: &Path, key: &str) -> PathBuf {
+    root.join(format!(".{key}.lock"))
+}
+
+/// The overlay a lock file named `name` belongs to.
+fn lock_owner(name: &str) -> Option<&str> {
+    let key = name.strip_prefix('.')?.strip_suffix(".lock")?;
+    is_key(key).then_some(key)
+}
+
+/// A shared lock on an overlay. `None` inside when the overlay cannot be
+/// locked (a read-only cache, which nobody can delete from either, or a file
+/// system without locks).
+struct Lease {
+    _file: Option<fs::File>,
+}
+
+/// Leases the overlay `key` in `root` and confirms that it is still a
+/// finished overlay: a cleanup may have deleted it after it was found.
+/// `None` if it is gone.
+fn lease(root: &Path, key: &str) -> Option<Lease> {
+    let path = lock_path(root, key);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .or_else(|_| fs::File::open(&path))
+        .ok()
+        .filter(|file| file.lock_shared().is_ok());
+    is_complete(&root.join(key), key).then_some(Lease { _file: file })
+}
+
+/// Deletes the overlay `key` and its lock unless a process holds a lease on
+/// it. The overlay is moved aside first, so nothing finds it by name while
+/// it is half deleted.
+fn retire(root: &Path, key: &str) {
+    let path = lock_path(root, key);
+    let Ok(lock) = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+    else {
+        return;
+    };
+    if lock.try_lock().is_err() {
+        return;
+    }
+    let overlay = root.join(key);
+    let aside = root.join(unique_name(key, "old"));
+    if fs::rename(&overlay, &aside).is_ok() {
+        let _ = fs::remove_dir_all(&aside);
+    } else {
+        let _ = fs::remove_dir_all(&overlay);
+    }
+    let _ = fs::remove_file(&path);
+}
+
+/// Builds or finds the overlay for `compiler` in `root` and leases it. Also
+/// deletes overlays that were kept because they were in use, once they no
+/// longer are.
+fn prepare_leased(root: &Path, compiler: &Path, key: &str) -> io::Result<(Upstream, Lease)> {
+    // A second attempt covers an overlay deleted between finding and leasing.
+    for _ in 0..2 {
+        let upstream = prepare_in(root, compiler, key)?;
+        if let Some(lease) = lease(root, key) {
+            remove_stale(root, key);
+            return Ok((upstream, lease));
+        }
+    }
+    Err(io::Error::other("the overlay was deleted while in use"))
+}
+
+/// Leases held until the process exits.
+static LEASES: std::sync::Mutex<Vec<Lease>> = std::sync::Mutex::new(Vec::new());
+
+// --- Trusting the cache ----------------------------------------------------------
+//
+// The overlay holds the executable tsover runs, so a cache directory another
+// user can write to would let them choose what runs. The temp directory
+// fallback is shared between users on many systems and its name predictable.
+
+/// Creates `root` (private to this user) if it is missing and checks that
+/// nobody but this user or the superuser can change what is in it.
+fn trusted_root(root: &Path) -> io::Result<()> {
+    if !root.exists() {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(root)?;
+    }
+    check_ownership(root)
+}
+
+#[cfg(unix)]
+fn check_ownership(root: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let me = unsafe { geteuid() };
+    let refuse = |path: &Path, why: &str| {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} {why}", path.display()),
+        ))
+    };
+    let trusted = |metadata: &fs::Metadata| metadata.uid() == me || metadata.uid() == 0;
+    // A symbolic link someone else planted is refused before it is followed.
+    if !trusted(&fs::symlink_metadata(root)?) {
+        return refuse(root, "belongs to another user");
+    }
+    let real = fs::canonicalize(root)?;
+    let metadata = fs::metadata(&real)?;
+    if !metadata.is_dir() {
+        return refuse(root, "is not a directory");
+    }
+    if !trusted(&metadata) {
+        return refuse(&real, "belongs to another user");
+    }
+    if metadata.mode() & 0o002 != 0 {
+        return refuse(&real, "is writable by every user");
+    }
+    // Whoever can write to a parent can swap the directory for another,
+    // unless the sticky bit (as on /tmp) stops them.
+    for parent in real.ancestors().skip(1) {
+        let metadata = fs::metadata(parent)?;
+        if !trusted(&metadata) {
+            return refuse(parent, "belongs to another user");
+        }
+        if metadata.mode() & 0o002 != 0 && metadata.mode() & 0o1000 == 0 {
+            return refuse(parent, "is writable by every user");
+        }
+    }
+    Ok(())
+}
+
+/// Windows keeps both the cache and the temp directory in the user's profile.
+#[cfg(not(unix))]
+fn check_ownership(_root: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// Returns the overlay for `compiler`, building it on first use.
@@ -517,13 +739,20 @@ pub fn prepare(compiler: &Path) -> Result<Upstream, String> {
         .map_err(|error| format!("cannot read {}: {error}", compiler.display()))?;
     let mut failures = Vec::new();
     for root in cache_roots() {
-        match prepare_in(&root, &compiler, &key) {
-            Ok(upstream) => return Ok(upstream),
+        let prepared = trusted_root(&root).and_then(|()| prepare_leased(&root, &compiler, &key));
+        match prepared {
+            Ok((upstream, lease)) => {
+                LEASES
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(lease);
+                return Ok(upstream);
+            }
             Err(error) => failures.push(format!("{}: {error}", root.display())),
         }
     }
     Err(format!(
-        "cannot prepare the lib overlay for {} ({}). Set TSOVER_CACHE_DIR to a writable directory.",
+        "cannot prepare the lib overlay for {} ({}). Set TSOVER_CACHE_DIR to a writable directory that only you can write to.",
         compiler.display(),
         failures.join("; ")
     ))
@@ -552,8 +781,18 @@ mod tests {
         fs::canonicalize(dir).unwrap()
     }
 
-    /// A fake stock platform package in `dir`.
+    /// A fake stock platform package of TypeScript 7.1.2 in `dir`.
     fn platform_package_at(dir: &Path, marker: &str) -> PathBuf {
+        platform_package_of(dir, "7.1.2", marker)
+    }
+
+    fn platform_package_of(dir: &Path, version: &str, marker: &str) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            format!(r#"{{"name":"@typescript/{PACKAGE}","version":"{version}"}}"#),
+        )
+        .unwrap();
         let lib = dir.join("lib");
         fs::create_dir_all(&lib).unwrap();
         fs::write(lib.join(EXE), marker).unwrap();
@@ -652,12 +891,13 @@ mod tests {
         let root = temp("pnpm-scan");
         let store = root.join("node_modules/.pnpm");
         let at = |version: &str| {
-            platform_package_at(
+            platform_package_of(
                 &store
                     .join(format!(
                         "@typescript+{PACKAGE}@{version}/node_modules/@typescript"
                     ))
                     .join(PACKAGE),
+                version,
                 version,
             )
         };
@@ -732,6 +972,59 @@ mod tests {
             "stock",
         );
         assert_eq!(search(&root, PACKAGE, EXE), Some(exe));
+    }
+
+    #[test]
+    fn another_release_found_first_does_not_shadow_a_supported_one() {
+        // A hoisted 7.0 platform package, and the supported release in the
+        // pnpm store further along.
+        let root = temp("mixed");
+        platform_package_of(
+            &root.join("node_modules/@typescript").join(PACKAGE),
+            "7.0.2",
+            "old",
+        );
+        let supported = platform_package_at(
+            &root
+                .join(format!(
+                    "node_modules/.pnpm/@typescript+{PACKAGE}@7.1.2/node_modules/@typescript"
+                ))
+                .join(PACKAGE),
+            "stock",
+        );
+        assert_eq!(search(&root, PACKAGE, EXE), Some(supported));
+        // With nothing supported anywhere, the closest is still used, and the
+        // version check explains the problem.
+        let alone = temp("mixed-alone");
+        let old = platform_package_of(
+            &alone.join("node_modules/@typescript").join(PACKAGE),
+            "7.0.2",
+            "old",
+        );
+        assert_eq!(search(&alone, PACKAGE, EXE), Some(old));
+    }
+
+    #[test]
+    fn an_incomplete_store_entry_is_skipped() {
+        let root = temp("pnpm-empty");
+        let store = root.join("node_modules/.pnpm");
+        // Ranked first, but its package was never extracted.
+        fs::create_dir_all(store.join(format!(
+            "@typescript+{PACKAGE}@7.1.9/node_modules/@typescript/{PACKAGE}"
+        )))
+        .unwrap();
+        let complete = platform_package_at(
+            &store
+                .join(format!(
+                    "@typescript+{PACKAGE}@7.1.2/node_modules/@typescript"
+                ))
+                .join(PACKAGE),
+            "stock",
+        );
+        // A parent directory's compiler is not a reason to skip it either.
+        let project = root.join("app");
+        fs::create_dir_all(&project).unwrap();
+        assert_eq!(search(&project, PACKAGE, EXE), Some(complete));
     }
 
     #[test]
@@ -884,6 +1177,158 @@ mod tests {
         let key = overlay_key(&compiler).unwrap();
         prepare_in(&cache, &compiler, &key).unwrap();
         assert!(!cache.join(&gone_key).exists());
+    }
+
+    #[test]
+    fn leftovers_are_recognised_by_name() {
+        assert!(is_leftover_name(&unique_name("0123456789abcdef", "tmp")));
+        assert!(is_leftover_name(&unique_name("0123456789abcdef", "old")));
+        for name in [
+            ".backup.old",
+            ".draft.tmp",
+            ".0123456789abcdef.1.2.3.bak",
+            ".0123456789abcdef.x.2.3.tmp",
+            "0123456789abcdef.1.2.3.tmp",
+            ".0123456789abcdeg.1.2.3.tmp",
+        ] {
+            assert!(!is_leftover_name(name), "{name}");
+        }
+    }
+
+    /// Makes a directory two hours old.
+    fn age(dir: &Path) {
+        let mut options = fs::OpenOptions::new();
+        #[cfg(windows)]
+        {
+            // FILE_FLAG_BACKUP_SEMANTICS opens a directory.
+            std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0200_0000);
+            options.write(true);
+        }
+        #[cfg(not(windows))]
+        options.read(true);
+        let two_hours_ago = SystemTime::now() - Duration::from_secs(7200);
+        options
+            .open(dir)
+            .unwrap()
+            .set_modified(two_hours_ago)
+            .unwrap();
+    }
+
+    #[test]
+    fn cleanup_keeps_what_tsover_did_not_make() {
+        let root = temp("foreign");
+        let cache = root.join("cache");
+        // Hidden directories that look like leftovers, an overlay-like name
+        // with a marker that is not tsover's, and a real leftover. All old.
+        let foreign = [".backup.old", ".draft.tmp", "not-an-overlay"];
+        for name in foreign {
+            fs::create_dir_all(cache.join(name)).unwrap();
+            fs::write(cache.join(name).join("file"), "keep").unwrap();
+        }
+        fs::write(cache.join("not-an-overlay").join(MARKER), "x\n/gone\n0:0\n").unwrap();
+        let leftover = cache.join(unique_name("0123456789abcdef", "tmp"));
+        fs::create_dir_all(&leftover).unwrap();
+        for name in foreign {
+            age(&cache.join(name));
+        }
+        age(&leftover);
+
+        let compiler = platform_package_at(&root.join("compiler"), "v1");
+        let key = overlay_key(&compiler).unwrap();
+        prepare_in(&cache, &compiler, &key).unwrap();
+        for name in foreign {
+            assert_eq!(
+                fs::read_to_string(cache.join(name).join("file")).unwrap(),
+                "keep"
+            );
+        }
+        assert!(!leftover.exists());
+    }
+
+    #[test]
+    fn an_overlay_in_use_survives_an_upgrade() {
+        let root = temp("in-use");
+        let compiler = platform_package_at(&root.join("compiler"), "v1");
+        let cache = root.join("cache");
+        let old_key = overlay_key(&compiler).unwrap();
+        // A watch process is running on the old overlay.
+        let (watching, lease) = prepare_leased(&cache, &compiler, &old_key).unwrap();
+
+        std::thread::sleep(Duration::from_millis(20));
+        fs::remove_file(&compiler).unwrap();
+        fs::write(&compiler, "v2, which is longer").unwrap();
+        let new_key = overlay_key(&compiler).unwrap();
+        prepare_leased(&cache, &compiler, &new_key).unwrap();
+        assert!(is_complete(&watching.lib_dir, &old_key));
+        assert_eq!(fs::read_to_string(&watching.exe).unwrap(), "v1");
+
+        // Once it exits, the next run cleans up, the lock too.
+        drop(lease);
+        prepare_leased(&cache, &compiler, &new_key).unwrap();
+        let mut names: Vec<_> = fs::read_dir(&cache)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec![format!(".{new_key}.lock"), new_key]);
+    }
+
+    #[test]
+    fn a_lease_on_a_deleted_overlay_fails() {
+        let root = temp("lease-gone");
+        let compiler = platform_package_at(&root.join("compiler"), "v1");
+        let cache = root.join("cache");
+        let key = overlay_key(&compiler).unwrap();
+        let upstream = prepare_in(&cache, &compiler, &key).unwrap();
+        fs::remove_dir_all(&upstream.lib_dir).unwrap();
+        assert!(lease(&cache, &key).is_none());
+        // Leasing through the front door builds it again.
+        let (upstream, _lease) = prepare_leased(&cache, &compiler, &key).unwrap();
+        assert!(is_complete(&upstream.lib_dir, &key));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_others_can_write_to_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp("trust");
+        let mode = |path: &Path, mode: u32| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        // A missing cache is created private.
+        let fresh = root.join("fresh/cache");
+        trusted_root(&fresh).unwrap();
+        assert_eq!(
+            fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let open = root.join("open");
+        fs::create_dir(&open).unwrap();
+        mode(&open, 0o777);
+        assert!(trusted_root(&open).is_err());
+
+        // Under a parent everyone can write to, only the sticky bit protects
+        // the cache from being swapped.
+        let shared = root.join("shared");
+        fs::create_dir_all(shared.join("cache")).unwrap();
+        mode(&shared, 0o777);
+        let refused = trusted_root(&shared.join("cache"));
+        mode(&shared, 0o1777);
+        let sticky = trusted_root(&shared.join("cache"));
+        mode(&shared, 0o755);
+        mode(&open, 0o755);
+        assert!(refused.is_err());
+        sticky.unwrap();
+
+        // The user's own symbolic link is fine.
+        let link = root.join("link");
+        std::os::unix::fs::symlink(root.join("fresh/cache"), &link).unwrap();
+        trusted_root(&link).unwrap();
+        let file = root.join("file");
+        fs::write(&file, "").unwrap();
+        assert!(trusted_root(&file).is_err());
     }
 
     #[test]

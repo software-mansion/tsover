@@ -70,16 +70,17 @@ const runtimeTarball = join(
     }),
   )[0].filename,
 );
-const tarballs = Object.fromEntries(
-  readdirSync(tarballDir).map((file) => {
-    const name = file.startsWith('tsover-typescript-')
-      ? file.includes(platform)
-        ? 'platform'
-        : 'typescript'
-      : 'tsover';
-    return [name, join(tarballDir, file)];
-  }),
-);
+// The tarballs scripts/pack.mjs made last, by what they are: the directory
+// may hold others, of other versions or platforms.
+const packed = JSON.parse(readFileSync(join(tarballDir, 'index.json'), 'utf8'));
+if (!packed.platforms[platform]) {
+  throw new Error(`no ${platform} tarball in ${tarballDir}: run scripts/pack.mjs`);
+}
+const tarballs = {
+  platform: join(tarballDir, packed.platforms[platform]),
+  typescript: join(tarballDir, packed.typescript),
+  tsover: join(tarballDir, packed.tsover),
+};
 
 // --- Reporting ------------------------------------------------------------------
 
@@ -289,10 +290,11 @@ function swap(pm, form) {
   );
 
   if (form === 'side-by-side') {
-    const stock = bin(pm, dir, 'tsc', ['--version']);
+    // Both print `Version 7.1.2`; only stock TypeScript rejects the overloads.
+    const stock = bin(pm, dir, 'tsc', ['-p', '.', '--noEmit', '--pretty', 'false']);
     check(
       `${label}: \`tsc\` is still stock TypeScript`,
-      stock.out.trim() === 'Version 7.1.2',
+      stock.code !== 0 && stock.out.includes("error TS2365: Operator '+' cannot be applied"),
       stock.out,
     );
   }
@@ -334,7 +336,12 @@ const sync = await import('typescript/sync');
 const syncApi = new sync.API({ cwd: process.cwd() });
 syncApi.parseConfigFile('tsconfig.json');
 syncApi.close();
-console.log(JSON.stringify({ failed, files: parsed.fileNames.length, spawned, version: require('typescript').version }));
+// The overloaded code type-checks through the API too.
+const checker = new API({ cwd: process.cwd() });
+const program = await checker.createProgram(parsed.fileNames, parsed.options);
+const errors = (await program.getSemanticDiagnostics()).map((d) => d.code + ' ' + d.text);
+await checker.close();
+console.log(JSON.stringify({ failed, files: parsed.fileNames.length, spawned, errors, version: require('typescript').version }));
 `,
     );
     const api =
@@ -348,12 +355,13 @@ console.log(JSON.stringify({ failed, files: parsed.fileNames.length, spawned, ve
       report = undefined;
     }
     check(
-      `${label}: every stock export resolves, and the API client spawns tsover`,
+      `${label}: every stock export resolves, the API client spawns tsover, and it accepts the overloads`,
       report &&
         report.failed.length === 0 &&
         report.files === 2 &&
         report.version === '7.1.2' &&
-        report.spawned.length === 2 &&
+        report.spawned.length === 3 &&
+        report.errors.length === 0 &&
         report.spawned.every((exe) =>
           exe.includes(`@tsover${windows ? '\\' : '/'}typescript-${platform}`),
         ),

@@ -1,11 +1,15 @@
 /**
- * rspack plugin that rewrites overloaded operators into tsover-runtime calls.
+ * Rspack plugin that rewrites overloaded operators into tsover-runtime calls.
+ *
+ * The only export is the default one, so CommonJS gets the plugin itself as
+ * `module.exports`. The options type is exported by `tsover/plugin`. The
+ * type annotation keeps the declarations of this entry point free of
+ * unplugin's types.
  */
 
-import { unplugin } from './index.ts';
+import { rspackPlugin } from './index.ts';
+import type { WebpackLikePlugin, TsOverPluginOptions } from './options.ts';
 
-export type { TsOverPluginOptions } from './index.ts';
-
-const plugin: typeof unplugin.rspack = unplugin.rspack;
+const plugin: (options?: TsOverPluginOptions) => WebpackLikePlugin = rspackPlugin;
 
 export default plugin;
