@@ -71,14 +71,7 @@ impl Watcher {
 
     /// The compiler processes this watcher started.
     fn compilers(&self) -> Vec<u32> {
-        let output = Command::new("pgrep")
-            .args(["-P", &self.child.id().to_string()])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| line.trim().parse().ok())
-            .collect()
+        common::child_processes(self.child.id())
     }
 
     /// Waits for the watcher to exit and checks it took its compiler along.
@@ -89,12 +82,7 @@ impl Watcher {
             thread::sleep(Duration::from_millis(50));
         }
         for pid in compilers {
-            let alive = Command::new("kill")
-                .args(["-0", &pid.to_string()])
-                .stderr(Stdio::null())
-                .status()
-                .unwrap()
-                .success();
+            let alive = common::process_alive(*pid);
             assert!(!alive, "compiler process {pid} outlived the watcher");
         }
     }
@@ -229,10 +217,15 @@ fn build_watch_reports_errors_across_projects_and_stops_on_sigint() {
 
     let compilers = watcher.compilers();
     assert_eq!(compilers.len(), 1, "one compiler for the whole session");
-    let status = Command::new("kill")
-        .args(["-INT", &watcher.child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    if cfg!(unix) {
+        let status = Command::new("kill")
+            .args(["-INT", &watcher.child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    } else {
+        // No signals to send on Windows; closing stdin is the other way out.
+        drop(watcher.child.stdin.take());
+    }
     watcher.expect_exit(&compilers);
 }

@@ -522,7 +522,9 @@ fn positions_can_be_utf8() {
 fn typing_through_crlf_astral_text_and_syntax_errors() {
     let workspace = fixture("editor");
     let path = workspace.join("unsaved-typing.ts");
-    let text = fs_text(&workspace.join("main.ts")).replace('\n', "\r\n");
+    let text = fs_text(&workspace.join("main.ts"))
+        .replace("\r\n", "\n")
+        .replace('\n', "\r\n");
     let mut editor = Editor::start(&workspace);
     editor.open_text(&path, &text);
     let diagnostics = editor.diagnostics(&path);
@@ -740,47 +742,26 @@ fn string_ids_and_cancellation_pass_through() {
 
 // --- Shutting down --------------------------------------------------------------
 
-/// Whether a process is running, as opposed to gone or a zombie.
-fn alive(pid: u32) -> bool {
-    let output = std::process::Command::new("ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
-        .unwrap();
-    let state = String::from_utf8_lossy(&output.stdout);
-    let state = state.trim();
-    !state.is_empty() && !state.starts_with('Z')
-}
-
 fn wait_until_gone(pid: u32, within: Duration) -> bool {
     let deadline = std::time::Instant::now() + within;
     while std::time::Instant::now() < deadline {
-        if !alive(pid) {
+        if !common::process_alive(pid) {
             return true;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    !alive(pid)
+    !common::process_alive(pid)
 }
 
 /// The compiler the proxy started.
 fn compiler_of(proxy: u32) -> u32 {
-    let output = std::process::Command::new("pgrep")
-        .args(["-P", &proxy.to_string()])
-        .output()
-        .unwrap();
-    let children: Vec<u32> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| line.trim().parse().ok())
-        .collect();
+    let children = common::child_processes(proxy);
     assert_eq!(children.len(), 1, "{children:?}");
     children[0]
 }
 
 fn kill(pid: u32) {
-    std::process::Command::new("kill")
-        .args(["-9", &pid.to_string()])
-        .status()
-        .unwrap();
+    common::kill_process(pid);
 }
 
 #[test]

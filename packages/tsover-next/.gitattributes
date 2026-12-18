@@ -1,0 +1,2 @@
+# Fixtures are compared byte for byte and by column, on every platform.
+* text=auto eol=lf

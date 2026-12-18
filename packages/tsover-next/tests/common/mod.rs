@@ -540,3 +540,64 @@ pub fn same_as_stock(fixture_name: &str, args: &[&str]) -> Run {
     }
     first.unwrap()
 }
+
+// --- Processes ----------------------------------------------------------------
+
+/// Whether a process is running, as opposed to gone or a zombie.
+pub fn process_alive(pid: u32) -> bool {
+    if cfg!(windows) {
+        let output = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .output()
+            .unwrap();
+        return String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\""));
+    }
+    let output = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&output.stdout);
+    let state = state.trim();
+    !state.is_empty() && !state.starts_with('Z')
+}
+
+/// The processes `pid` started that are still around.
+pub fn child_processes(pid: u32) -> Vec<u32> {
+    let output = if cfg!(windows) {
+        // A console host can be attached to a child; it is not ours.
+        let script = format!(
+            "Get-CimInstance Win32_Process -Filter 'ParentProcessId={pid}' | Where-Object {{ $_.Name -ne 'conhost.exe' }} | ForEach-Object {{ $_.ProcessId }}"
+        );
+        Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .output()
+            .unwrap()
+    } else {
+        Command::new("pgrep")
+            .args(["-P", &pid.to_string()])
+            .output()
+            .unwrap()
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect()
+}
+
+/// Ends a process without giving it a chance to clean up.
+pub fn kill_process(pid: u32) {
+    let mut command = if cfg!(windows) {
+        let mut command = Command::new("taskkill");
+        command.args(["/F", "/PID", &pid.to_string()]);
+        command
+    } else {
+        let mut command = Command::new("kill");
+        command.args(["-9", &pid.to_string()]);
+        command
+    };
+    command
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+}

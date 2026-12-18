@@ -75,4 +75,4 @@ jobs:
 
       - name: Test
         working-directory: packages/tsover-next
-        run: cargo test --release
+        run: cargo test --release --no-fail-fast
