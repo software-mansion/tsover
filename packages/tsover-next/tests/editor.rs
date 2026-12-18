@@ -1035,17 +1035,35 @@ fn closing_tags_land_after_rewritten_code() {
 
 // --- Edits, answers and documents over time ---------------------------------------
 
+/// Whether two URIs name one file. The server answers with its own spelling,
+/// which on Windows has a lower-case drive letter and an encoded colon.
+fn same_file(left: &str, right: &str) -> bool {
+    let plain = |uri: &str| {
+        let uri = uri.replace("%3A", ":").replace("%3a", ":");
+        if cfg!(windows) {
+            uri.to_lowercase()
+        } else {
+            uri
+        }
+    };
+    plain(left) == plain(right)
+}
+
 /// The edits for `path` in a workspace edit, either way it may be spelled.
 fn edits_for(edit: &Value, path: &Path) -> Value {
-    if let Some(edits) = edit["changes"].get(uri(path)) {
-        return edits.clone();
+    let wanted = uri(path);
+    let is_wanted = |uri: &Value| uri.as_str().is_some_and(|uri| same_file(uri, &wanted));
+    if let Some(changes) = edit["changes"].as_object() {
+        if let Some((_, edits)) = changes.iter().find(|(uri, _)| same_file(uri, &wanted)) {
+            return edits.clone();
+        }
     }
     let changes = edit["documentChanges"]
         .as_array()
         .unwrap_or_else(|| panic!("{edit}"));
     let mut edits = Vec::new();
     for change in changes {
-        if change["textDocument"]["uri"] == uri(path) {
+        if is_wanted(&change["textDocument"]["uri"]) {
             edits.extend(change["edits"].as_array().unwrap().iter().cloned());
         }
     }
