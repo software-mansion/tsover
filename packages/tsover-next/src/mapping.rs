@@ -186,6 +186,60 @@ impl SpanMap {
         })
     }
 
+    /// Whether a virtual range touches an edit from outside: it ends where a
+    /// helper call (or any other edit) begins, or starts where one ends. Text
+    /// there joins the rewritten expression as a whole, `f(a, b).x`, while in
+    /// the original it would join an operand, `a + b.x`.
+    pub fn touches_from_outside(&self, virtual_start: u32, virtual_end: u32) -> bool {
+        self.segments.iter().any(|segment| {
+            let outer_end = matches!(segment.kind, EditKind::Suffix | EditKind::Replace)
+                && virtual_start == segment.virtual_end();
+            let outer_start = matches!(segment.kind, EditKind::Prefix | EditKind::Replace)
+                && virtual_end == segment.virtual_start;
+            outer_end || outer_start
+        })
+    }
+
+    /// The virtual text each edit put in place, in order.
+    pub fn inserted_ranges(&self) -> Vec<Range<u32>> {
+        self.segments
+            .iter()
+            .filter(|segment| segment.virtual_len > 0)
+            .map(|segment| segment.virtual_start..segment.virtual_end())
+            .collect()
+    }
+
+    /// Whether the map describes the way from `original` to `virtual_text`:
+    /// everything outside its segments is the same on both sides, and every
+    /// boundary falls between characters.
+    #[cfg(test)]
+    pub fn describes(&self, original: &str, virtual_text: &str) -> bool {
+        let (mut original_cursor, mut virtual_cursor) = (0usize, 0usize);
+        for segment in &self.segments {
+            let (original_start, virtual_start) = (
+                segment.original_start as usize,
+                segment.virtual_start as usize,
+            );
+            if original_start < original_cursor || virtual_start < virtual_cursor {
+                return false;
+            }
+            let same = original.get(original_cursor..original_start)
+                == virtual_text.get(virtual_cursor..virtual_start);
+            if !same || original_start - original_cursor != virtual_start - virtual_cursor {
+                return false;
+            }
+            original_cursor = segment.original_end() as usize;
+            virtual_cursor = segment.virtual_end() as usize;
+            if original.get(original_start..original_cursor).is_none()
+                || virtual_text.get(virtual_start..virtual_cursor).is_none()
+            {
+                return false;
+            }
+        }
+        original.get(original_cursor..).is_some()
+            && original.get(original_cursor..) == virtual_text.get(virtual_cursor..)
+    }
+
     /// Whether a virtual offset lies strictly inside inserted text, as opposed
     /// to on one of its edges.
     pub fn is_inside_insertion(&self, virtual_offset: u32) -> bool {
@@ -320,14 +374,69 @@ pub trait Inverter {
     fn scaffolding(&self, text: &str) -> usize;
     /// Turns virtual text back into original text. `fresh` marks text the
     /// edits wrote, which may be tidied up more freely than text the user
-    /// wrote.
-    fn invert(&self, virtual_text: &str, fresh: &[Range<u32>]) -> Option<Inverse>;
+    /// wrote. `scaffold` marks what is left of the text the rewrite inserted;
+    /// anything else that looks like scaffolding is the user's own.
+    fn invert(
+        &self,
+        virtual_text: &str,
+        fresh: &[Range<u32>],
+        scaffold: &[Range<u32>],
+    ) -> Option<Inverse>;
     /// Whether inverting the unedited virtual text gives back the original
     /// exactly. Edits are only judged against originals that do.
-    fn round_trips(&self, original: &str, virtual_text: &str) -> bool {
-        self.invert(virtual_text, &[])
+    fn round_trips(&self, original: &str, virtual_text: &str, scaffold: &[Range<u32>]) -> bool {
+        self.invert(virtual_text, &[], scaffold)
             .is_some_and(|inverse| inverse.text == original)
     }
+}
+
+/// Where `ranges` of a text end up after `edits` (sorted, not overlapping):
+/// the parts no edit replaced, moved along.
+fn carry_ranges(ranges: &[Range<u32>], edits: &[&TextEdit]) -> Vec<Range<u32>> {
+    // `before`: whether text inserted exactly at `offset` comes before it.
+    let shift = |offset: u32, before: bool| {
+        let mut delta: i64 = 0;
+        for edit in edits {
+            let empty = edit.range.start == edit.range.end;
+            let applies = if empty {
+                edit.range.start < offset || (before && edit.range.start == offset)
+            } else {
+                edit.range.end <= offset
+            };
+            if applies {
+                delta += edit.text.len() as i64 - i64::from(edit.range.end - edit.range.start);
+            }
+        }
+        (i64::from(offset) + delta) as u32
+    };
+    let mut carried = Vec::new();
+    for range in ranges {
+        let mut cursor = range.start;
+        let mut pieces = Vec::new();
+        for edit in edits {
+            let (start, end) = (edit.range.start, edit.range.end);
+            let cuts = if start == end {
+                range.start < start && start < range.end
+            } else {
+                start < range.end && end > range.start
+            };
+            if cuts {
+                if start > cursor {
+                    pieces.push(cursor..start);
+                }
+                cursor = cursor.max(end);
+            }
+        }
+        if cursor < range.end {
+            pieces.push(cursor..range.end);
+        }
+        carried.extend(
+            pieces
+                .into_iter()
+                .map(|piece| shift(piece.start, true)..shift(piece.end, false)),
+        );
+    }
+    carried
 }
 
 /// An edit of the original text, and which of the edits given to
@@ -346,16 +455,26 @@ pub struct MappedEdit {
 /// scaffolding the original did not. Edits that only touched scaffolding
 /// disappear. Returns `None` when the edits cannot be expressed in the
 /// original text; callers must then drop the whole set.
+///
+/// Edits that touch or overlap a `guarded` virtual range are always checked
+/// as a whole: a compound assignment's target, which the rewrite copies.
 pub fn map_edits(
     original: &str,
     virtual_text: &str,
     map: &SpanMap,
     edits: &[TextEdit],
+    guarded: &[Range<u32>],
     inverter: &dyn Inverter,
 ) -> Option<Vec<MappedEdit>> {
     let edited = apply_edits(virtual_text, edits)?;
     let simple = edits.iter().all(|edit| {
-        map.is_clean(edit.range.start, edit.range.end) && inverter.scaffolding(&edit.text) == 0
+        let (start, end) = (edit.range.start, edit.range.end);
+        map.is_clean(start, end)
+            && !map.touches_from_outside(start, end)
+            && !guarded
+                .iter()
+                .any(|range| start <= range.end && range.start <= end)
+            && inverter.scaffolding(&edit.text) == 0
     });
     if simple {
         return Some(
@@ -390,10 +509,12 @@ pub fn map_edits(
 
     // The user's text must survive a round trip untouched, or the comparison
     // below would attribute the difference to the edits.
-    if !inverter.round_trips(original, virtual_text) {
+    let scaffold = map.inserted_ranges();
+    if !inverter.round_trips(original, virtual_text, &scaffold) {
         return None;
     }
-    let inverse = inverter.invert(&edited, &fresh)?;
+    let sorted: Vec<&TextEdit> = order.iter().map(|&index| &edits[index]).collect();
+    let inverse = inverter.invert(&edited, &fresh, &carry_ranges(&scaffold, &sorted))?;
     if inverter.scaffolding(&inverse.text) > inverter.scaffolding(original) {
         return None;
     }
@@ -624,6 +745,32 @@ mod tests {
         assert!(map.is_synthesized(5, 9));
         assert!(!map.is_synthesized(2, 3));
         assert!(!map.is_synthesized(21, 22));
+    }
+
+    #[test]
+    fn edits_touching_a_rewritten_expression_from_outside_are_noticed() {
+        let map = map();
+        assert!(map.touches_from_outside(24, 24), "right after the call");
+        assert!(map.touches_from_outside(0, 0), "right before it");
+        assert!(!map.touches_from_outside(2, 3), "`a` itself");
+        assert!(!map.touches_from_outside(23, 23), "the end of `b`");
+        assert!(map.describes("a+b", "f(a satisfies unknown,b)"));
+        assert!(!map.describes("x+b", "f(a satisfies unknown,b)"));
+        assert!(!map.describes("a+bc", "f(a satisfies unknown,b)"));
+    }
+
+    #[test]
+    fn ranges_are_carried_through_edits() {
+        let edit = |start: u32, end: u32, text: &str| TextEdit {
+            range: start..end,
+            text: text.to_string(),
+        };
+        let edits = [edit(2, 4, "xyz"), edit(10, 10, "--"), edit(20, 22, "")];
+        let sorted: Vec<&TextEdit> = edits.iter().collect();
+        assert_eq!(
+            carry_ranges(&[0..3, 5..9, 8..12, 21..30, 10..11], &sorted),
+            [0..2, 6..10, 9..11, 13..15, 23..31, 13..14]
+        );
     }
 
     #[test]
