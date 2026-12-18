@@ -1,0 +1,333 @@
+//! Reads the compiler's binary source-file encoding (TypeScript 7.1,
+//! `internal/api/encoder`, protocol version 10) far enough to pair the nodes of
+//! a file as the user wrote it with the nodes of its rewritten counterpart.
+//!
+//! Only the header, the file text and the flat node table are decoded. A node
+//! handle (`index.#fileId`) is an index into that table, so translating a
+//! handle from one file to the other is a table lookup once the two tables are
+//! paired.
+
+use std::collections::HashMap;
+
+use crate::mapping::SpanMap;
+
+const PROTOCOL_VERSION: u8 = 10;
+const HEADER_SIZE: usize = 64;
+const NODE_SIZE: usize = 28;
+const NODE_LIST: u32 = u32::MAX;
+
+/// SyntaxKind values of TypeScript 7.1 (`typescript/enums/syntaxKind`).
+pub const KIND_CALL_EXPRESSION: u32 = 214;
+pub const KIND_BINARY_EXPRESSION: u32 = 227;
+const KIND_JSX_TEXT: u32 = 12;
+const FIRST_JSDOC_NODE: u32 = 308;
+const LAST_JSDOC_NODE: u32 = 343;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Node {
+    pub kind: u32,
+    /// UTF-16 offsets, as encoded. `pos` includes leading trivia.
+    pub pos: u32,
+    pub end: u32,
+    pub parent: u32,
+}
+
+impl Node {
+    pub fn is_list(&self) -> bool {
+        self.kind == NODE_LIST
+    }
+}
+
+/// The parts of an encoded source file tsover needs.
+#[derive(Clone, Debug)]
+pub struct Decoded {
+    /// The source file's node ID, as used in node handles and descriptors.
+    pub node_id: u64,
+    /// `contentHash` as the API spells it in source-file descriptors.
+    pub content_hash: String,
+    pub text: String,
+    /// Index 0 is the nil sentinel, index 1 the source file.
+    pub nodes: Vec<Node>,
+}
+
+fn le32(data: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn le64(data: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?))
+}
+
+/// The source file node ID stamped into an encoded file's header.
+pub fn node_id(data: &[u8]) -> Option<u64> {
+    le64(data, 44).filter(|id| *id != 0)
+}
+
+pub fn decode(data: &[u8]) -> Result<Decoded, String> {
+    let malformed = || "malformed source file encoding".to_string();
+    if data.len() < HEADER_SIZE {
+        return Err(malformed());
+    }
+    if data[3] != PROTOCOL_VERSION {
+        return Err(format!(
+            "unsupported source file encoding version {} (tsover reads version {PROTOCOL_VERSION})",
+            data[3]
+        ));
+    }
+    let hash_lo = le64(data, 4).ok_or_else(malformed)?;
+    let hash_hi = le64(data, 12).ok_or_else(malformed)?;
+    let strings = le32(data, 24).ok_or_else(malformed)? as usize;
+    let string_data = le32(data, 28).ok_or_else(malformed)? as usize;
+    let extended = le32(data, 32).ok_or_else(malformed)? as usize;
+    let nodes_at = le32(data, 40).ok_or_else(malformed)? as usize;
+    if !(strings <= string_data && string_data <= extended && nodes_at <= data.len()) {
+        return Err(malformed());
+    }
+    let count = (data.len() - nodes_at) / NODE_SIZE;
+    let mut nodes = Vec::with_capacity(count);
+    for index in 0..count {
+        let at = nodes_at + index * NODE_SIZE;
+        nodes.push(Node {
+            kind: le32(data, at).ok_or_else(malformed)?,
+            pos: le32(data, at + 4).ok_or_else(malformed)?,
+            end: le32(data, at + 8).ok_or_else(malformed)?,
+            parent: le32(data, at + 16).ok_or_else(malformed)?,
+        });
+    }
+    // The source file's extended data starts with the string index of its text.
+    let root_data = le32(data, nodes_at + NODE_SIZE + 20).ok_or_else(malformed)?;
+    if root_data & 0xc000_0000 != 0x8000_0000 {
+        return Err(malformed());
+    }
+    let text_index =
+        le32(data, extended + (root_data & 0x00ff_ffff) as usize).ok_or_else(malformed)?;
+    let offsets = strings + text_index as usize * 4;
+    let start = le32(data, offsets).ok_or_else(malformed)? as usize;
+    let end = le32(data, offsets + 4).ok_or_else(malformed)? as usize;
+    let text = data
+        .get(string_data + start..string_data + end)
+        .ok_or_else(malformed)?;
+    Ok(Decoded {
+        node_id: node_id(data).unwrap_or(0),
+        content_hash: format!("{hash_hi:016x}{hash_lo:016x}"),
+        text: String::from_utf8_lossy(text).into_owned(),
+        nodes,
+    })
+}
+
+// --- UTF-16 offsets -----------------------------------------------------------
+
+/// Converts between the UTF-16 offsets of the API and the UTF-8 offsets the
+/// rest of tsover works in.
+#[derive(Clone, Debug)]
+pub struct Offsets {
+    /// `None` for ASCII text, where both coincide.
+    utf16_to_utf8: Option<Vec<u32>>,
+    utf8_len: u32,
+}
+
+impl Offsets {
+    pub fn new(text: &str) -> Self {
+        if text.is_ascii() {
+            return Self {
+                utf16_to_utf8: None,
+                utf8_len: text.len() as u32,
+            };
+        }
+        let mut table = Vec::with_capacity(text.len() + 1);
+        for (byte, character) in text.char_indices() {
+            for _ in 0..character.len_utf16() {
+                table.push(byte as u32);
+            }
+        }
+        table.push(text.len() as u32);
+        Self {
+            utf16_to_utf8: Some(table),
+            utf8_len: text.len() as u32,
+        }
+    }
+
+    pub fn to_utf8(&self, utf16: u32) -> u32 {
+        match &self.utf16_to_utf8 {
+            None => utf16.min(self.utf8_len),
+            Some(table) => table.get(utf16 as usize).copied().unwrap_or(self.utf8_len),
+        }
+    }
+
+    pub fn to_utf16(&self, utf8: u32) -> u32 {
+        match &self.utf16_to_utf8 {
+            None => utf8.min(self.utf8_len),
+            // The first UTF-16 offset at or after the byte offset.
+            Some(table) => table.partition_point(|&byte| byte < utf8) as u32,
+        }
+    }
+}
+
+// --- Pairing ------------------------------------------------------------------
+
+/// Skips whitespace and comments from `at`, like the scanner does before a
+/// token.
+fn skip_trivia(text: &str, mut at: usize) -> usize {
+    let bytes = text.as_bytes();
+    loop {
+        let Some(rest) = text.get(at..) else {
+            return at;
+        };
+        let Some(character) = rest.chars().next() else {
+            return at;
+        };
+        if character.is_whitespace() || character == '\u{feff}' {
+            at += character.len_utf8();
+        } else if rest.starts_with("//") || (at == 0 && rest.starts_with("#!")) {
+            at += rest
+                .find(['\n', '\r', '\u{2028}', '\u{2029}'])
+                .unwrap_or(rest.len());
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            at += comment.find("*/").map_or(rest.len(), |index| index + 4);
+        } else {
+            return at.min(bytes.len());
+        }
+    }
+}
+
+/// Where a node's text starts and ends, in UTF-8 offsets of `text`.
+fn span(node: &Node, text: &str, offsets: &Offsets) -> (u32, u32) {
+    let pos = offsets.to_utf8(node.pos);
+    let end = offsets.to_utf8(node.end).max(pos);
+    let raw =
+        node.kind == KIND_JSX_TEXT || (FIRST_JSDOC_NODE..=LAST_JSDOC_NODE).contains(&node.kind);
+    let start = if raw {
+        pos
+    } else {
+        (skip_trivia(text, pos as usize) as u32).min(end)
+    };
+    (start, end)
+}
+
+/// Node tables of the original file (`a`) and its rewrite (`b`), paired.
+#[derive(Clone, Debug)]
+pub struct Pairing {
+    /// For each node of `b`, its counterpart in `a` (0 when there is none).
+    pub b_to_a: Vec<u32>,
+    /// For each node of `a`, its counterpart in `b` (0 when there is none).
+    pub a_to_b: Vec<u32>,
+}
+
+impl Pairing {
+    /// Pairs nodes that cover the same text: same kind, and a range in the
+    /// rewrite that maps back onto the original range. The call a rewritten
+    /// operator turned into stands in for the operator expression.
+    pub fn new(a: &Decoded, b: &Decoded, map: &SpanMap) -> Self {
+        let a_offsets = Offsets::new(&a.text);
+        let b_offsets = Offsets::new(&b.text);
+        let mut by_span: HashMap<(u32, u32, u32), Vec<u32>> = HashMap::new();
+        for (index, node) in a.nodes.iter().enumerate().skip(1) {
+            if node.is_list() {
+                continue;
+            }
+            let (start, end) = span(node, &a.text, &a_offsets);
+            by_span
+                .entry((node.kind, start, end))
+                .or_default()
+                .push(index as u32);
+        }
+        let mut b_to_a = vec![0u32; b.nodes.len()];
+        let mut a_to_b = vec![0u32; a.nodes.len()];
+        for (index, node) in b.nodes.iter().enumerate().skip(1) {
+            if node.is_list() {
+                continue;
+            }
+            let (start, end) = span(node, &b.text, &b_offsets);
+            if map.is_synthesized(start, end) || (start == end && map.is_inside_insertion(start)) {
+                continue;
+            }
+            let (original_start, original_end) = if index == 1 {
+                (0, a.text.len() as u32)
+            } else {
+                map.to_original_range(start, end)
+            };
+            let mut candidates = by_span.get(&(node.kind, original_start, original_end));
+            if candidates.is_none() && node.kind == KIND_CALL_EXPRESSION {
+                candidates = by_span.get(&(KIND_BINARY_EXPRESSION, original_start, original_end));
+            }
+            let Some(candidates) = candidates else {
+                continue;
+            };
+            let chosen = candidates
+                .iter()
+                .copied()
+                .find(|candidate| a_to_b[*candidate as usize] == 0)
+                .unwrap_or(candidates[0]);
+            b_to_a[index] = chosen;
+            if a_to_b[chosen as usize] == 0 {
+                a_to_b[chosen as usize] = index as u32;
+            }
+        }
+        if a.nodes.len() > 1 && b.nodes.len() > 1 {
+            b_to_a[1] = 1;
+            a_to_b[1] = 1;
+        }
+        Self { b_to_a, a_to_b }
+    }
+
+    /// The counterpart of a node of the rewrite. Nodes that only exist in the
+    /// rewrite (the helper's name, `satisfies unknown`) are represented by
+    /// their nearest ancestor that has one.
+    pub fn original_of(&self, b: &Decoded, index: u32) -> Option<u32> {
+        let mut current = index;
+        for _ in 0..b.nodes.len() {
+            let node = b.nodes.get(current as usize)?;
+            if let Some(&found) = self.b_to_a.get(current as usize) {
+                if found != 0 {
+                    return Some(found);
+                }
+            }
+            if current <= 1 || node.parent == current {
+                return None;
+            }
+            current = node.parent;
+        }
+        None
+    }
+
+    /// The counterpart of a node of the original, if the rewrite has one.
+    pub fn rewritten_of(&self, index: u32) -> Option<u32> {
+        self.a_to_b
+            .get(index as usize)
+            .copied()
+            .filter(|found| *found != 0)
+    }
+
+    /// Whether a node of the rewrite has a counterpart of its own, rather
+    /// than standing in for an ancestor.
+    pub fn has_own_counterpart(&self, index: u32) -> bool {
+        self.b_to_a
+            .get(index as usize)
+            .is_some_and(|found| *found != 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_offsets_round_trip() {
+        let text = "a\u{1f600}é b";
+        let offsets = Offsets::new(text);
+        // a=0, emoji=1..3 (2 units), é=3, ' '=4, b=5
+        assert_eq!(offsets.to_utf8(0), 0);
+        assert_eq!(offsets.to_utf8(1), 1);
+        assert_eq!(offsets.to_utf8(3), 5);
+        assert_eq!(offsets.to_utf8(5), 8);
+        assert_eq!(offsets.to_utf16(5), 3);
+        assert_eq!(offsets.to_utf16(8), 5);
+        assert_eq!(offsets.to_utf16(text.len() as u32), 6);
+    }
+
+    #[test]
+    fn trivia_is_skipped() {
+        let text = "  /* c */ // line\n  x";
+        assert_eq!(skip_trivia(text, 0), text.len() - 1);
+    }
+}
