@@ -137,7 +137,7 @@ console.log(c.x, c.y);
 const bad = `'use tsover';
 import { Vec } from './vec.js';
 
-export const bad = new Vec(1, 2) - new Vec(3, 4);
+export const bad = new Vec(1, 2) + new Date(3, 4);
 `;
 const tsconfig = {
   compilerOptions: {
@@ -271,7 +271,7 @@ function swap(pm, form) {
     rejected.code !== 0 &&
       errors.length === 1 &&
       errors[0].startsWith(
-        "src/bad.ts(4,20): error TS2365: Operator '-' cannot be applied to types 'Vec' and 'Vec'.",
+        "src/bad.ts(4,20): error TS2365: Operator '+' cannot be applied to types 'Vec' and 'Date'.",
       ),
     rejected.out,
   );

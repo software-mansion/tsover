@@ -105,7 +105,7 @@ fn errors_stop_downstream_projects_like_the_stock_compiler() {
     let text = without_times(&output.stdout);
     assert!(
         text.contains(
-            "vec/index.ts(37,10): error TS2365: Operator '-' cannot be applied to types 'Vec2f' and 'Vec2f'."
+            "vec/index.ts(37,10): error TS2362: The left-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type."
         ),
         "{text}"
     );

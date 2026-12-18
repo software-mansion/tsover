@@ -18,7 +18,8 @@ export function builtins(n: number, s: string, big: bigint, anything: any, maybe
   expectType<any>()(anything + 1);
   expectType<number>()(anything - 1);
   expectType<number>()(Level.Low + 1);
-  expectType<string | number>()(maybe + 1);
+  // `maybe + 1` is an error, as it is without the directive.
+  expectType<string>()(maybe + 's');
 
   let counter = 0;
   counter += 1;

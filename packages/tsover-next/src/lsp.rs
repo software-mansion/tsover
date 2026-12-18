@@ -1374,10 +1374,11 @@ fn remap_code_lens(result: &mut Value, key: Option<&str>, view: &View, keep_comm
     }
 }
 
-/// Hovering an overloaded operator is answered from the member the rewritten
-/// code reads the result from, `__tsover_add<L, R>(): Result`, with the
-/// operand types as its type arguments. Present it as the operator it stands
-/// for: `(operator) +<L, R>: Result`.
+/// Hovering an operator is answered from the method the rewritten code reads
+/// the result from, `__tsover_add<Lhs, Rhs, Resolution>(this: ...): Result`.
+/// Present it as the operator it stands for, `(operator) +<Lhs, Rhs>: Result`,
+/// and say how it was resolved: through an overload, as the builtin operator,
+/// or not at all, when the `this` type is a `Report` of an error.
 fn present_operator_hover(result: &mut Value, token: (Position, Position)) {
     if !result.is_object() {
         return;
@@ -1392,21 +1393,52 @@ fn present_operator_hover(result: &mut Value, token: (Position, Position)) {
             .to_string(),
         _ => return,
     };
-    let Some((operator, operands, result_type)) = text.lines().find_map(parse_operator_signature)
-    else {
+    let Some(signature) = text.lines().find_map(parse_operator_signature) else {
         return;
     };
+    let OperatorSignature {
+        operator,
+        lhs,
+        rhs,
+        resolution,
+        this,
+        result: result_type,
+    } = signature;
+    // Operand types are captured as precisely as the checker sees them, `2`
+    // rather than `number`. The operator's signature reads better without.
+    let (lhs, rhs) = (
+        diagnostics::widen_literal(lhs),
+        diagnostics::widen_literal(rhs),
+    );
+    let resolved = if diagnostics::reports_inapplicable_operator(this) {
+        format!("Operator '{operator}' cannot be applied to types '{lhs}' and '{rhs}'.")
+    } else if resolution == Some("\"builtin\"") {
+        format!("The builtin '{operator}' operator.")
+    } else {
+        "Resolved by tsover.".to_string()
+    };
     let presented = format!(
-        "```typescript\n(operator) {operator}<{operands}>: {result_type}\n```\nResolved by tsover."
+        "```typescript\n(operator) {operator}<{lhs}, {rhs}>: {result_type}\n```\n{resolved}"
     );
     result["contents"] = json!({ "kind": "markdown", "value": presented });
 }
 
-/// Finds `__tsover_mul<A, B>(...): R` in a hover line, in any of the shapes
-/// the server prints it: a method (`(method) ...__tsover_mul<A, B>(): R`), a
-/// property of a union (`(property) ...__tsover_mul: <A, B>() => R`) or the
-/// helper function itself. Returns the operator token, `A, B` and `R`.
-fn parse_operator_signature(line: &str) -> Option<(&'static str, &str, &str)> {
+struct OperatorSignature<'h> {
+    operator: &'static str,
+    lhs: &'h str,
+    rhs: &'h str,
+    /// `"overload"` or `"builtin"`, as printed.
+    resolution: Option<&'h str>,
+    /// The parameter list, which holds the `this` type.
+    this: &'h str,
+    result: &'h str,
+}
+
+/// Finds `__tsover_mul<A, B, "overload">(this: ...): R` in a hover line, in
+/// any of the shapes the server prints it: a method (`(method)
+/// ...__tsover_mul<A, B, ...>(...): R`), a property of a union (`(property)
+/// ...__tsover_mul: <A, B, ...>(...) => R`) or the helper function itself.
+fn parse_operator_signature(line: &str) -> Option<OperatorSignature<'_>> {
     const OPERATORS: [(&str, &str); 6] = [
         ("add", "+"),
         ("sub", "-"),
@@ -1429,18 +1461,39 @@ fn parse_operator_signature(line: &str) -> Option<(&'static str, &str, &str)> {
             continue;
         }
         let close = closing_bracket(rest, 0)?;
-        let operands = rest[1..close].trim();
+        let arguments = diagnostics::split_top_level(&rest[1..close], b',');
+        // Uninstantiated, as in a union of methods, they print with their
+        // defaults: `<Lhs = T, Rhs = number, Resolution = "builtin">`.
+        let argument = |index: usize| {
+            arguments.get(index).map(|argument| {
+                argument
+                    .split_once(" = ")
+                    .filter(|(name, _)| name.chars().all(|c| c.is_alphanumeric() || c == '_'))
+                    .map_or(*argument, |(_, value)| value)
+            })
+        };
+        let (Some(lhs), Some(rhs)) = (argument(0), argument(1)) else {
+            continue;
+        };
         let after = &rest[close + 1..];
         if !after.starts_with('(') {
             continue;
         }
         let parameters_end = closing_bracket(after, 0)?;
+        let this = &after[1..parameters_end];
         let after = &after[parameters_end + 1..];
-        let result_type = after
+        let result = after
             .strip_prefix(": ")
             .or_else(|| after.strip_prefix(" => "))?
             .trim();
-        return Some((operator, operands, result_type));
+        return Some(OperatorSignature {
+            operator,
+            lhs,
+            rhs,
+            resolution: argument(2),
+            this,
+            result,
+        });
     }
     None
 }
@@ -2757,18 +2810,18 @@ mod tests {
     fn rewrites_published_diagnostics() {
         let mut state = state_with("file:///p/a.ts", SOURCE);
         let document = &state.documents[&document_key("file:///p/a.ts")];
-        let b = document.server_text().find("b satisfies").unwrap() as u32;
+        let call = document.server_text().find("__tsover_add(").unwrap() as u32;
         let range = range_json(
-            document.server_position(b),
-            document.server_position(b + 19),
+            document.server_position(call),
+            document.server_position(call + 12),
         );
         let published = from_server(
             &mut state,
             json!({ "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {
                 "uri": "file:///p/a.ts",
                 "diagnostics": [{
-                    "range": range, "severity": 1, "code": 2345, "source": "ts",
-                    "message": "Argument of type 'B' is not assignable to parameter of type 'B & NoInfer<OperatorNotApplicable<\"+\", A, B>>'.",
+                    "range": range, "severity": 1, "code": 2741, "source": "ts",
+                    "message": "Property '__tsover_report' is missing in type 'Add<A, B, any, Report<[[\"operands\", A, B, \"base\"]]>, \"builtin\">' but required in type 'Report<[[\"operands\", A, B, \"base\"]]>'.",
                 }],
             } }),
         )
@@ -2813,6 +2866,40 @@ mod tests {
             reply["result"]["range"],
             json!({ "start": { "line": 1, "character": 12 }, "end": { "line": 1, "character": 13 } })
         );
+    }
+
+    #[test]
+    fn presents_how_an_operator_was_resolved() {
+        let present = |line: &str| {
+            let mut result = json!({ "contents": { "kind": "markdown",
+                "value": format!("```typescript\n{line}\n```") } });
+            let position = Position {
+                line: 0,
+                character: 0,
+            };
+            present_operator_hover(&mut result, (position, position));
+            result["contents"]["value"].as_str().unwrap().to_string()
+        };
+        assert_eq!(
+            present("(method) __tsover.Add<Vec2f, 2, Vec2f, unknown, \"overload\">.__tsover_add<Vec2f, 2, \"overload\">(this: unknown): Vec2f"),
+            "```typescript\n(operator) +<Vec2f, number>: Vec2f\n```\nResolved by tsover."
+        );
+        assert_eq!(
+            present("(method) __tsover.Mul<number, 2, number, unknown, \"builtin\">.__tsover_mul<number, 2, \"builtin\">(this: unknown): number"),
+            "```typescript\n(operator) *<number, number>: number\n```\nThe builtin '*' operator."
+        );
+        assert_eq!(
+            present("(method) __tsover.Sub<Vec2f, string, number, Report<[[\"arithmetic\", \"left\"], [\"arithmetic\", \"right\"]]>, \"builtin\">.__tsover_sub<Vec2f, string, \"builtin\">(this: Report<[[\"arithmetic\", \"left\"], [\"arithmetic\", \"right\"]]>): number"),
+            "```typescript\n(operator) -<Vec2f, string>: number\n```\nOperator '-' cannot be applied to types 'Vec2f' and 'string'."
+        );
+        // A union of methods prints them with their defaults.
+        assert_eq!(
+            present("(property) __tsover_add: <Lhs = Vec2f | Vec3f, Rhs = Vec2f, Resolution = \"overload\">(this: unknown) => Vec2f"),
+            "```typescript\n(operator) +<Vec2f | Vec3f, Vec2f>: Vec2f\n```\nResolved by tsover."
+        );
+        // Possibly null operands are reported, but the operator applies.
+        assert!(present("(method) __tsover_add<number | null, 1, \"builtin\">(this: Report<[[\"nullish\", \"left\", \"null\"]]>): number")
+            .ends_with("The builtin '+' operator."));
     }
 
     #[test]

@@ -1,0 +1,7 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "types": ["tsover-runtime/disable"]
+  },
+  "include": ["*.ts", "../shared/*.ts"]
+}

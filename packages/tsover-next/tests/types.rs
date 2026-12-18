@@ -88,13 +88,15 @@ fn errors_name_the_operands_as_written() {
         lines(&output),
         [
             "errors.ts(6,10): error TS2365: Operator '+' cannot be applied to types 'T' and 'Vec3f'.",
-            "errors.ts(11,10): error TS2365: Operator '-' cannot be applied to types 'T' and 'T'.",
+            // No overload applies: the builtin operator, as the stock checker types it.
+            "errors.ts(11,10): error TS2362: The left-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
+            "errors.ts(11,14): error TS2363: The right-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
             "errors.ts(16,10): error TS2365: Operator '+' cannot be applied to types 'Vec2f' and 'T'.",
             "errors.ts(21,10): error TS2365: Operator '+' cannot be applied to types 'T' and 'number'.",
             "errors.ts(33,12): error TS2365: Operator '+' cannot be applied to types 'this' and 'Vec2f'.",
             "errors.ts(39,10): error TS2365: Operator '+' cannot be applied to types 'Vec2f | Vec3f' and 'Vec2f'.",
             "errors.ts(44,10): error TS2365: Operator '+' cannot be applied to types 'Vec2f | Vec3f' and 'Vec2f | Vec3f'.",
-            "errors.ts(49,10): error TS2365: Operator '**' cannot be applied to types 'Vec3f' and 'number'.",
+            "errors.ts(49,10): error TS2362: The left-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
             "errors.ts(54,3): error TS2365: Operator '+=' cannot be applied to types 'Vec2f | Vec3f' and 'Vec2f'.",
         ]
     );
@@ -174,7 +176,7 @@ fn the_editor_reports_generic_operand_errors() {
         .iter()
         .filter_map(|diagnostic| diagnostic["message"].as_str())
         .collect();
-    assert_eq!(messages.len(), 9, "{messages:?}");
+    assert_eq!(messages.len(), 10, "{messages:?}");
     assert_eq!(
         messages[0],
         "Operator '+' cannot be applied to types 'T' and 'Vec3f'."

@@ -156,7 +156,7 @@ export const d: Vec = (a + b) * 2;
   'bad.ts': `'use tsover';
 import { Vec } from './vec.js';
 
-export const bad = new Vec(1, 2) - new Vec(3, 4);
+export const bad = new Vec(1, 2) + new Date(3, 4);
 `,
   'format.ts': `import { Vec } from './vec.js';
 

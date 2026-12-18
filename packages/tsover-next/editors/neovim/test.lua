@@ -31,8 +31,8 @@ local first = errors[1] or {}
 check(
   'TS2365 on the bad operand pair, over the operator expression',
   #errors == 1 and first.code == 2365
-    and first.message == "Operator '-' cannot be applied to types 'Vec' and 'Vec'."
-    and first.lnum == 3 and first.col == 19 and first.end_lnum == 3 and first.end_col == 48,
+    and first.message == "Operator '+' cannot be applied to types 'Vec' and 'Date'."
+    and first.lnum == 3 and first.col == 19 and first.end_lnum == 3 and first.end_col == 49,
   errors
 )
 

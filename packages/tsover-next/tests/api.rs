@@ -311,7 +311,7 @@ const SUPPLIED: &str = r"import { Vec2f } from '../shared/vec';
 export function f(a: Vec2f) {
   'use tsover';
   const sum = a + a;
-  return sum - 1;
+  return sum + 1;
 }
 ";
 
@@ -330,7 +330,7 @@ fn files_the_client_supplies_are_rewritten() {
         assert_eq!(codes(&overlay["diagnostics"]), [(5, 2365)], "{mode}");
         assert_eq!(
             overlay["diagnostics"][0]["text"],
-            "Operator '-' cannot be applied to types 'Vec2f' and 'number'."
+            "Operator '+' cannot be applied to types 'Vec2f' and 'number'."
         );
 
         // The client's readFile callback, replacing a file on disk.
@@ -368,8 +368,8 @@ fn positions_count_utf16_units_of_the_users_text() {
         assert_eq!(overlay["type"], "Vec2f", "{mode}");
         let diagnostic = &overlay["diagnostics"][0];
         assert_eq!(diagnostic["code"], 2365, "{mode}");
-        assert_eq!(diagnostic["pos"], utf16("sum - 1"), "{mode}");
-        assert_eq!(diagnostic["end"], utf16("sum - 1") + 7, "{mode}");
+        assert_eq!(diagnostic["pos"], utf16("sum + 1"), "{mode}");
+        assert_eq!(diagnostic["end"], utf16("sum + 1") + 7, "{mode}");
         assert_eq!(diagnostic["line"], 5, "{mode}");
         assert_eq!(diagnostic["character"], 9, "{mode}");
     }
@@ -390,16 +390,17 @@ fn snapshots_follow_edits_and_keep_their_own_state() {
         );
         let all = [
             (5, 2365),
-            (10, 2365),
+            (10, 2362),
+            (10, 2363),
             (15, 2365),
-            (21, 2365),
+            (21, 2362),
             (29, 2365),
             (36, 2322),
             (37, 2304),
         ];
         assert_eq!(codes(&update["before"]), all, "{mode}");
         assert_eq!(codes(&update["after"]), all[1..], "{mode}");
-        assert_eq!(codes(&update["third"]), all[2..], "{mode}");
+        assert_eq!(codes(&update["third"]), all[3..], "{mode}");
         assert_eq!(update["afterText"], true, "{mode}");
         assert_eq!(update["sameHandle"], true, "{mode}");
     }

@@ -102,8 +102,9 @@ export function nonReference<T extends Vec2f>(make: () => T, pick: { v: T }) {
 export function unreachable(value: string) {
   'use tsover';
   if (typeof value !== 'string') {
-    // `value` is `never` here. That is not an operator error.
-    expectType<never>()(value * 2);
+    // `value` is `never` here. That is not an operator error, and the
+    // result is a `number`, as without the directive.
+    expectType<number>()(value * 2);
   }
 }
 

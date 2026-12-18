@@ -151,8 +151,8 @@ async function run() {
       return found.length > 0 && found;
     }).catch(() => []);
     const text = bad.getText();
-    const start = bad.positionAt(text.indexOf('new Vec(1, 2) - new Vec(3, 4)'));
-    const end = bad.positionAt(text.indexOf(';', text.indexOf('new Vec(1, 2) - ')));
+    const start = bad.positionAt(text.indexOf('new Vec(1, 2) + new Date(3, 4)'));
+    const end = bad.positionAt(text.indexOf(';', text.indexOf('new Vec(1, 2) + ')));
     const summary = JSON.stringify(
       badErrors.map((diagnostic) => ({
         code: codeOf(diagnostic),
@@ -170,7 +170,7 @@ async function run() {
       'TS2365 on the bad operand pair, over the whole operator expression',
       badErrors.length === 1 &&
         String(codeOf(badErrors[0])) === '2365' &&
-        badErrors[0].message === "Operator '-' cannot be applied to types 'Vec' and 'Vec'." &&
+        badErrors[0].message === "Operator '+' cannot be applied to types 'Vec' and 'Date'." &&
         badErrors[0].range.start.isEqual(start) &&
         badErrors[0].range.end.isEqual(end),
       `${summary}, expected ${start.line}:${start.character}-${end.line}:${end.character}`,

@@ -136,14 +136,14 @@ fn watch_reports_edits_and_stops_when_stdin_closes() {
     );
     assert!(
         lines.iter().any(|line| line.starts_with(
-            "vec/index.ts(37,10): error TS2365: Operator '-' cannot be applied to types 'Vec2f' and 'Vec2f'."
+            "vec/index.ts(37,10): error TS2362: The left-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type."
         )),
         "{lines:?}"
     );
     assert!(lines
         .last()
         .unwrap()
-        .ends_with("Found 1 error. Watching for file changes."));
+        .ends_with("Found 3 errors. Watching for file changes."));
 
     // Once idle, changes are found by polling.
     thread::sleep(Duration::from_millis(500));

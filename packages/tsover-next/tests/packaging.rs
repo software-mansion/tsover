@@ -137,7 +137,7 @@ console.log(c.x, c.y);
 const BAD: &str = "'use tsover';
 import { Vec } from './vec.js';
 
-export const bad = new Vec(1, 2) - new Vec(3, 4);
+export const bad = new Vec(1, 2) + new Date(3, 4);
 ";
 
 /// A project with `typescript` aliased to @tsover/typescript and `tsover`
@@ -299,7 +299,7 @@ fn installed_tsc_checks_and_emits() {
     assert_eq!(rejected.code, 2, "{}{}", rejected.stdout, rejected.stderr);
     assert_eq!(
         rejected.stdout.trim(),
-        "src/bad.ts(4,20): error TS2365: Operator '-' cannot be applied to types 'Vec' and 'Vec'."
+        "src/bad.ts(4,20): error TS2365: Operator '+' cannot be applied to types 'Vec' and 'Date'."
     );
 
     fs::remove_file(dir.join("src/bad.ts")).unwrap();
