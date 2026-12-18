@@ -1,3 +1,8 @@
+# 0.0.8
+
+- The operator helpers are exported by name (`__tsover_add`, `__tsover_sub`, `__tsover_mul`, `__tsover_div`, `__tsover_pow`, `__tsover_mod`), so rewritten code can import them instead of relying on globals that production bundles tree-shake away. The globals are still installed.
+- A CommonJS build, under the `require` export condition.
+
 # 0.0.7
 
 - Importing or referencing `tsover-runtime/disable` acts as an explicit disable mechanism for new versions of `tsover`

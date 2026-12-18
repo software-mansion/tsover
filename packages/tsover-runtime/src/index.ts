@@ -88,6 +88,14 @@ function binOp<T extends symbol>(
   return result;
 }
 
+// The helpers below are what tsover rewrites operators into: inside a
+// `'use tsover'` scope, `a + b` becomes `__tsover_add(a, b)`, and the rewritten
+// file imports the helpers it calls by name (or requires them, in CommonJS).
+// Binding them by import keeps them in production bundles, which tree-shake
+// the side effects of `Operator` away when nothing reads it. The same
+// functions are also installed as globals of these names when `Operator` is
+// initialized, for code rewritten by tools that do not import them.
+
 const normalAdd = (a: number, b: number) => a + b;
 
 /**
@@ -95,7 +103,7 @@ const normalAdd = (a: number, b: number) => a + b;
  * If either operand has Symbol.operatorPlus, uses that operator
  * Otherwise falls back to standard JavaScript + behavior
  */
-function add(a: unknown, b: unknown): unknown {
+export function __tsover_add(a: any, b: any): any {
   // Fast paths for numerics or strings
   if (
     (typeof a === 'number' || typeof a === 'string') &&
@@ -115,7 +123,7 @@ const normalSub = (a: number, b: number) => a - b;
  * If either operand has Symbol.operatorMinus, uses that operator
  * Otherwise falls back to standard JavaScript - behavior
  */
-function sub(a: unknown, b: unknown): unknown {
+export function __tsover_sub(a: any, b: any): any {
   // Fast paths for numerics
   if (typeof a === 'number' && typeof b === 'number') {
     return a - b;
@@ -131,7 +139,7 @@ const normalMul = (a: number, b: number) => a * b;
  * If either operand has Symbol.operatorStar, uses that operator
  * Otherwise falls back to standard JavaScript * behavior
  */
-function mul(a: unknown, b: unknown): unknown {
+export function __tsover_mul(a: any, b: any): any {
   // Fast paths for numerics
   if (typeof a === 'number' && typeof b === 'number') {
     return a * b;
@@ -147,7 +155,7 @@ const normalDiv = (a: number, b: number) => a / b;
  * If either operand has Symbol.operatorSlash, uses that operator
  * Otherwise falls back to standard JavaScript / behavior
  */
-function div(a: unknown, b: unknown): unknown {
+export function __tsover_div(a: any, b: any): any {
   // Fast paths for numerics
   if (typeof a === 'number' && typeof b === 'number') {
     return a / b;
@@ -163,7 +171,7 @@ const normalPow = (a: number, b: number) => a ** b;
  * If either operand has Symbol.operatorStarStar, uses that operator
  * Otherwise falls back to standard JavaScript ** behavior
  */
-function pow(a: unknown, b: unknown): unknown {
+export function __tsover_pow(a: any, b: any): any {
   // Fast paths for numerics
   if (typeof a === 'number' && typeof b === 'number') {
     return a ** b;
@@ -179,7 +187,7 @@ const normalMod = (a: number, b: number) => a % b;
  * If either operand has Symbol.operatorPercent, uses that operator
  * Otherwise falls back to standard JavaScript % behavior
  */
-function mod(a: unknown, b: unknown): unknown {
+export function __tsover_mod(a: any, b: any): any {
   // Fast paths for numerics
   if (typeof a === 'number' && typeof b === 'number') {
     return a % b;
@@ -205,12 +213,12 @@ export const Operator = /* @__PURE__ */ (() => {
   polyfillSymbol('operatorPostMinusMinus');
   polyfillSymbol('operatorPreMinus');
 
-  (globalThis as any).__tsover_add = add;
-  (globalThis as any).__tsover_sub = sub;
-  (globalThis as any).__tsover_mul = mul;
-  (globalThis as any).__tsover_div = div;
-  (globalThis as any).__tsover_pow = pow;
-  (globalThis as any).__tsover_mod = mod;
+  (globalThis as any).__tsover_add = __tsover_add;
+  (globalThis as any).__tsover_sub = __tsover_sub;
+  (globalThis as any).__tsover_mul = __tsover_mul;
+  (globalThis as any).__tsover_div = __tsover_div;
+  (globalThis as any).__tsover_pow = __tsover_pow;
+  (globalThis as any).__tsover_mod = __tsover_mod;
 
   return {
     deferOperation: Symbol.deferOperation,
