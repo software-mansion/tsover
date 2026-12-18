@@ -3,16 +3,18 @@
 //!
 //! Messages are forwarded as raw bytes; only their top-level keys are read
 //! (see [`wire::envelope`]). A client request that needs tsover is answered on
-//! its own thread, which talks to the server with request IDs of its own
-//! (`"tsover:N"`), so the client's IDs and the server's callback IDs are never
-//! touched.
+//! its own thread, which talks to the server (and to the client, for its file
+//! system callbacks) with request IDs of its own, `"tsover:N"`. The client's
+//! IDs and the server's callback IDs are passed through untouched, except a
+//! client ID that is itself a string starting with `tsover:`, which is
+//! replaced on the way to the server and restored in the answer.
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{ChildStdin, ChildStdout};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use serde_json::{json, Value};
@@ -22,22 +24,61 @@ use super::wire;
 
 const OWN_ID_PREFIX: &str = "\"tsover:";
 
+type Pending = Mutex<HashMap<String, Sender<Result<Value, RpcError>>>>;
+
 struct Shared {
     core: Core,
     client_out: Mutex<Box<dyn Write + Send>>,
-    /// `None` once the client has gone, so the server sees the end of its input.
+    /// `None` once the client has gone and every request it made is
+    /// answered, so the server sees the end of its input.
     server_in: Mutex<Option<ChildStdin>>,
     next_id: AtomicU64,
-    pending: Mutex<HashMap<String, Sender<Result<Value, RpcError>>>>,
+    /// tsover's own requests to the server, by raw ID.
+    pending: Pending,
+    /// tsover's own calls to the client's callbacks, by raw ID.
+    client_calls: Pending,
+    /// Client IDs replaced on the way to the server, by the raw replacement.
+    renamed: Mutex<HashMap<String, Value>>,
     /// Paths of `readFile` callbacks in flight, by the server's request ID.
     reads: Mutex<HashMap<String, Value>>,
-    closed: Mutex<bool>,
+    /// The server has exited.
+    closed: AtomicBool,
+    /// The client's input has ended.
+    client_closed: AtomicBool,
+    /// Client requests tsover is answering, and a signal when one is done.
+    active: Mutex<usize>,
+    done: Condvar,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether a raw JSON-RPC ID is a string in tsover's namespace.
+fn in_own_namespace(raw: &str) -> bool {
+    if !raw.contains('\\') {
+        return raw.starts_with(OWN_ID_PREFIX);
+    }
+    raw.starts_with('"')
+        && serde_json::from_str::<String>(raw).is_ok_and(|id| id.starts_with("tsover:"))
+}
+
+/// The result or error a JSON-RPC response carries.
+fn outcome(body: &[u8]) -> Result<Value, RpcError> {
+    let message: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    match message.get("error") {
+        Some(error) if !error.is_null() => Err(RpcError {
+            code: error.get("code").and_then(Value::as_i64).unwrap_or(-32603),
+            message: error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error")
+                .to_string(),
+        }),
+        _ => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+    }
 }
 
 impl Shared {
@@ -67,32 +108,82 @@ impl Shared {
         let body = serde_json::to_vec(&message).expect("JSON values serialize");
         let _ = self.to_client(&body);
     }
-}
 
-impl Upstream for Shared {
-    fn call(&self, method: &str, params: &Value) -> Result<Payload, RpcError> {
+    /// Sends a request with an ID of tsover's own and waits for its answer.
+    /// `gone` says the other side has gone, after which `pending` is no
+    /// longer answered.
+    fn request(
+        &self,
+        pending: &Pending,
+        gone: &AtomicBool,
+        send: impl FnOnce(&[u8]) -> io::Result<()>,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value, RpcError> {
         let id = format!("tsover:{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let (sender, receiver) = channel();
         {
-            if *lock(&self.closed) {
-                return Err(RpcError::new("tsover: the compiler has exited"));
+            let mut pending = lock(pending);
+            if gone.load(Ordering::Acquire) {
+                return Err(RpcError::new(format!(
+                    "tsover: no answer to {method}: the other side has gone"
+                )));
             }
-            lock(&self.pending).insert(format!("\"{id}\""), sender);
+            pending.insert(format!("\"{id}\""), sender);
         }
         let body = serde_json::to_vec(
             &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
         )
         .expect("JSON values serialize");
-        if let Err(error) = self.to_server(&body) {
-            lock(&self.pending).remove(&format!("\"{id}\""));
+        if let Err(error) = send(&body) {
+            lock(pending).remove(&format!("\"{id}\""));
             return Err(RpcError::new(format!(
-                "tsover: cannot reach the compiler: {error}"
+                "tsover: cannot send {method}: {error}"
             )));
         }
-        match receiver.recv() {
-            Ok(result) => result.map(Payload::Json),
-            Err(_) => Err(RpcError::new("tsover: the compiler has exited")),
+        receiver
+            .recv()
+            .unwrap_or_else(|_| Err(RpcError::new(format!("tsover: no answer to {method}"))))
+    }
+
+    /// Counts a client request tsover answers until `finished` runs.
+    fn start_request(&self) {
+        *lock(&self.active) += 1;
+    }
+
+    fn finished(&self) {
+        *lock(&self.active) -= 1;
+        self.done.notify_all();
+    }
+
+    /// Waits until tsover has answered every client request it accepted.
+    fn drain(&self) {
+        let mut active = lock(&self.active);
+        while *active > 0 {
+            active = self
+                .done
+                .wait(active)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
+    }
+}
+
+impl Upstream for Shared {
+    fn call(&self, method: &str, params: &Value) -> Result<Payload, RpcError> {
+        let send = |body: &[u8]| self.to_server(body);
+        self.request(&self.pending, &self.closed, send, method, params)
+            .map(Payload::Json)
+    }
+
+    fn call_client(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        let send = |body: &[u8]| self.to_client(body);
+        self.request(
+            &self.client_calls,
+            &self.client_closed,
+            send,
+            method,
+            params,
+        )
     }
 }
 
@@ -105,25 +196,36 @@ fn pump_server(shared: &Shared, mut server_out: impl BufRead) -> io::Result<()> 
             continue;
         };
         match &envelope.id {
-            Some(id) if !envelope.has_method && id.starts_with(OWN_ID_PREFIX) => {
-                let sender = lock(&shared.pending).remove(id);
-                if let Some(sender) = sender {
-                    let message: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                    let result = match message.get("error") {
-                        Some(error) if !error.is_null() => Err(RpcError {
-                            code: error.get("code").and_then(Value::as_i64).unwrap_or(-32603),
-                            message: error
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("unknown error")
-                                .to_string(),
-                        }),
-                        _ => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
-                    };
-                    let _ = sender.send(result);
+            Some(id) if !envelope.has_method && in_own_namespace(id) => {
+                if let Some(sender) = lock(&shared.pending).remove(id) {
+                    let _ = sender.send(outcome(&body));
+                    continue;
+                }
+                let original = lock(&shared.renamed).remove(id);
+                match original {
+                    Some(original) => {
+                        let mut message: Value =
+                            serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        message["id"] = original;
+                        shared.to_client(
+                            &serde_json::to_vec(&message).expect("JSON values serialize"),
+                        )?;
+                    }
+                    None => shared.to_client(&body)?,
                 }
             }
             Some(id) if envelope.has_method => {
+                if shared.client_closed.load(Ordering::Acquire) {
+                    // Nobody will answer: the server must not wait for it.
+                    let id: Value = serde_json::from_str(id).unwrap_or(Value::Null);
+                    let refusal = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32603, "message": "tsover: the client has gone" },
+                    });
+                    let _ = shared.to_server(&serde_json::to_vec(&refusal).expect("JSON"));
+                    continue;
+                }
                 // A callback. Remember what a readFile asks for, to learn the
                 // contents the client supplies.
                 if body.windows(10).any(|window| window == b"\"readFile\"") {
@@ -185,6 +287,43 @@ impl Workers {
     }
 }
 
+/// A client request: forwarded, or answered by a worker.
+fn serve(shared: &Arc<Shared>, workers: &Workers, id: &str, body: Vec<u8>) -> io::Result<()> {
+    let Ok(mut message) = serde_json::from_slice::<Value>(&body) else {
+        return shared.to_server(&body);
+    };
+    let method = message
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let params = message.get("params").cloned().unwrap_or(Value::Null);
+    match shared.core.route(&method, &params) {
+        Route::Pass if in_own_namespace(id) => {
+            // The answer must not be taken for one of tsover's own.
+            let alias = format!(
+                "tsover:client:{}",
+                shared.next_id.fetch_add(1, Ordering::Relaxed)
+            );
+            let original = std::mem::replace(&mut message["id"], json!(alias));
+            lock(&shared.renamed).insert(format!("\"{alias}\""), original);
+            shared.to_server(&serde_json::to_vec(&message).expect("JSON values serialize"))
+        }
+        Route::Pass => shared.to_server(&body),
+        Route::Handle => {
+            let shared = shared.clone();
+            let id = message.get("id").cloned().unwrap_or(Value::Null);
+            shared.start_request();
+            workers.run(Box::new(move || {
+                let result = shared.core.handle(&*shared, &method, params);
+                shared.respond(&id, result);
+                shared.finished();
+            }));
+            Ok(())
+        }
+    }
+}
+
 fn pump_client(shared: &Arc<Shared>, client_in: Box<dyn Read + Send>) -> io::Result<()> {
     let workers = Workers::new();
     let mut client_in = BufReader::new(client_in);
@@ -194,35 +333,15 @@ fn pump_client(shared: &Arc<Shared>, client_in: Box<dyn Read + Send>) -> io::Res
             continue;
         };
         match (&envelope.id, envelope.has_method) {
-            // A request.
-            (Some(_), true) => {
-                let message: Value = match serde_json::from_slice(&body) {
-                    Ok(message) => message,
-                    Err(_) => {
-                        shared.to_server(&body)?;
-                        continue;
-                    }
-                };
-                let method = message
-                    .get("method")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let params = message.get("params").cloned().unwrap_or(Value::Null);
-                match shared.core.route(&method, &params) {
-                    Route::Pass => shared.to_server(&body)?,
-                    Route::Handle => {
-                        let shared = shared.clone();
-                        let id = message.get("id").cloned().unwrap_or(Value::Null);
-                        workers.run(Box::new(move || {
-                            let result = shared.core.handle(&*shared, &method, params);
-                            shared.respond(&id, result);
-                        }));
-                    }
-                }
-            }
+            // A request with a null ID is not answered, by the server either.
+            (Some(id), true) if id == "null" => shared.to_server(&body)?,
+            (Some(id), true) => serve(shared, &workers, id, body)?,
             // The client's answer to a callback.
             (Some(id), false) => {
+                if let Some(sender) = lock(&shared.client_calls).remove(id) {
+                    let _ = sender.send(outcome(&body));
+                    continue;
+                }
                 let path = lock(&shared.reads).remove(id);
                 if let Some(path) = path {
                     if let Ok(message) = serde_json::from_slice::<Value>(&body) {
@@ -252,13 +371,19 @@ pub fn run(
         server_in: Mutex::new(Some(server_in)),
         next_id: AtomicU64::new(1),
         pending: Mutex::new(HashMap::new()),
+        client_calls: Mutex::new(HashMap::new()),
+        renamed: Mutex::new(HashMap::new()),
         reads: Mutex::new(HashMap::new()),
-        closed: Mutex::new(false),
+        closed: AtomicBool::new(false),
+        client_closed: AtomicBool::new(false),
+        active: Mutex::new(0),
+        done: Condvar::new(),
     });
 
-    // The client is read on its own thread. When it goes away, the server's
-    // input is closed and the server exits; when the server exits, so does
-    // tsover, even if the client is still connected.
+    // The client is read on its own thread. When it goes away, the requests
+    // it made are still answered; then the server's input is closed and the
+    // server exits. When the server exits, so does tsover, even if the client
+    // is still connected.
     {
         let shared = shared.clone();
         thread::spawn(move || {
@@ -267,14 +392,38 @@ pub fn run(
                     eprintln!("tsover: {error}");
                 }
             }
+            {
+                // Wake every thread waiting for the client.
+                let mut calls = lock(&shared.client_calls);
+                shared.client_closed.store(true, Ordering::Release);
+                calls.clear();
+            }
+            shared.drain();
             lock(&shared.server_in).take();
         });
     }
 
     let result = pump_server(&shared, server_out);
-    *lock(&shared.closed) = true;
-    // Wake every thread still waiting for the server.
-    lock(&shared.pending).clear();
+    {
+        // Wake every thread still waiting for the server.
+        let mut pending = lock(&shared.pending);
+        shared.closed.store(true, Ordering::Release);
+        pending.clear();
+    }
     let _ = lock(&shared.client_out).flush();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_ids_are_told_apart_by_their_value() {
+        assert!(in_own_namespace(r#""tsover:3""#));
+        assert!(in_own_namespace(r#""tsover:3""#));
+        assert!(!in_own_namespace(r#""tsover""#));
+        assert!(!in_own_namespace("3"));
+        assert!(!in_own_namespace(r#""\"tsover:3""#));
+    }
 }

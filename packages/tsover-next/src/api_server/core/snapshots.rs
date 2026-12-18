@@ -51,10 +51,11 @@ impl Core {
         mut params: Value,
     ) -> Result<Payload, RpcError> {
         self.invalidate(params.get("fileNotifications"));
+        self.mount_libs(params.get_mut("fileSystem"));
         let fs = self.derive_fs(&ClientFs::default(), params.get_mut("fileSystem"));
         let mut response = json_result(up.call("createSnapshot", &params)?);
         let projects = Self::parse_projects(response.get("projects"));
-        self.pair(up, &mut response, projects, fs, None)?;
+        self.pair(up, &mut response, projects, fs, HostTexts::default(), None)?;
         Ok(Payload::Json(response))
     }
 
@@ -68,9 +69,11 @@ impl Core {
         let Some(base) = base else {
             return up.call("updateSnapshot", &params);
         };
+        self.mount_libs(params.pointer_mut("/changes/fileSystem"));
         let client_changes = params.get("changes").cloned().unwrap_or_else(|| json!({}));
         params["snapshot"] = json!(base.plain);
-        self.invalidate(params.pointer("/changes/fileNotifications"));
+        let changed = self.invalidate(params.pointer("/changes/fileNotifications"));
+        let host = base.host.inherit(&changed);
         let fs = self.derive_fs(&base.fs, params.pointer_mut("/changes/fileSystem"));
         let mut response = json_result(up.call("updateSnapshot", &params)?);
         let projects = Self::merge_projects(&base.projects, &response);
@@ -79,6 +82,7 @@ impl Core {
             &mut response,
             projects,
             fs,
+            host,
             Some((&base, client_changes)),
         )?;
         Ok(Payload::Json(response))
@@ -95,11 +99,17 @@ impl Core {
             params["baseSnapshot"] = json!(base.plain);
         }
         let mut response = json_result(up.call("getCurrentLanguageServerSnapshot", &params)?);
-        let projects = match &base {
-            Some(base) => Self::merge_projects(&base.projects, &response),
-            None => Self::parse_projects(response.get("projects")),
+        let (projects, host) = match &base {
+            Some(base) => (
+                Self::merge_projects(&base.projects, &response),
+                base.host.inherit(&Changed::default()),
+            ),
+            None => (
+                Self::parse_projects(response.get("projects")),
+                HostTexts::default(),
+            ),
         };
-        self.pair(up, &mut response, projects, ClientFs::default(), None)?;
+        self.pair(up, &mut response, projects, ClientFs::default(), host, None)?;
         Ok(Payload::Json(response))
     }
 
@@ -116,6 +126,7 @@ impl Core {
         response: &mut Value,
         projects: Vec<ProjectInfo>,
         fs: ClientFs,
+        host: HostTexts,
         base: Option<(&Arc<Snap>, Value)>,
     ) -> Result<(), RpcError> {
         let Some(plain) = snapshot_id(response.get("snapshot")) else {
@@ -125,31 +136,32 @@ impl Core {
             let _ = up.call("release", &json!({ "snapshot": plain }));
             error
         };
-        let (mut files, mut disabled) = self
-            .find_rewrites(up, plain, &projects, &fs)
-            .map_err(release_plain)?;
-        if let Some((base, _)) = &base {
-            // Programs not rebuilt are the base snapshot's.
-            for project in projects.iter().filter(|project| project.dirty) {
-                for (key, file) in &base.files {
-                    if file.project == project.handle && !files.contains_key(key) {
-                        files.insert(key.clone(), file.clone());
-                    }
-                }
-                if base.disabled.contains(&handle_key(&project.handle)) {
-                    disabled.insert(handle_key(&project.handle));
-                }
-            }
-        }
         let mut snap = Snap {
             id: plain,
             plain,
             projects,
+            checked_handles: HashMap::new(),
             fs,
-            files,
-            disabled,
+            host,
+            files: HashMap::new(),
+            disabled: HashSet::new(),
             pins: HashMap::new(),
         };
+        let (files, disabled) = self.find_rewrites(up, &snap).map_err(release_plain)?;
+        snap.files = files;
+        snap.disabled = disabled;
+        if let Some((base, _)) = &base {
+            // Programs not rebuilt are the base snapshot's.
+            for project in snap.projects.iter().filter(|project| project.dirty) {
+                let key = handle_key(&project.handle);
+                if let Some(files) = base.files.get(&key) {
+                    snap.files.insert(key.clone(), files.clone());
+                }
+                if base.disabled.contains(&key) {
+                    snap.disabled.insert(key);
+                }
+            }
+        }
         if snap.is_paired() {
             let derived = match &base {
                 Some((base, changes)) if base.is_paired() => {
@@ -157,9 +169,8 @@ impl Core {
                 }
                 _ => self.derive_from_plain(up, &mut snap),
             };
-            let checked = derived.map_err(release_plain)?;
-            snap.id = checked;
-            response["snapshot"] = json!(checked);
+            snap.id = derived.map_err(release_plain)?;
+            response["snapshot"] = json!(snap.id);
         }
         let mut state = lock(&self.state);
         if snap.is_paired() {
@@ -169,21 +180,22 @@ impl Core {
         Ok(())
     }
 
+    /// The rewritten files of every project the server built for `snap`
+    /// (dirty ones keep their base's), and the projects that disable tsover.
     #[allow(clippy::type_complexity)]
     pub(super) fn find_rewrites(
         &self,
         up: &dyn Upstream,
-        plain: u64,
-        projects: &[ProjectInfo],
-        fs: &ClientFs,
-    ) -> Result<(HashMap<String, Arc<PairedFile>>, HashSet<String>), RpcError> {
-        let mut files: HashMap<String, Arc<PairedFile>> = HashMap::new();
-        let mut seen: HashSet<String> = HashSet::new();
+        snap: &Snap,
+    ) -> Result<(HashMap<String, ProjectFiles>, HashSet<String>), RpcError> {
+        let mut files: HashMap<String, ProjectFiles> = HashMap::new();
+        // Clean projects of one snapshot see the same text for a path.
+        let mut by_key: HashMap<String, Option<Arc<PairedFile>>> = HashMap::new();
         let mut disabled = HashSet::new();
-        for project in projects.iter().filter(|project| !project.dirty) {
+        for project in snap.projects.iter().filter(|project| !project.dirty) {
             let names = json_result(up.call(
                 "getSourceFileNames",
-                &json!({ "snapshot": plain, "project": project.handle }),
+                &json!({ "snapshot": snap.plain, "project": project.handle }),
             )?);
             let names: Vec<&str> = names
                 .as_array()
@@ -197,40 +209,47 @@ impl Core {
             {
                 disabled.insert(handle_key(&project.handle));
             }
+            let mut own = ProjectFiles::new();
             for name in names {
                 if !self.is_user_source(name) {
                     continue;
                 }
                 let key = Self::key_in(&lock(&self.state), name);
-                if !seen.insert(key.clone()) {
-                    continue;
+                let file = match by_key.get(&key) {
+                    Some(file) => file.clone(),
+                    None => {
+                        let file = self.rewrite(snap, &key, name);
+                        by_key.insert(key.clone(), file.clone());
+                        file
+                    }
+                };
+                if let Some(file) = file {
+                    own.insert(key, file);
                 }
-                let Some(text) = self.text_of(fs, &key, name) else {
-                    continue;
-                };
-                if !transform::may_contain_scope(&text) {
-                    continue;
-                }
-                let bom = text.starts_with('\u{feff}');
-                let original = without_bom(&text);
-                let Some(transformed) = transform::transform(original, name, Mode::Check) else {
-                    continue;
-                };
-                let file = PairedFile {
-                    file_name: name.to_string(),
-                    project: project.handle.clone(),
-                    original_offsets: Offsets::new(original),
-                    virtual_offsets: Offsets::new(&transformed.text),
-                    original: original.to_string(),
-                    bom,
-                    transformed,
-                    original_tree: Mutex::new(None),
-                    pair: Mutex::new(None),
-                };
-                files.insert(key, Arc::new(file));
+            }
+            if !own.is_empty() {
+                files.insert(handle_key(&project.handle), own);
             }
         }
         Ok((files, disabled))
+    }
+
+    /// The rewrite of one file, if it has an operator scope.
+    fn rewrite(&self, snap: &Snap, key: &str, name: &str) -> Option<Arc<PairedFile>> {
+        let text = self.text_of(&snap.fs, &snap.host, key, name)?;
+        if !transform::may_contain_scope(&text) {
+            return None;
+        }
+        let transformed = transform::transform(&text, name, Mode::Check)?;
+        Some(Arc::new(PairedFile {
+            file_name: name.to_string(),
+            original_offsets: Offsets::new(&text),
+            virtual_offsets: Offsets::new(&transformed.text),
+            original: text.to_string(),
+            transformed,
+            original_tree: Mutex::new(None),
+            pair: Mutex::new(None),
+        }))
     }
 
     pub(super) fn clean_project_ids(snap: &Snap) -> Vec<Value> {
@@ -249,7 +268,7 @@ impl Core {
         snap: &mut Snap,
     ) -> Result<u64, RpcError> {
         let mut layer = Map::new();
-        for file in snap.files.values() {
+        for (_, file) in snap.unique_files() {
             let text = file.layer_text();
             layer.insert(file.file_name.clone(), Value::String(text.to_string()));
             snap.pins.insert(
@@ -262,7 +281,9 @@ impl Core {
         if !ensure.is_empty() {
             changes["ensurePrograms"] = Value::Array(ensure);
         }
-        self.checked_update(up, snap, snap.plain, changes)
+        // Projects keep their handles across updates of one snapshot.
+        let (checked, _) = self.checked_update(up, snap, snap.plain, changes, HashMap::new())?;
+        Ok(checked)
     }
 
     /// A checked snapshot for an update of a paired snapshot: the client's
@@ -296,7 +317,12 @@ impl Core {
                         let source = snapshot_id(request.get("snapshot"))
                             .and_then(|id| lock(&self.state).snapshots.get(&id).cloned());
                         if let Some(source) = source {
-                            base_pins = source.pins.clone();
+                            // The source's entries, its pins among them, go over ours.
+                            if source.fs.full {
+                                base_pins = source.pins.clone();
+                            } else {
+                                base_pins.extend(source.pins.clone());
+                            }
                         }
                         let inner = request
                             .as_object_mut()
@@ -317,43 +343,60 @@ impl Core {
             }
         };
         let mut wanted: HashMap<String, (String, Option<Arc<str>>)> = HashMap::new();
-        for (key, file) in &snap.files {
-            wanted.insert(
-                key.clone(),
-                (file.file_name.clone(), Some(file.layer_text())),
-            );
+        for project in snap.projects.iter().filter(|project| !project.dirty) {
+            for (key, file) in snap
+                .files
+                .get(&handle_key(&project.handle))
+                .into_iter()
+                .flatten()
+            {
+                wanted.insert(
+                    key.clone(),
+                    (file.file_name.clone(), Some(file.layer_text())),
+                );
+            }
         }
         for (key, (name, _)) in &base_pins {
             if wanted.contains_key(key) {
                 continue;
             }
             // No longer rewritten: back to what the plain side reads.
-            let text = self.text_of(&snap.fs, key, name);
+            let text = self.text_of(&snap.fs, &snap.host, key, name);
             wanted.insert(key.clone(), (name.clone(), text));
         }
         let object = target.as_object_mut().expect("a file system request");
+        let state = lock(&self.state);
+        let named = Self::named_paths(&state, object);
         for (key, (name, text)) in &wanted {
-            let unchanged = base_pins
-                .get(key)
-                .is_some_and(|(_, pinned)| pinned.as_deref() == text.as_deref());
+            // The client's own entry for the path replaces the pinned text, so
+            // ours must be sent again even when it did not change.
+            let mentioned = named.iter().any(|named| is_within(key, named));
+            let unchanged = !mentioned
+                && base_pins
+                    .get(key)
+                    .is_some_and(|(_, pinned)| pinned.as_deref() == text.as_deref());
             if unchanged {
                 continue;
             }
+            // One entry per file, in the client's spelling if it has one: the
+            // server refuses two names of the same path.
+            let spelling = Self::take_entry(&state, object, key).unwrap_or_else(|| name.clone());
             match text {
                 Some(text) => {
                     let files = object.entry("files").or_insert_with(|| json!({}));
                     if let Some(files) = files.as_object_mut() {
-                        files.insert(name.clone(), Value::String(text.to_string()));
+                        files.insert(spelling, Value::String(text.to_string()));
                     }
                 }
                 None => {
                     let removed = object.entry("removedPaths").or_insert_with(|| json!([]));
                     if let Some(removed) = removed.as_array_mut() {
-                        removed.push(Value::String(name.clone()));
+                        removed.push(Value::String(spelling));
                     }
                 }
             }
         }
+        drop(state);
         snap.pins = wanted;
         // Projects the plain side rebuilt are rebuilt here as well.
         let clean = Self::clean_project_ids(snap);
@@ -369,16 +412,77 @@ impl Core {
             _ if !clean.is_empty() => changes["ensurePrograms"] = Value::Array(clean),
             _ => {}
         }
-        self.checked_update(up, snap, base.id, changes)
+        let (checked, handles) =
+            self.checked_update(up, snap, base.id, changes, base.checked_handles.clone())?;
+        snap.checked_handles = handles;
+        Ok(checked)
     }
 
+    /// The path keys a request file system names: its files, symbolic links
+    /// and removed paths.
+    fn named_paths(state: &State, request: &Map<String, Value>) -> Vec<String> {
+        let mut named = Vec::new();
+        for field in ["files", "symlinks"] {
+            if let Some(entries) = request.get(field).and_then(Value::as_object) {
+                named.extend(entries.keys().map(|name| Self::key_in(state, name)));
+            }
+        }
+        if let Some(removed) = request.get("removedPaths").and_then(Value::as_array) {
+            named.extend(
+                removed
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|name| Self::key_in(state, name)),
+            );
+        }
+        named
+    }
+
+    /// Removes every entry the request has for the file at `key` (a file,
+    /// a symbolic link, or a removal), returning its name.
+    fn take_entry(state: &State, request: &mut Map<String, Value>, key: &str) -> Option<String> {
+        let mut spelling = None;
+        for field in ["files", "symlinks"] {
+            if let Some(entries) = request.get_mut(field).and_then(Value::as_object_mut) {
+                let names: Vec<String> = entries
+                    .keys()
+                    .filter(|name| Self::key_in(state, name) == key)
+                    .cloned()
+                    .collect();
+                for name in names {
+                    entries.remove(&name);
+                    spelling.get_or_insert(name);
+                }
+            }
+        }
+        if let Some(removed) = request
+            .get_mut("removedPaths")
+            .and_then(Value::as_array_mut)
+        {
+            removed.retain(|name| {
+                let same = name
+                    .as_str()
+                    .is_some_and(|name| Self::key_in(state, name) == key);
+                if same {
+                    spelling.get_or_insert_with(|| name.as_str().unwrap_or_default().to_string());
+                }
+                !same
+            });
+        }
+        spelling
+    }
+
+    /// Creates the checked snapshot as an update of `from`, and returns it
+    /// with the handles it gave projects that differ from the plain side's
+    /// (`known` are those of the snapshot `from` came from).
     pub(super) fn checked_update(
         &self,
         up: &dyn Upstream,
         snap: &Snap,
         from: u64,
         changes: Value,
-    ) -> Result<u64, RpcError> {
+        known: HashMap<String, Value>,
+    ) -> Result<(u64, HashMap<String, Value>), RpcError> {
         let response = json_result(up.call(
             "updateSnapshot",
             &json!({ "snapshot": from, "changes": changes }),
@@ -386,20 +490,26 @@ impl Core {
         let checked = snapshot_id(response.get("snapshot")).ok_or_else(|| {
             RpcError::new("tsover: the server did not create the checked snapshot")
         })?;
-        // Project handles must agree, since the client only learns them from
-        // the plain snapshot.
+        // A project opened by this update got a handle of its own on each side.
+        let mut handles: HashMap<String, Value> = known
+            .into_iter()
+            .filter(|(plain, _)| {
+                snap.projects
+                    .iter()
+                    .any(|project| &handle_key(&project.handle) == plain)
+            })
+            .collect();
         for project in Self::parse_projects(response.get("projects")) {
             if let Some(known) = snap.projects.iter().find(|known| known.id == project.id) {
-                if known.handle != project.handle {
-                    let _ = up.call("release", &json!({ "snapshot": checked }));
-                    return Err(RpcError::new(format!(
-                        "tsover: project {} has a different handle in the snapshot tsover type-checks",
-                        project.id
-                    )));
+                let plain = handle_key(&known.handle);
+                if known.handle == project.handle {
+                    handles.remove(&plain);
+                } else {
+                    handles.insert(plain, project.handle);
                 }
             }
         }
-        Ok(checked)
+        Ok((checked, handles))
     }
 
     pub(super) fn release(&self, up: &dyn Upstream, params: Value) -> Result<Payload, RpcError> {

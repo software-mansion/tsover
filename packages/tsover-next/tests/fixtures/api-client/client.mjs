@@ -29,6 +29,16 @@ function connect(extraOptions = {}) {
   return new API({ tsserverPath: exe, cwd: dir, ...extraOptions });
 }
 
+/** One spelling of a path, whatever slashes and case a server answers with. */
+function key(name) {
+  const resolved = path.resolve(name).split(path.sep).join('/');
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function within(name, directory) {
+  return key(name).startsWith(`${key(directory)}/`);
+}
+
 function relative(fileName) {
   return fileName ? path.relative(dir, fileName).split(path.sep).join('/') : undefined;
 }
@@ -147,18 +157,25 @@ const scenarios = {
       result.positions[needle] = entry;
     }
     // References to a symbol in the user's text: no copies from the rewrite.
-    if (options.references) {
-      const position = text.indexOf(options.references);
+    // A `|` in a needle marks the position within it.
+    const references = async (needle) => {
+      const position = text.indexOf(needle.replace('|', '')) + Math.max(needle.indexOf('|'), 0);
       const symbol = await checker.getSymbolAtPosition(file, position);
       const handles = await checker.getReferencesToSymbolInFile(file, symbol);
-      const references = [];
+      const found = [];
       for (const handle of handles) {
         const node = await handle.resolve(project);
-        references.push(node.pos);
+        found.push([node.pos, node.end, text.slice(node.pos, node.end).trim()]);
       }
-      result.references = references.map((pos) =>
+      return found;
+    };
+    if (typeof options.references === 'string') {
+      result.references = (await references(options.references)).map(([pos]) =>
         text.slice(pos).trimStart().slice(0, options.references.length),
       );
+    } else if (options.references) {
+      result.references = {};
+      for (const needle of options.references) result.references[needle] = await references(needle);
     }
     await api.close();
     return result;
@@ -184,7 +201,10 @@ const scenarios = {
           files: { [path.join(dir, 'tsconfig.json')]: JSON.stringify(config) },
         },
       });
-      const written = await layered.getProjects()[0].program.emit();
+      const { program } = layered.getProjects()[0];
+      // With the same options, emitting to strings and to disk agree.
+      result.layered = await outputs(await program.emitToString());
+      const written = await program.emit();
       result.written = {
         emitSkipped: written.emitSkipped,
         diagnostics: written.diagnostics.map(diagnostic),
@@ -297,7 +317,7 @@ const scenarios = {
       files: {},
     };
     for (const name of await program.getSourceFileNames()) {
-      if (!name.startsWith(dir)) continue;
+      if (!within(name, dir)) continue;
       const sourceFile = await program.getSourceFile(name);
       const entry = {
         text: sourceFile.text,
@@ -319,6 +339,22 @@ const scenarios = {
       }
       result.files[relative(name)] = entry;
     }
+    if (Object.keys(result.files).length === 0) throw new Error(`no files of ${dir}`);
+    // Lists of names, where tsover's helpers must not show.
+    const main = path.join(dir, 'main.ts');
+    const mainText = (await program.getSourceFile(main)).text;
+    result.completions = [];
+    for (const needle of ['return Math', 'point.x', 'this.count']) {
+      const position = mainText.indexOf(needle) + needle.length;
+      const completions = await project.languageService.getCompletionsAtPosition(main, position);
+      result.completions.push(completions?.entries.map((e) => e.name));
+    }
+    result.scope = (
+      await checker.getSymbolsInScope(
+        { document: main, position: mainText.indexOf('return') },
+        111551,
+      )
+    ).map((s) => s.name);
     result.emit = await outputs(await program.emitToString());
     const updated = await snapshot.update({
       fileNotifications: { changed: [path.join(dir, 'main.ts')] },
@@ -363,13 +399,22 @@ const scenarios = {
     const configs = options.projects.map((name) => path.resolve(dir, name, 'tsconfig.json'));
     const snapshot = await api.createSnapshot({ openProjects: configs });
     const result = {};
+    const ids = new Set();
     for (const config of configs) {
-      const project = snapshot.getProjects().find((p) => p.configFileName === config);
+      // The client's own lookup, which knows how the server spells paths.
+      const project = snapshot.getConfiguredProject(config);
+      if (!project || key(project.configFileName) !== key(config)) {
+        throw new Error(`no project for ${config}: ${project?.configFileName}`);
+      }
+      ids.add(project.id);
       result[path.basename(path.dirname(config))] = (
         await project.program.getSemanticDiagnostics()
       ).map(diagnostic);
     }
-    const operators = snapshot.getProjects().find((p) => p.configFileName.includes('operators'));
+    result.distinct = ids.size === configs.length && snapshot.getProjects().length === ids.size;
+    const operators = snapshot.getConfiguredProject(
+      path.resolve(dir, 'operators', 'tsconfig.json'),
+    );
     const file = path.resolve(dir, 'operators', 'vectors.ts');
     const text = (await operators.program.getSourceFile(file)).text;
     result.type = await typeText(
@@ -387,16 +432,19 @@ const scenarios = {
     const { project } = await openProject(api);
     const file = path.join(dir, options.file);
     const text = (await project.program.getSourceFile(file)).text;
+    let requests = 0;
     const started = process.hrtime.bigint();
     for (let round = 0; round < options.rounds; round++) {
       for (let position = 0; position < text.length; position += 13) {
         await project.checker.getTypeAtPosition(file, position);
+        requests++;
       }
       await project.program.getSemanticDiagnostics(file);
+      requests++;
     }
     const elapsed = Number(process.hrtime.bigint() - started) / 1e6;
     await api.close();
-    return { milliseconds: elapsed };
+    return { milliseconds: elapsed, requests };
   },
 };
 

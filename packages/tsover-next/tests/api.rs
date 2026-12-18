@@ -32,9 +32,24 @@ fn server() -> &'static Path {
     })
 }
 
+/// The stock compiler with its own libs, which the overlay tsover runs the
+/// compiler from names on its marker's second line. The overlay's libs declare
+/// tsover's helpers; a project without operators must not see them.
 fn stock() -> &'static Path {
     static STOCK: OnceLock<PathBuf> = OnceLock::new();
-    STOCK.get_or_init(Editor::stock_compiler)
+    STOCK.get_or_init(|| {
+        let overlay = Editor::stock_compiler();
+        let marker = overlay.with_file_name(".tsover-overlay");
+        let marker = fs::read_to_string(&marker).expect("the overlay has a marker");
+        let compiler = PathBuf::from(
+            marker
+                .lines()
+                .nth(1)
+                .expect("the marker names the compiler"),
+        );
+        assert!(compiler.is_file(), "{}", compiler.display());
+        compiler
+    })
 }
 
 fn client_with(mode: &str, exe: &Path, scenario: &str, project: &Path, options: Value) -> Value {
@@ -63,6 +78,43 @@ fn client_with(mode: &str, exe: &Path, scenario: &str, project: &Path, options: 
 
 fn client(mode: &str, scenario: &str, project: &str, options: Value) -> Value {
     client_with(mode, server(), scenario, &fixture(project), options)
+}
+
+/// One of the small cases of `tests/fixtures/api-client/cases.mjs`, in a
+/// scratch directory of its own.
+fn case_with(mode: &str, exe: &Path, name: &str) -> Value {
+    let which = if exe == stock() { "stock" } else { "tsover" };
+    let directory = scratch(&format!("api-case-{name}-{mode}-{which}"));
+    let script = fixture("api-client").join("cases.mjs");
+    let output = Command::new("node")
+        .arg(&script)
+        .arg(mode)
+        .arg(exe)
+        .arg(name)
+        .arg(&directory)
+        .output()
+        .expect("node runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "{name} ({mode}, {which}) failed:\n{stderr}"
+    );
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "{name} ({mode}, {which}) printed no JSON ({error}):\n{}\n{stderr}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    })
+}
+
+fn case(mode: &str, name: &str) -> Value {
+    case_with(mode, server(), name)
+}
+
+/// The type of `sum` in the cases' `a.ts` and the project's diagnostic codes,
+/// with the operator working.
+fn overloaded() -> Value {
+    json!(["V", []])
 }
 
 /// `file(line,col): category TScode: message`, as `tsover tsc` prints it.
@@ -294,6 +346,8 @@ fn no_emit_on_error_follows_the_checked_program() {
             }),
         );
         assert_eq!(emitted["written"]["emitSkipped"], true, "{mode}");
+        assert_eq!(emitted["layered"]["emitSkipped"], true, "{mode}");
+        assert_eq!(emitted["layered"]["files"], json!({}), "{mode}");
         let diagnostics = &emitted["written"]["diagnostics"];
         let got: Vec<String> = as_command_line(diagnostics)
             .into_iter()
@@ -347,31 +401,297 @@ fn files_the_client_supplies_are_rewritten() {
 
 #[test]
 fn positions_count_utf16_units_of_the_users_text() {
-    // A byte order mark and characters outside ASCII and the BMP before the
-    // operators: positions on the wire are UTF-16 offsets of this text.
-    let text = format!("\u{feff}// π ≈ 3.14 🙂\n{SUPPLIED}");
-    // The compiler drops the byte order mark; positions start after it.
-    let parsed = text.trim_start_matches('\u{feff}');
-    let utf16 = |needle: &str| {
-        parsed[..parsed.find(needle).unwrap()]
-            .encode_utf16()
-            .count() as u64
-    };
+    // A file with operators supplied as a layer, after a byte order mark,
+    // characters outside ASCII and the BMP, and CRLF. Positions on the wire
+    // are UTF-16 offsets of the text the server holds, which keeps the byte
+    // order mark; the client's `text` does not. tsover counts like stock.
     for mode in MODES {
-        let overlay = client(
-            mode,
-            "overlay",
-            "operators",
-            json!({ "file": "unicode.ts", "text": text, "position": "sum = " }),
+        let stock = case_with(mode, stock(), "positions");
+        let tsover = case(mode, "positions");
+        for field in ["text", "statements", "slices"] {
+            assert_eq!(tsover[field], stock[field], "{mode}: {field}");
+        }
+        for (ours, theirs) in tsover["singles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(stock["singles"].as_array().unwrap())
+        {
+            assert_eq!(ours[0], theirs[0], "{mode}");
+            assert_eq!(ours[1], theirs[1], "{mode}");
+        }
+        // `a + a` has a type, and the error moves to `sum + 1`, one unit
+        // past where the client's text has it, like stock's error on `a + a`.
+        assert_eq!(tsover["singles"][0][2], "V", "{mode}");
+        let at = |value: &Value| value.as_u64().unwrap();
+        assert_eq!(
+            at(&stock["diagnostics"][0][1]),
+            at(&stock["singles"][0][0]) + 1,
+            "{mode}"
         );
-        assert_eq!(overlay["text"], true, "{mode}");
-        assert_eq!(overlay["type"], "Vec2f", "{mode}");
-        let diagnostic = &overlay["diagnostics"][0];
-        assert_eq!(diagnostic["code"], 2365, "{mode}");
-        assert_eq!(diagnostic["pos"], utf16("sum + 1"), "{mode}");
-        assert_eq!(diagnostic["end"], utf16("sum + 1") + 7, "{mode}");
-        assert_eq!(diagnostic["line"], 5, "{mode}");
-        assert_eq!(diagnostic["character"], 9, "{mode}");
+        assert_eq!(
+            tsover["diagnostics"],
+            json!([[
+                2365,
+                at(&tsover["singles"][2][0]) + 1,
+                at(&tsover["singles"][2][0]) + 8
+            ]]),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn byte_order_marks_are_counted_like_the_stock_server() {
+    // From disk the compiler drops the mark; from a layer or a callback the
+    // server keeps it in its text.
+    for mode in MODES {
+        for kind in ["bom-disk", "bom-layer", "bom-callback"] {
+            let stock = case_with(mode, stock(), kind);
+            let tsover = case(mode, kind);
+            for field in ["text", "position", "symbol", "declaration", "binary"] {
+                assert_eq!(tsover[field], stock[field], "{kind} ({mode}): {field}");
+            }
+            assert_eq!(stock["type"], "any", "{kind} ({mode})");
+            assert_eq!(tsover["type"], "V", "{kind} ({mode})");
+            assert_eq!(tsover["diagnostics"], json!([]), "{kind} ({mode})");
+        }
+    }
+}
+
+#[test]
+fn resending_unchanged_text_keeps_the_rewrite() {
+    for mode in MODES {
+        assert_eq!(
+            case(mode, "repeat"),
+            json!({ "before": overloaded(), "after": overloaded(), "node": "V" }),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn no_emit_on_error_gates_every_kind_of_emit() {
+    // The plain program has no error; the checked one does.
+    for mode in MODES {
+        assert_eq!(case_with(mode, stock(), "gate")["emitSkipped"], false);
+        assert_eq!(
+            case(mode, "gate"),
+            json!({
+                "emitSkipped": true,
+                "codes": [2322],
+                "all": [],
+                "javascript": [],
+                "written": true,
+                "onDisk": false,
+            }),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn updates_can_open_projects() {
+    for mode in MODES {
+        assert_eq!(
+            case(mode, "open"),
+            json!([overloaded(), overloaded()]),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn other_spellings_of_a_file_name_replace_it() {
+    for mode in MODES {
+        let tsover = case(mode, "alias");
+        assert_eq!(tsover, case_with(mode, stock(), "alias"), "{mode}");
+        // The edit (`a + 1`) is what the project sees.
+        assert_eq!(
+            tsover,
+            json!({ "projects": 1, "sum": ["any", [2365]] }),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn full_file_systems_keep_the_bundled_libraries() {
+    for mode in MODES {
+        let tsover = case(mode, "full");
+        assert_eq!(tsover, case_with(mode, stock(), "full"), "{mode}");
+        assert_eq!(tsover["semantic"], json!([]), "{mode}");
+    }
+}
+
+#[test]
+fn change_notifications_stay_in_their_snapshot() {
+    for mode in MODES {
+        assert_eq!(
+            case(mode, "branch"),
+            json!({ "text": true, "sum": overloaded() }),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn shared_files_keep_each_projects_version() {
+    for mode in MODES {
+        let stock = case_with(mode, stock(), "shared");
+        let tsover = case(mode, "shared");
+        assert_eq!(
+            tsover,
+            json!({ "dirty": true, "text": true, "sum": overloaded(), "clean": [false, true] }),
+            "{mode}"
+        );
+        for field in ["dirty", "text", "clean"] {
+            assert_eq!(tsover[field], stock[field], "{mode}: {field}");
+        }
+    }
+}
+
+#[test]
+fn emit_writes_through_the_clients_file_system() {
+    for mode in MODES {
+        assert_eq!(
+            case(mode, "write-noop"),
+            json!({ "emitSkipped": false, "writes": [], "onDisk": false }),
+            "{mode}"
+        );
+        // The JavaScript is the user's: no helper calls.
+        assert_eq!(
+            case(mode, "write-callback"),
+            json!({
+                "emitSkipped": false,
+                "writes": [["a.d.ts", false], ["a.js", false]],
+                "onDisk": false,
+            }),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn emit_keeps_to_the_outputs_the_options_select() {
+    for mode in MODES {
+        assert_eq!(case(mode, "declarations-only"), json!(["a.d.ts"]), "{mode}");
+        let stock = case_with(mode, stock(), "json-false");
+        assert_eq!(stock, json!(["a.js", "data.json"]), "{mode}");
+        assert_eq!(case(mode, "json-false"), stock, "{mode}");
+        assert_eq!(case(mode, "json-true"), stock, "{mode}");
+    }
+}
+
+#[test]
+fn symbolic_links_in_layers_are_rewritten() {
+    for mode in MODES {
+        assert_eq!(
+            case(mode, "symlink"),
+            json!({ "text": true, "sum": overloaded() }),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn related_information_and_declaration_maps_point_into_the_users_text() {
+    for mode in MODES {
+        for name in ["related", "declaration-map"] {
+            assert_eq!(
+                case(mode, name),
+                case_with(mode, stock(), name),
+                "{name} ({mode})"
+            );
+        }
+    }
+}
+
+#[test]
+fn strings_that_look_like_node_handles_are_left_alone() {
+    for mode in MODES {
+        assert_eq!(case(mode, "literal"), json!([true, true]), "{mode}");
+    }
+}
+
+#[test]
+fn helpers_stay_out_of_lists_of_names() {
+    for mode in MODES {
+        for name in ["helpers-plain", "helpers-paired"] {
+            let tsover = case(mode, name);
+            for field in ["completions", "probe", "scope"] {
+                assert_eq!(tsover[field], true, "{name} ({mode}): {field}");
+            }
+            assert_eq!(tsover["helperCompletions"], json!([]), "{name} ({mode})");
+            assert_eq!(tsover["helperScope"], json!([]), "{name} ({mode})");
+        }
+    }
+}
+
+#[test]
+fn raw_async_traffic_is_answered_like_the_stock_server() {
+    // Ids in tsover's own namespace, page limits on batches that start with
+    // a cold request for a rewritten file, and stdin closing on a request.
+    let stock = case_with("async", stock(), "transport");
+    let tsover = case("async", "transport");
+    assert_eq!(tsover, stock);
+    assert_eq!(
+        stock["ids"],
+        json!([
+            [42, "error"],
+            ["tsover:999", "error"],
+            ["tsover:client", "result"],
+            ["tsover:page:1", "result"],
+        ])
+    );
+    let diagnostics = || json!(["getSemanticDiagnostics"]);
+    assert_eq!(
+        stock["pages"]["5"]["pages"],
+        json!([
+            ["getSourceFile"],
+            diagnostics(),
+            diagnostics(),
+            diagnostics(),
+            diagnostics()
+        ])
+    );
+    for method in [
+        "initialize",
+        "getDefaultFormatCodeSettings",
+        "createSnapshot",
+    ] {
+        assert_eq!(stock["closing"][method], json!([[7, "result"]]), "{method}");
+    }
+}
+
+#[test]
+fn references_inside_compound_assignments_match_the_stock_server() {
+    let options = json!({
+        "file": "vectors.ts",
+        "expressions": [],
+        "positions": ["position += velocity", "body.position +="],
+        "references": ["position: Vec2f", "|position += velocity", "body.|position +=", "velocity * dt"],
+    });
+    let stock = client_with(
+        "sync",
+        stock(),
+        "types",
+        &fixture("operators"),
+        options.clone(),
+    );
+    assert_eq!(
+        stock["references"]["body.|position +="]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    for mode in MODES {
+        assert_eq!(
+            client(mode, "types", "operators", options.clone()),
+            stock,
+            "{mode}"
+        );
     }
 }
 
@@ -429,6 +749,7 @@ fn several_projects_share_a_snapshot() {
             "{mode}"
         );
         assert_eq!(result["type"], "number | Vec2f", "{mode}");
+        assert_eq!(result["distinct"], true, "{mode}");
     }
 }
 
@@ -486,6 +807,7 @@ fn overhead() {
             let options = json!({ "file": file, "rounds": rounds });
             let mut stock_times = Vec::new();
             let mut tsover_times = Vec::new();
+            let mut requests = 0.0;
             for _ in 0..5 {
                 stock_times.push(
                     client_with(mode, stock(), "timing", &fixture(project), options.clone())
@@ -493,20 +815,19 @@ fn overhead() {
                         .as_f64()
                         .unwrap(),
                 );
-                tsover_times.push(
-                    client(mode, "timing", project, options.clone())["milliseconds"]
-                        .as_f64()
-                        .unwrap(),
-                );
+                let timing = client(mode, "timing", project, options.clone());
+                requests = timing["requests"].as_f64().unwrap();
+                tsover_times.push(timing["milliseconds"].as_f64().unwrap());
             }
             let median = |times: &mut Vec<f64>| {
                 times.sort_by(f64::total_cmp);
                 times[times.len() / 2]
             };
+            let (stock_ms, tsover_ms) = (median(&mut stock_times), median(&mut tsover_times));
             println!(
-                "{mode} {project}: stock {:.1} ms, tsover {:.1} ms",
-                median(&mut stock_times),
-                median(&mut tsover_times)
+                "{mode} {project}: stock {stock_ms:.1} ms, tsover {tsover_ms:.1} ms, \
+                 {requests} requests, {:.1} µs more per request",
+                (tsover_ms - stock_ms) * 1000.0 / requests
             );
         }
     }

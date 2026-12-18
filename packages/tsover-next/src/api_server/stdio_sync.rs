@@ -78,29 +78,31 @@ impl Proxy {
     /// Hands a callback to the client and its answer back to the server,
     /// serving any requests the client makes meanwhile.
     fn relay_call(&self, call: Tuple) -> io::Result<()> {
-        self.write_client(MSG_CALL, &call.method, &call.payload)?;
+        let answer = self.ask_client(&call.method, &call.payload)?;
+        if answer.kind == MSG_CALL_RESPONSE && call.method == "readFile" {
+            if let (Ok(path), Ok(response)) = (
+                serde_json::from_slice::<Value>(&call.payload),
+                serde_json::from_slice::<Value>(&answer.payload),
+            ) {
+                self.core.observe_read_file(&path, &response);
+            }
+        }
+        self.write_server(answer.kind, &answer.method, &answer.payload)
+    }
+
+    /// Calls one of the client's callbacks and waits for its answer, serving
+    /// any requests the client makes meanwhile.
+    fn ask_client(&self, method: &str, payload: &[u8]) -> io::Result<Tuple> {
+        self.write_client(MSG_CALL, method, payload)?;
         loop {
             let tuple = self.read_client()?.ok_or_else(|| closed("client"))?;
             match tuple.kind {
-                MSG_CALL_RESPONSE | MSG_CALL_ERROR if tuple.method == call.method => {
-                    if tuple.kind == MSG_CALL_RESPONSE && call.method == "readFile" {
-                        if let (Ok(path), Ok(response)) = (
-                            serde_json::from_slice::<Value>(&call.payload),
-                            serde_json::from_slice::<Value>(&tuple.payload),
-                        ) {
-                            self.core.observe_read_file(&path, &response);
-                        }
-                    }
-                    return self.write_server(tuple.kind, &tuple.method, &tuple.payload);
-                }
+                MSG_CALL_RESPONSE | MSG_CALL_ERROR if tuple.method == method => return Ok(tuple),
                 MSG_REQUEST => self.serve(tuple)?,
                 other => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!(
-                            "unexpected message type {other} from the client during {}",
-                            call.method
-                        ),
+                        format!("unexpected message type {other} from the client during {method}"),
                     ))
                 }
             }
@@ -155,13 +157,25 @@ impl Proxy {
     }
 }
 
+impl Proxy {
+    /// Records an I/O failure seen while answering through [`Upstream`].
+    fn broke(&self, error: io::Error) -> RpcError {
+        let message = error.to_string();
+        *self.broken.borrow_mut() = Some(error);
+        RpcError::new(message)
+    }
+
+    fn check_connection(&self) -> Result<(), RpcError> {
+        match self.broken.borrow().is_some() {
+            true => Err(RpcError::new("tsover: the connection is broken")),
+            false => Ok(()),
+        }
+    }
+}
+
 impl Upstream for Proxy {
     fn call(&self, method: &str, params: &Value) -> Result<Payload, RpcError> {
-        if self.broken.borrow().is_some() {
-            return Err(RpcError::new(
-                "tsover: the connection to the compiler is broken",
-            ));
-        }
+        self.check_connection()?;
         let payload = serde_json::to_vec(params).expect("JSON values serialize");
         let result = self
             .write_server(MSG_REQUEST, method, &payload)
@@ -176,11 +190,21 @@ impl Upstream for Proxy {
                 .map_err(|error| {
                     RpcError::new(format!("tsover: unreadable response to {method}: {error}"))
                 }),
-            Err(error) => {
-                let message = error.to_string();
-                *self.broken.borrow_mut() = Some(error);
-                Err(RpcError::new(message))
+            Err(error) => Err(self.broke(error)),
+        }
+    }
+
+    fn call_client(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        self.check_connection()?;
+        let payload = serde_json::to_vec(params).expect("JSON values serialize");
+        match self.ask_client(method, &payload) {
+            Ok(tuple) if tuple.kind == MSG_CALL_ERROR => {
+                Err(RpcError::new(String::from_utf8_lossy(&tuple.payload)))
             }
+            Ok(tuple) => serde_json::from_slice(&tuple.payload).map_err(|error| {
+                RpcError::new(format!("tsover: unreadable answer to {method}: {error}"))
+            }),
+            Err(error) => Err(self.broke(error)),
         }
     }
 }
