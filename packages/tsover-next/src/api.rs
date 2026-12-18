@@ -9,8 +9,9 @@ use std::fs;
 use std::io::{self, BufReader};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::rpc;
 use crate::upstream::Upstream;
@@ -39,7 +40,7 @@ impl Callbacks for UseOs {
 }
 
 pub struct Api {
-    child: Child,
+    child: Arc<Mutex<Child>>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
@@ -121,11 +122,23 @@ impl Api {
             return Err("cannot talk to the compiler: no pipes".to_string());
         };
         Ok(Self {
-            child,
+            child: Arc::new(Mutex::new(child)),
             stdin,
             stdout: BufReader::new(stdout),
             next_id: 0,
         })
+    }
+
+    fn child(&self) -> MutexGuard<'_, Child> {
+        self.child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A handle that ends the compiler process from another thread, which
+    /// makes a request that is waiting for it fail at once.
+    pub fn stopper(&self) -> Stopper {
+        Stopper(Arc::clone(&self.child))
     }
 
     pub fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
@@ -178,12 +191,14 @@ impl Api {
 
     /// Describes a lost connection, including how the server exited if it did.
     fn died(&mut self, method: &str, error: io::Error) -> String {
-        let status = match self.child.try_wait() {
+        // The lock is let go before waiting, which locks again.
+        let exited = self.child().try_wait();
+        let status = match exited {
             Ok(Some(status)) => Some(status),
             Ok(None) => {
                 // Give an exiting process a moment to be reaped.
                 std::thread::sleep(std::time::Duration::from_millis(50));
-                self.child.try_wait().ok().flatten()
+                self.child().try_wait().ok().flatten()
             }
             Err(_) => None,
         };
@@ -200,8 +215,56 @@ impl Api {
 
 impl Drop for Api {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let mut child = self.child();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Ends the compiler process of an [`Api`]; see [`Api::stopper`].
+#[derive(Clone)]
+pub struct Stopper(Arc<Mutex<Child>>);
+
+impl Stopper {
+    pub fn stop(&self) {
+        let mut child = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = child.kill();
+    }
+}
+
+/// The error for an answer that does not have the shape the protocol
+/// promises. Taking it for an empty result would report success for work
+/// that was never done.
+pub fn malformed(method: &str) -> String {
+    format!("the compiler API gave a malformed answer to {method}")
+}
+
+/// The answer to `method` as an object.
+pub fn object<'a>(method: &str, value: &'a Value) -> Result<&'a Map<String, Value>, String> {
+    value.as_object().ok_or_else(|| malformed(method))
+}
+
+/// A required array field of the answer to `method`.
+pub fn array_field<'a>(
+    method: &str,
+    value: &'a Value,
+    key: &str,
+) -> Result<&'a Vec<Value>, String> {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| malformed(method))
+}
+
+/// An answer to `method` that is a list, where `null` means an empty one.
+pub fn list(method: &str, value: Value) -> Result<Vec<Value>, String> {
+    match value {
+        Value::Array(items) => Ok(items),
+        Value::Null => Ok(Vec::new()),
+        _ => Err(malformed(method)),
     }
 }
 

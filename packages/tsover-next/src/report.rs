@@ -9,15 +9,121 @@ use std::io::{self, IsTerminal, Write};
 use serde_json::Value;
 
 use crate::diagnostics::{self, FileContext, Severity};
-use crate::mapping::{LineIndex, Position};
+use crate::mapping::Position;
 use crate::transform::{self, Mode, Transformed};
+
+/// Reads a source file the way the compiler does: UTF-8, or UTF-16 in either
+/// byte order when it starts with a byte order mark. The mark is dropped.
+pub fn read_source(path: &str) -> io::Result<String> {
+    decode_source(fs::read(path)?)
+}
+
+pub fn decode_source(bytes: Vec<u8>) -> io::Result<String> {
+    let utf16 = |bytes: &[u8], decode: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|pair| decode([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16(&units)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    };
+    match bytes.as_slice() {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => {
+            let text = String::from_utf8(bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            Ok(match text.strip_prefix('\u{feff}') {
+                Some(rest) => rest.to_string(),
+                None => text,
+            })
+        }
+    }
+}
+
+/// Lines as the compiler counts them, for its `(line, character)` positions:
+/// `\n`, `\r\n`, `\r`, U+2028 and U+2029 end a line. Columns are UTF-16 code
+/// units and offsets UTF-8 byte offsets.
+pub struct TsLines {
+    /// Where each line starts, and where its text ends (before its terminator).
+    lines: Vec<(u32, u32)>,
+    len: u32,
+}
+
+impl TsLines {
+    pub fn new(text: &str) -> Self {
+        let mut lines = Vec::new();
+        let mut start = 0usize;
+        let mut chars = text.char_indices().peekable();
+        while let Some((index, ch)) = chars.next() {
+            let end = match ch {
+                '\r' => {
+                    if chars.peek().is_some_and(|(_, next)| *next == '\n') {
+                        chars.next();
+                        index + 2
+                    } else {
+                        index + 1
+                    }
+                }
+                '\n' | '\u{2028}' | '\u{2029}' => index + ch.len_utf8(),
+                _ => continue,
+            };
+            lines.push((start as u32, index as u32));
+            start = end;
+        }
+        lines.push((start as u32, text.len() as u32));
+        Self {
+            lines,
+            len: text.len() as u32,
+        }
+    }
+
+    /// The text of a line, without its line terminator.
+    pub fn line_text<'a>(&self, text: &'a str, line: u32) -> &'a str {
+        match self.lines.get(line as usize) {
+            Some(&(start, end)) => &text[start as usize..end as usize],
+            None => "",
+        }
+    }
+
+    pub fn position(&self, text: &str, offset: u32) -> Position {
+        let offset = offset.min(self.len);
+        let line = self
+            .lines
+            .partition_point(|(start, _)| *start <= offset)
+            .saturating_sub(1);
+        let (start, end) = self.lines[line];
+        let mut end = offset.min(end) as usize;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        Position {
+            line: line as u32,
+            character: text[start as usize..end].encode_utf16().count() as u32,
+        }
+    }
+
+    pub fn offset(&self, text: &str, position: Position) -> u32 {
+        let Some(&(start, end)) = self.lines.get(position.line as usize) else {
+            return self.len;
+        };
+        let mut units = 0;
+        for (index, ch) in text[start as usize..end as usize].char_indices() {
+            if units >= position.character {
+                return start + index as u32;
+            }
+            units += ch.len_utf16() as u32;
+        }
+        end
+    }
+}
 
 /// A source file as read from disk, plus what the compiler was given instead.
 pub struct SourceFile {
     pub original: String,
-    pub lines: LineIndex,
+    pub lines: TsLines,
     pub transformed: Option<Transformed>,
-    pub virtual_lines: Option<LineIndex>,
+    pub virtual_lines: Option<TsLines>,
 }
 
 impl SourceFile {
@@ -29,9 +135,9 @@ impl SourceFile {
         let transformed = mode.and_then(|mode| transform::transform(&original, path, mode));
         let virtual_lines = transformed
             .as_ref()
-            .map(|output| LineIndex::new(&output.text));
+            .map(|output| TsLines::new(&output.text));
         Self {
-            lines: LineIndex::new(&original),
+            lines: TsLines::new(&original),
             original,
             transformed,
             virtual_lines,
@@ -39,7 +145,7 @@ impl SourceFile {
     }
 
     fn load(path: &str, mode: Option<Mode>) -> Option<Self> {
-        let text = fs::read_to_string(path).ok()?;
+        let text = read_source(path).ok()?;
         Some(Self::from_text(text, path, mode))
     }
 
@@ -592,7 +698,53 @@ impl Printer<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{relative_path, timestamp};
+    use super::{decode_source, relative_path, timestamp, TsLines};
+    use crate::mapping::Position;
+
+    #[test]
+    fn decodes_sources_like_the_compiler() {
+        assert_eq!(
+            decode_source(b"\xEF\xBB\xBFlet a;".to_vec()).unwrap(),
+            "let a;"
+        );
+        let utf16le: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain("a\u{e9}".encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        assert_eq!(decode_source(utf16le).unwrap(), "a\u{e9}");
+        let utf16be: Vec<u8> = [0xFE, 0xFF]
+            .into_iter()
+            .chain("a\u{e9}".encode_utf16().flat_map(u16::to_be_bytes))
+            .collect();
+        assert_eq!(decode_source(utf16be).unwrap(), "a\u{e9}");
+        assert!(decode_source(vec![0xC3]).is_err());
+    }
+
+    #[test]
+    fn counts_lines_and_columns_like_the_compiler() {
+        let text = "a\u{2028}\u{1F600}b\r\nc\rd\u{2029}e";
+        let lines = TsLines::new(text);
+        let at = |line, character| Position { line, character };
+        let b = text.find('b').unwrap() as u32;
+        // The emoji is two UTF-16 code units.
+        assert_eq!(lines.position(text, b), at(1, 2));
+        assert_eq!(lines.offset(text, at(1, 2)), b);
+        assert_eq!(lines.line_text(text, 1), "\u{1F600}b");
+        assert_eq!(
+            lines.position(text, text.find('c').unwrap() as u32),
+            at(2, 0)
+        );
+        assert_eq!(
+            lines.position(text, text.find('d').unwrap() as u32),
+            at(3, 0)
+        );
+        assert_eq!(
+            lines.position(text, text.find('e').unwrap() as u32),
+            at(4, 0)
+        );
+        // Past the end of a line is its end.
+        assert_eq!(lines.offset(text, at(0, 9)), 1);
+    }
 
     #[test]
     fn prints_paths_relative_to_the_working_directory() {

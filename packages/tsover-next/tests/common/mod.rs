@@ -605,3 +605,130 @@ pub fn kill_process(pid: u32) {
         .status()
         .unwrap();
 }
+
+// --- Projects written by the test -----------------------------------------------
+
+/// Compiler options for a project written by a test: like the fixtures', with
+/// `extra` (JSON members, with a leading comma) added.
+pub fn options_with(extra: &str) -> String {
+    format!(
+        r#"{{ "compilerOptions": {{ "target": "ES2022", "module": "esnext", "moduleResolution": "bundler", "lib": ["ES2022"], "strict": true, "skipLibCheck": true, "types": [], "rootDir": ".", "outDir": "out"{extra} }} }}"#
+    )
+}
+
+/// A scratch project with these files.
+pub fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let directory = scratch(name);
+    write_files(&directory, files);
+    directory
+}
+
+pub fn write_files(directory: &Path, files: &[(&str, &str)]) {
+    for (path, text) in files {
+        let path = directory.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+}
+
+/// Runs `program` with stdin a pipe that is closed at once, which stops a
+/// watcher, so that a run that wrongly starts watching still ends.
+pub fn run_closing_stdin(program: &Path, args: &[&str], directory: &Path) -> Run {
+    let child = Command::new(program)
+        .args(args)
+        .current_dir(directory)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("cannot run {}: {error}", program.display()));
+    let output = child.wait_with_output().unwrap();
+    Run {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// Runs `args` with the stock compiler and with tsover, each in its own
+/// copy of `files`, and expects the same output and exit code. Returns the
+/// directories, stock's first.
+pub fn same_as_stock_for(name: &str, files: &[(&str, &str)], args: &[&str]) -> (PathBuf, PathBuf) {
+    let stock_dir = project(&format!("stock/{name}"), files);
+    let ours_dir = project(&format!("ours/{name}"), files);
+    let expected = run_closing_stdin(&stock_tsc(), args, &stock_dir);
+    let mut full = vec!["tsc"];
+    full.extend_from_slice(args);
+    let actual = run_closing_stdin(Path::new(BINARY), &full, &ours_dir);
+    let clean = |run: &Run, directory: &Path| {
+        let native = directory.to_str().unwrap();
+        without_times(&run.stdout)
+            .replace(native, "<dir>")
+            .replace(&native.replace('\\', "/"), "<dir>")
+    };
+    assert_eq!(
+        clean(&actual, &ours_dir),
+        clean(&expected, &stock_dir),
+        "output of {args:?}"
+    );
+    assert_eq!(actual.code, expected.code, "exit code of {args:?}");
+    assert_eq!(actual.stderr, expected.stderr, "stderr of {args:?}");
+    (stock_dir, ours_dir)
+}
+
+// --- Build info -----------------------------------------------------------------
+
+/// The build info files under `directory`, by relative path, with the mark
+/// tsover adds to the compiler version taken out.
+pub fn build_infos(directory: &Path) -> std::collections::BTreeMap<String, Value> {
+    fn walk(root: &Path, directory: &Path, out: &mut std::collections::BTreeMap<String, Value>) {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "tsbuildinfo")
+            {
+                let mut value: Value =
+                    serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+                if let Some(version) = value["version"].as_str() {
+                    let version = version.split('+').next().unwrap().to_string();
+                    value["version"] = Value::String(version);
+                }
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(relative, value);
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(directory, directory, &mut out);
+    out
+}
+
+/// [`same_as_stock`], and build info that says the same as stock's.
+pub fn same_as_stock_with_build_info(fixture_name: &str, args: &[&str]) -> Run {
+    let run = same_as_stock(fixture_name, args);
+    let name = format!(
+        "{fixture_name}-{}",
+        args.join("_").replace(['/', '.', '-'], "")
+    );
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("e2e");
+    let expected = build_infos(&root.join("stock").join(&name));
+    let actual = build_infos(&root.join("ours").join(&name));
+    assert_eq!(
+        actual.keys().collect::<Vec<_>>(),
+        expected.keys().collect::<Vec<_>>(),
+        "build info after {args:?}"
+    );
+    for (path, value) in &expected {
+        assert_eq!(&actual[path], value, "{path} after {args:?}");
+    }
+    run
+}

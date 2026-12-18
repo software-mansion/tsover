@@ -8,14 +8,15 @@
 
 use serde_json::Value;
 
-use crate::mapping::{LineIndex, Position, SpanMap};
+use crate::mapping::{Position, SpanMap};
+use crate::report::TsLines;
 
 /// How one source file's rewritten text relates to its original.
 pub struct TextMapping<'a> {
     original: &'a str,
-    original_lines: LineIndex,
+    original_lines: TsLines,
     rewritten: &'a str,
-    rewritten_lines: LineIndex,
+    rewritten_lines: TsLines,
     map: &'a SpanMap,
 }
 
@@ -23,9 +24,9 @@ impl<'a> TextMapping<'a> {
     pub fn new(original: &'a str, rewritten: &'a str, map: &'a SpanMap) -> Self {
         Self {
             original,
-            original_lines: LineIndex::new(original),
+            original_lines: TsLines::new(original),
             rewritten,
-            rewritten_lines: LineIndex::new(rewritten),
+            rewritten_lines: TsLines::new(rewritten),
             map,
         }
     }
@@ -152,8 +153,9 @@ fn encode_mappings(lines: &[Vec<Segment>]) -> String {
 }
 
 /// Rewrites a source map in place. `mapping_for` gets each entry of
-/// `sources` (with its index) and returns how that source was rewritten, or
-/// `None` when it was not. Returns whether anything changed.
+/// `sources` (with how many entries there are) and returns how that source
+/// was rewritten, or `None` when it was not. Returns whether anything
+/// changed.
 pub fn remap<'m>(
     map: &mut Value,
     mut mapping_for: impl FnMut(usize, &str) -> Option<&'m TextMapping<'m>>,
@@ -161,10 +163,10 @@ pub fn remap<'m>(
     let Some(sources) = map.get("sources").and_then(Value::as_array) else {
         return false;
     };
+    let count = sources.len();
     let mappings_per_source: Vec<Option<&TextMapping>> = sources
         .iter()
-        .enumerate()
-        .map(|(index, source)| source.as_str().and_then(|name| mapping_for(index, name)))
+        .map(|source| source.as_str().and_then(|name| mapping_for(count, name)))
         .collect();
     if mappings_per_source.iter().all(Option::is_none) {
         return false;
@@ -213,16 +215,27 @@ pub fn remap_text<'m>(
 
 const INLINE_PREFIX: &str = "//# sourceMappingURL=data:application/json;base64,";
 
+/// Where the base64 data of a map inlined into JavaScript starts and ends.
+fn inline_data(javascript: &str) -> Option<(usize, usize)> {
+    let start = javascript.rfind(INLINE_PREFIX)? + INLINE_PREFIX.len();
+    let end = javascript[start..]
+        .find(['\r', '\n'])
+        .map_or(javascript.len(), |end| start + end);
+    Some((start, end))
+}
+
+/// The source map inlined into JavaScript, if any.
+pub fn inline_map(javascript: &str) -> Option<Value> {
+    let (start, end) = inline_data(javascript)?;
+    serde_json::from_slice(&base64_decode(&javascript[start..end])?).ok()
+}
+
 /// Remaps the source map inlined into an emitted JavaScript file, if any.
 pub fn remap_inline<'m>(
     javascript: &str,
     mapping_for: impl FnMut(usize, &str) -> Option<&'m TextMapping<'m>>,
 ) -> Option<String> {
-    let start = javascript.rfind(INLINE_PREFIX)?;
-    let data_start = start + INLINE_PREFIX.len();
-    let data_end = javascript[data_start..]
-        .find(['\r', '\n'])
-        .map_or(javascript.len(), |end| data_start + end);
+    let (data_start, data_end) = inline_data(javascript)?;
     let decoded = base64_decode(&javascript[data_start..data_end])?;
     let text = String::from_utf8(decoded).ok()?;
     let remapped = remap_text(&text, mapping_for)?;
