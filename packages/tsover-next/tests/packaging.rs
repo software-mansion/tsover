@@ -328,9 +328,13 @@ fn the_binary_finds_the_stock_compiler_it_depends_on() {
         .trim()
         .to_string();
     let marker = fs::read_to_string(Path::new(&libs).join(".tsover-overlay")).unwrap();
+    // The marker names the compiler the way a user would, without the
+    // verbatim prefix `fs::canonicalize` adds on Windows.
+    let expected = stock_platform.join("lib").join(exe_name());
+    let expected = expected.to_string_lossy();
     assert_eq!(
-        Path::new(marker.lines().nth(1).unwrap()),
-        stock_platform.join("lib").join(exe_name())
+        marker.lines().nth(1).unwrap(),
+        expected.strip_prefix(r"\\?\").unwrap_or(&expected)
     );
     // `tsover tsc` through the same launcher.
     let checked = run(&node(), &[tsover.to_str().unwrap(), "tsc", "-p", "."], &dir);

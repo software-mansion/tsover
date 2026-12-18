@@ -519,8 +519,16 @@ fn other_spellings_of_a_file_name_replace_it() {
 fn full_file_systems_keep_the_bundled_libraries() {
     for mode in MODES {
         let tsover = case(mode, "full");
-        assert_eq!(tsover, case_with(mode, stock(), "full"), "{mode}");
+        assert_eq!(tsover["global"], json!([]), "{mode}");
         assert_eq!(tsover["semantic"], json!([]), "{mode}");
+        // On Windows the stock server does not find the libraries its own
+        // client mounts, so there is nothing to compare with there.
+        let stock = case_with(mode, stock(), "full");
+        if stock["global"] == json!([]) {
+            assert_eq!(tsover, stock, "{mode}");
+        } else {
+            assert!(tsover["files"].as_u64() > Some(1), "{mode}: {tsover}");
+        }
     }
 }
 
