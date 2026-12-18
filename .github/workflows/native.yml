@@ -1,0 +1,78 @@
+name: Native middleware
+
+# Builds and tests `packages/tsover-next` (the Rust middleware around the
+# native TypeScript compiler) on every platform it is meant to run on.
+
+on:
+  push:
+    paths:
+      - 'packages/tsover-next/**'
+      - 'packages/tsover-runtime/**'
+      - 'pnpm-lock.yaml'
+      - '.github/workflows/native.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: native-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+
+      - name: Use Node.js 24.x
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+          cache: 'pnpm'
+
+      # The docs app's postinstall needs the patched fork, which this job does
+      # not build.
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Build tsover-runtime
+        run: pnpm --filter tsover-runtime build
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal --component clippy --component rustfmt
+          rustup default 1.97.1
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            packages/tsover-next/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('packages/tsover-next/Cargo.lock') }}
+
+      - name: Format
+        if: runner.os == 'Linux'
+        working-directory: packages/tsover-next
+        run: cargo fmt --check
+
+      - name: Lint
+        if: runner.os == 'Linux'
+        working-directory: packages/tsover-next
+        run: cargo clippy --release --all-targets -- -D warnings
+
+      - name: Test
+        working-directory: packages/tsover-next
+        run: cargo test --release
