@@ -207,3 +207,156 @@ pub fn range(start: (u32, u32), end: (u32, u32)) -> Value {
         "end": { "line": end.0, "character": end.1 },
     })
 }
+
+/// Copies a fixture into a fresh scratch directory and returns its path.
+pub fn copy_fixture(fixture_name: &str, scratch_name: &str) -> PathBuf {
+    let directory = scratch(scratch_name);
+    copy_dir(&fixture(fixture_name), &directory);
+    directory
+}
+
+pub fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// The stock compiler tsover drives, as `tsover where` reports it.
+pub fn stock_tsc() -> PathBuf {
+    let output = Command::new(BINARY)
+        .arg("where")
+        .output()
+        .expect("the tsover binary runs");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text
+        .lines()
+        .find_map(|line| line.strip_prefix("compiler:"))
+        .expect("tsover where names the compiler");
+    PathBuf::from(line.trim())
+}
+
+pub struct Run {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub fn run(program: &Path, args: &[&str], directory: &Path) -> Run {
+    let output = Command::new(program)
+        .args(args)
+        .current_dir(directory)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| panic!("cannot run {}: {error}", program.display()));
+    Run {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// `tsover tsc <args>` in `directory`.
+pub fn tsover(args: &[&str], directory: &Path) -> Run {
+    let mut full = vec!["tsc"];
+    full.extend_from_slice(args);
+    run(Path::new(BINARY), &full, directory)
+}
+
+/// Replaces the clock time that starts build and watch status lines.
+pub fn without_times(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            let (prefix, rest) = match line.strip_prefix("[\u{1b}[90m") {
+                Some(rest) => ("[", rest),
+                None => ("", line),
+            };
+            let is_time = rest.len() > 11
+                && rest.as_bytes()[2] == b':'
+                && rest.as_bytes()[5] == b':'
+                && (rest[8..].starts_with(" AM") || rest[8..].starts_with(" PM"));
+            if is_time {
+                format!("{prefix}<time>{}", &rest[11..])
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Every file under `directory` but build info, by relative path.
+pub fn tree(directory: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn walk(root: &Path, directory: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else if path
+                .extension()
+                .is_none_or(|extension| extension != "tsbuildinfo")
+            {
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                out.insert(relative, fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(directory, directory, &mut out);
+    out
+}
+
+/// Runs `args` with the stock compiler and with tsover, each in its own copy
+/// of `fixture`, twice in a row, and expects the same output, exit codes and
+/// files. Returns tsover's first run.
+pub fn same_as_stock(fixture_name: &str, args: &[&str]) -> Run {
+    let name = format!(
+        "{fixture_name}-{}",
+        args.join("_").replace(['/', '.', '-'], "")
+    );
+    let stock_dir = copy_fixture(fixture_name, &format!("stock/{name}"));
+    let ours_dir = copy_fixture(fixture_name, &format!("ours/{name}"));
+    let stock = stock_tsc();
+    let mut first = None;
+    for round in 1..=2 {
+        let expected = run(&stock, args, &stock_dir);
+        let actual = tsover(args, &ours_dir);
+        let clean = |run: &Run, directory: &Path| {
+            without_times(&run.stdout).replace(directory.to_str().unwrap(), "<dir>")
+        };
+        assert_eq!(
+            clean(&actual, &ours_dir),
+            clean(&expected, &stock_dir),
+            "output of {args:?}, round {round}"
+        );
+        assert_eq!(
+            actual.code, expected.code,
+            "exit code of {args:?}, round {round}"
+        );
+        assert_eq!(
+            actual.stderr, expected.stderr,
+            "stderr of {args:?}, round {round}"
+        );
+        first.get_or_insert(actual);
+    }
+    let (expected, actual) = (tree(&stock_dir), tree(&ours_dir));
+    assert_eq!(
+        actual.keys().collect::<Vec<_>>(),
+        expected.keys().collect::<Vec<_>>(),
+        "files after {args:?}"
+    );
+    for (path, contents) in &expected {
+        assert!(actual[path] == *contents, "{path} differs after {args:?}");
+    }
+    first.unwrap()
+}

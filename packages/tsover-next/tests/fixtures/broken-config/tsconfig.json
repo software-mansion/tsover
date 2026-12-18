@@ -1,0 +1,10 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "types": [],
+    "lib": ["ES2022"],
+    "noSuchOption": true,
+    "target": "nope"
+  },
+  "include": ["*.ts"]
+}

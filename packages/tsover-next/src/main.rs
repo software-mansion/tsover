@@ -7,13 +7,18 @@
 //! * `tsc --lsp --stdio` - a proxy in front of the stock language server.
 //! * `tsover transform` - the runtime rewrite on its own, for bundlers.
 
+mod api;
+mod build;
 mod cli;
 mod diagnostics;
 mod lsp;
 mod mapping;
+mod report;
 mod rpc;
+mod sourcemap;
 mod transform;
 mod upstream;
+mod watch;
 
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -38,6 +43,7 @@ Extra tsc options:
 Environment:
   TSOVER_TSC                        Path to the native TypeScript `tsc` executable
   TSOVER_CACHE_DIR                  Where the lib overlay is kept
+  TSOVER_SKIP_VERSION_CHECK=1       Use a compiler other than TypeScript 7.1
 ";
 
 fn exit(code: i32) -> ExitCode {

@@ -1,0 +1,224 @@
+//! The stock compiler's API (`tsc --api --async`), as a child process.
+//!
+//! `tsc --api` is new in TypeScript 7 and is not a stable protocol, so the
+//! compiler's version is checked before the first request. The server can call
+//! back into this process for file system operations (`--callbacks`), which is
+//! how build mode hands the compiler rewritten text it reads from "disk".
+
+use std::fs;
+use std::io::{self, BufReader};
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+use serde_json::{json, Value};
+
+use crate::rpc;
+use crate::upstream::Upstream;
+
+/// The compiler versions this code was written against: `major.minor`.
+const SUPPORTED: (u32, u32) = (7, 1);
+
+/// Set to anything but `0` to use an unsupported compiler anyway.
+pub const SKIP_VERSION_CHECK: &str = "TSOVER_SKIP_VERSION_CHECK";
+
+const VERSION_CACHE: &str = ".tsover-compiler-version";
+
+/// Answers the server's file system callbacks.
+pub trait Callbacks {
+    /// Returns the callback's result, e.g. `{"kind": "useOS"}`.
+    fn call(&mut self, method: &str, params: &Value) -> Value;
+}
+
+/// Lets every operation fall through to the server's own file system.
+pub struct UseOs;
+
+impl Callbacks for UseOs {
+    fn call(&mut self, _method: &str, _params: &Value) -> Value {
+        json!({ "kind": "useOS" })
+    }
+}
+
+pub struct Api {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+/// Parses `Version 7.1.2` (the output of `tsc --version`).
+fn parse_version(text: &str) -> Option<(u32, u32, String)> {
+    let version = text
+        .split_whitespace()
+        .find(|word| word.chars().next().is_some_and(|ch| ch.is_ascii_digit()))?;
+    let mut parts = version.split(['.', '-']);
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor, version.to_string()))
+}
+
+/// The compiler's version, cached in the lib overlay (which is keyed by the
+/// compiler's identity, so a different compiler gets a different cache).
+pub fn compiler_version(upstream: &Upstream) -> Result<String, String> {
+    let cache = upstream.lib_dir.join(VERSION_CACHE);
+    if let Ok(text) = fs::read_to_string(&cache) {
+        if parse_version(&text).is_some() {
+            return Ok(text.trim().to_string());
+        }
+    }
+    let output = Command::new(&upstream.exe)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("cannot run {}: {error}", upstream.exe.display()))?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let (_, _, version) = parse_version(&text).ok_or_else(|| {
+        format!(
+            "cannot tell the version of {} (it printed {:?})",
+            upstream.exe.display(),
+            text.trim()
+        )
+    })?;
+    let _ = fs::write(&cache, &version);
+    Ok(version)
+}
+
+/// Fails unless the compiler speaks the API version this code was written for.
+pub fn check_version(upstream: &Upstream) -> Result<(), String> {
+    if std::env::var_os(SKIP_VERSION_CHECK).is_some_and(|value| value != "0") {
+        return Ok(());
+    }
+    let version = compiler_version(upstream)?;
+    match parse_version(&version) {
+        Some((major, minor, _)) if (major, minor) == SUPPORTED => Ok(()),
+        _ => Err(format!(
+            "this version of tsover supports TypeScript {}.{}.x, but found TypeScript {version} ({}). \
+             Its compiler API may have changed. Set {SKIP_VERSION_CHECK}=1 to try anyway.",
+            SUPPORTED.0,
+            SUPPORTED.1,
+            upstream.exe.display(),
+        )),
+    }
+}
+
+impl Api {
+    /// Starts the API server. `callbacks` names the file system operations
+    /// the server should delegate to this process.
+    pub fn spawn(upstream: &Upstream, cwd: &Path, callbacks: &[&str]) -> Result<Self, String> {
+        check_version(upstream)?;
+        let mut command = Command::new(&upstream.exe);
+        command.arg("--api").arg("--async").arg("--cwd").arg(cwd);
+        if !callbacks.is_empty() {
+            command.arg(format!("--callbacks={}", callbacks.join(",")));
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|error| format!("cannot start {}: {error}", upstream.exe.display()))?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            return Err("cannot talk to the compiler: no pipes".to_string());
+        };
+        Ok(Self {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+            next_id: 0,
+        })
+    }
+
+    pub fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.request_with(method, params, &mut UseOs)
+    }
+
+    /// Sends a request and waits for its answer, serving the server's
+    /// callbacks in the meantime.
+    pub fn request_with(
+        &mut self,
+        method: &str,
+        params: Value,
+        callbacks: &mut dyn Callbacks,
+    ) -> Result<Value, String> {
+        self.next_id += 1;
+        let id = self.next_id;
+        let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        rpc::write_message(&mut self.stdin, &message).map_err(|error| self.died(method, error))?;
+        loop {
+            let reply = match rpc::read_message(&mut self.stdout) {
+                Ok(Some(reply)) => reply,
+                Ok(None) => return Err(self.died(method, io::ErrorKind::UnexpectedEof.into())),
+                Err(error) => return Err(self.died(method, error)),
+            };
+            if let Some(callback) = reply.get("method").and_then(Value::as_str) {
+                if let Some(callback_id) = reply.get("id") {
+                    let params = reply.get("params").cloned().unwrap_or(Value::Null);
+                    let result = callbacks.call(callback, &params);
+                    let answer = json!({ "jsonrpc": "2.0", "id": callback_id, "result": result });
+                    rpc::write_message(&mut self.stdin, &answer)
+                        .map_err(|error| self.died(method, error))?;
+                }
+                continue;
+            }
+            if reply.get("id").and_then(Value::as_u64) != Some(id) {
+                continue;
+            }
+            if let Some(error) = reply.get("error") {
+                let text = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error");
+                return Err(format!(
+                    "the compiler API failed to answer {method}: {text}"
+                ));
+            }
+            return Ok(reply.get("result").cloned().unwrap_or(Value::Null));
+        }
+    }
+
+    /// Describes a lost connection, including how the server exited if it did.
+    fn died(&mut self, method: &str, error: io::Error) -> String {
+        let status = match self.child.try_wait() {
+            Ok(Some(status)) => Some(status),
+            Ok(None) => {
+                // Give an exiting process a moment to be reaped.
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                self.child.try_wait().ok().flatten()
+            }
+            Err(_) => None,
+        };
+        match status {
+            Some(status) => {
+                format!("the compiler process exited ({status}) while answering {method}")
+            }
+            None => {
+                format!("lost the connection to the compiler while answering {method}: {error}")
+            }
+        }
+    }
+}
+
+impl Drop for Api {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_version;
+
+    #[test]
+    fn reads_compiler_versions() {
+        assert_eq!(
+            parse_version("Version 7.1.2\n"),
+            Some((7, 1, "7.1.2".to_string()))
+        );
+        assert_eq!(
+            parse_version("Version 7.2.0-dev.20261201"),
+            Some((7, 2, "7.2.0-dev.20261201".to_string()))
+        );
+        assert_eq!(parse_version("nothing here"), None);
+    }
+}
