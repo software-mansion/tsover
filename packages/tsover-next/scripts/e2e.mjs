@@ -28,6 +28,7 @@ import {
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { readTarballs } from './tarballs.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repo = resolve(root, '..', '..');
@@ -70,17 +71,8 @@ const runtimeTarball = join(
     }),
   )[0].filename,
 );
-// The tarballs scripts/pack.mjs made last, by what they are: the directory
-// may hold others, of other versions or platforms.
-const packed = JSON.parse(readFileSync(join(tarballDir, 'index.json'), 'utf8'));
-if (!packed.platforms[platform]) {
-  throw new Error(`no ${platform} tarball in ${tarballDir}: run scripts/pack.mjs`);
-}
-const tarballs = {
-  platform: join(tarballDir, packed.platforms[platform]),
-  typescript: join(tarballDir, packed.typescript),
-  tsover: join(tarballDir, packed.tsover),
-};
+// The tarballs scripts/pack.mjs made last, all of one release.
+const tarballs = readTarballs(tarballDir, platform);
 
 // --- Reporting ------------------------------------------------------------------
 
@@ -461,11 +453,18 @@ function plugin(pm) {
   const assets = join(dir, 'dist', 'assets');
   const bundle = readdirSync(assets).find((name) => name.endsWith('.js'));
   const code = readFileSync(join(assets, bundle), 'utf8');
+  // The helpers are imported, so the minifier renames them: `a * 2` and
+  // `2 * a` are calls of one function, whatever it is called.
+  const calls = /\w+\(\w+,\w+\),\w+=([\w$]+)\(\w+,2\),\w+=\1\(2,\w+\)/.exec(code);
   check(
     `${label}: operators in the 'use tsover' file became runtime calls`,
-    /__tsover_add\(\w+,\w+\),\w+=__tsover_mul\(\w+,2\),\w+=__tsover_mul\(2,\w+\)/.test(code),
+    calls !== null,
     code.slice(-600),
   );
+  if (!calls) {
+    return;
+  }
+  const mul = `${calls[1]}(2,`;
 
   // Run it, with just enough of a DOM.
   writeFileSync(
@@ -492,9 +491,8 @@ console.log(elements['#app'].innerHTML.replace(/\\s+/g, ' '));
   // src/main.ts, through Vite's own transforms.
   const map = JSON.parse(readFileSync(join(assets, `${bundle}.map`), 'utf8'));
   const lines = decodeMappings(map.mappings);
-  const generatedLine = code.split('\n').findIndex((line) => line.includes('__tsover_mul(2,'));
-  const generatedColumn =
-    code.split('\n')[generatedLine].indexOf('__tsover_mul(2,') + '__tsover_mul('.length;
+  const generatedLine = code.split('\n').findIndex((line) => line.includes(mul));
+  const generatedColumn = code.split('\n')[generatedLine].indexOf(mul) + mul.length - 2;
   const segment = lines[generatedLine].findLast((candidate) => candidate.column <= generatedColumn);
   const source = map.sources[segment.source];
   const original = map.sourcesContent[segment.source].split('\n')[segment.line];

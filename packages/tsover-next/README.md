@@ -177,6 +177,16 @@ tsover transform src/math.ts
 
 That fits esbuild, Rolldown, Bun, and SWC style pipelines, and `isolatedModules`. The same Rust code could be published as a native or WebAssembly plugin. The trade-off is that every overloadable operator inside a `'use tsover'` scope goes through `tsover-runtime`, including plain number arithmetic, where the typed plugin leaves primitives alone. A hybrid that asks the compiler API for operand types only when asked to optimise would give both.
 
+A rewritten file binds the helpers it calls itself (`src/bind.rs`), so they survive tree-shaking and nothing depends on globals:
+
+| The file                                                                                      | Gets                                                                                     |
+| --------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `.mts`, or `import`/`export` declarations, or no module syntax under Vite, Rollup or Rolldown | `import { __tsover_add } from "tsover-runtime";`                                         |
+| `.cts`, or `module.exports`, `exports.x`, `require(...)`, `export =`, `import x = require()`  | `const { __tsover_add } = require("tsover-runtime");`                                    |
+| No module syntax under webpack, Rspack or esbuild                                             | what webpack's module type says, else the nearest `package.json` `"type"`, else `import` |
+
+The binding goes after a byte order mark, a hashbang, header comments (`// @ts-nocheck`, `/** @jsx h */`, licences) and the directive prologue, in front of the first statement's own JSDoc or `#__PURE__` annotation, and on an existing line, so no line moves. A file that declares a helper's name itself is reported instead of rewritten.
+
 ### No bundler plugin at all
 
 `tsc --rewriteOperators` emits JavaScript that already calls `tsover-runtime`. Libraries can publish it, scripts and tests can run it, and nothing in the toolchain after `tsc` needs to know about tsover. `tests/e2e.rs` runs the emitted output under Node to prove the point.

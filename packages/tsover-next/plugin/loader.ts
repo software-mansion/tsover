@@ -12,13 +12,15 @@ export interface LoaderResult {
 
 export interface LoaderOptions {
   /**
-   * Rewrites one module, given the source map it arrived with; `null` when
-   * it is left alone.
+   * Rewrites one module, given the source map it arrived with and the type
+   * the bundler parses it as (`javascript/auto`, `javascript/esm`,
+   * `javascript/dynamic`, if known); `null` when it is left alone.
    */
   transform(
     code: string,
     id: string,
     map: unknown,
+    moduleType: string | undefined,
     warn: (message: string) => void,
   ): Promise<LoaderResult | null>;
 }
@@ -26,18 +28,40 @@ export interface LoaderOptions {
 /** The part of webpack's and Rspack's loader context this loader uses. */
 interface LoaderContext {
   resource: string;
-  async(): (error: Error | null, code?: string, map?: unknown) => void;
+  /** The module being built. Both bundlers set it, though neither documents it. */
+  _module?: { type?: string };
+  async(): (error: Error | null, code?: string, map?: unknown, meta?: unknown) => void;
   getOptions(): LoaderOptions;
   emitWarning(warning: Error): void;
 }
 
-export default function tsoverLoader(this: LoaderContext, code: string, map?: unknown): void {
+/**
+ * Passes loader metadata on. An AST an earlier loader parsed (webpack's
+ * `webpackAST`) describes code that the rewrite changed, so it is dropped.
+ */
+function rewrittenMeta(meta: unknown): unknown {
+  if (meta === null || typeof meta !== 'object' || !('webpackAST' in meta)) {
+    return meta;
+  }
+  const { webpackAST: _stale, ...rest } = meta as Record<string, unknown>;
+  return rest;
+}
+
+export default function tsoverLoader(
+  this: LoaderContext,
+  code: string,
+  map?: unknown,
+  meta?: unknown,
+): void {
   const callback = this.async();
   const warn = (message: string) => this.emitWarning(new Error(message));
   this.getOptions()
-    .transform(code, this.resource, map, warn)
+    .transform(code, this.resource, map, this._module?.type, warn)
     .then(
-      (result) => (result ? callback(null, result.code, result.map) : callback(null, code, map)),
+      (result) =>
+        result
+          ? callback(null, result.code, result.map, rewrittenMeta(meta))
+          : callback(null, code, map, meta),
       (error: Error) => callback(error),
     );
 }

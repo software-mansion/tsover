@@ -271,7 +271,13 @@ fn tsover_package_exports_every_plugin() {
         manifest["bin"],
         serde_json::json!({ "tsover": "./bin/tsover.js" })
     );
-    for name in ["vite", "rollup", "rolldown", "esbuild", "webpack", "rspack"] {
+    // Rewritten code imports the helpers tsover-runtime exports by name.
+    assert_eq!(manifest["peerDependencies"]["tsover-runtime"], ">=0.0.8");
+    assert_eq!(manifest["engines"]["node"], ">=18.12.0");
+    let names = [
+        "vite", "rollup", "rolldown", "esbuild", "webpack", "rspack", "options",
+    ];
+    for name in names {
         let entry = &manifest["exports"][format!("./plugin/{name}")];
         for condition in ["import", "require"] {
             for field in ["types", "default"] {
@@ -427,7 +433,7 @@ console.log(JSON.stringify(results));
     let rewritten = &report["rewritten"];
     assert_eq!(
         rewritten["code"],
-        "'use tsover';import \"tsover-runtime\";\nconst c = __tsover_add(a , b);\n"
+        "'use tsover';import { __tsover_add } from \"tsover-runtime\";\nconst c = __tsover_add(a , b);\n"
     );
     assert_eq!(rewritten["map"]["version"], 3);
     assert_eq!(
@@ -481,27 +487,41 @@ console.log(JSON.stringify({ val }));
 #[test]
 fn plugin_patterns_are_relative_to_the_working_directory() {
     let dir = project("packaging-plugin-patterns");
-    let report = node_json(
-        &dir,
-        "patterns.mjs",
-        r#"const { default: vite } = await import('tsover/plugin/vite');
+    let script = r#"import { resolve } from 'node:path';
+const { default: vite } = await import('tsover/plugin/vite');
 const cwd = process.cwd();
 const included = vite({ include: 'src/**/*.ts' });
 const excluded = vite({ exclude: ['./src/**/*.ts'] });
 const named = vite({ include: '*.mts' });
+const defaults = vite();
 console.log(JSON.stringify({
   include: [included.transformInclude(cwd + '/src/probe.ts'), included.transformInclude(cwd + '/lib/probe.ts')],
   exclude: [excluded.transformInclude(cwd + '/src/probe.ts'), excluded.transformInclude(cwd + '/lib/probe.ts')],
   named: [named.transformInclude(cwd + '/deep/a.mts'), named.transformInclude(cwd + '/deep/a.ts')],
   query: included.transformInclude(cwd + '/src/probe.ts?v=1'),
+  defaults: [
+    defaults.transformInclude(cwd + '/src/a.ts'),
+    defaults.transformInclude(resolve(cwd, '../elsewhere/a.ts')),
+    defaults.transformInclude(cwd + '/node_modules/x/a.ts'),
+    defaults.transformInclude(resolve(cwd, '../node_modules/x/a.ts')),
+  ],
 }));
-"#,
-        &[],
-    );
-    assert_eq!(report["include"], serde_json::json!([true, false]));
-    assert_eq!(report["exclude"], serde_json::json!([false, true]));
-    assert_eq!(report["named"], serde_json::json!([true, false]));
-    assert_eq!(report["query"], true);
+"#;
+    // A working directory whose name is glob syntax is still a literal root.
+    for cwd in [dir.clone(), dir.join("app{1,2}")] {
+        fs::create_dir_all(&cwd).unwrap();
+        let report = node_json(&cwd, "patterns.mjs", script, &[]);
+        let at = cwd.display();
+        assert_eq!(report["include"], serde_json::json!([true, false]), "{at}");
+        assert_eq!(report["exclude"], serde_json::json!([false, true]), "{at}");
+        assert_eq!(report["named"], serde_json::json!([true, false]), "{at}");
+        assert_eq!(report["query"], true, "{at}");
+        assert_eq!(
+            report["defaults"],
+            serde_json::json!([true, true, false, false]),
+            "{at}"
+        );
+    }
 }
 
 #[test]
@@ -577,23 +597,26 @@ for (const framework of ['webpack', 'rspack']) {
   const [rule] = rules;
   const [use] = rule.use({ resource: id, resourceQuery: '' });
   const loader = require(use.loader);
-  const run = (code, map) =>
+  const run = (code, map, meta) =>
     new Promise((resolve, reject) => {
       loader.call(
         {
           resource: id,
+          _module: { type: 'javascript/auto' },
           getOptions: () => use.options,
           emitWarning() {},
-          async: () => (error, code, map) => (error ? reject(error) : resolve({ code, map })),
+          async: () => (error, code, map, meta) =>
+            error ? reject(error) : resolve({ code, map, meta }),
         },
         code,
         map,
+        meta,
       );
     });
   // Where the rewritten `b` comes from.
   const origin = ({ code, map }) => {
     const lines = code.split('\n');
-    const line = lines.findIndex((text) => text.includes('__tsover_add'));
+    const line = lines.findIndex((text) => text.includes('__tsover_add('));
     const column = lines[line].indexOf(', b)') + 2;
     const entry = new SourceMap(typeof map === 'string' ? JSON.parse(map) : map).findEntry(line, column);
     return [entry.originalSource.split('/').pop(), entry.originalLine, entry.originalColumn];
@@ -611,9 +634,19 @@ for (const framework of ['webpack', 'rspack']) {
     mappings: 'AAAA;AAAa,cAAc',
   };
   const composed = origin(await run(source, JSON.stringify(earlier)));
-  const untouched = await run('const c = a + b;\n', earlier);
+  // Metadata from earlier loaders is passed on, without an AST of the code
+  // before the rewrite.
+  const meta = { sentinel: 42 };
+  const untouched = await run('const c = a + b;\n', earlier, meta);
+  const rewritten = await run(source, undefined, { ...meta, webpackAST: {} });
   plugin.buildEnd();
-  results[framework] = { alone, composed, untouched: untouched.map === earlier, rules: rules.length };
+  results[framework] = {
+    alone,
+    composed,
+    untouched: untouched.map === earlier && untouched.meta === meta,
+    meta: rewritten.meta,
+    rules: rules.length,
+  };
 }
 console.log(JSON.stringify(results));
 "#,
@@ -628,6 +661,7 @@ console.log(JSON.stringify(results));
             serde_json::json!(["original.ts", 0, 27])
         );
         assert_eq!(result["untouched"], true);
+        assert_eq!(result["meta"], serde_json::json!({ "sentinel": 42 }));
     }
 }
 
@@ -655,16 +689,18 @@ fn declarations_match_what_the_modules_export() {
         r#"import vite from 'tsover/plugin/vite';
 import esbuild from 'tsover/plugin/esbuild';
 import webpack from 'tsover/plugin/webpack';
+import type { TsOverPluginOptions } from 'tsover/plugin/options';
 import { tsoverVersion, version } from 'typescript';
 
 // `tsover/plugin` exports this type too, but also unplugin itself, whose
 // declarations need every bundler's.
-const options: Parameters<typeof vite>[0] = { include: 'src/**/*.ts' };
+const options: TsOverPluginOptions = { include: 'src/**/*.ts' };
+const same: Parameters<typeof vite>[0] = options;
 // One plugin, not an array: assignable to a bundler's plugin type.
 const plugin: { name: string } = vite(options);
 const setup: (build: { onLoad(): void }) => void | Promise<void> = esbuild().setup;
 const apply: (compiler: { hooks: object }) => void = webpack().apply;
-export const used: string[] = [plugin.name, typeof setup, typeof apply, tsoverVersion, version];
+export const used: string[] = [plugin.name, typeof setup, typeof apply, tsoverVersion, version, typeof same];
 "#,
     )
     .unwrap();
@@ -672,6 +708,9 @@ export const used: string[] = [plugin.name, typeof setup, typeof apply, tsoverVe
         dir.join("types/cjs.cts"),
         r#"import vite = require('tsover/plugin/vite');
 import rspack = require('tsover/plugin/rspack');
+import type { TsOverPluginOptions } from 'tsover/plugin/options';
+
+export const options: TsOverPluginOptions = { mode: 'runtime' };
 
 export const plugins: Array<{ name: string } | { apply(compiler: unknown): void }> = [vite(), rspack()];
 "#,
@@ -799,5 +838,212 @@ console.log(JSON.stringify(results));
     for mode in ["sync", "async"] {
         assert_eq!(report[mode]["snapshot"], expected, "{mode}");
         assert_eq!(report[mode]["program"], expected, "{mode}");
+    }
+}
+
+/// The program in `tests/fixtures/bundlers/matrix.mjs`, built by every
+/// bundler tsover has a plugin for, as an ES module and as CommonJS where
+/// the bundler takes CommonJS, with production settings, and run under
+/// Node. The bundlers are this package's dev dependencies, so nothing is
+/// downloaded. Rollup, and Vite's build with it, take CommonJS only through
+/// `@rollup/plugin-commonjs`, so they build the ES module alone.
+#[test]
+fn bundled_output_runs_under_every_bundler() {
+    let dir = project("packaging-bundlers");
+    let tsover_modules = fs::canonicalize(Path::new(ROOT).join("node_modules")).unwrap();
+    let bundlers = [
+        "vite",
+        "rollup",
+        "rolldown",
+        "esbuild",
+        "webpack",
+        "@rspack/core",
+    ];
+    for bundler in bundlers {
+        let installed = fs::canonicalize(tsover_modules.join(bundler))
+            .unwrap_or_else(|_| panic!("{bundler} is a dev dependency: run pnpm install"));
+        link_dir(&installed, &dir.join("node_modules").join(bundler));
+    }
+    let script =
+        fs::read_to_string(Path::new(ROOT).join("tests/fixtures/bundlers/matrix.mjs")).unwrap();
+    let report = node_json(&dir, "matrix.mjs", &script, &[]);
+    let expected = serde_json::json!({ "plain": 9, "overloaded": [4, 6] });
+    let cases = report.as_array().unwrap();
+    let failed: Vec<String> = cases
+        .iter()
+        .filter(|case| case["result"] != expected)
+        .map(|case| format!("{}: {}", case["case"], case))
+        .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+    let names: Vec<&str> = cases
+        .iter()
+        .map(|case| case["case"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "vite client",
+            "vite ssr",
+            "rollup esm",
+            "rolldown esm",
+            "rolldown cjs",
+            "rolldown cts",
+            "esbuild esm",
+            "esbuild cjs",
+            "esbuild cts",
+            "webpack esm",
+            "webpack cjs",
+            "webpack cts",
+            "rspack esm",
+            "rspack cjs",
+            "rspack cts",
+        ]
+    );
+}
+
+/// Node 18 has no `String.prototype.isWellFormed`, and the plugin supports it.
+#[test]
+fn plugin_works_without_newer_string_methods() {
+    let dir = project("packaging-plugin-node18");
+    let report = node_json(
+        &dir,
+        "old-node.mjs",
+        r#"delete String.prototype.isWellFormed;
+const { default: rollup } = await import('tsover/plugin/rollup');
+const plugin = rollup();
+const id = process.cwd() + '/src/a.ts';
+const context = { warn() {} };
+const { code } = await plugin.transform.call(context, "'use tsover'; x + y;", id);
+const surrogate = await plugin.transform
+  .call(context, "'use tsover'; x + '" + String.fromCharCode(0xd800) + "';", id)
+  .catch((error) => error.message);
+plugin.buildEnd();
+console.log(JSON.stringify({ code, surrogate }));
+"#,
+        &[],
+    );
+    assert!(
+        report["code"]
+            .as_str()
+            .unwrap()
+            .contains("__tsover_add(x , y)"),
+        "{report}"
+    );
+    assert!(
+        report["surrogate"]
+            .as_str()
+            .unwrap()
+            .contains("unpaired UTF-16 surrogate"),
+        "{report}"
+    );
+}
+
+/// Runs `scripts/pack.mjs` with `args`.
+fn pack(args: &[&str]) -> common::Run {
+    let script = Path::new(ROOT).join("scripts").join("pack.mjs");
+    let mut all = vec![script.to_str().unwrap(), "--binary", BINARY];
+    all.extend_from_slice(args);
+    run(&node(), &all, Path::new(ROOT))
+}
+
+#[test]
+fn pack_refuses_a_version_that_is_not_semver() {
+    let out = scratch("packaging-pack-semver");
+    let packed = pack(&[
+        "--version",
+        "7.1.02",
+        "--no-tarballs",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_ne!(packed.code, 0);
+    assert!(
+        packed.stderr.contains("does not track TypeScript"),
+        "{}",
+        packed.stderr
+    );
+    assert!(fs::read_dir(&out).unwrap().next().is_none());
+}
+
+/// Repacking replaces the package's own earlier tarballs, nothing else, and
+/// the harnesses refuse a set of tarballs from different releases.
+#[test]
+fn repacking_keeps_other_files_and_releases_apart() {
+    let out = scratch("packaging-pack-tarballs");
+    let tarballs = out.join("tarballs");
+    fs::create_dir_all(&tarballs).unwrap();
+    let platform_package = format!("tsover-typescript-{}", platform());
+    let unrelated = ["tsover-2026-notes.txt", "tsover-typescript-notes.tgz"];
+    for name in unrelated {
+        fs::write(tarballs.join(name), "keep").unwrap();
+    }
+    fs::write(
+        tarballs.join(format!("{platform_package}-7.1.2.tgz")),
+        "old",
+    )
+    .unwrap();
+    // The other packages of 7.1.2, as a full pack records them.
+    fs::write(
+        tarballs.join("index.json"),
+        r#"{
+  "typescript": { "file": "tsover-typescript-7.1.2.tgz", "version": "7.1.2" },
+  "tsover": { "file": "tsover-7.1.2.tgz", "version": "7.1.2" },
+  "platforms": { "elsewhere-x64": "an-older-format.tgz" }
+}"#,
+    )
+    .unwrap();
+
+    let out_arg = out.to_str().unwrap();
+    let packed = pack(&["--only-platform", "--version", "7.1.3", "--out", out_arg]);
+    assert_eq!(packed.code, 0, "{}{}", packed.stdout, packed.stderr);
+    let mut names: Vec<String> = fs::read_dir(&tarballs)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    let mut expected = vec![
+        "index.json".to_string(),
+        format!("{platform_package}-7.1.3.tgz"),
+    ];
+    expected.extend(unrelated.iter().map(|name| name.to_string()));
+    expected.sort();
+    assert_eq!(names, expected);
+    let index = json(&tarballs.join("index.json"));
+    assert_eq!(index["platforms"][platform()]["version"], "7.1.3");
+    assert!(index["platforms"].get("elsewhere-x64").is_none());
+
+    let report = node_json(
+        &out,
+        "read.mjs",
+        &format!(
+            r#"import {{ readTarballs }} from {};
+try {{
+  readTarballs({}, {});
+  console.log(JSON.stringify({{ read: true }}));
+}} catch (error) {{
+  console.log(JSON.stringify({{ error: error.message }}));
+}}
+"#,
+            serde_json::to_string(&url_of(
+                &Path::new(ROOT).join("scripts").join("tarballs.mjs")
+            ))
+            .unwrap(),
+            serde_json::to_string(tarballs.to_str().unwrap()).unwrap(),
+            serde_json::to_string(&platform()).unwrap(),
+        ),
+        &[],
+    );
+    let error = report["error"].as_str().unwrap_or_default();
+    assert!(error.contains("different releases"), "{report}");
+    assert!(error.contains("platform 7.1.3"), "{report}");
+}
+
+/// A `file:` URL for an absolute path, which `import` takes on every platform.
+fn url_of(path: &Path) -> String {
+    let path = path.to_str().unwrap().replace('\\', "/");
+    if path.starts_with('/') {
+        format!("file://{path}")
+    } else {
+        format!("file:///{path}")
     }
 }

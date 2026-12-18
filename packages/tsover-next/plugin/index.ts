@@ -4,8 +4,8 @@
  */
 
 import { createRequire } from 'node:module';
-import { dirname, isAbsolute, join, posix } from 'node:path';
-import { escape, minimatch } from 'minimatch';
+import { dirname, isAbsolute, join, parse, relative } from 'node:path';
+import { minimatch } from 'minimatch';
 import {
   createUnplugin,
   type UnpluginFactory,
@@ -13,7 +13,7 @@ import {
   type UnpluginOptions,
 } from 'unplugin';
 import { findBinary } from './binary.ts';
-import { TransformClient, type Answer, type SourceMap } from './client.ts';
+import { TransformClient, type Answer, type ModuleKind, type SourceMap } from './client.ts';
 import { compose } from './compose.ts';
 import type { LoaderOptions } from './loader.ts';
 import type {
@@ -32,7 +32,7 @@ export type {
   WebpackLikePlugin,
 } from './options.ts';
 
-/** Installs the helpers rewritten code calls. Rewritten files import it. */
+/** Exports the helpers rewritten code calls. Rewritten files import them. */
 const runtime = 'tsover-runtime';
 
 const defaultInclude = ['**/*.ts', '**/*.tsx', '**/*.mts', '**/*.cts'];
@@ -43,28 +43,57 @@ function slashes(path: string): string {
   return path.replaceAll('\\', '/');
 }
 
+/** A glob, and what part of a module id it is matched against. */
+interface Pattern {
+  glob: string;
+  /**
+   * `absolute`: the whole id. `root`: the id relative to the root, which must
+   * be inside it. `anywhere`: the id without its file system root (`/`,
+   * `C:/`, `//server/share/`).
+   */
+  against: 'absolute' | 'root' | 'anywhere';
+}
+
 /**
- * Patterns that match absolute module ids. A relative pattern that names a
- * directory (`src/**`) is relative to `root`; one that starts with `**` or
- * names no directory (`*.ts`) matches anywhere.
+ * The patterns of an `include` or `exclude` option. A relative pattern that
+ * names a directory (`src/**`) is relative to the root; one that starts with
+ * `**` or names no directory (`*.ts`) matches anywhere. The root itself is
+ * never part of a glob, so nothing in its path is read as glob syntax.
  */
-function patterns(value: string | string[] | undefined, fallback: string[], root: string) {
+function patterns(value: string | string[] | undefined, fallback: string[]): Pattern[] {
   const list = value === undefined ? fallback : Array.isArray(value) ? value : [value];
-  // Escaped with character classes, which mean the same on every platform.
-  const base = escape(slashes(root), { windowsPathsNoEscape: true });
   return list.map((pattern) => {
     const glob = slashes(pattern);
-    if (isAbsolute(pattern) || glob.startsWith('**') || !glob.includes('/')) {
-      return glob;
+    if (isAbsolute(pattern)) {
+      return { glob, against: 'absolute' };
     }
-    return posix.join(base, glob.replace(/^\.\//, ''));
+    if (glob.startsWith('**') || !glob.includes('/')) {
+      return { glob, against: 'anywhere' };
+    }
+    return { glob: glob.replace(/^\.\//, ''), against: 'root' };
   });
 }
 
-function matches(file: string, list: string[]): boolean {
-  // `dot`: absolute ids often pass through dot directories (`~/.cache`,
-  // `node_modules/.pnpm`), which `**` would otherwise refuse to cross.
-  return list.some((pattern) => minimatch(file, pattern, { dot: true, matchBase: true }));
+/** What the patterns of each kind are matched against, for one file. */
+type Subjects = Record<Pattern['against'], string | undefined>;
+
+function subjects(file: string, root: string): Subjects {
+  const local = slashes(relative(root, file));
+  const inside = local !== '..' && !local.startsWith('../') && !isAbsolute(local);
+  return {
+    absolute: slashes(file),
+    root: inside ? local : undefined,
+    anywhere: slashes(file).slice(slashes(parse(file).root).length),
+  };
+}
+
+function matches(file: Subjects, list: Pattern[]): boolean {
+  return list.some(({ glob, against }) => {
+    const subject = file[against];
+    // `dot`: ids often pass through dot directories (`~/.cache`,
+    // `node_modules/.pnpm`), which `**` would otherwise refuse to cross.
+    return subject !== undefined && minimatch(subject, glob, { dot: true, matchBase: true });
+  });
 }
 
 /** The file a module id refers to, without query or hash. */
@@ -82,8 +111,8 @@ export const unpluginFactory: UnpluginFactory<TsOverPluginOptions | undefined> =
   meta,
 ): UnpluginOptions => {
   const root = process.cwd();
-  const include = patterns(options.include, defaultInclude, root);
-  const exclude = patterns(options.exclude, defaultExclude, root);
+  const include = patterns(options.include, defaultInclude);
+  const exclude = patterns(options.exclude, defaultExclude);
   const mode: Mode = options.mode ?? 'runtime';
   const client = new TransformClient(() => findBinary(import.meta.url));
 
@@ -91,13 +120,14 @@ export const unpluginFactory: UnpluginFactory<TsOverPluginOptions | undefined> =
     if (id.startsWith('\0')) {
       return false;
     }
-    const file = slashes(fileOf(id));
+    const file = subjects(fileOf(id), root);
     return !matches(file, exclude) && matches(file, include);
   };
 
   const rewrite = async (
     code: string,
     id: string,
+    moduleKind: ModuleKind | undefined,
     warn: (message: string) => void,
   ): Promise<{ code: string; map: SourceMap } | null> => {
     // Most files have no operator scope and never reach the binary.
@@ -106,7 +136,7 @@ export const unpluginFactory: UnpluginFactory<TsOverPluginOptions | undefined> =
     }
     let answer: Answer;
     try {
-      answer = await client.transform({ file: fileOf(id), code, mode, runtime });
+      answer = await client.transform({ file: fileOf(id), code, mode, runtime, moduleKind });
     } catch (error) {
       throw new Error(`[tsover] Failed to transform ${id}: ${(error as Error).message}`, {
         cause: error,
@@ -139,8 +169,8 @@ export const unpluginFactory: UnpluginFactory<TsOverPluginOptions | undefined> =
     const ident = `tsover-${++instances}`;
     const loader = loaderPath();
     const loaderOptions: LoaderOptions = {
-      async transform(code, id, map, warn) {
-        const result = await rewrite(code, id, warn);
+      async transform(code, id, map, moduleType, warn) {
+        const result = await rewrite(code, id, webpackModuleKind(moduleType), warn);
         return result && { code: result.code, map: compose(result.map, map) };
       },
     };
@@ -156,13 +186,31 @@ export const unpluginFactory: UnpluginFactory<TsOverPluginOptions | undefined> =
       });
     }) as never;
   } else {
+    // Rollup, and Vite and Rolldown after it, load every module as an ES
+    // module unless its own syntax says otherwise. esbuild takes both.
+    const moduleKind = rollupLike.has(meta.framework) ? 'esm' : undefined;
     plugin.transformInclude = transformInclude;
     plugin.transform = async function (code: string, id: string) {
-      return rewrite(code, id, (message) => this.warn(message));
+      return rewrite(code, id, moduleKind, (message) => this.warn(message));
     };
   }
   return plugin;
 };
+
+const rollupLike = new Set(['vite', 'rollup', 'rolldown']);
+
+/**
+ * How webpack or Rspack loads a module of the given type: `javascript/esm`
+ * (a `.mjs` file, or `.js` in a `"type": "module"` package) as an ES module,
+ * `javascript/dynamic` (`.cjs`, or `.js` in a `"type": "commonjs"` package)
+ * as CommonJS, and `javascript/auto` either way.
+ */
+function webpackModuleKind(type: string | undefined): ModuleKind | undefined {
+  if (type === 'javascript/esm') {
+    return 'esm';
+  }
+  return type === 'javascript/dynamic' ? 'commonjs' : undefined;
+}
 
 /** The part of a webpack or Rspack compiler the loader is added to. */
 interface WebpackCompiler {
