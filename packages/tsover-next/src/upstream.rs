@@ -435,10 +435,16 @@ fn is_complete(overlay: &Path, key: &str) -> bool {
         return false;
     };
     let mut lines = marker.lines();
-    if lines.next() != Some(key) || !overlay.join(EXE_NAME).is_file() {
+    if lines.next() != Some(key) {
         return false;
     }
-    lines.skip(2).all(|line| {
+    let (Some(compiler), Some(stamp)) = (lines.next(), lines.next()) else {
+        return false;
+    };
+    if !executable_intact(overlay, Path::new(compiler), stamp) {
+        return false;
+    }
+    lines.all(|line| {
         let Some((name, entry)) = line.rsplit_once(' ') else {
             return false;
         };
@@ -461,6 +467,46 @@ fn lib_entry(path: &Path, name: &str) -> io::Result<String> {
         (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
     });
     Ok(format!("{}:{digest:016x}", bytes.len()))
+}
+
+/// Whether the overlay's executable is still the compiler it was made from,
+/// whose [`file_stamp`] was `stamp`: of that size and, while the compiler is
+/// unchanged, the same file (a hard link) or a copy that starts and ends with
+/// the same bytes. An emptied, truncated or replaced executable gets the
+/// overlay rebuilt.
+fn executable_intact(overlay: &Path, compiler: &Path, stamp: &str) -> bool {
+    let exe = overlay.join(EXE_NAME);
+    let Ok(copy) = fs::metadata(&exe) else {
+        return false;
+    };
+    let size = stamp.split(':').next().and_then(|size| size.parse().ok());
+    if !copy.is_file() || size != Some(copy.len()) {
+        return false;
+    }
+    if file_stamp(compiler) != stamp {
+        // Upgraded since: an overlay a running process still uses.
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(original) = fs::metadata(compiler) {
+            if (copy.dev(), copy.ino()) == (original.dev(), original.ino()) {
+                return true;
+            }
+        }
+    }
+    let ends = |path: &Path| -> io::Result<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        const SAMPLE: u64 = 64 * 1024;
+        let mut file = fs::File::open(path)?;
+        let mut bytes = Vec::new();
+        (&mut file).take(SAMPLE).read_to_end(&mut bytes)?;
+        file.seek(SeekFrom::Start(copy.len().saturating_sub(SAMPLE)))?;
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    matches!((ends(&exe), ends(compiler)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// A name no other process or thread picks at the same time.
@@ -724,8 +770,9 @@ fn check_ownership(root: &Path) -> io::Result<()> {
     if !trusted(&metadata) {
         return refuse(&real, "belongs to another user");
     }
-    if metadata.mode() & 0o002 != 0 {
-        return refuse(&real, "is writable by every user");
+    // Group members are other users too: a CI runner's shared group, say.
+    if metadata.mode() & 0o022 != 0 {
+        return refuse(&real, "is writable by other users");
     }
     // Whoever can write to a parent can swap the directory for another,
     // unless the sticky bit (as on /tmp) stops them.
@@ -1181,6 +1228,25 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_executable_is_replaced() {
+        let root = temp("damaged-exe");
+        let compiler = platform_package_at(&root.join("compiler"), "v1");
+        let cache = root.join("cache");
+        let key = overlay_key(&compiler).unwrap();
+        let overlay = prepare_in(&cache, &compiler, &key).unwrap().lib_dir;
+        // Emptied, or replaced by another file of the same size. Replacing
+        // the file, not writing through it, leaves a hard-linked compiler be.
+        for replacement in ["", "v2"] {
+            fs::remove_file(overlay.join(EXE_NAME)).unwrap();
+            fs::write(overlay.join(EXE_NAME), replacement).unwrap();
+            assert!(!is_complete(&overlay, &key), "{replacement:?}");
+            let upstream = prepare_in(&cache, &compiler, &key).unwrap();
+            assert_eq!(fs::read_to_string(&upstream.exe).unwrap(), "v1");
+            assert!(is_complete(&overlay, &key));
+        }
+    }
+
+    #[test]
     fn upgrade_in_place_gets_a_new_overlay() {
         let root = temp("upgrade");
         let compiler = platform_package_at(&root.join("compiler"), "v1");
@@ -1362,6 +1428,8 @@ mod tests {
         let open = root.join("open");
         fs::create_dir(&open).unwrap();
         mode(&open, 0o777);
+        assert!(trusted_root(&open).is_err());
+        mode(&open, 0o770);
         assert!(trusted_root(&open).is_err());
 
         // Under a parent everyone can write to, only the sticky bit protects

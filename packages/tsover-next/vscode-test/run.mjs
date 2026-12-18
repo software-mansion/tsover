@@ -34,6 +34,7 @@ import {
   resolveCliPathFromVSCodeExecutablePath,
   runTests,
 } from '@vscode/test-electron';
+import { readTarballs } from '../scripts/tarballs.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..');
@@ -63,10 +64,9 @@ if (!options['no-pack']) {
     stdio: 'inherit',
   });
 }
-// The tarballs scripts/pack.mjs made last, by what they are.
-const packed = JSON.parse(readFileSync(join(tarballDir, 'index.json'), 'utf8'));
-const tarball = (role) =>
-  join(tarballDir, role === 'platform' ? packed.platforms[platform] : packed[role]);
+// The tarballs scripts/pack.mjs made last, all of one release.
+const packed = readTarballs(tarballDir, platform);
+const tarball = (role) => packed[role];
 
 // npm is a batch file on Windows, which only a shell runs.
 const windows = process.platform === 'win32';

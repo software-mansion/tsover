@@ -33,13 +33,27 @@ export interface Answer {
   error?: string;
 }
 
+/** How a bundler loads a module, as the server's `moduleKind` names it. */
+export type ModuleKind = 'esm' | 'commonjs';
+
 export interface Request {
   file: string;
   code: string;
   mode: Mode;
-  /** The module rewritten code imports to install the operator helpers. */
+  /** The module rewritten code imports the operator helpers from. */
   runtime: string;
+  /**
+   * How the bundler loads this file when its extension and syntax do not
+   * say. The server then binds the helpers with an `import` or a `require`.
+   */
+  moduleKind?: ModuleKind;
 }
+
+/**
+ * A UTF-16 surrogate without its other half. `String.prototype.isWellFormed`
+ * says the same, but Node 18 does not have it.
+ */
+const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
 interface Pending {
   resolve(answer: Answer): void;
@@ -60,7 +74,7 @@ export class TransformClient {
   constructor(private readonly binary: () => Binary) {}
 
   transform(request: Request): Promise<Answer> {
-    if (!request.code.isWellFormed()) {
+    if (loneSurrogate.test(request.code)) {
       // JSON can carry it, but the server cannot read it into a string.
       return Promise.reject(
         new Error('the code contains an unpaired UTF-16 surrogate, which tsover cannot read'),

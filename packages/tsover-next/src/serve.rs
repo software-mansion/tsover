@@ -4,7 +4,7 @@
 //! One JSON object per line in each direction. A request:
 //!
 //! ```json
-//! {"id": 1, "file": "/src/main.ts", "code": "...", "mode": "runtime", "runtime": "tsover-runtime"}
+//! {"id": 1, "file": "/src/main.ts", "code": "...", "mode": "runtime", "runtime": "tsover-runtime", "moduleKind": "esm"}
 //! ```
 //!
 //! and its answer, which carries the same `id`:
@@ -22,10 +22,12 @@
 //! arithmetic on plain numbers alone, would be another value here; a client
 //! learns that a server does not know it from the `error` answer.
 //!
-//! `runtime`, also optional, names the module that installs the helpers the
-//! rewritten code calls. A rewritten file imports it, after its hashbang and
-//! directives and on the same line, so the code runs whatever else the
-//! program happens to import.
+//! `runtime`, also optional, names the module the helpers the rewritten code
+//! calls are imported from (`tsover-runtime`). A rewritten file then binds
+//! the ones it calls itself, with an `import` or a `require` (see
+//! [`crate::bind`]). `moduleKind`, `"esm"` or `"commonjs"`, says how the
+//! bundler loads a file whose extension and syntax do not tell: Rollup and
+//! Vite load every file as an ES module, webpack knows from its rules.
 //!
 //! A request that fails, even by a bug in the rewrite, gets an `error` answer
 //! and the server carries on with the next one.
@@ -33,11 +35,9 @@
 use std::io::{self, BufRead, Write};
 use std::panic::{self, AssertUnwindSafe};
 
-use oxc_allocator::Allocator;
-use oxc_parser::Parser;
-use oxc_span::SourceType;
 use serde_json::{json, Map, Value};
 
+use crate::bind::{self, ModuleKind};
 use crate::mapping::{LineIndex, SpanMap};
 use crate::transform::{self, Mode, Outcome};
 
@@ -128,6 +128,19 @@ pub fn handle(request: &Value) -> Value {
         }
     }
     let runtime = request.get("runtime").and_then(Value::as_str);
+    let assumed = match request.get("moduleKind").and_then(Value::as_str) {
+        None => None,
+        Some(name) => match ModuleKind::from_name(name) {
+            Some(kind) => Some(kind),
+            None => {
+                answer.insert(
+                    "error".into(),
+                    format!("unsupported moduleKind `{name}`: expected `esm` or `commonjs`").into(),
+                );
+                return Value::Object(answer);
+            }
+        },
+    };
     match transform::try_transform(code, file, Mode::Runtime) {
         Outcome::Unchanged => {}
         Outcome::Unparseable => {
@@ -137,71 +150,22 @@ pub fn handle(request: &Value) -> Value {
             );
         }
         Outcome::Rewritten(rewritten) => {
-            let (text, map) = match runtime {
-                Some(module) => import_runtime(code, file, &rewritten.text, &rewritten.map, module),
-                None => (rewritten.text, rewritten.map),
+            let rewritten = match runtime {
+                Some(module) => match bind::bind_runtime(code, file, rewritten, module, assumed) {
+                    Ok(bound) => bound,
+                    Err(error) => {
+                        answer.insert("error".into(), error.into());
+                        return Value::Object(answer);
+                    }
+                },
+                None => rewritten,
             };
-            let map = source_map(file, code, &text, &map);
-            answer.insert("code".into(), text.into());
+            let map = source_map(file, code, &rewritten.text, &rewritten.map);
+            answer.insert("code".into(), rewritten.text.into());
             answer.insert("map".into(), map);
         }
     }
     Value::Object(answer)
-}
-
-/// Adds an import of `module` to a rewritten file: after its hashbang line
-/// and its directives (`'use client'` must stay first), on the same line, so
-/// no line moves. CommonJS files `require` it.
-fn import_runtime(
-    original: &str,
-    file: &str,
-    rewritten: &str,
-    map: &SpanMap,
-    module: &str,
-) -> (String, SpanMap) {
-    let specifier = serde_json::to_string(module).unwrap_or_default();
-    let commonjs = [".cts", ".cjs"]
-        .iter()
-        .any(|extension| file.ends_with(extension));
-    let statement = if commonjs {
-        format!("require({specifier});")
-    } else {
-        format!("import {specifier};")
-    };
-    let at = prologue_end(original, file);
-    // A directive need not end with a semicolon.
-    let before = &original[..at];
-    let inserted = if before.is_empty() || before.ends_with([';', '\n', '\r']) {
-        statement
-    } else {
-        format!(";{statement}")
-    };
-    let virtual_at = map.to_virtual(at as u32);
-    let mut text = String::with_capacity(rewritten.len() + inserted.len());
-    text.push_str(&rewritten[..virtual_at as usize]);
-    text.push_str(&inserted);
-    text.push_str(&rewritten[virtual_at as usize..]);
-    let map = map.with_insertion(at as u32, virtual_at, inserted.len() as u32);
-    (text, map)
-}
-
-/// Where the directive prologue of `code` ends: after its last directive,
-/// else at the start of the file, or of the line after a hashbang.
-fn prologue_end(code: &str, file: &str) -> usize {
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(file).unwrap_or_else(|_| SourceType::ts());
-    let program = Parser::new(&allocator, code, source_type).parse().program;
-    if let Some(directive) = program.directives.last() {
-        return directive.span.end as usize;
-    }
-    let Some(hashbang) = &program.hashbang else {
-        return 0;
-    };
-    let end = hashbang.span.end as usize;
-    let rest = &code[end..];
-    end + rest.find(['\n', '\r']).map_or(rest.len(), |at| {
-        at + if rest[at..].starts_with("\r\n") { 2 } else { 1 }
-    })
 }
 
 /// Byte offsets at which lines start, splitting the way [`LineIndex`] does.
@@ -519,47 +483,84 @@ mod tests {
         handle(&json!({ "id": 1, "file": file, "code": code, "runtime": "tsover-runtime" }))
     }
 
+    const IMPORT_ADD: &str = "import { __tsover_add } from \"tsover-runtime\";";
+
     #[test]
-    fn a_rewritten_file_imports_the_runtime() {
+    fn a_rewritten_file_binds_the_helpers_it_calls() {
         let answer = runtime_request("/src/a.ts", "'use tsover';\nconst c = a + b;\n");
         assert_eq!(
             answer["code"],
-            "'use tsover';import \"tsover-runtime\";\nconst c = __tsover_add(a , b);\n"
+            format!("'use tsover';{IMPORT_ADD}\nconst c = __tsover_add(a , b);\n")
         );
         // Positions on the line of the import are unaffected.
         assert_eq!(lookup(&answer, 0, "'", 0), (0, 0));
         assert_eq!(lookup(&answer, 1, "b", 0), (1, 14));
 
-        // After every directive, which need not end with a semicolon.
-        let answer = runtime_request(
-            "/src/a.tsx",
-            "'use client'\n'use tsover'\nexport const c = a + b;\n",
-        );
-        assert_eq!(
-            answer["code"],
-            "'use client'\n'use tsover';import \"tsover-runtime\";\nexport const c = __tsover_add(a , b);\n"
-        );
-
-        // After a hashbang, and with only function scopes.
+        // After a hashbang and the file's pragmas, with only function scopes.
         let answer = runtime_request(
             "/bin/run.ts",
-            "#!/usr/bin/env node\r\nfunction f() { 'use tsover'; return a + b; }\r\n",
+            "#!/usr/bin/env node\r\n// @ts-nocheck\r\nfunction f() { 'use tsover'; return a + b; }\r\n",
         );
         assert_eq!(
             answer["code"],
-            "#!/usr/bin/env node\r\nimport \"tsover-runtime\";function f() { 'use tsover'; return __tsover_add(a , b); }\r\n"
+            format!("#!/usr/bin/env node\r\n// @ts-nocheck\r\n{IMPORT_ADD}function f() {{ 'use tsover'; return __tsover_add(a , b); }}\r\n")
         );
-        assert_eq!(lookup(&answer, 1, "function", 0), (1, 0));
+        assert_eq!(lookup(&answer, 2, "function", 0), (2, 0));
 
-        // CommonJS requires it.
-        let answer = runtime_request("/src/a.cts", "'use tsover';\nx = a + b;\n");
+        // CommonJS requires them.
+        let answer = runtime_request("/src/a.cts", "'use tsover';\nx = a * b;\n");
         assert_eq!(
             answer["code"],
-            "'use tsover';require(\"tsover-runtime\");\nx = __tsover_add(a , b);\n"
+            "'use tsover';const { __tsover_mul } = require(\"tsover-runtime\");\nx = __tsover_mul(a , b);\n"
         );
 
         // Nothing to rewrite, nothing to import.
         assert_eq!(runtime_request("/src/a.ts", "a + b;"), json!({ "id": 1 }));
+    }
+
+    #[test]
+    fn the_binding_goes_before_a_rewrite_where_the_directive_ends() {
+        let answer = runtime_request("x.ts", "'use tsover';1+2;");
+        assert_eq!(
+            answer["code"],
+            format!("'use tsover';{IMPORT_ADD}__tsover_add(1,2);")
+        );
+        assert_eq!(lookup(&answer, 0, "1", 0), (0, 13));
+    }
+
+    #[test]
+    fn the_bundler_says_how_it_loads_a_file_without_module_syntax() {
+        let request = |kind: &str| {
+            handle(&json!({
+                "id": 1, "file": "/nowhere/a.ts", "code": "'use tsover'; x = 7 + 2;",
+                "runtime": "tsover-runtime", "moduleKind": kind,
+            }))
+        };
+        assert!(request("esm")["code"]
+            .as_str()
+            .unwrap()
+            .contains(IMPORT_ADD));
+        assert!(request("commonjs")["code"]
+            .as_str()
+            .unwrap()
+            .contains("const { __tsover_add } = require(\"tsover-runtime\");"));
+        assert!(request("amd")["error"]
+            .as_str()
+            .unwrap()
+            .contains("moduleKind"));
+    }
+
+    #[test]
+    fn a_helper_name_the_file_declares_is_reported() {
+        let answer = runtime_request(
+            "/src/a.ts",
+            "'use tsover';\nconst __tsover_add = (a, b) => a - b;\nx = a + b;\n",
+        );
+        assert!(answer.get("code").is_none());
+        assert!(
+            answer["error"].as_str().unwrap().contains("`__tsover_add`"),
+            "{answer}"
+        );
     }
 
     #[test]

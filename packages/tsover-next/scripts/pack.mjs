@@ -6,7 +6,8 @@
 //   target/npm/platform-<p>/        @tsover/typescript-<p>       the native binary
 //   target/npm/tsover/              tsover                       CLI and bundler plugins
 //   target/npm/tarballs/*.tgz
-//   target/npm/tarballs/index.json   which tarball is which, for the test harnesses
+//   target/npm/tarballs/index.json   which tarball is which, and of which version,
+//                                    for the test harnesses (scripts/tarballs.mjs)
 //
 // Usage: node scripts/pack.mjs [options]
 //   --binary <path>        tsover executable (default: target/release/tsover[.exe])
@@ -99,9 +100,12 @@ if (stockManifest.version !== stockVersion) {
   );
 }
 
-/** `x.y.z` as numbers; nothing for anything else, prereleases included. */
+/**
+ * `x.y.z` as numbers; nothing for anything else: prereleases, and numbers
+ * with leading zeros, which are not valid semver (`7.1.02`).
+ */
 function parseVersion(text) {
-  return /^(\d+)\.(\d+)\.(\d+)$/.exec(text)?.slice(1).map(Number);
+  return /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(text)?.slice(1).map(Number);
 }
 
 /**
@@ -180,6 +184,7 @@ function platformPackage() {
     ...common,
     // Yarn Plug'n'Play has to extract it to run it.
     preferUnplugged: true,
+    engines: stockManifest.engines,
     os: [os],
     cpu: [cpu],
     files: ['lib', 'LICENSE', 'README.md'],
@@ -270,6 +275,8 @@ async function tsoverPackage() {
   cpSync(join(root, 'npm/tsover/README.md'), join(dir, 'README.md'));
 
   const entries = ['vite', 'rollup', 'rolldown', 'esbuild', 'webpack', 'rspack'];
+  // The options type, in declarations that need no bundler's types.
+  const typeEntries = ['options'];
   const dependencies = ['unplugin', 'minimatch', '@jridgewell/remapping'];
   const { build } = await import('tsdown');
   await build({
@@ -277,7 +284,9 @@ async function tsoverPackage() {
     cwd: root,
     entry: {
       plugin: 'plugin/index.ts',
-      ...Object.fromEntries(entries.map((name) => [`plugin/${name}`, `plugin/${name}.ts`])),
+      ...Object.fromEntries(
+        [...entries, ...typeEntries].map((name) => [`plugin/${name}`, `plugin/${name}.ts`]),
+      ),
       // The webpack and Rspack loader, which the plugin refers to by path.
       'plugin/loader': 'plugin/loader.ts',
     },
@@ -321,16 +330,25 @@ async function tsoverPackage() {
       'webpack-plugin',
     ],
     type: 'module',
+    // unplugin's minimum.
+    engines: { node: '>=18.12.0' },
     files: ['bin', 'dist', 'tsdk', 'LICENSE', 'README.md'],
     bin: { tsover: './bin/tsover.js' },
     exports: {
       './plugin': exportFor('plugin'),
       ...Object.fromEntries(
-        entries.map((name) => [`./plugin/${name}`, exportFor(`plugin/${name}`)]),
+        [...entries, ...typeEntries].map((name) => [
+          `./plugin/${name}`,
+          exportFor(`plugin/${name}`),
+        ]),
       ),
       './package.json': './package.json',
     },
     dependencies: pluginDependencies,
+    // Rewritten code imports the helpers by name, which tsover-runtime
+    // exports from 0.0.8. It must be the project's own dependency: the
+    // imports are resolved from the project's files.
+    peerDependencies: { 'tsover-runtime': '>=0.0.8' },
     optionalDependencies: optionalDependencies(),
   });
   return dir;
@@ -338,25 +356,31 @@ async function tsoverPackage() {
 
 // --- Tarballs ------------------------------------------------------------------
 
+/** `npm pack`'s name for a tarball of `name`, any version: `<scope>-<name>-<version>.tgz`. */
+function tarballPattern(name) {
+  const stem = name.replace(/^@/, '').replace('/', '-');
+  const escaped = stem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^${escaped}-\\d+\\.\\d+\\.\\d+(-[0-9A-Za-z.-]+)?\\.tgz$`);
+}
+
 /**
  * Packs each directory into `tarballs/`, replacing earlier tarballs of the
- * same package, and records which tarball is which in `tarballs/index.json`
- * (kept across runs, so platform packages packed by separate runs add up).
+ * same package, and records which tarball is which, and of which version, in
+ * `tarballs/index.json` (kept across runs, so platform packages packed by
+ * separate runs add up). Other files in the directory are left alone.
+ * `scripts/tarballs.mjs` reads the index back.
  */
 function pack(dirs) {
   const tarballs = join(out, 'tarballs');
   mkdirSync(tarballs, { recursive: true });
   const indexFile = join(tarballs, 'index.json');
-  const index = existsSync(indexFile)
-    ? JSON.parse(readFileSync(indexFile, 'utf8'))
-    : { platforms: {} };
+  const index = readIndex(indexFile);
   const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
   for (const [role, dir] of dirs) {
     const { name } = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
-    // `npm pack` names a tarball `<scope>-<name>-<version>.tgz`.
-    const stem = name.replace(/^@/, '').replace('/', '-');
+    const pattern = tarballPattern(name);
     for (const file of readdirSync(tarballs)) {
-      if (file.startsWith(`${stem}-`) && /^\d/.test(file.slice(stem.length + 1))) {
+      if (pattern.test(file)) {
         rmSync(join(tarballs, file));
       }
     }
@@ -366,14 +390,40 @@ function pack(dirs) {
       shell: process.platform === 'win32',
     });
     const [{ filename }] = JSON.parse(output);
+    const entry = { file: filename, version };
     if (role === 'platform') {
-      index.platforms[platform] = filename;
+      index.platforms[platform] = entry;
     } else {
-      index[role] = filename;
+      index[role] = entry;
     }
     console.log(join(tarballs, filename));
   }
   writeJson(indexFile, index);
+}
+
+/** Whether an index entry is in the current format: `{ file, version }`. */
+function valid(entry) {
+  return typeof entry?.file === 'string' && typeof entry?.version === 'string';
+}
+
+/** The index as earlier runs left it, without entries of an older format. */
+function readIndex(file) {
+  const index = { platforms: {} };
+  if (!existsSync(file)) {
+    return index;
+  }
+  const earlier = JSON.parse(readFileSync(file, 'utf8'));
+  for (const role of ['typescript', 'tsover']) {
+    if (valid(earlier[role])) {
+      index[role] = earlier[role];
+    }
+  }
+  for (const [name, entry] of Object.entries(earlier.platforms ?? {})) {
+    if (valid(entry)) {
+      index.platforms[name] = entry;
+    }
+  }
+  return index;
 }
 
 const dirs = [['platform', platformPackage()]];

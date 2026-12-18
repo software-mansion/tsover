@@ -11,6 +11,7 @@
 
 mod api;
 mod api_server;
+mod bind;
 mod build;
 mod cli;
 mod diagnostics;

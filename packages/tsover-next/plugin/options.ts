@@ -2,7 +2,9 @@
  * The plugin's options, and what each bundler sees of the plugin. Kept apart
  * from the implementation so that the published declarations of a bundler's
  * entry point refer to nothing but this file: no `unplugin` types, which
- * would require the types of every bundler unplugin supports.
+ * would require the types of every bundler unplugin supports. Published as
+ * `tsover/plugin/options`, for
+ * `import type { TsOverPluginOptions } from 'tsover/plugin/options'`.
  */
 
 /**
