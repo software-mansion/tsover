@@ -512,7 +512,11 @@ pub fn same_as_stock(fixture_name: &str, args: &[&str]) -> Run {
         let expected = run(&stock, args, &stock_dir);
         let actual = tsover(args, &ours_dir);
         let clean = |run: &Run, directory: &Path| {
-            without_times(&run.stdout).replace(directory.to_str().unwrap(), "<dir>")
+            // The compiler prints paths with forward slashes on every platform.
+            let native = directory.to_str().unwrap();
+            without_times(&run.stdout)
+                .replace(native, "<dir>")
+                .replace(&native.replace('\\', "/"), "<dir>")
         };
         assert_eq!(
             clean(&actual, &ours_dir),

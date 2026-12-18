@@ -57,29 +57,47 @@ fn install_signal_handlers() {
 #[cfg(not(unix))]
 fn install_signal_handlers() {}
 
-/// Stops the watcher when stdin is a pipe and the other end closes it.
-/// A terminal or `/dev/null` on stdin never stops it.
-fn watch_stdin() {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileTypeExt;
-        let is_pipe =
-            fs::metadata("/dev/fd/0").is_ok_and(|metadata| metadata.file_type().is_fifo());
-        if !is_pipe {
-            return;
-        }
-        thread::spawn(|| {
-            let mut buffer = [0u8; 4096];
-            let mut stdin = io::stdin();
-            loop {
-                match stdin.read(&mut buffer) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
-            }
-            STOP.store(true, Ordering::SeqCst);
-        });
+#[cfg(unix)]
+fn stdin_is_pipe() -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    fs::metadata("/dev/fd/0").is_ok_and(|metadata| metadata.file_type().is_fifo())
+}
+
+#[cfg(windows)]
+fn stdin_is_pipe() -> bool {
+    use std::ffi::c_void;
+    extern "system" {
+        fn GetStdHandle(handle: u32) -> *mut c_void;
+        fn GetFileType(file: *mut c_void) -> u32;
     }
+    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+    const FILE_TYPE_PIPE: u32 = 3;
+    // SAFETY: both calls only inspect the process's own standard handle.
+    unsafe { GetFileType(GetStdHandle(STD_INPUT_HANDLE)) == FILE_TYPE_PIPE }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn stdin_is_pipe() -> bool {
+    false
+}
+
+/// Stops the watcher when stdin is a pipe and the other end closes it.
+/// A terminal or the null device on stdin never stops it.
+fn watch_stdin() {
+    if !stdin_is_pipe() {
+        return;
+    }
+    thread::spawn(|| {
+        let mut buffer = [0u8; 4096];
+        let mut stdin = io::stdin();
+        loop {
+            match stdin.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        STOP.store(true, Ordering::SeqCst);
+    });
 }
 
 fn stopped() -> bool {
