@@ -22,6 +22,13 @@ fn overloads_resolve_like_the_fork() {
 }
 
 #[test]
+fn a_program_limited_to_the_es5_library_still_checks() {
+    let output = tsc("lib-es5", &[]);
+    assert_eq!(output.stdout, "");
+    assert_eq!(output.code, 0);
+}
+
+#[test]
 fn the_stock_compiler_rejects_the_same_project() {
     // Sanity check that the middleware, not the fixture, is what makes the
     // previous test pass.
