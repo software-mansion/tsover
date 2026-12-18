@@ -15,9 +15,12 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const root = process.cwd();
 const require = createRequire(join(root, 'package.json'));
+/** A bundler installed in the project. Windows needs a URL, not a path. */
+const load = (name) => import(pathToFileURL(require.resolve(name)).href);
 
 // `Symbol.operatorPlus` is only there once tsover-runtime has run, so the
 // overload works only if the helpers the rewrite binds were bundled and
@@ -86,7 +89,7 @@ const bundlers = {
     module: 'vite',
     kinds: { client: 'esm', ssr: 'esm' },
     async build(kind, variant, dir) {
-      const { build } = await import(require.resolve('vite'));
+      const { build } = await load('vite');
       const output = await build({
         configFile: false,
         root,
@@ -108,7 +111,7 @@ const bundlers = {
     module: 'rollup',
     kinds: { esm: 'esm' },
     async build(kind, _variant, dir) {
-      const { rollup } = await import(require.resolve('rollup'));
+      const { rollup } = await load('rollup');
       const bundle = await rollup({
         input: entry(kind),
         logLevel: 'silent',
@@ -124,7 +127,7 @@ const bundlers = {
     module: 'rolldown',
     kinds: { esm: 'esm', cjs: 'cjs', cts: 'cts' },
     async build(kind, _variant, dir) {
-      const { rolldown } = await import(require.resolve('rolldown'));
+      const { rolldown } = await load('rolldown');
       const bundle = await rolldown({
         input: entry(kind),
         platform: 'node',
