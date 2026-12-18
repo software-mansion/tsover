@@ -763,6 +763,14 @@ pub fn locate() -> Result<Upstream, String> {
     prepare(&find_compiler()?)
 }
 
+/// The lib directory of the compiler an overlay was made from, as its marker
+/// records it. API clients know that directory, not the overlay.
+pub fn stock_lib_dir(overlay: &Path) -> Option<PathBuf> {
+    let marker = fs::read_to_string(overlay.join(MARKER)).ok()?;
+    let compiler = marker.lines().nth(1)?;
+    Path::new(compiler).parent().map(Path::to_path_buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1381,5 +1389,18 @@ mod tests {
         if env::var_os("TSOVER_CACHE_DIR").is_none() {
             assert!(roots.last().unwrap().starts_with(env::temp_dir()));
         }
+    }
+
+    #[test]
+    fn the_overlay_knows_the_stock_lib_dir() {
+        let root = temp("stock-lib-dir");
+        let compiler = platform_package_at(&root.join("compiler"), "v1");
+        let key = overlay_key(&compiler).unwrap();
+        let overlay = prepare_in(&root.join("cache"), &compiler, &key).unwrap();
+        assert_eq!(
+            stock_lib_dir(&overlay.lib_dir).as_deref(),
+            compiler.parent()
+        );
+        assert_eq!(stock_lib_dir(&root), None);
     }
 }

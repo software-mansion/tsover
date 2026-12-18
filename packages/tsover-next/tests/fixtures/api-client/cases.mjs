@@ -1,0 +1,604 @@
+// Small, self-contained API cases, each in its own scratch directory, for the
+// regression tests in tests/api.rs. Every case runs the same way against the
+// stock compiler and tsover, so a test can compare the two.
+//
+//   node cases.mjs <sync|async> <server executable> <case> <scratch dir>
+//
+// Prints what the case saw as JSON.
+
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { SourceMap } from 'node:module';
+
+const [mode, exe, caseName, cwd] = process.argv.slice(2);
+const { API, SymbolFlags } = await import(`typescript-native/${mode}`);
+const { createFileSystemWithLib, serverFS } = await import('typescript-native/fs');
+
+const file = path.join(cwd, 'a.ts');
+const other = path.join(cwd, 'b.ts');
+const config = path.join(cwd, 'tsconfig.json');
+const second = path.join(cwd, 'second.json');
+const extend = JSON.stringify({ extends: './tsconfig.json' });
+
+const V =
+  "import { Operator } from 'tsover-runtime';\nexport interface V { [Operator.plus](l: V, r: V): V; }\n";
+const SRC = `${V}export function f(a: V) { 'use tsover'; const sum = a + a; return sum; }\n`;
+const EDIT = SRC.replace('a + a', 'a + 1');
+const GATE = { noEmitOnError: true, declaration: true };
+
+/** One spelling of a path, whatever slashes and case the server answers with. */
+function key(name) {
+  const resolved = path.resolve(name).split(path.sep).join('/');
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+const same = (a, b) => key(a) === key(b);
+const base = (name) => name.split(/[\\/]/).pop();
+const names = (result) => [...result.outputFiles.keys()].map(base).sort();
+const layer = (files, more = {}) => ({ fileSystem: { kind: 'layer', files, ...more } });
+
+function callbacks(given) {
+  const all =
+    'directoryExists fileExists getAccessibleEntries readFile realpath stat writeFile removeFile';
+  return Object.fromEntries(all.split(' ').map((k) => [k, given[k] ?? serverFS.useOS]));
+}
+
+async function attempt(fn) {
+  try {
+    return await fn();
+  } catch (error) {
+    return { error: String(error.message).split(cwd).join('<dir>') };
+  }
+}
+
+/**
+ * A project of `a.ts` (plus `more`), supplied as a layer or written to disk,
+ * opened in a fresh API.
+ */
+async function run(
+  test,
+  { text = SRC, options = {}, more = {}, disk = false, extra = {}, api: apiOptions = {} } = {},
+) {
+  const compilerOptions = {
+    target: 'ES2022',
+    module: 'ESNext',
+    moduleResolution: 'Bundler',
+    types: [],
+    strict: true,
+    skipLibCheck: true,
+    outDir: 'out',
+    ...options,
+  };
+  const files = {
+    [config]: JSON.stringify({
+      compilerOptions,
+      files: ['a.ts', ...Object.keys(more).map((name) => path.relative(cwd, name))],
+    }),
+    [file]: text,
+    ...more,
+  };
+  if (disk) for (const [name, contents] of Object.entries(files)) fs.writeFileSync(name, contents);
+  const api = new API({ tsserverPath: exe, cwd, ...apiOptions });
+  try {
+    const snapshot = await api.createSnapshot({
+      openProjects: [config],
+      ...(!disk && layer(files)),
+      ...extra,
+    });
+    return await test(snapshot, snapshot.getProjects()[0], api, files);
+  } finally {
+    await api.close();
+  }
+}
+
+const typeText = async (checker, type) => (type ? await checker.typeToString(type) : undefined);
+
+function nodes(sourceFile, kind) {
+  const found = [];
+  sourceFile.forEachChild(function visit(node) {
+    if (node.kind === kind) found.push(node);
+    node.forEachChild(visit);
+  });
+  return found;
+}
+
+/** The type of `sum` and the semantic diagnostic codes of a project. */
+async function sum(project) {
+  const { checker, program } = project;
+  const sourceFile = await program.getSourceFile(file);
+  return [
+    await typeText(
+      checker,
+      await checker.getTypeAtPosition(file, sourceFile.text.indexOf('sum =')),
+    ),
+    (await program.getSemanticDiagnostics()).map((d) => d.code),
+  ];
+}
+
+const BINARY = 227;
+
+const isHelper = (symbolName) => symbolName.includes('tsover');
+
+const cases = {
+  // Resending a file's text unchanged keeps its rewrite.
+  async repeat() {
+    return run(async (snapshot, project) => {
+      const before = await sum(project);
+      const changed = await snapshot.update({ ...layer({ [file]: SRC }), ensurePrograms: true });
+      const after = changed.getProjects()[0];
+      const sourceFile = await after.program.getSourceFile(file);
+      const node = nodes(sourceFile, BINARY)[0];
+      return {
+        before,
+        after: await sum(after),
+        node: await attempt(async () =>
+          typeText(after.checker, await after.checker.getTypeAtLocation(node)),
+        ),
+      };
+    });
+  },
+
+  // noEmitOnError looks at the checked program, which has an error the plain
+  // one does not, for every kind of emit.
+  async gate() {
+    const text =
+      V.replace('r: V', 'r: string') +
+      "export function f(a: V) { 'use tsover'; const sum: string = a + 'a'; return sum; }\n";
+    return run(
+      async (snapshot, { program }) => {
+        const all = await program.emitToString();
+        const javascript = await program.emitToString(1);
+        const written = await program.emit();
+        return {
+          emitSkipped: all.emitSkipped,
+          codes: all.diagnostics.map((d) => d.code),
+          all: names(all),
+          javascript: names(javascript),
+          written: written.emitSkipped,
+          onDisk: fs.existsSync(path.join(cwd, 'gated')),
+        };
+      },
+      { text, options: { ...GATE, outDir: 'gated' } },
+    );
+  },
+
+  // A byte order mark in a file from disk, a layer or a callback.
+  ...Object.fromEntries(
+    ['disk', 'layer', 'callback'].map((kind) => [
+      `bom-${kind}`,
+      async () => {
+        const bom = `﻿// 🙂 π\r\n${SRC}`;
+        return run(
+          async (snapshot, { program, checker }) => {
+            const sourceFile = await program.getSourceFile(file);
+            const position = sourceFile.text.lastIndexOf('V)');
+            const declaration = sourceFile.text.indexOf('V {');
+            const binary = nodes(sourceFile, BINARY)[0];
+            return {
+              text: sourceFile.text.length,
+              position,
+              symbol: (await checker.getSymbolAtPosition(file, position))?.name,
+              declaration: (await checker.getSymbolAtPosition(file, declaration))?.name,
+              binary: [binary.pos, binary.end],
+              type: await attempt(async () =>
+                typeText(checker, await checker.getTypeAtLocation(binary)),
+              ),
+              diagnostics: (await program.getSemanticDiagnostics()).map((d) => [d.code, d.pos]),
+            };
+          },
+          {
+            disk: kind !== 'layer',
+            text: kind === 'callback' ? SRC : bom,
+            api:
+              kind === 'callback'
+                ? {
+                    fs: callbacks({
+                      readFile: (name) => (same(name, file) ? bom : serverFS.useOS),
+                    }),
+                  }
+                : {},
+          },
+        );
+      },
+    ]),
+  ),
+
+  // An update that opens another project.
+  async open() {
+    return run(async (snapshot) => {
+      const next = await snapshot.update({
+        ...layer({ [second]: extend }),
+        openProjects: [second],
+        ensurePrograms: true,
+      });
+      return Promise.all(next.getProjects().map(sum));
+    });
+  },
+
+  // Another spelling of a file's name in an update.
+  async alias() {
+    return run(async (snapshot) => {
+      const relative = await snapshot.update({
+        ...layer({ 'a.ts': `${EDIT} ` }),
+        ensurePrograms: true,
+      });
+      const projects = relative.getProjects();
+      return { projects: projects.length, sum: await sum(projects[0]) };
+    });
+  },
+
+  // A complete file system with the bundled libraries.
+  async full() {
+    return run(
+      async (snapshot, project, api, files) => {
+        const full = await api.createSnapshot({
+          openProjects: [config],
+          fileSystem: createFileSystemWithLib(Object.entries(files)),
+        });
+        const { program } = full.getProjects()[0];
+        return {
+          files: (await program.getSourceFileNames()).length,
+          global: (await program.getGlobalDiagnostics()).map((d) => d.code),
+          semantic: (await program.getSemanticDiagnostics()).map((d) => d.code),
+        };
+      },
+      { text: 'export const a = [1].map((x) => x + 1);' },
+    );
+  },
+
+  // A change notification answered in one snapshot does not leak into a
+  // sibling made from the same base.
+  async branch() {
+    let read = SRC;
+    return run(
+      async (snapshot) => {
+        read = EDIT;
+        const changed = await snapshot.update({
+          fileNotifications: { changed: [file] },
+          ensurePrograms: true,
+        });
+        await sum(changed.getProjects()[0]);
+        const sibling = await snapshot.update({ ensurePrograms: true });
+        read = SRC;
+        const project = sibling.getProjects()[0];
+        return {
+          text: (await project.program.getSourceFile(file)).text === SRC,
+          sum: await sum(project),
+        };
+      },
+      {
+        disk: true,
+        api: { fs: callbacks({ readFile: (name) => (same(name, file) ? read : serverFS.useOS) }) },
+      },
+    );
+  },
+
+  // A file shared by a clean and a dirty project.
+  async shared() {
+    return run(async (snapshot, project, api, files) => {
+      const before = await api.createSnapshot({
+        openProjects: [config, second],
+        ...layer({ ...files, [second]: extend }),
+      });
+      const next = await before.update({
+        ...layer({ [file]: `// fresh\n${EDIT}` }),
+        ensurePrograms: [before.getConfiguredProject(second).id],
+      });
+      const dirty = next.getConfiguredProject(config);
+      const clean = next.getConfiguredProject(second);
+      return {
+        dirty: dirty.dirty,
+        text: (await dirty.program.getSourceFile(file)).text.includes('a + a'),
+        sum: await sum(dirty),
+        clean: [clean.dirty, (await clean.program.getSourceFile(file)).text.startsWith('// fresh')],
+      };
+    });
+  },
+
+  // Emit writes through the client's writeFile callback, or not at all.
+  ...Object.fromEntries(
+    ['noop', 'callback'].map((kind) => [
+      `write-${kind}`,
+      async () => {
+        const writes = [];
+        return run(
+          async (snapshot, project) => ({
+            emitSkipped: await attempt(async () => (await project.program.emit()).emitSkipped),
+            writes: writes.toSorted(),
+            onDisk: fs.existsSync(path.join(cwd, 'written')),
+          }),
+          {
+            options: { ...GATE, outDir: 'written' },
+            api: {
+              fs: callbacks({
+                writeFile:
+                  kind === 'noop'
+                    ? serverFS.noop
+                    : (name, data) => {
+                        writes.push([base(name), data.includes('__tsover')]);
+                      },
+              }),
+            },
+          },
+        );
+      },
+    ]),
+  ),
+
+  // Emit keeps to the outputs the options select.
+  async 'declarations-only'() {
+    return run(async (snapshot, project) => names(await project.program.emitToString()), {
+      options: { ...GATE, emitDeclarationOnly: true },
+    });
+  },
+  ...Object.fromEntries(
+    [true, false].map((gated) => [
+      `json-${gated}`,
+      async () =>
+        run(async (snapshot, project) => names(await project.program.emitToString()), {
+          text: `${SRC}import json from './data.json' with { type: 'json' };\nexport const data = json;\n`,
+          options: { resolveJsonModule: true, noEmitOnError: gated },
+          more: { [path.join(cwd, 'data.json')]: '{"p": 1}' },
+        }),
+    ]),
+  ),
+
+  // A layer symlink to a file with operators.
+  async symlink() {
+    return run(
+      async (snapshot, project) => ({
+        text: (await project.program.getSourceFile(file)).text === SRC,
+        sum: await sum(project),
+      }),
+      {
+        disk: true,
+        text: 'export const x = 123;',
+        extra: layer({ [other]: SRC }, { symlinks: { [file]: { target: 'b.ts' } } }),
+      },
+    );
+  },
+
+  // Related information pointing into a rewritten file.
+  async related() {
+    return run(
+      async (snapshot, project) => {
+        const related = (await project.program.getSemanticDiagnostics())[0].relatedInformation[0];
+        return [base(related.fileName), related.pos, related.end, related.sourceLines];
+      },
+      {
+        text: "'use tsover'; export const x = 1 + 2; export interface I { prop: number }",
+        more: { [other]: "import type { I } from './a'; const i: I = { prop: 's' };" },
+      },
+    );
+  },
+
+  // Declaration maps point into the user's text.
+  async 'declaration-map'() {
+    return run(
+      async (snapshot, project) => {
+        const result = await project.program.emitToString();
+        const [, text] = [...result.outputFiles].find(([n]) => n.endsWith('.d.ts.map'));
+        const map = new SourceMap(JSON.parse(typeof text === 'string' ? text : text.text));
+        return [1, 14, 21, 40].map((column) => {
+          const entry = map.findEntry(1, column);
+          return [entry.originalLine, entry.originalColumn];
+        });
+      },
+      {
+        text: "'use tsover'; export const x = 1 + 2; export const after = 42;",
+        options: { declaration: true, declarationMap: true },
+      },
+    );
+  },
+
+  // A string that looks like a node handle is a string.
+  async literal() {
+    return run(async (snapshot, { program, checker }) => {
+      const value = `1.#${(await program.getSourceFile(file)).nodeId}`;
+      const type = await checker.getStringLiteralType(value);
+      return [type.value === value, (await checker.typeToString(type)) === `"${value}"`];
+    });
+  },
+
+  // Names of the rewrite's helpers stay out of lists of names, in projects
+  // with operators and without.
+  ...Object.fromEntries(
+    [
+      ['plain', 'export const x = {} + {};\n'],
+      ['paired', SRC],
+    ].map(([kind, text]) => [
+      `helpers-${kind}`,
+      async () => {
+        const source = `${text}export const probe = 1;\n__ts`;
+        return run(
+          async (snapshot, project) => {
+            const position = source.length;
+            const completions = await project.languageService.getCompletionsAtPosition(
+              file,
+              position,
+            );
+            const sourceFile = await project.program.getSourceFile(file);
+            const inside = sourceFile.text.indexOf('return');
+            const scope = await project.checker.getSymbolsInScope(
+              { document: file, position: inside >= 0 ? inside : position },
+              SymbolFlags.Value,
+            );
+            return {
+              codes: (await project.program.getSemanticDiagnostics()).map((d) => d.code),
+              completions: completions.entries.length > 0,
+              probe: completions.entries.some((e) => e.name === 'probe'),
+              helperCompletions: completions.entries.map((e) => e.name).filter(isHelper),
+              scope: scope.some((s) => s.name === 'probe'),
+              helperScope: scope.map((s) => s.name).filter(isHelper),
+            };
+          },
+          { text: source },
+        );
+      },
+    ]),
+  ),
+
+  // Byte order marks, characters outside the BMP and CRLF before operators.
+  async positions() {
+    const text = `﻿// π ≈ 3.14 🙂\r\n${SRC}`;
+    return run(
+      async (snapshot, { program, checker }) => {
+        const sourceFile = await program.getSourceFile(file);
+        const at = (needle) => sourceFile.text.indexOf(needle);
+        const singles = [];
+        // Single characters: `a` and `V` around the operators.
+        for (const needle of ['a + a', 'V) {', 'sum + 1']) {
+          const position = at(needle);
+          singles.push([
+            position,
+            (await checker.getSymbolAtPosition(file, position))?.name,
+            await typeText(checker, await checker.getTypeAtPosition(file, position)),
+          ]);
+        }
+        return {
+          text: sourceFile.text.length,
+          statements: sourceFile.statements.map((s) => [s.pos, s.end]),
+          singles,
+          slices: nodes(sourceFile, BINARY).map((n) => sourceFile.text.slice(n.pos, n.end)),
+          diagnostics: (await program.getSemanticDiagnostics()).map((d) => [d.code, d.pos, d.end]),
+        };
+      },
+      { text: text.replace('return sum;', 'return sum + 1;') },
+    );
+  },
+
+  // JSON-RPC traffic the client libraries never send, against the async
+  // protocol: ids in tsover's own namespace, page limits, closing stdin.
+  async transport() {
+    fs.writeFileSync(config, JSON.stringify({ files: ['a.ts', 'b.ts'] }));
+    fs.writeFileSync(file, SRC);
+    // Diagnostics of a file without operators read the same from both servers.
+    fs.writeFileSync(other, 'export const s: string = 1;\n');
+    const server = rpc();
+    const result = {};
+    result.initialize = await server.ask(0, 'initialize');
+    // Ids that look like tsover's own still get their answers.
+    result.ids = await server.many([
+      [`tsover:client`, 'getDefaultFormatCodeSettings'],
+      [`tsover:999`, 'notAMethod'],
+      [`tsover:page:1`, 'getDefaultFormatCodeSettings'],
+      [42, 'notAMethod'],
+    ]);
+    const opened = await server.send(1, 'createSnapshot', {
+      openProjects: [config],
+      fileSystem: {
+        kind: 'layer',
+        files: { [file]: `//${'x'.repeat(20000)}\n${SRC}` },
+      },
+    });
+    const { snapshot, projects } = opened.result;
+    const params = { snapshot, project: projects[0].handle, file };
+    // Paging: the first request is a cold getSourceFile of a rewritten file.
+    const requests = [
+      { method: 'getSourceFile', params },
+      ...Array.from({ length: 4 }, () => ({
+        method: 'getSemanticDiagnostics',
+        params: { ...params, file: other },
+      })),
+    ];
+    // The limit is per request: continuations may ask for their own or none.
+    result.pages = {};
+    for (const limits of [[100], [100, 100, 100, 100, 100]]) {
+      const pages = [];
+      let reply = await server.send(2, 'batchRequests', {
+        requests,
+        maxResponseBytesPerPage: limits[0],
+      });
+      while (reply.result) {
+        pages.push(reply.result.responses.map((r) => r.method));
+        const token = reply.result.continuationToken;
+        if (!token) break;
+        const limit = limits[pages.length];
+        reply = await server.send(3, 'batchRequests', {
+          continuationToken: token,
+          ...(limit && { maxResponseBytesPerPage: limit }),
+        });
+      }
+      result.pages[limits.length] = { pages, error: reply.error?.message };
+    }
+    await server.close();
+    // Requests still being answered when the client closes stdin.
+    result.closing = {};
+    for (const method of ['initialize', 'getDefaultFormatCodeSettings', 'createSnapshot']) {
+      const request =
+        method === 'createSnapshot'
+          ? { openProjects: [config], fileSystem: { kind: 'layer', files: { [file]: EDIT } } }
+          : {};
+      const last = rpc();
+      last.end(frame({ jsonrpc: '2.0', id: 7, method, params: request }));
+      const replies = await last.closed;
+      result.closing[method] = replies.map((m) => [m.id, m.error ? 'error' : 'result']);
+    }
+    return result;
+  },
+};
+
+function frame(message) {
+  const body = JSON.stringify(message);
+  return Buffer.from(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+}
+
+/** A raw async server, read frame by frame. */
+function rpc() {
+  const child = spawn(exe, ['--api', '--async', '--cwd', cwd], {
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
+  let buffer = Buffer.alloc(0);
+  const received = [];
+  let waiting;
+  child.stdout.on('data', (chunk) => {
+    buffer = Buffer.concat([buffer, chunk]);
+    for (;;) {
+      const end = buffer.indexOf('\r\n\r\n');
+      if (end < 0) break;
+      const length = Number(/Content-Length: (\d+)/i.exec(buffer.subarray(0, end).toString())[1]);
+      if (buffer.length < end + 4 + length) break;
+      received.push(JSON.parse(buffer.subarray(end + 4, end + 4 + length).toString()));
+      buffer = buffer.subarray(end + 4 + length);
+    }
+    waiting?.();
+  });
+  const closed = new Promise((resolve) => child.on('close', () => resolve(received)));
+  async function take(count) {
+    const deadline = Date.now() + 20000;
+    while (received.length < count && Date.now() < deadline) {
+      await new Promise((resolve) => {
+        waiting = resolve;
+        setTimeout(resolve, 50);
+      });
+    }
+    return received.splice(0, count);
+  }
+  const request = (id, method, params = {}) => frame({ jsonrpc: '2.0', id, method, params });
+  return {
+    closed,
+    end: (bytes) => child.stdin.end(bytes),
+    async send(id, method, params) {
+      child.stdin.write(request(id, method, params));
+      return (await take(1))[0];
+    },
+    async ask(id, method, params) {
+      const reply = await this.send(id, method, params);
+      return [reply?.id, reply?.error ? 'error' : 'result'];
+    },
+    async many(list) {
+      child.stdin.write(Buffer.concat(list.map(([id, method]) => request(id, method))));
+      const replies = await take(list.length);
+      return replies
+        .map((m) => [m.id, m.error ? 'error' : 'result'])
+        .toSorted((a, b) => String(a[0]).localeCompare(String(b[0])));
+    },
+    async close() {
+      child.stdin.end();
+      await closed;
+    },
+  };
+}
+
+const result = await cases[caseName]();
+process.stdout.write(JSON.stringify(result));

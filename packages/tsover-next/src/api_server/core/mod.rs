@@ -14,7 +14,7 @@
 //! translated between the two on the way in and out. A snapshot without
 //! rewritten files is not paired, and requests about it pass through untouched.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
@@ -66,9 +66,27 @@ impl RpcError {
     }
 }
 
-/// The stock server, as seen by the proxy.
+/// The stock server, and the client's callbacks, as seen by the proxy.
 pub trait Upstream {
     fn call(&self, method: &str, params: &Value) -> Result<Payload, RpcError>;
+
+    /// Calls one of the client's file system callbacks (`--callbacks`), the
+    /// way the server would, and returns its answer.
+    fn call_client(&self, method: &str, params: &Value) -> Result<Value, RpcError>;
+}
+
+/// Where the server writes emitted files: what `--callbacks` says about
+/// `writeFile`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Writer {
+    /// To disk (no `writeFile` callback).
+    Disk,
+    /// Through the client's `writeFile` callback.
+    Callback,
+    /// Nowhere (`serverFS.noop`).
+    Noop,
+    /// Writing is an error (`serverFS.error`).
+    Refuse,
 }
 
 /// Methods whose result is an encoded syntax tree (`isSourceFileResponseMethod`).
@@ -111,9 +129,46 @@ const DIAGNOSTIC_METHODS: &[&str] = &[
     "getConfigFileParsingDiagnostics",
 ];
 
-const EMIT_ALL: u64 = 0;
-const EMIT_JS: u64 = 1;
-const EMIT_DTS: u64 = 2;
+/// Methods whose answers list global names, which include tsover's helpers.
+const LISTS_GLOBALS: &[&str] = &["getCompletionsAtPosition", "getSymbolsInScope"];
+
+/// Keys under which requests carry node handles (`getNodeRequestHandle` in
+/// the client). Other strings are the user's data, even when they look like
+/// a handle.
+const REQUEST_HANDLE_KEYS: &[&str] = &[
+    "node",
+    "location",
+    "locations",
+    "declaration",
+    "moduleSpecifier",
+    "signatureDecl",
+    "usage",
+];
+
+/// Keys under which responses carry node handles (`createNodeHandle` in the
+/// client).
+const RESPONSE_HANDLE_KEYS: &[&str] = &[
+    "declarations",
+    "valueDeclaration",
+    "declaration",
+    "definition",
+    "references",
+    "labeledElementDeclarations",
+    "conditionalRootNode",
+];
+
+/// Where the handles of a response are, beyond [`RESPONSE_HANDLE_KEYS`].
+fn response_handle_keys(method: &str) -> (&'static [&'static str], bool) {
+    match method {
+        // A list of handles is the whole answer.
+        "getReferencesToSymbolInFile" => (&[], true),
+        "getSignatureUsages" => (&["name", "call"], false),
+        _ => (&[], false),
+    }
+}
+
+/// Continuation tokens of batches tsover pages itself start with this.
+const PAGE_TOKEN_PREFIX: &str = "tsover:";
 
 pub enum Route {
     /// Forward unchanged, and forward the answer unchanged.
@@ -124,33 +179,82 @@ pub enum Route {
 
 // --- What the client's file system says ---------------------------------------
 
+/// A symbolic link of a request file system.
+#[derive(Clone, Debug)]
+struct Link {
+    /// The path key of what it points to.
+    target: String,
+    /// Whether it points into the host's file system rather than the request's.
+    host: bool,
+}
+
 /// The part of a snapshot's request file system (layers the client sent) that
-/// decides file contents. Directory listings and symbolic links are not
-/// modelled.
+/// decides file contents. Directory listings are not modelled.
 #[derive(Clone, Debug, Default)]
 struct ClientFs {
     full: bool,
     files: HashMap<String, Option<Arc<str>>>,
     removed: Vec<String>,
+    /// Symbolic links, by path key.
+    links: HashMap<String, Link>,
+}
+
+/// Where the server gets the text of a file from.
+enum Source {
+    /// The client's file system: the text, or `None` for a missing file.
+    Known(Option<Arc<str>>),
+    /// The host (the client's `readFile` callback, or the disk), at this
+    /// path key: the file's own, or where its symbolic links lead.
+    Host(String),
+}
+
+/// Whether `key` is `prefix` or a path below it.
+fn is_within(key: &str, prefix: &str) -> bool {
+    key.strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/') || prefix.ends_with('/'))
 }
 
 impl ClientFs {
-    /// `Some(None)` when the file is known to be missing.
-    fn lookup(&self, key: &str) -> Option<Option<Arc<str>>> {
-        if let Some(entry) = self.files.get(key) {
-            return Some(entry.clone());
+    /// Follows symbolic links: the key the text is read at, and whether it
+    /// is on the host.
+    fn resolve(&self, key: &str) -> (String, bool) {
+        let mut current = key.to_string();
+        // A bound against cycles, which the server rejects anyway.
+        for _ in 0..32 {
+            let Some((link, target)) = self
+                .links
+                .iter()
+                .filter(|(link, _)| is_within(&current, link))
+                .max_by_key(|(link, _)| link.len())
+            else {
+                break;
+            };
+            current = format!("{}{}", target.target, &current[link.len()..]);
+            if target.host {
+                return (current, true);
+            }
         }
-        if self
-            .removed
-            .iter()
-            .any(|removed| key == removed || key.starts_with(&format!("{removed}/")))
-        {
-            return Some(None);
+        (current, false)
+    }
+
+    fn lookup(&self, key: &str) -> Source {
+        if self.links.is_empty() {
+            return self.lookup_resolved(key.to_string());
         }
-        if self.full {
-            return Some(None);
+        match self.resolve(key) {
+            (resolved, true) => Source::Host(resolved),
+            (resolved, false) => self.lookup_resolved(resolved),
         }
-        None
+    }
+
+    fn lookup_resolved(&self, key: String) -> Source {
+        if let Some(entry) = self.files.get(&key) {
+            return Source::Known(entry.clone());
+        }
+        if self.full || self.removed.iter().any(|removed| is_within(&key, removed)) {
+            return Source::Known(None);
+        }
+        Source::Host(key)
     }
 }
 
@@ -158,6 +262,33 @@ struct DiskEntry {
     len: u64,
     modified: Option<SystemTime>,
     text: Option<Arc<str>>,
+}
+
+/// What the server of one snapshot read from the host, by path key. The
+/// server keeps reading these texts until a file notification says a file
+/// changed, so a snapshot derived from this one inherits them, while a
+/// sibling that was told about a change does not.
+#[derive(Debug, Default)]
+struct HostTexts(Mutex<HashMap<String, Option<Arc<str>>>>);
+
+/// The files a request's `fileNotifications` says changed.
+#[derive(Default)]
+struct Changed {
+    all: bool,
+    keys: Vec<String>,
+}
+
+impl HostTexts {
+    fn inherit(&self, changed: &Changed) -> Self {
+        if changed.all {
+            return Self::default();
+        }
+        let mut texts = lock(&self.0).clone();
+        if !changed.keys.is_empty() {
+            texts.retain(|key, _| !changed.keys.iter().any(|changed| is_within(key, changed)));
+        }
+        Self(Mutex::new(texts))
+    }
 }
 
 // --- Snapshots ----------------------------------------------------------------
@@ -171,17 +302,14 @@ struct ProjectInfo {
 
 /// One file the checked snapshot sees rewritten.
 ///
-/// The compiler drops a leading byte order mark when it parses a file, and
-/// every position on the wire is a UTF-16 offset into the text after it. So
-/// are the texts here; only the layer tsover writes keeps the mark.
+/// Every position on the wire is a UTF-16 offset into the text the server
+/// holds. The server drops a leading byte order mark from files it reads from
+/// disk, but keeps one in text a client supplies, so `original` is the text as
+/// the server holds it, with or without the mark, and so is the rewrite.
 struct PairedFile {
     file_name: String,
-    /// A project whose program contains the file.
-    project: Value,
     /// The text as the user wrote it.
     original: String,
-    /// Whether the file starts with a byte order mark.
-    bom: bool,
     transformed: Transformed,
     original_offsets: Offsets,
     virtual_offsets: Offsets,
@@ -196,7 +324,7 @@ struct FilePair {
     pairing: Pairing,
 }
 
-/// The text a compiler sees for a file, as the API reports it.
+/// The text without a leading byte order mark.
 fn without_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
 }
@@ -209,11 +337,7 @@ impl PairedFile {
 
     /// What tsover puts into the checked snapshot's file system.
     fn layer_text(&self) -> Arc<str> {
-        if self.bom {
-            Arc::from(format!("\u{feff}{}", self.transformed.text))
-        } else {
-            Arc::from(self.transformed.text.as_str())
-        }
+        Arc::from(self.transformed.text.as_str())
     }
 
     /// A UTF-16 position in the user's text, as a position in the rewrite.
@@ -237,15 +361,26 @@ impl PairedFile {
     }
 }
 
+/// The rewritten files of one project, by path key.
+type ProjectFiles = HashMap<String, Arc<PairedFile>>;
+
 struct Snap {
     /// The handle the client holds (the checked snapshot when paired).
     id: u64,
     /// The snapshot created exactly as the client asked.
     plain: u64,
+    /// The projects, with the handles of the plain snapshot, which are the
+    /// ones the client knows.
     projects: Vec<ProjectInfo>,
+    /// Handles of projects the checked snapshot gave a different handle (a
+    /// project opened by an update), by the plain handle's key.
+    checked_handles: HashMap<String, Value>,
     fs: ClientFs,
-    /// Rewritten files by path key. Empty for an unpaired snapshot.
-    files: HashMap<String, Arc<PairedFile>>,
+    host: HostTexts,
+    /// Rewritten files, by project handle key. Files of a project the server
+    /// did not rebuild ("dirty") are those of the snapshot this one updates,
+    /// even when a rebuilt project sees a newer version of the same file.
+    files: HashMap<String, ProjectFiles>,
     /// Projects whose program imports `tsover-runtime/disable`.
     disabled: HashSet<String>,
     /// Every file the checked snapshot's file system overrides, by path key:
@@ -255,10 +390,49 @@ struct Snap {
 
 impl Snap {
     fn is_paired(&self) -> bool {
-        !self.files.is_empty()
+        self.files.values().any(|files| !files.is_empty())
+    }
+
+    /// The rewritten file at a path key, as `project` sees it, or as any
+    /// project does when the request names none.
+    fn file(&self, project: Option<&Value>, key: &str) -> Option<&Arc<PairedFile>> {
+        match project {
+            Some(project) => self.files.get(&handle_key(project))?.get(key),
+            None => self.files.values().find_map(|files| files.get(key)),
+        }
+    }
+
+    /// Every rewritten file once, with a project whose program has it.
+    fn unique_files(&self) -> Vec<(Value, Arc<PairedFile>)> {
+        let mut seen = HashSet::new();
+        let mut unique = Vec::new();
+        for project in &self.projects {
+            for file in self
+                .files
+                .get(&handle_key(&project.handle))
+                .into_iter()
+                .flat_map(HashMap::values)
+            {
+                if seen.insert(Arc::as_ptr(file)) {
+                    unique.push((project.handle.clone(), file.clone()));
+                }
+            }
+        }
+        unique
+    }
+
+    /// The checked snapshot's handle for a project the client names.
+    fn checked_handle<'a>(&'a self, project: &'a Value) -> &'a Value {
+        if self.checked_handles.is_empty() {
+            return project;
+        }
+        self.checked_handles
+            .get(&handle_key(project))
+            .unwrap_or(project)
     }
 }
 
+/// The rest of a batch whose answer tsover pages itself.
 struct State {
     cwd: String,
     case_sensitive: bool,
@@ -271,12 +445,33 @@ struct State {
     disk: HashMap<String, DiskEntry>,
     /// Contents the client supplied through its `readFile` callback.
     callback_files: HashMap<String, Option<Arc<str>>>,
+    pages: HashMap<String, VecDeque<Value>>,
+    next_token: u64,
+}
+
+impl State {
+    fn new(cwd: String, case_sensitive: bool) -> Self {
+        Self {
+            cwd,
+            case_sensitive,
+            snapshots: HashMap::new(),
+            paired: 0,
+            known_trees: HashMap::new(),
+            disk: HashMap::new(),
+            callback_files: HashMap::new(),
+            pages: HashMap::new(),
+            next_token: 0,
+        }
+    }
 }
 
 pub struct Core {
+    /// The compiler's lib directory (tsover's overlay).
     lib_dir: String,
-    /// The client handles the server's writes (`--callbacks=writeFile`).
-    write_callback: bool,
+    /// The lib directory of the compiler the overlay was made from, which is
+    /// the one clients know.
+    stock_lib_dir: Option<String>,
+    writer: Writer,
     state: Mutex<State>,
 }
 
@@ -328,24 +523,99 @@ fn is_descriptor(object: &Map<String, Value>) -> bool {
     object.contains_key("contentHash") && object.contains_key("nodeId")
 }
 
-/// Whether a value mentions source files by identity at all: node handles,
-/// descriptors, or compact symbol references.
-fn mentions_files(value: &Value) -> bool {
-    match value {
-        Value::String(text) => text.contains(".#") && parse_handle(text).is_some(),
-        Value::Array(items) => items.iter().any(mentions_files),
-        Value::Object(object) => {
-            is_descriptor(object)
-                || object
-                    .get("file")
-                    .and_then(Value::as_str)
-                    .is_some_and(|file| {
-                        !file.is_empty() && file.bytes().all(|byte| byte.is_ascii_digit())
-                    })
-                || object.values().any(mentions_files)
+/// Where a message carries node handles.
+#[derive(Clone, Copy)]
+struct HandleKeys {
+    keys: &'static [&'static str],
+    extra: &'static [&'static str],
+    /// The message itself is a handle or a list of them.
+    whole: bool,
+}
+
+impl HandleKeys {
+    const REQUEST: Self = Self {
+        keys: REQUEST_HANDLE_KEYS,
+        extra: &[],
+        whole: false,
+    };
+
+    fn response(method: &str) -> Self {
+        let (extra, whole) = response_handle_keys(method);
+        Self {
+            keys: RESPONSE_HANDLE_KEYS,
+            extra,
+            whole,
         }
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.keys.contains(&key) || self.extra.contains(&key)
+    }
+}
+
+/// A handle, or a list with one, as a value under a handle key holds them.
+fn holds_handles(value: &Value) -> bool {
+    match value {
+        Value::String(text) => parse_handle(text).is_some(),
+        Value::Array(items) => items.iter().any(|item| {
+            item.as_str()
+                .is_some_and(|text| parse_handle(text).is_some())
+        }),
         _ => false,
     }
+}
+
+/// Whether a value mentions source files by identity at all: node handles,
+/// descriptors, or compact symbol references.
+fn mentions_files(value: &Value, keys: HandleKeys) -> bool {
+    fn walk(value: &Value, keys: HandleKeys) -> bool {
+        match value {
+            Value::Array(items) => items.iter().any(|item| walk(item, keys)),
+            Value::Object(object) => {
+                is_descriptor(object)
+                    || object
+                        .get("file")
+                        .and_then(Value::as_str)
+                        .is_some_and(|file| {
+                            !file.is_empty() && file.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+                    || object.iter().any(|(key, value)| {
+                        (keys.contains(key) && holds_handles(value)) || walk(value, keys)
+                    })
+            }
+            _ => false,
+        }
+    }
+    (keys.whole && holds_handles(value)) || walk(value, keys)
+}
+
+/// Calls `visit` with every handle stored under a handle key of `keys`.
+fn visit_handles(value: &Value, keys: HandleKeys, visit: &mut impl FnMut(&str)) {
+    fn strings(value: &Value, visit: &mut impl FnMut(&str)) {
+        match value {
+            Value::String(text) => visit(text),
+            Value::Array(items) => items.iter().filter_map(Value::as_str).for_each(visit),
+            _ => {}
+        }
+    }
+    fn walk(value: &Value, keys: HandleKeys, visit: &mut impl FnMut(&str)) {
+        match value {
+            Value::Array(items) => items.iter().for_each(|item| walk(item, keys, visit)),
+            Value::Object(object) => {
+                for (key, value) in object {
+                    if keys.contains(key) {
+                        strings(value, visit);
+                    }
+                    walk(value, keys, visit);
+                }
+            }
+            _ => {}
+        }
+    }
+    if keys.whole {
+        strings(value, visit);
+    }
+    walk(value, keys, visit);
 }
 
 fn no_counterpart(handle: &str) -> RpcError {
@@ -374,6 +644,29 @@ fn json_result(payload: Payload) -> Value {
     payload.into_json()
 }
 
+/// Whether a global name is one of tsover's helpers (`__tsover_add`, the
+/// `__tsover` namespace, `__tsover__enabled`). Symbols carry escaped names,
+/// where a leading `__` gains a third underscore.
+fn is_helper_name(name: &str) -> bool {
+    name.starts_with("__tsover") || name.starts_with("___tsover")
+}
+
+/// Drops tsover's helpers from completions and symbol lists: they are in
+/// every program's globals, but no client should see them.
+fn hide_helpers(value: &mut Value) {
+    let named = |item: &Value| {
+        item.get("name")
+            .and_then(Value::as_str)
+            .is_some_and(is_helper_name)
+    };
+    if let Some(entries) = value.get_mut("entries").and_then(Value::as_array_mut) {
+        entries.retain(|entry| !named(entry));
+    }
+    if let Value::Array(items) = value {
+        items.retain(|item| !named(item));
+    }
+}
+
 enum Fix {
     None,
     /// Translate node handles and file identities of rewritten files.
@@ -381,7 +674,20 @@ enum Fix {
     /// Map and rewrite a list of diagnostics, then walk.
     Diagnostics(Arc<Snap>, Option<Value>),
     /// Map text edits made to a rewritten file.
-    Edits(Arc<PairedFile>),
+    Edits(Arc<Snap>, Arc<PairedFile>),
+}
+
+impl Fix {
+    fn is_none(&self) -> bool {
+        matches!(self, Fix::None)
+    }
+
+    fn snap(&self) -> Option<&Arc<Snap>> {
+        match self {
+            Fix::None => None,
+            Fix::Walk(snap) | Fix::Diagnostics(snap, _) | Fix::Edits(snap, _) => Some(snap),
+        }
+    }
 }
 
 enum Plan {
@@ -399,33 +705,35 @@ enum Plan {
 }
 
 impl Core {
-    pub fn new(lib_dir: String, cwd: String, case_sensitive: bool, write_callback: bool) -> Self {
+    pub fn new(
+        lib_dir: String,
+        stock_lib_dir: Option<String>,
+        cwd: String,
+        case_sensitive: bool,
+        writer: Writer,
+    ) -> Self {
         Self {
             lib_dir,
-            write_callback,
-            state: Mutex::new(State {
-                cwd,
-                case_sensitive,
-                snapshots: HashMap::new(),
-                paired: 0,
-                known_trees: HashMap::new(),
-                disk: HashMap::new(),
-                callback_files: HashMap::new(),
-            }),
+            stock_lib_dir,
+            writer,
+            state: Mutex::new(State::new(cwd, case_sensitive)),
         }
     }
 
     // --- Paths ------------------------------------------------------------------
 
+    /// The identity of a file name: absolute, with forward slashes, `.` and
+    /// `..` resolved, and lower case where file names are case-insensitive.
+    /// Drive letters are compared without case everywhere, and a UNC path
+    /// keeps its leading `//`.
     fn key_in(state: &State, name: &str) -> String {
         let mut path = name.replace('\\', "/");
-        let absolute = path.starts_with('/')
-            || (path.len() >= 2
-                && path.as_bytes()[1] == b':'
-                && path.as_bytes()[0].is_ascii_alphabetic());
-        if !absolute {
+        let bytes = path.as_bytes();
+        let drive = bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic();
+        if !path.starts_with('/') && !drive {
             path = format!("{}/{}", state.cwd.trim_end_matches('/'), path);
         }
+        let unc = path.starts_with("//") && !path.starts_with("///");
         let mut parts: Vec<&str> = Vec::new();
         for (index, part) in path.split('/').enumerate() {
             match part {
@@ -440,14 +748,19 @@ impl Core {
             }
         }
         let mut key = parts.join("/");
+        if unc {
+            key.insert(0, '/');
+        }
         if key.is_empty() {
             key.push('/');
         }
-        if state.case_sensitive {
-            key
-        } else {
-            key.to_lowercase()
+        if !state.case_sensitive {
+            return key.to_lowercase();
         }
+        if key.as_bytes().get(1) == Some(&b':') {
+            key[..1].make_ascii_lowercase();
+        }
+        key
     }
 
     fn document_key(state: &State, document: &Value) -> Option<String> {
@@ -482,9 +795,16 @@ impl Core {
     }
 
     fn is_user_source(&self, name: &str) -> bool {
-        transform::is_supported_file(name)
-            && !name.starts_with(&self.lib_dir)
-            && !name.contains("/node_modules/")
+        transform::is_supported_file(name) && !self.is_lib_or_package(name)
+    }
+
+    /// Whether a file is one of the compiler's libs or in `node_modules`.
+    fn is_lib_or_package(&self, name: &str) -> bool {
+        let name = name.replace('\\', "/");
+        let lib = name
+            .get(..self.lib_dir.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(&self.lib_dir));
+        lib || name.contains("/node_modules/")
     }
 
     // --- Routing ----------------------------------------------------------------
@@ -498,12 +818,12 @@ impl Core {
             | "release"
             | "createBuildOrchestrator" => return Route::Handle,
             "batchRequests" => {
-                let continued = params
-                    .get("continuationToken")
-                    .and_then(Value::as_str)
-                    .is_some_and(|token| !token.is_empty());
-                if continued {
-                    return Route::Pass;
+                if let Some(token) = continuation_token(params) {
+                    return if token.starts_with(PAGE_TOKEN_PREFIX) {
+                        Route::Handle
+                    } else {
+                        Route::Pass
+                    };
                 }
                 let any = params
                     .get("requests")
@@ -517,6 +837,7 @@ impl Core {
                     });
                 return if any { Route::Handle } else { Route::Pass };
             }
+            _ if LISTS_GLOBALS.contains(&method) => return Route::Handle,
             _ => {}
         }
         let state = lock(&self.state);
@@ -542,38 +863,35 @@ impl Core {
         }
     }
 
-    fn references_paired(state: &State, value: &Value) -> bool {
+    /// Whether a request names a paired snapshot or a user tree of one.
+    fn references_paired(state: &State, params: &Value) -> bool {
+        let mut found = false;
+        visit_handles(params, HandleKeys::REQUEST, &mut |text| {
+            found |= parse_handle(text)
+                .is_some_and(|handle| state.known_trees.contains_key(&handle.file));
+        });
+        found || Self::names_paired(state, params)
+    }
+
+    fn names_paired(state: &State, value: &Value) -> bool {
         match value {
             Value::Object(object) => {
-                if let Some(id) = snapshot_id(object.get("snapshot")) {
-                    if state
-                        .snapshots
-                        .get(&id)
-                        .is_some_and(|snap| snap.is_paired())
-                    {
-                        return true;
-                    }
-                }
-                if is_descriptor(object) {
-                    if let Some(id) = object
+                let paired = snapshot_id(object.get("snapshot"))
+                    .and_then(|id| state.snapshots.get(&id))
+                    .is_some_and(|snap| snap.is_paired());
+                let known_tree = is_descriptor(object)
+                    && object
                         .get("nodeId")
                         .and_then(Value::as_str)
                         .and_then(|id| id.parse().ok())
-                    {
-                        if state.known_trees.contains_key(&id) {
-                            return true;
-                        }
-                    }
-                }
-                object
-                    .values()
-                    .any(|value| Self::references_paired(state, value))
+                        .is_some_and(|id| state.known_trees.contains_key(&id));
+                paired
+                    || known_tree
+                    || object
+                        .values()
+                        .any(|value| Self::names_paired(state, value))
             }
-            Value::Array(items) => items
-                .iter()
-                .any(|item| Self::references_paired(state, item)),
-            Value::String(text) => parse_handle(text)
-                .is_some_and(|handle| state.known_trees.contains_key(&handle.file)),
+            Value::Array(items) => items.iter().any(|item| Self::names_paired(state, item)),
             _ => false,
         }
     }
@@ -600,7 +918,10 @@ impl Core {
             "updateSnapshot" => self.update_snapshot(up, params),
             "getCurrentLanguageServerSnapshot" => self.language_server_snapshot(up, params),
             "release" => self.release(up, params),
-            "batchRequests" => self.batch(up, params),
+            "batchRequests" => match continuation_token(&params) {
+                Some(token) => self.next_page(token, &params),
+                None => self.batch(up, params),
+            },
             "createBuildOrchestrator" => Err(RpcError::new(
                 "tsover: build orchestration (tsc --build through the API) is not supported by tsover yet. \
                  It would build with the stock checker and report every overloaded operator as an error.",
@@ -618,14 +939,14 @@ impl Core {
                 method,
                 params,
                 fix,
-            } => {
-                let result = up.call(&method, &params)?;
-                match (fix, result) {
-                    (Fix::None, result) => Ok(result),
-                    (_, Payload::Binary(bytes)) => Ok(Payload::Binary(bytes)),
-                    (fix, Payload::Json(value)) => Ok(Payload::Json(self.finish(up, &fix, value)?)),
+            } => match up.call(&method, &params)? {
+                Payload::Json(value)
+                    if !fix.is_none() || LISTS_GLOBALS.contains(&method.as_str()) =>
+                {
+                    Ok(Payload::Json(self.finish(up, &method, &fix, value)?))
                 }
-            }
+                result => Ok(result),
+            },
             Plan::Custom {
                 method,
                 params,
@@ -642,7 +963,6 @@ impl Core {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let page_size = params.get("maxResponseBytesPerPage").cloned();
         let mut responses: Vec<Value> = Vec::with_capacity(requests.len());
         // Consecutive requests that need one round trip each are sent as one batch.
         let mut run: Vec<(String, Value, Fix)> = Vec::new();
@@ -658,27 +978,17 @@ impl Core {
                 .iter()
                 .map(|(method, params, _)| json!({ "method": method, "params": params }))
                 .collect();
-            let mut batch = json!({ "requests": requests });
-            if let Some(size) = &page_size {
-                batch["maxResponseBytesPerPage"] = size.clone();
-            }
-            let mut page = json_result(up.call("batchRequests", &batch)?);
+            let mut page = json_result(up.call("batchRequests", &json!({ "requests": requests }))?);
             let mut results: Vec<Value> = page
                 .get_mut("responses")
                 .and_then(Value::as_array_mut)
                 .map(std::mem::take)
                 .unwrap_or_default();
-            while let Some(token) = page
-                .get("continuationToken")
-                .and_then(Value::as_str)
-                .filter(|token| !token.is_empty())
-                .map(str::to_string)
-            {
-                let mut next = json!({ "requests": [], "continuationToken": token });
-                if let Some(size) = &page_size {
-                    next["maxResponseBytesPerPage"] = size.clone();
-                }
-                page = json_result(up.call("batchRequests", &next)?);
+            while let Some(token) = continuation_token(&page).map(str::to_string) {
+                page = json_result(up.call(
+                    "batchRequests",
+                    &json!({ "requests": [], "continuationToken": token }),
+                )?);
                 results.extend(
                     page.get_mut("responses")
                         .and_then(Value::as_array_mut)
@@ -691,12 +1001,13 @@ impl Core {
                     .get("error")
                     .and_then(Value::as_str)
                     .is_some_and(|error| !error.is_empty());
-                if !failed {
+                let fixed = !fix.is_none() || LISTS_GLOBALS.contains(&method.as_str());
+                if !failed && fixed {
                     let value = result
                         .get_mut("result")
                         .map(Value::take)
                         .unwrap_or(Value::Null);
-                    match self.finish(up, &fix, value) {
+                    match self.finish(up, &method, &fix, value) {
                         Ok(value) => result["result"] = value,
                         Err(error) => result = error_response(&method, error),
                     }
@@ -754,7 +1065,50 @@ impl Core {
             }
         }
         flush(&mut run, &mut responses)?;
-        Ok(Payload::Json(json!({ "responses": responses })))
+        let page_size = params
+            .get("maxResponseBytesPerPage")
+            .and_then(Value::as_u64);
+        Ok(Payload::Json(self.page(responses.into(), page_size)))
+    }
+
+    /// The first page of a batch's responses, as the server pages them: as
+    /// many as fit into `page_size` bytes, at least one. The rest waits for
+    /// the continuation token the page carries.
+    fn page(&self, mut responses: VecDeque<Value>, page_size: Option<u64>) -> Value {
+        let Some(page_size) = page_size.filter(|size| *size > 0) else {
+            return json!({ "responses": Vec::from(responses) });
+        };
+        let mut page = Vec::new();
+        let mut used = 0u64;
+        while let Some(response) = responses.front() {
+            let size = serde_json::to_vec(response).map_or(0, |bytes| bytes.len() as u64);
+            if !page.is_empty() && used + size > page_size {
+                break;
+            }
+            used += size;
+            page.extend(responses.pop_front());
+        }
+        if responses.is_empty() {
+            return json!({ "responses": page });
+        }
+        let mut state = lock(&self.state);
+        state.next_token += 1;
+        let token = format!("{PAGE_TOKEN_PREFIX}{}", state.next_token);
+        state.pages.insert(token.clone(), responses);
+        json!({ "responses": page, "continuationToken": token })
+    }
+
+    fn next_page(&self, token: &str, params: &Value) -> Result<Payload, RpcError> {
+        let responses = lock(&self.state)
+            .pages
+            .remove(token)
+            .ok_or_else(|| RpcError::new(format!("tsover: unknown continuation token {token}")))?;
+        // Like the stock server, the limit is the continuation request's own:
+        // without one, the rest comes in one page.
+        let page_size = params
+            .get("maxResponseBytesPerPage")
+            .and_then(Value::as_u64);
+        Ok(Payload::Json(self.page(responses, page_size)))
     }
 
     // --- Planning ---------------------------------------------------------------
@@ -798,37 +1152,92 @@ impl Core {
     }
 
     fn visit_tree_ids(value: &Value, visit: &mut impl FnMut(u64)) {
-        match value {
-            Value::String(text) => {
-                if let Some(handle) = parse_handle(text) {
-                    visit(handle.file);
-                }
+        visit_handles(value, HandleKeys::REQUEST, &mut |text| {
+            if let Some(handle) = parse_handle(text) {
+                visit(handle.file);
             }
+        });
+        fn descriptors(value: &Value, visit: &mut impl FnMut(u64)) {
+            match value {
+                Value::Array(items) => items.iter().for_each(|item| descriptors(item, visit)),
+                Value::Object(object) => {
+                    if is_descriptor(object) {
+                        if let Some(id) = object
+                            .get("nodeId")
+                            .and_then(Value::as_str)
+                            .and_then(|id| id.parse().ok())
+                        {
+                            visit(id);
+                        }
+                    }
+                    object.values().for_each(|item| descriptors(item, visit));
+                }
+                _ => {}
+            }
+        }
+        descriptors(value, visit);
+    }
+
+    fn paired_file(
+        &self,
+        snap: &Snap,
+        project: Option<&Value>,
+        document: Option<&Value>,
+    ) -> Option<Arc<PairedFile>> {
+        let key = Self::document_key(&lock(&self.state), document?)?;
+        snap.file(project, &key).cloned()
+    }
+
+    /// Points the project handles of a request at the checked snapshot, for
+    /// projects it gave a handle of its own.
+    fn to_checked(snap: &Snap, params: &mut Value) {
+        if snap.checked_handles.is_empty() {
+            return;
+        }
+        Self::map_projects(params, &|handle| snap.checked_handle(handle).clone());
+    }
+
+    /// The reverse of [`Self::to_checked`], for answers.
+    fn from_checked(snap: &Snap, value: &mut Value) {
+        if snap.checked_handles.is_empty() {
+            return;
+        }
+        let plain: HashMap<String, Value> = snap
+            .checked_handles
+            .iter()
+            .filter_map(|(plain, checked)| {
+                Some((handle_key(checked), serde_json::from_str(plain).ok()?))
+            })
+            .collect();
+        Self::map_projects(value, &|handle| {
+            plain
+                .get(&handle_key(handle))
+                .cloned()
+                .unwrap_or_else(|| handle.clone())
+        });
+    }
+
+    /// Replaces project handles: `project` fields, and the `handle` of a
+    /// project description.
+    fn map_projects(value: &mut Value, map: &impl Fn(&Value) -> Value) {
+        match value {
             Value::Array(items) => items
-                .iter()
-                .for_each(|item| Self::visit_tree_ids(item, visit)),
+                .iter_mut()
+                .for_each(|item| Self::map_projects(item, map)),
             Value::Object(object) => {
-                if is_descriptor(object) {
-                    if let Some(id) = object
-                        .get("nodeId")
-                        .and_then(Value::as_str)
-                        .and_then(|id| id.parse().ok())
-                    {
-                        visit(id);
+                let describes_project =
+                    object.contains_key("id") && object.contains_key("currentDirectory");
+                for (key, item) in object.iter_mut() {
+                    let is_handle = key == "project" || (describes_project && key == "handle");
+                    if is_handle && item.is_number() {
+                        *item = map(item);
+                    } else {
+                        Self::map_projects(item, map);
                     }
                 }
-                object
-                    .values()
-                    .for_each(|item| Self::visit_tree_ids(item, visit));
             }
             _ => {}
         }
-    }
-
-    fn paired_file(&self, snap: &Snap, document: Option<&Value>) -> Option<Arc<PairedFile>> {
-        let state = lock(&self.state);
-        let key = Self::document_key(&state, document?)?;
-        snap.files.get(&key).cloned()
     }
 
     fn plan(&self, up: &dyn Upstream, method: &str, mut params: Value) -> Result<Plan, RpcError> {
@@ -839,14 +1248,19 @@ impl Core {
                 fix: Fix::None,
             });
         };
-        let forward = |params: Value, fix: Fix| Plan::Forward {
-            method: method.to_string(),
-            params,
-            fix,
+        let project = params.get("project").cloned();
+        let forward = |mut params: Value, fix: Fix| {
+            Self::to_checked(&snap, &mut params);
+            Plan::Forward {
+                method: method.to_string(),
+                params,
+                fix,
+            }
         };
+        let file = self.paired_file(&snap, project.as_ref(), params.get("file"));
         match method {
             "getSourceFile" => {
-                return Ok(match self.paired_file(&snap, params.get("file")) {
+                return Ok(match file {
                     Some(_) => Plan::Custom {
                         method: method.to_string(),
                         params,
@@ -866,7 +1280,7 @@ impl Core {
         }
 
         // Positions in a rewritten file.
-        if let Some(file) = self.paired_file(&snap, params.get("file")) {
+        if let Some(file) = &file {
             if let Some(position) = params.get("position").and_then(Value::as_u64) {
                 params["position"] = json!(file.virtual_position(position as u32));
             }
@@ -878,7 +1292,7 @@ impl Core {
                 }
             }
         }
-        if mentions_files(&params) {
+        if mentions_files(&params, HandleKeys::REQUEST) {
             self.ensure_all(up, &snap)?;
             if method == "getReferencedSymbolsForNode" {
                 // The position is in the node's file.
@@ -897,10 +1311,10 @@ impl Core {
         }
 
         let fix = if DIAGNOSTIC_METHODS.contains(&method) {
-            Fix::Diagnostics(snap.clone(), params.get("project").cloned())
+            Fix::Diagnostics(snap.clone(), project)
         } else if method == "getImportAdderEdits" {
-            match self.paired_file(&snap, params.get("file")) {
-                Some(file) => Fix::Edits(file),
+            match file {
+                Some(file) => Fix::Edits(snap.clone(), file),
                 None => Fix::Walk(snap.clone()),
             }
         } else {
@@ -909,29 +1323,37 @@ impl Core {
         Ok(forward(params, fix))
     }
 
-    fn finish(&self, up: &dyn Upstream, fix: &Fix, mut value: Value) -> Result<Value, RpcError> {
-        match fix {
-            Fix::None => Ok(value),
+    fn finish(
+        &self,
+        up: &dyn Upstream,
+        method: &str,
+        fix: &Fix,
+        value: Value,
+    ) -> Result<Value, RpcError> {
+        let mut value = match fix {
+            Fix::None => value,
             Fix::Walk(snap) => {
-                if mentions_files(&value) {
+                let mut value = value;
+                if mentions_files(&value, HandleKeys::response(method)) {
                     self.ensure_all(up, snap)?;
-                    self.translate_response(snap, &mut value);
+                    self.translate_response(snap, method, &mut value);
                 }
-                Ok(value)
+                value
             }
-            Fix::Diagnostics(snap, project) => {
-                if let Value::Array(items) = value {
+            Fix::Diagnostics(snap, project) => match value {
+                Value::Array(items) => {
                     let mut value =
                         Value::Array(self.rewrite_diagnostics(snap, project.as_ref(), items));
-                    if mentions_files(&value) {
+                    if mentions_files(&value, HandleKeys::response(method)) {
                         self.ensure_all(up, snap)?;
-                        self.translate_response(snap, &mut value);
+                        self.translate_response(snap, method, &mut value);
                     }
-                    return Ok(value);
+                    value
                 }
-                Ok(value)
-            }
-            Fix::Edits(file) => {
+                value => value,
+            },
+            Fix::Edits(_, file) => {
+                let mut value = value;
                 if let Value::Array(edits) = &mut value {
                     for edit in edits.iter_mut() {
                         let (Some(pos), Some(end)) = (
@@ -952,10 +1374,25 @@ impl Core {
                         edit["end"] = json!(file.original_utf16(stop));
                     }
                 }
-                Ok(value)
+                value
             }
+        };
+        if let Some(snap) = fix.snap() {
+            Self::from_checked(snap, &mut value);
         }
+        if LISTS_GLOBALS.contains(&method) {
+            hide_helpers(&mut value);
+        }
+        Ok(value)
     }
+}
+
+/// The continuation token of a `batchRequests` request or answer, if any.
+fn continuation_token(value: &Value) -> Option<&str> {
+    value
+        .get("continuationToken")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
 }
 
 #[cfg(test)]
@@ -981,21 +1418,88 @@ mod tests {
 
     #[test]
     fn keys_are_absolute_and_normalized() {
-        let state = State {
-            cwd: "/Work/Project".into(),
-            case_sensitive: false,
-            snapshots: HashMap::new(),
-            paired: 0,
-            known_trees: HashMap::new(),
-            disk: HashMap::new(),
-            callback_files: HashMap::new(),
-        };
+        let state = State::new("/Work/Project".into(), false);
         assert_eq!(Core::key_in(&state, "src/./A.ts"), "/work/project/src/a.ts");
         assert_eq!(Core::key_in(&state, "/x/y/../z.ts"), "/x/z.ts");
         assert_eq!(
             Core::document_key(&state, &json!({ "uri": "file:///Work/My%20Dir/a.ts" })).unwrap(),
             "/work/my dir/a.ts"
         );
+        // Windows spellings of one file are one key.
+        for name in [
+            r"D:\a\Src\errors.ts",
+            "d:/a/Src/./errors.ts",
+            "D:/a/x/../Src/errors.ts",
+        ] {
+            assert_eq!(Core::key_in(&state, name), "d:/a/src/errors.ts");
+        }
+        assert_eq!(
+            Core::key_in(&state, r"\\server\share\a.ts"),
+            "//server/share/a.ts"
+        );
+        // Drive letters have no case even where file names do.
+        let sensitive = State::new("C:/Work".into(), true);
+        assert_eq!(Core::key_in(&sensitive, "Src/A.ts"), "c:/Work/Src/A.ts");
+        assert_eq!(
+            Core::key_in(&sensitive, r"C:\Work\Src\A.ts"),
+            "c:/Work/Src/A.ts"
+        );
+    }
+
+    #[test]
+    fn symbolic_links_lead_to_their_targets() {
+        let state = State::new("/w".into(), true);
+        let mut request = json!({
+            "kind": "layer",
+            "files": { "/w/b.ts": "b" },
+            "symlinks": {
+                "/w/a.ts": { "target": "b.ts" },
+                "/w/lib": { "target": "/opt/lib", "host": true },
+            },
+        });
+        let fs = Core::derive_fs_in(&state, &ClientFs::default(), &mut request);
+        assert!(matches!(fs.lookup("/w/a.ts"), Source::Known(Some(text)) if &*text == "b"));
+        assert!(
+            matches!(fs.lookup("/w/lib/x.d.ts"), Source::Host(path) if path == "/opt/lib/x.d.ts")
+        );
+        assert!(matches!(fs.lookup("/w/c.ts"), Source::Host(path) if path == "/w/c.ts"));
+    }
+
+    #[test]
+    fn helpers_are_hidden_from_lists_of_names() {
+        let mut completions = json!({ "entries": [{ "name": "__tsover_add" }, { "name": "x" }] });
+        hide_helpers(&mut completions);
+        assert_eq!(completions, json!({ "entries": [{ "name": "x" }] }));
+        let mut symbols = json!([
+            { "name": "___tsover_add" },
+            { "name": "___tsover__enabled" },
+            { "name": "__tsover" },
+            { "name": "y" },
+        ]);
+        hide_helpers(&mut symbols);
+        assert_eq!(symbols, json!([{ "name": "y" }]));
+    }
+
+    #[test]
+    fn only_protocol_fields_carry_handles() {
+        let request = json!({ "snapshot": 2, "value": "1.#163", "location": "4.#9" });
+        let mut seen = Vec::new();
+        visit_handles(&request, HandleKeys::REQUEST, &mut |text| {
+            seen.push(text.to_string())
+        });
+        assert_eq!(seen, ["4.#9"]);
+        assert!(!mentions_files(
+            &json!({ "value": "1.#163" }),
+            HandleKeys::REQUEST
+        ));
+        assert!(mentions_files(
+            &json!(["1.2.#3./a.ts"]),
+            HandleKeys::response("getReferencesToSymbolInFile")
+        ));
+        assert!(!mentions_files(
+            &json!(["1.2.#3./a.ts"]),
+            HandleKeys::response("typeToString")
+        ));
     }
 
     /// A server that answers from a script and records what it was asked.
@@ -1025,6 +1529,10 @@ mod tests {
                 _ => json!(null),
             }))
         }
+
+        fn call_client(&self, method: &str, _: &Value) -> Result<Value, RpcError> {
+            Err(RpcError::new(format!("no client to call {method}")))
+        }
     }
 
     fn scripted() -> (Core, Scripted) {
@@ -1033,7 +1541,7 @@ mod tests {
             "/tests/fixtures/errors/errors.ts"
         )
         .to_string();
-        let core = Core::new("/lib".into(), "/".into(), true, false);
+        let core = Core::new("/lib".into(), None, "/".into(), true, Writer::Disk);
         let upstream = Scripted {
             file,
             next_snapshot: std::cell::Cell::new(0),

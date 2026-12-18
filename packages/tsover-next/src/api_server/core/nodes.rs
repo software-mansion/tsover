@@ -12,7 +12,7 @@ impl Core {
     ) -> Result<Decoded, RpcError> {
         let tree = encoded::decode(bytes)
             .map_err(|error| RpcError::new(format!("tsover: {file_name}: {error}")))?;
-        if without_bom(&tree.text) != expected {
+        if without_bom(&tree.text) != without_bom(expected) {
             return Err(RpcError::new(format!(
                 "tsover: the server's copy of {file_name} is not the text tsover rewrote. \
                  It probably changed on disk without a fileNotifications entry; create or update a snapshot that reports the change."
@@ -25,12 +25,13 @@ impl Core {
         &self,
         up: &dyn Upstream,
         snapshot: u64,
+        project: &Value,
         file: &PairedFile,
         expected: &str,
     ) -> Result<Decoded, RpcError> {
         let payload = up.call(
             "getSourceFile",
-            &json!({ "snapshot": snapshot, "project": file.project, "file": file.file_name }),
+            &json!({ "snapshot": snapshot, "project": project, "file": file.file_name }),
         )?;
         let bytes = source_bytes(&payload)?.ok_or_else(|| {
             RpcError::new(format!(
@@ -49,10 +50,13 @@ impl Core {
         }
     }
 
+    /// Both trees of a file, paired, fetched from `project`, a project whose
+    /// program has this version of the file.
     pub(super) fn ensure_pair(
         &self,
         up: &dyn Upstream,
         snap: &Snap,
+        project: &Value,
         file: &PairedFile,
     ) -> Result<Arc<FilePair>, RpcError> {
         if let Some(pair) = lock(&file.pair).clone() {
@@ -60,9 +64,10 @@ impl Core {
         }
         let original = match lock(&file.original_tree).clone() {
             Some(tree) => tree,
-            None => Arc::new(self.fetch_tree(up, snap.plain, file, &file.original)?),
+            None => Arc::new(self.fetch_tree(up, snap.plain, project, file, &file.original)?),
         };
-        let rewritten = self.fetch_tree(up, snap.id, file, file.virtual_text())?;
+        let checked = snap.checked_handle(project);
+        let rewritten = self.fetch_tree(up, snap.id, checked, file, file.virtual_text())?;
         let pairing = Pairing::new(&original, &rewritten, &file.transformed.map);
         let pair = Arc::new(FilePair {
             original,
@@ -75,16 +80,19 @@ impl Core {
     }
 
     pub(super) fn ensure_all(&self, up: &dyn Upstream, snap: &Snap) -> Result<(), RpcError> {
-        for file in snap.files.values() {
-            self.ensure_pair(up, snap, file)?;
+        for (project, file) in snap.unique_files() {
+            self.ensure_pair(up, snap, &project, &file)?;
         }
         Ok(())
     }
 
     pub(super) fn pairs(snap: &Snap) -> Vec<(Arc<PairedFile>, Arc<FilePair>)> {
-        snap.files
-            .values()
-            .filter_map(|file| lock(&file.pair).clone().map(|pair| (file.clone(), pair)))
+        snap.unique_files()
+            .into_iter()
+            .filter_map(|(_, file)| {
+                let pair = lock(&file.pair).clone()?;
+                Some((file, pair))
+            })
             .collect()
     }
 
@@ -109,28 +117,32 @@ impl Core {
             .iter()
             .map(|(_, pair)| (pair.original.node_id, &**pair))
             .collect();
+        fn handle(
+            text: &mut String,
+            by_original: &HashMap<u64, &FilePair>,
+        ) -> Result<(), RpcError> {
+            let Some(parsed) = parse_handle(text) else {
+                return Ok(());
+            };
+            let Some(pair) = by_original.get(&parsed.file) else {
+                return Ok(());
+            };
+            let index = pair
+                .pairing
+                .rewritten_of(parsed.index)
+                .ok_or_else(|| no_counterpart(text))?;
+            let id = pair.rewritten.node_id;
+            *text = match (parsed.kind, parsed.path) {
+                (Some(_), Some(path)) => {
+                    let kind = pair.rewritten.nodes[index as usize].kind;
+                    format!("{index}.{kind}.#{id}.{path}")
+                }
+                _ => format!("{index}.#{id}"),
+            };
+            Ok(())
+        }
         fn walk(value: &mut Value, by_original: &HashMap<u64, &FilePair>) -> Result<(), RpcError> {
             match value {
-                Value::String(text) => {
-                    let Some(handle) = parse_handle(text) else {
-                        return Ok(());
-                    };
-                    let Some(pair) = by_original.get(&handle.file) else {
-                        return Ok(());
-                    };
-                    let index = pair
-                        .pairing
-                        .rewritten_of(handle.index)
-                        .ok_or_else(|| no_counterpart(text))?;
-                    let id = pair.rewritten.node_id;
-                    *text = match (handle.kind, handle.path) {
-                        (Some(_), Some(path)) => {
-                            let kind = pair.rewritten.nodes[index as usize].kind;
-                            format!("{index}.{kind}.#{id}.{path}")
-                        }
-                        _ => format!("{index}.#{id}"),
-                    };
-                }
                 Value::Array(items) => {
                     for item in items {
                         walk(item, by_original)?;
@@ -165,7 +177,20 @@ impl Core {
                             object.insert("index".into(), json!(mapped));
                         }
                     }
-                    for item in object.values_mut() {
+                    for (key, item) in object.iter_mut() {
+                        if HandleKeys::REQUEST.contains(key) {
+                            match item {
+                                Value::String(text) => handle(text, by_original)?,
+                                Value::Array(items) => {
+                                    for item in items {
+                                        if let Value::String(text) = item {
+                                            handle(text, by_original)?;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         walk(item, by_original)?;
                     }
                 }
@@ -176,8 +201,8 @@ impl Core {
         walk(params, &by_original)
     }
 
-    /// Rewritten trees to user trees, in a response.
-    pub(super) fn translate_response(&self, snap: &Snap, value: &mut Value) {
+    /// Rewritten trees to user trees, in the answer to `method`.
+    pub(super) fn translate_response(&self, snap: &Snap, method: &str, value: &mut Value) {
         let pairs = Self::pairs(snap);
         if pairs.is_empty() {
             return;
@@ -209,7 +234,8 @@ impl Core {
                 _ => format!("{index}.#{id}"),
             }))
         }
-        fn walk(value: &mut Value, by_rewritten: &HashMap<u64, &FilePair>) {
+        /// A value under a handle key: one handle, or a list of them.
+        fn handles(value: &mut Value, by_rewritten: &HashMap<u64, &FilePair>) {
             match value {
                 Value::String(text) => {
                     if let Some(Some(mapped)) = handle(text, by_rewritten, false) {
@@ -217,30 +243,31 @@ impl Core {
                     }
                 }
                 Value::Array(items) => {
-                    let all_handles = !items.is_empty()
-                        && items.iter().all(|item| {
-                            item.as_str()
-                                .is_some_and(|text| parse_handle(text).is_some())
-                        });
-                    if all_handles {
-                        // Lists of references: copies of an operand the rewrite
-                        // made have no place in the user's text.
-                        let mut seen = HashSet::new();
-                        items.retain_mut(|item| {
-                            let text = item.as_str().unwrap_or_default().to_string();
-                            match handle(&text, by_rewritten, true) {
-                                Some(None) => false,
-                                Some(Some(mapped)) => {
-                                    *item = Value::String(mapped.clone());
-                                    seen.insert(mapped)
-                                }
-                                None => seen.insert(text),
+                    // Lists of references: copies of an operand the rewrite
+                    // made have no place in the user's text.
+                    let mut seen = HashSet::new();
+                    items.retain_mut(|item| {
+                        let Some(text) = item.as_str().map(str::to_string) else {
+                            return true;
+                        };
+                        match handle(&text, by_rewritten, true) {
+                            Some(None) => false,
+                            Some(Some(mapped)) => {
+                                *item = Value::String(mapped.clone());
+                                seen.insert(mapped)
                             }
-                        });
-                        return;
-                    }
+                            None => seen.insert(text),
+                        }
+                    });
+                }
+                _ => {}
+            }
+        }
+        fn walk(value: &mut Value, keys: HandleKeys, by_rewritten: &HashMap<u64, &FilePair>) {
+            match value {
+                Value::Array(items) => {
                     for item in items {
-                        walk(item, by_rewritten);
+                        walk(item, keys, by_rewritten);
                     }
                 }
                 Value::Object(object) => {
@@ -262,13 +289,20 @@ impl Core {
                     if let Some(pair) = compact.and_then(|id| by_rewritten.get(&id)) {
                         object.insert("file".into(), json!(pair.original.node_id.to_string()));
                     }
-                    for item in object.values_mut() {
-                        walk(item, by_rewritten);
+                    for (key, item) in object.iter_mut() {
+                        if keys.contains(key) {
+                            handles(item, by_rewritten);
+                        }
+                        walk(item, keys, by_rewritten);
                     }
                 }
                 _ => {}
             }
         }
-        walk(value, &by_rewritten);
+        let keys = HandleKeys::response(method);
+        if keys.whole {
+            handles(value, &by_rewritten);
+        }
+        walk(value, keys, &by_rewritten);
     }
 }

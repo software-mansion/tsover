@@ -17,9 +17,9 @@ use std::io::{BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
-use crate::upstream::Upstream;
+use crate::upstream::{self, Upstream};
 
-pub use self::core::Core;
+pub use self::core::{Core, Writer};
 
 /// The `--api` options tsover needs to know about. Everything else is the
 /// server's business and is handed to it unchanged.
@@ -28,8 +28,8 @@ struct Options {
     pipe: Option<String>,
     cwd: Option<String>,
     case_sensitive: Option<bool>,
-    /// `--callbacks` includes a `writeFile` the client implements.
-    write_callback: bool,
+    /// What `--callbacks` says about `writeFile`.
+    writer: Writer,
     /// Arguments for the stock server, without `--pipe`.
     forwarded: Vec<String>,
 }
@@ -42,7 +42,7 @@ fn parse(args: &[String]) -> Options {
         pipe: None,
         cwd: None,
         case_sensitive: None,
-        write_callback: false,
+        writer: Writer::Disk,
         forwarded: Vec::new(),
     };
     let mut index = 0;
@@ -105,13 +105,26 @@ fn parse(args: &[String]) -> Options {
                         options.forwarded.push(value.clone());
                     }
                 }
-                options.write_callback = value
-                    .is_some_and(|value| value.split(',').any(|name| name.trim() == "writeFile"));
+                options.writer = value.as_deref().map_or(Writer::Disk, writer);
             }
             _ => options.forwarded.push(argument.clone()),
         }
     }
     options
+}
+
+/// The writer a `--callbacks` list configures: `writeFile` for the
+/// client's function, `writeFile:noop` or `writeFile:error` for a sentinel.
+fn writer(callbacks: &str) -> Writer {
+    callbacks
+        .split(',')
+        .find_map(|entry| match entry.trim() {
+            "writeFile" => Some(Writer::Callback),
+            "writeFile:noop" => Some(Writer::Noop),
+            "writeFile:error" => Some(Writer::Refuse),
+            _ => None,
+        })
+        .unwrap_or(Writer::Disk)
 }
 
 fn default_case_sensitivity() -> bool {
@@ -143,11 +156,13 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
     };
     let core = Core::new(
         upstream.lib_dir.to_string_lossy().replace('\\', "/"),
+        upstream::stock_lib_dir(&upstream.lib_dir)
+            .map(|dir| dir.to_string_lossy().replace('\\', "/")),
         cwd.replace('\\', "/"),
         options
             .case_sensitive
             .unwrap_or_else(default_case_sensitivity),
-        options.write_callback,
+        options.writer,
     );
 
     let (client_in, client_out): (Box<dyn Read + Send>, Box<dyn Write + Send>) = match &options.pipe
@@ -226,9 +241,22 @@ mod tests {
                 "--callbacks=readFile,fileExists"
             ])
         );
+        assert_eq!(options.writer, Writer::Disk);
         let options = parse(&strings(&["--api", "-async", "--pipe=/tmp/x"]));
         assert!(options.asynchronous);
         assert_eq!(options.pipe.as_deref(), Some("/tmp/x"));
         assert_eq!(options.forwarded, strings(&["--api", "-async"]));
+    }
+
+    #[test]
+    fn the_writer_follows_the_callbacks() {
+        for (callbacks, expected) in [
+            ("--callbacks=readFile,writeFile", Writer::Callback),
+            ("--callbacks=writeFile:noop,readFile", Writer::Noop),
+            ("--callbacks=writeFile:error", Writer::Refuse),
+            ("--callbacks=readFile,removeFile:noop", Writer::Disk),
+        ] {
+            assert_eq!(parse(&strings(&["--api", callbacks])).writer, expected);
+        }
     }
 }

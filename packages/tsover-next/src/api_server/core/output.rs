@@ -2,6 +2,16 @@
 //! the right snapshot, and diagnostics moved back into the user's text.
 
 use super::*;
+use crate::sourcemap::{self, TextMapping};
+
+/// Whether an emitted file is JavaScript, or the source map of JavaScript.
+fn is_javascript(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let lower = lower.strip_suffix(".map").unwrap_or(&lower);
+    [".js", ".mjs", ".cjs", ".jsx"]
+        .iter()
+        .any(|extension| lower.ends_with(extension))
+}
 
 pub(super) fn severity_category(severity: Severity) -> i64 {
     match severity {
@@ -114,9 +124,11 @@ impl Core {
         params: Value,
         snap: &Arc<Snap>,
     ) -> Result<Payload, RpcError> {
+        let project = params.get("project").cloned();
         match method {
             "getSourceFile" => {
-                let Some(file) = self.paired_file(snap, params.get("file")) else {
+                let Some(file) = self.paired_file(snap, project.as_ref(), params.get("file"))
+                else {
                     return up.call(method, &params);
                 };
                 let mut redirected = params.clone();
@@ -136,8 +148,11 @@ impl Core {
                 up.call(method, &redirected)
             }
             "getDeclarationEmit" => {
-                let mut result = json_result(up.call(method, &params)?);
-                self.fix_emit_diagnostics(up, snap, params.get("project"), &mut result)?;
+                let mut checked = params;
+                Self::to_checked(snap, &mut checked);
+                let mut result = json_result(up.call(method, &checked)?);
+                self.fix_emit_diagnostics(up, snap, project.as_ref(), &mut result)?;
+                self.remap_declaration_maps(snap, project.as_ref(), &mut result);
                 Ok(Payload::Json(result))
             }
             _ => up.call(method, &params),
@@ -154,12 +169,17 @@ impl Core {
         if let Some(diagnostics) = result.get_mut("diagnostics") {
             let items = std::mem::take(diagnostics.as_array_mut().unwrap_or(&mut Vec::new()));
             let fixed = Value::Array(self.rewrite_diagnostics(snap, project, items));
-            *diagnostics = self.finish(up, &Fix::Walk(snap.clone()), fixed)?;
+            *diagnostics = self.finish(up, "", &Fix::Walk(snap.clone()), fixed)?;
         }
         Ok(())
     }
 
-    /// JavaScript from the plain snapshot, declarations from the checked one.
+    /// Emit as the checked program decides it: whether `noEmitOnError`
+    /// holds it back, and which files it writes, are the compiler's answer
+    /// for the program the user meant. JavaScript of rewritten files comes
+    /// from the plain program, and declaration maps point into the user's
+    /// text. `emit` then writes what `emitToString` returns, through the
+    /// writer the client configured.
     pub(super) fn emit(
         &self,
         up: &dyn Upstream,
@@ -167,141 +187,29 @@ impl Core {
         params: Value,
         snap: &Arc<Snap>,
     ) -> Result<Payload, RpcError> {
-        let only = params
-            .get("emitOnly")
-            .and_then(Value::as_u64)
-            .unwrap_or(EMIT_ALL);
-        let skipped = |value: &Value| {
-            value
-                .get("emitSkipped")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        };
-        let mut javascript = None;
-        let mut declarations = None;
-        if only != EMIT_DTS {
-            let mut request = params.clone();
-            request["snapshot"] = json!(snap.plain);
-            request["emitOnly"] = json!(EMIT_JS);
-            javascript = Some(json_result(up.call(method, &request)?));
+        let project = params.get("project").cloned();
+        let mut checked = params;
+        Self::to_checked(snap, &mut checked);
+        let mut output = json_result(up.call("emitToString", &checked)?);
+        self.fix_emit_diagnostics(up, snap, project.as_ref(), &mut output)?;
+        let skipped = output
+            .get("emitSkipped")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !skipped {
+            self.restore_javascript(up, snap, project.as_ref(), &mut output)?;
+            self.remap_declaration_maps(snap, project.as_ref(), &mut output);
         }
-        if only != EMIT_JS {
-            let mut request = params.clone();
-            request["emitOnly"] = json!(EMIT_DTS);
-            let mut result = json_result(up.call(method, &request)?);
-            self.fix_emit_diagnostics(up, snap, params.get("project"), &mut result)?;
-            declarations = Some(result);
-        }
-        if let Some(part) = javascript.as_mut().filter(|part| skipped(part)) {
-            // `noEmitOnError` held back JavaScript because of the errors the
-            // plain program has and tsover hides. Whether there really are
-            // errors is for the checked program to say.
-            let gate = match &declarations {
-                Some(declarations) => (skipped(declarations), Vec::new()),
-                None => {
-                    let mut request = params.clone();
-                    request["emitOnly"] = json!(EMIT_DTS);
-                    let mut probe = json_result(up.call("emitToString", &request)?);
-                    self.fix_emit_diagnostics(up, snap, params.get("project"), &mut probe)?;
-                    let diagnostics = probe
-                        .get("diagnostics")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    (skipped(&probe), diagnostics)
-                }
-            };
-            match gate {
-                (true, diagnostics) => part["diagnostics"] = Value::Array(diagnostics),
-                (false, _) => *part = self.ungated_javascript(up, method, &params, snap)?,
-            }
-        }
-        let mut parts: Vec<Value> = javascript.into_iter().chain(declarations).collect();
-        let mut merged = parts.remove(0);
-        for part in parts {
-            merged["emitSkipped"] = json!(skipped(&merged) && skipped(&part));
-            for field in [
-                "diagnostics",
-                "emittedFiles",
-                "emittedFilesContents",
-                "outputFiles",
-            ] {
-                if let Some(items) = part.get(field).and_then(Value::as_array) {
-                    if let Some(target) = merged.get_mut(field).and_then(Value::as_array_mut) {
-                        target.extend(items.iter().cloned());
-                    } else {
-                        merged[field] = Value::Array(items.clone());
-                    }
-                }
-            }
-        }
-        Ok(Payload::Json(merged))
-    }
-
-    /// JavaScript for every file of the plain program, regardless of
-    /// `noEmitOnError`, in the shape `method` answers with.
-    pub(super) fn ungated_javascript(
-        &self,
-        up: &dyn Upstream,
-        method: &str,
-        params: &Value,
-        snap: &Snap,
-    ) -> Result<Value, RpcError> {
-        let names = json_result(up.call(
-            "getSourceFileNames",
-            &json!({ "snapshot": snap.plain, "project": params.get("project") }),
-        )?);
-        let sources: Vec<&Value> = names
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|name| {
-                name.as_str().is_some_and(|name| {
-                    let lower = name.to_ascii_lowercase();
-                    !name.starts_with(&self.lib_dir)
-                        && !name.contains("/node_modules/")
-                        && ![".d.ts", ".d.mts", ".d.cts", ".json"]
-                            .iter()
-                            .any(|extension| lower.ends_with(extension))
-                })
-            })
-            .collect();
-        let output = json_result(up.call(
-            "getJavaScriptEmit",
-            &json!({ "snapshot": snap.plain, "project": params.get("project"), "files": sources }),
-        )?);
         if method == "emitToString" {
-            return Ok(output);
+            return Ok(Payload::Json(output));
         }
         let files = output
             .get("outputFiles")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let names: Vec<Value> = files
-            .iter()
-            .filter_map(|file| file.get("fileName").cloned())
-            .collect();
-        let texts: Vec<Value> = files
-            .iter()
-            .filter_map(|file| file.get("text").cloned())
-            .collect();
-        let mut result = json!({
-            "emitSkipped": false,
-            "diagnostics": output.get("diagnostics").cloned().unwrap_or_else(|| json!([])),
-            "emittedFiles": names,
-            "emittedFilesContents": [],
-        });
-        if snap.fs.full {
-            result["emittedFilesContents"] = Value::Array(texts);
-            return Ok(result);
-        }
-        if self.write_callback {
-            return Err(RpcError::new(
-                "tsover: with noEmitOnError, tsover writes JavaScript itself, which it cannot do through the writeFile callback. \
-                 Use emitToString, or a full file system.",
-            ));
-        }
+        let mut names = Vec::with_capacity(files.len());
+        let mut contents = Vec::new();
         for file in &files {
             let (Some(name), Some(text)) = (
                 file.get("fileName").and_then(Value::as_str),
@@ -309,16 +217,157 @@ impl Core {
             ) else {
                 continue;
             };
-            let path = std::path::Path::new(name);
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(|error| {
-                    RpcError::new(format!("tsover: cannot write {name}: {error}"))
-                })?;
+            if snap.fs.full {
+                // The server answers with the contents instead of writing.
+                contents.push(json!(text));
+            } else {
+                self.write_output(up, name, text)?;
             }
-            fs::write(path, text)
-                .map_err(|error| RpcError::new(format!("tsover: cannot write {name}: {error}")))?;
+            names.push(json!(name));
         }
-        Ok(result)
+        Ok(Payload::Json(json!({
+            "emitSkipped": skipped,
+            "diagnostics": output.get("diagnostics").cloned().unwrap_or_else(|| json!([])),
+            "emittedFiles": names,
+            "emittedFilesContents": contents,
+        })))
+    }
+
+    /// The outputs of a rewritten file the checked program emitted as
+    /// JavaScript (or its source map) are replaced by the plain program's,
+    /// which has the user's operators.
+    fn restore_javascript(
+        &self,
+        up: &dyn Upstream,
+        snap: &Snap,
+        project: Option<&Value>,
+        output: &mut Value,
+    ) -> Result<(), RpcError> {
+        let Some(files) = output.get_mut("outputFiles").and_then(Value::as_array_mut) else {
+            return Ok(());
+        };
+        let state = lock(&self.state);
+        let rewritten = |file: &Value| {
+            let name = file.get("fileName").and_then(Value::as_str)?;
+            let source = file.get("sourceFileName").and_then(Value::as_str)?;
+            let javascript = is_javascript(name);
+            let key = Self::key_in(&state, source);
+            (javascript && snap.file(project, &key).is_some()).then(|| source.to_string())
+        };
+        let mut sources: Vec<String> = files.iter().filter_map(rewritten).collect();
+        drop(state);
+        if sources.is_empty() {
+            return Ok(());
+        }
+        sources.sort();
+        sources.dedup();
+        let plain = json_result(up.call(
+            "getJavaScriptEmit",
+            &json!({ "snapshot": snap.plain, "project": project, "files": sources }),
+        )?);
+        let state = lock(&self.state);
+        let texts: HashMap<String, Value> = plain
+            .get("outputFiles")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|file| {
+                let name = file.get("fileName")?.as_str()?;
+                Some((Self::key_in(&state, name), file.get("text")?.clone()))
+            })
+            .collect();
+        for file in files.iter_mut() {
+            let Some(name) = file.get("fileName").and_then(Value::as_str) else {
+                continue;
+            };
+            if !is_javascript(name) {
+                continue;
+            }
+            let key = Self::key_in(&state, name);
+            match texts.get(&key) {
+                Some(text) => file["text"] = text.clone(),
+                None if sources.iter().any(|source| {
+                    file.get("sourceFileName").and_then(Value::as_str) == Some(source)
+                }) =>
+                {
+                    return Err(RpcError::new(format!(
+                        "tsover: the compiler emitted no JavaScript for {name} from the user's text"
+                    )));
+                }
+                None => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Points the declaration maps of rewritten files at the user's text:
+    /// the checked program maps declarations to the rewrite.
+    fn remap_declaration_maps(&self, snap: &Snap, project: Option<&Value>, output: &mut Value) {
+        let Some(files) = output.get_mut("outputFiles").and_then(Value::as_array_mut) else {
+            return;
+        };
+        for file in files.iter_mut() {
+            let is_map = file
+                .get("fileName")
+                .and_then(Value::as_str)
+                .is_some_and(|name| {
+                    let lower = name.to_ascii_lowercase();
+                    [".d.ts.map", ".d.mts.map", ".d.cts.map"]
+                        .iter()
+                        .any(|extension| lower.ends_with(extension))
+                });
+            let source = file
+                .get("sourceFileName")
+                .and_then(Value::as_str)
+                .map(|source| Self::key_in(&lock(&self.state), source));
+            let (true, Some(source), Some(text)) =
+                (is_map, source, file.get("text").and_then(Value::as_str))
+            else {
+                continue;
+            };
+            let Some(paired) = snap.file(project, &source) else {
+                continue;
+            };
+            let mapping = TextMapping::new(
+                &paired.original,
+                &paired.transformed.text,
+                &paired.transformed.map,
+            );
+            // A declaration map has one source: the file it was emitted for.
+            if let Some(remapped) =
+                sourcemap::remap_text(text, |count, _| (count == 1).then_some(&mapping))
+            {
+                file["text"] = Value::String(remapped);
+            }
+        }
+    }
+
+    /// Writes one emitted file the way the server would have.
+    fn write_output(&self, up: &dyn Upstream, name: &str, text: &str) -> Result<(), RpcError> {
+        let refused = || {
+            RpcError::new(format!(
+                "tsover: cannot write {name}: writeFile is configured with serverFS.error"
+            ))
+        };
+        match self.writer {
+            Writer::Noop => return Ok(()),
+            Writer::Refuse => return Err(refused()),
+            Writer::Disk => {}
+            Writer::Callback => {
+                let answer = up.call_client("writeFile", &json!({ "path": name, "data": text }))?;
+                match answer.get("kind").and_then(Value::as_str) {
+                    Some("useOS") => {}
+                    Some("error") => return Err(refused()),
+                    _ => return Ok(()),
+                }
+            }
+        }
+        let path = std::path::Path::new(name);
+        let written = path
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| fs::write(path, text));
+        written.map_err(|error| RpcError::new(format!("tsover: cannot write {name}: {error}")))
     }
 
     pub(super) fn rewrite_diagnostics(
@@ -330,7 +379,12 @@ impl Core {
         let disabled = project.is_some_and(|project| snap.disabled.contains(&handle_key(project)));
         let mut texts: HashMap<String, Option<Arc<(String, Offsets)>>> = HashMap::new();
         let mut out: Vec<Value> = Vec::with_capacity(items.len());
-        for item in items {
+        for mut item in items {
+            // Related locations in rewritten files, whichever file the
+            // diagnostic itself is in.
+            if let Some(object) = item.as_object_mut() {
+                self.map_related(snap, project, object);
+            }
             let Some(file_name) = item
                 .get("fileName")
                 .and_then(Value::as_str)
@@ -346,7 +400,7 @@ impl Core {
             let end = item.get("end").and_then(Value::as_u64).unwrap_or(0) as u32;
             let message = full_message(&item);
 
-            if let Some(file) = snap.files.get(&key) {
+            if let Some(file) = snap.file(project, &key) {
                 let (start, stop) = file.virtual_bytes(pos, end);
                 let context = FileContext::new(
                     &file.file_name,
@@ -365,7 +419,6 @@ impl Core {
                             range.start,
                             range.end,
                         );
-                        self.map_related(snap, object);
                     }
                     out.push(kept);
                 }
@@ -391,11 +444,8 @@ impl Core {
             }
 
             let entry = texts.entry(key.clone()).or_insert_with(|| {
-                self.text_of(&snap.fs, &key, &file_name).map(|text| {
-                    let text = without_bom(&text).to_string();
-                    let offsets = Offsets::new(&text);
-                    Arc::new((text, offsets))
-                })
+                self.text_of(&snap.fs, &snap.host, &key, &file_name)
+                    .map(|text| Arc::new((text.to_string(), Offsets::new(&text))))
             });
             let Some(entry) = entry.clone() else {
                 out.push(item);
@@ -450,7 +500,14 @@ impl Core {
         out
     }
 
-    pub(super) fn map_related(&self, snap: &Snap, diagnostic: &mut Map<String, Value>) {
+    /// Moves the related locations of a diagnostic that are in rewritten
+    /// files into the user's text.
+    pub(super) fn map_related(
+        &self,
+        snap: &Snap,
+        project: Option<&Value>,
+        diagnostic: &mut Map<String, Value>,
+    ) {
         let Some(related) = diagnostic
             .get_mut("relatedInformation")
             .and_then(Value::as_array_mut)
@@ -465,7 +522,7 @@ impl Core {
                 continue;
             };
             let key = Self::key_in(&lock(&self.state), file_name);
-            let Some(file) = snap.files.get(&key) else {
+            let Some(file) = snap.file(project, &key) else {
                 continue;
             };
             let pos = object.get("pos").and_then(Value::as_u64).unwrap_or(0) as u32;
