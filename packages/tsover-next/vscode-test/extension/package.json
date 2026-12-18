@@ -1,0 +1,11 @@
+{
+  "name": "tsover-vscode-test",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Runs inside VS Code's extension host to check tsover through the TypeScript 7 extension",
+  "publisher": "tsover",
+  "main": "./suite.cjs",
+  "engines": {
+    "vscode": "^1.105.0"
+  }
+}

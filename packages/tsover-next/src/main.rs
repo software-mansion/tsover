@@ -15,6 +15,7 @@ mod lsp;
 mod mapping;
 mod report;
 mod rpc;
+mod serve;
 mod sourcemap;
 mod transform;
 mod upstream;
@@ -32,6 +33,7 @@ Usage:
   tsover tsc --lsp --stdio          Run the language server
   tsover transform [--check] FILE   Print FILE with operators rewritten into
                                     tsover-runtime calls (`-` reads stdin)
+  tsover transform --stdio          Serve rewrites to a bundler plugin
   tsover where                      Print the compiler and lib overlay in use
 
 When invoked under the name `tsc`, the `tsc` subcommand is implied.
@@ -143,6 +145,9 @@ fn main() -> ExitCode {
         Some("lsp") => with_upstream(|upstream| {
             lsp::run(upstream, &["--lsp".to_string(), "--stdio".to_string()])
         }),
+        Some("transform") if args[1..].iter().any(|argument| argument == "--stdio") => {
+            exit(serve::run())
+        }
         Some("transform") => transform_command(&args[1..]),
         Some("where") => with_upstream(|upstream| {
             println!("compiler: {}", upstream.exe.display());
