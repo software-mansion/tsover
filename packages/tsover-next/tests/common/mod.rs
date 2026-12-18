@@ -8,8 +8,9 @@
 #[path = "../../src/rpc.rs"]
 mod rpc;
 
+use std::collections::HashMap;
 use std::fs;
-use std::io::BufReader;
+use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -63,59 +64,65 @@ pub fn lines(output: &Output) -> Vec<&str> {
 
 pub struct Editor {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     messages: Receiver<Value>,
     next_id: u64,
+    /// Answers that arrived while another one was awaited, by id.
+    answers: HashMap<String, Value>,
 }
 
 impl Editor {
     pub fn start(workspace: &Path) -> Self {
-        let mut child = Command::new(BINARY)
-            .args(["tsc", "--lsp", "--stdio"])
-            .current_dir(workspace)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("the tsover binary runs");
-        let stdin = child.stdin.take().unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let (sender, messages) = mpsc::channel();
-        thread::spawn(move || {
-            while let Ok(Some(message)) = rpc::read_message(&mut stdout) {
-                if sender.send(message).is_err() {
-                    break;
-                }
-            }
-        });
-        let mut editor = Self {
-            child,
-            stdin,
-            messages,
-            next_id: 0,
-        };
-        let root = uri(workspace);
-        editor.request(
-            "initialize",
-            json!({
-                "processId": null,
-                "rootUri": root,
-                "workspaceFolders": [{ "uri": root, "name": "workspace" }],
-                "capabilities": {
-                    "textDocument": {
-                        "diagnostic": {},
-                        "hover": { "contentFormat": ["markdown", "plaintext"] },
-                    },
-                    "workspace": { "configuration": true, "workspaceFolders": true },
-                },
-            }),
+        let mut editor = Self::launch(
+            Path::new(BINARY),
+            &["tsc", "--lsp", "--stdio"],
+            workspace,
+            &[],
         );
-        editor.notify("initialized", json!({}));
+        editor.initialize(workspace, json!({}));
         editor
     }
 
     pub fn send(&mut self, message: Value) {
-        rpc::write_message(&mut self.stdin, &message).unwrap();
+        rpc::write_message(self.stdin.as_mut().expect("stdin is open"), &message).unwrap();
+    }
+
+    /// Writes bytes as they are, framing and all.
+    pub fn send_raw(&mut self, bytes: &[u8]) {
+        let stdin = self.stdin.as_mut().expect("stdin is open");
+        stdin.write_all(bytes).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    /// Closes the server's input, as an editor that goes away does.
+    pub fn close_input(&mut self) {
+        self.stdin = None;
+    }
+
+    /// Sends a request without waiting for its answer. Returns its id.
+    pub fn start_request(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let id = json!(self.next_id);
+        let mut message = json!({ "jsonrpc": "2.0", "id": id, "method": method });
+        if !params.is_null() {
+            message["params"] = params;
+        }
+        self.send(message);
+        id
+    }
+
+    /// Answers a request of the server's the way a minimal editor would.
+    fn answer_server(&mut self, message: &Value) {
+        if let Some(request_id) = message.get("id") {
+            let result = match message["method"].as_str() {
+                Some("workspace/configuration") => {
+                    let count = message["params"]["items"].as_array().map_or(0, Vec::len);
+                    json!(vec![Value::Null; count])
+                }
+                _ => Value::Null,
+            };
+            self.send(json!({ "jsonrpc": "2.0", "id": request_id, "result": result }));
+        }
     }
 
     pub fn notify(&mut self, method: &str, params: Value) {
@@ -126,30 +133,17 @@ impl Editor {
         self.next_id += 1;
         let id = self.next_id;
         self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
-        loop {
-            let message = self
-                .messages
-                .recv_timeout(Duration::from_secs(30))
-                .unwrap_or_else(|_| panic!("no answer to {method}"));
-            if message.get("method").is_some() {
-                // Play a minimal editor for the server's own requests.
-                if let Some(request_id) = message.get("id") {
-                    let result = match message["method"].as_str() {
-                        Some("workspace/configuration") => {
-                            let count = message["params"]["items"].as_array().map_or(0, Vec::len);
-                            json!(vec![Value::Null; count])
-                        }
-                        _ => Value::Null,
-                    };
-                    self.send(json!({ "jsonrpc": "2.0", "id": request_id, "result": result }));
-                }
-                continue;
-            }
-            if message.get("id").and_then(Value::as_u64) == Some(id) {
-                assert!(message.get("error").is_none(), "{method} failed: {message}");
-                return message["result"].clone();
-            }
-        }
+        let (message, _) = self.wait_for(&json!(id), method);
+        assert!(message.get("error").is_none(), "{method} failed: {message}");
+        message["result"].clone()
+    }
+
+    /// The answer to a request [`start_request`](Self::start_request) sent,
+    /// which must not be an error.
+    pub fn result_of(&mut self, id: &Value, method: &str) -> Value {
+        let (message, _) = self.wait_for(id, method);
+        assert!(message.get("error").is_none(), "{method} failed: {message}");
+        message["result"].clone()
     }
 
     pub fn open(&mut self, path: &Path) -> String {
@@ -166,7 +160,11 @@ impl Editor {
             "textDocument/diagnostic",
             json!({ "textDocument": { "uri": uri(path) } }),
         );
-        let items = report["items"].as_array().cloned().unwrap_or_default();
+        assert_eq!(report["kind"], "full", "{report}");
+        let items = report["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_else(|| panic!("a full report without items: {report}"));
         // Errors and warnings only: hints such as "unused import" are not the point here.
         items
             .into_iter()
@@ -225,9 +223,23 @@ impl Editor {
         workspace: &Path,
         capabilities: Value,
     ) -> Self {
+        let mut editor = Self::launch(program, args, workspace, &[]);
+        editor.initialize(workspace, capabilities);
+        editor
+    }
+
+    /// Starts a language server without initializing it, with extra
+    /// environment variables.
+    pub fn launch(
+        program: &Path,
+        args: &[&str],
+        workspace: &Path,
+        environment: &[(&str, &std::ffi::OsStr)],
+    ) -> Self {
         let mut child = Command::new(program)
             .args(args)
             .current_dir(workspace)
+            .envs(environment.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -243,12 +255,18 @@ impl Editor {
                 }
             }
         });
-        let mut editor = Self {
+        Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             messages,
             next_id: 0,
-        };
+            answers: HashMap::new(),
+        }
+    }
+
+    /// Initializes the server like `start` does, with `capabilities` merged
+    /// into the client capabilities.
+    pub fn initialize(&mut self, workspace: &Path, capabilities: Value) {
         let root = uri(workspace);
         let mut client = json!({
             "textDocument": {
@@ -258,7 +276,7 @@ impl Editor {
             "workspace": { "configuration": true, "workspaceFolders": true },
         });
         Self::merge(&mut client, capabilities);
-        editor.request(
+        self.request(
             "initialize",
             json!({
                 "processId": null,
@@ -267,8 +285,7 @@ impl Editor {
                 "capabilities": client,
             }),
         );
-        editor.notify("initialized", json!({}));
-        editor
+        self.notify("initialized", json!({}));
     }
 
     pub fn pid(&self) -> u32 {
@@ -306,31 +323,62 @@ impl Editor {
     }
 
     /// Waits for the answer to the request with `id`.
+    /// Answers to other requests that arrive meanwhile are kept for later.
     pub fn wait_for(&mut self, id: &Value, method: &str) -> (Value, Vec<Value>) {
         let mut seen = Vec::new();
+        if let Some(message) = self.answers.remove(&id.to_string()) {
+            return (message, seen);
+        }
         loop {
             let message = self
                 .messages
                 .recv_timeout(Duration::from_secs(30))
                 .unwrap_or_else(|_| panic!("no answer to {method}"));
             if message.get("method").is_some() {
-                if let Some(request_id) = message.get("id") {
-                    let result = match message["method"].as_str() {
-                        Some("workspace/configuration") => {
-                            let count = message["params"]["items"].as_array().map_or(0, Vec::len);
-                            json!(vec![Value::Null; count])
-                        }
-                        _ => Value::Null,
-                    };
-                    self.send(json!({ "jsonrpc": "2.0", "id": request_id, "result": result }));
-                }
+                // Play a minimal editor for the server's own requests.
+                self.answer_server(&message);
                 seen.push(message);
                 continue;
             }
-            if message.get("id") == Some(id) {
+            let Some(answered) = message.get("id").cloned() else {
+                panic!("a message that is neither a request nor an answer: {message}");
+            };
+            if &answered == id {
                 return (message, seen);
             }
+            let previous = self.answers.insert(answered.to_string(), message);
+            assert!(previous.is_none(), "two answers to {answered}");
         }
+    }
+
+    /// The next message the server sends that is not an answer, which is
+    /// handled the way `wait_for` handles it. Answers are kept for later.
+    pub fn next_from_server(&mut self, within: Duration) -> Option<Value> {
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            let left = deadline.checked_duration_since(std::time::Instant::now())?;
+            let message = self.messages.recv_timeout(left).ok()?;
+            if message.get("method").is_some() {
+                self.answer_server(&message);
+                return Some(message);
+            }
+            if let Some(answered) = message.get("id").cloned() {
+                self.answers.insert(answered.to_string(), message);
+            }
+        }
+    }
+
+    /// Waits for the process to exit. Returns its exit code, or `None` if it
+    /// is still running after `within`.
+    pub fn wait_exit(&mut self, within: Duration) -> Option<i32> {
+        let deadline = std::time::Instant::now() + within;
+        while std::time::Instant::now() < deadline {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return Some(status.code().unwrap_or(-1));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        None
     }
 
     /// Lets the server settle, returning what it said meanwhile.
@@ -340,8 +388,10 @@ impl Editor {
         while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
             match self.messages.recv_timeout(left) {
                 Ok(message) => {
-                    if let (Some(id), Some(_)) = (message.get("id"), message.get("method")) {
-                        self.send(json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null }));
+                    if message.get("method").is_some() {
+                        self.answer_server(&message);
+                    } else if let Some(id) = message.get("id") {
+                        self.answers.insert(id.to_string(), message.clone());
                     }
                     seen.push(message);
                 }

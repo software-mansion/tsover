@@ -17,7 +17,8 @@ oxc_ast_visit = "0.158.0"
 oxc_parser = "0.158.0"
 oxc_span = "0.158.0"
 oxc_syntax = "0.158.0"
-serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+serde = "1"
+serde_json = { version = "1", features = ["preserve_order", "raw_value", "unbounded_depth"] }
 
 [profile.release]
 opt-level = 3

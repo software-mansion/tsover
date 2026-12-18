@@ -686,6 +686,7 @@ dependencies = [
  "oxc_parser",
  "oxc_span",
  "oxc_syntax",
+ "serde",
  "serde_json",
 ]
 

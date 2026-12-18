@@ -121,7 +121,11 @@ fn formatting_matches_the_stock_server() {
 fn formatting_leaves_no_trace_on_the_server() {
     let workspace = fixture("editor");
     let path = workspace.join("unsaved-trace.ts");
-    let mut editor = Editor::start(&workspace);
+    // An editor that lets the server register file watchers.
+    let mut editor = Editor::start_with(
+        &workspace,
+        json!({ "workspace": { "didChangeWatchedFiles": { "dynamicRegistration": true } } }),
+    );
     editor.open_text(&path, UNFORMATTED);
     let (answer, mut seen) = editor.exchange(
         "textDocument/formatting",
@@ -633,15 +637,18 @@ fn shadow_workspace(name: &str) -> std::path::PathBuf {
     workspace
 }
 
-/// What `use.ts` thinks `double` returns, from the error about assigning it
-/// to a number.
+/// What `use.ts` thinks `double` returns, from its hover.
 fn double_returns(editor: &mut Editor, path: &Path) -> String {
-    let diagnostics = editor.diagnostics(path);
-    match diagnostics.as_slice() {
-        [] => "number".to_string(),
-        [diagnostic] => diagnostic["message"].as_str().unwrap().to_string(),
-        _ => panic!("{diagnostics:?}"),
-    }
+    let hover = editor.hover(path, 3, 27);
+    let signature = hover
+        .lines()
+        .find(|line| line.contains("double(v: Vec2f)"))
+        .unwrap_or_else(|| panic!("{hover}"));
+    signature
+        .rsplit_once("): ")
+        .unwrap_or_else(|| panic!("{hover}"))
+        .1
+        .to_string()
 }
 
 fn watched(editor: &mut Editor, changes: &[(&Path, u32)]) {
@@ -665,7 +672,7 @@ fn files_on_disk_follow_the_editor_and_the_disk() {
     let (library, user) = (workspace.join("lib.ts"), workspace.join("use.ts"));
     let mut editor = Editor::start(&workspace);
     editor.open(&user);
-    let vec2f = "Type 'Vec2f' is not assignable to type 'number'.";
+    let vec2f = "Vec2f";
     // Only right if the server checks `lib.ts` as rewritten.
     assert_eq!(double_returns(&mut editor, &user), vec2f);
 
@@ -690,8 +697,7 @@ fn files_on_disk_follow_the_editor_and_the_disk() {
     assert_eq!(double_returns(&mut editor, &user), "number");
     assert!(text.contains("(v + v).x"));
 
-    // Changed on disk while nobody is watching: the next diagnostics pull
-    // notices.
+    // Changed on disk while nobody is watching: the next request notices.
     std::fs::write(&library, LIBRARY).unwrap();
     assert_eq!(double_returns(&mut editor, &user), vec2f);
 
@@ -699,7 +705,14 @@ fn files_on_disk_follow_the_editor_and_the_disk() {
     let renamed = workspace.join("lib2.ts");
     std::fs::rename(&library, &renamed).unwrap();
     watched(&mut editor, &[(&library, DELETED), (&renamed, CREATED)]);
-    assert!(double_returns(&mut editor, &user).contains("Cannot find module './lib'"));
+    let diagnostics = editor.diagnostics(&user);
+    assert!(
+        diagnostics[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Cannot find module './lib'"),
+        "{diagnostics:?}"
+    );
     editor.change(
         &user,
         2,
@@ -713,31 +726,46 @@ fn files_on_disk_follow_the_editor_and_the_disk() {
 #[test]
 fn string_ids_and_cancellation_pass_through() {
     let workspace = fixture("editor");
-    let main = workspace.join("main.ts");
+    let path = workspace.join("unsaved-cancel.ts");
     let mut editor = Editor::start(&workspace);
-    editor.open(&main);
-    // Signature help inside an operator is asked again by the proxy under an
-    // id of its own; cancelling still reaches it, and the answer still
-    // carries the editor's id.
+    editor.open_text(&path, SAMPLE);
+    // On the operator of `a + b * 2`, and inside `midpoint(c, a * b)`, where
+    // the proxy asks again under an id of its own; cancelling still reaches
+    // it, and the answer still carries the editor's id, which may look like
+    // the proxy's own.
+    let at = |line: u32, character: u32| json!({ "textDocument": text_document(&path), "position": { "line": line, "character": character } });
     for (id, method, position) in [
-        ("hover-1", "textDocument/hover", (5, 16)),
-        ("signature-1", "textDocument/signatureHelp", (6, 20)),
+        ("tsover:1", "textDocument/hover", (5, 12)),
+        ("signature-1", "textDocument/signatureHelp", (8, 22)),
     ] {
         let id = json!(id);
         editor.send(json!({
-            "jsonrpc": "2.0", "id": id, "method": method,
-            "params": { "textDocument": text_document(&main), "position": { "line": position.0, "character": position.1 } },
+            "jsonrpc": "2.0", "id": id, "method": method, "params": at(position.0, position.1),
         }));
         editor.notify("$/cancelRequest", json!({ "id": id }));
         let (answer, _) = editor.wait_for(&id, method);
         assert_eq!(answer["id"], id);
-        assert!(
-            answer.get("result").is_some() || answer["error"]["code"] == -32800,
-            "{answer}"
-        );
+        if answer.get("error").is_some() {
+            assert_eq!(answer["error"]["code"], -32800, "{answer}");
+            continue;
+        }
+        let shown = answer["result"].to_string();
+        assert!(!shown.contains("__tsover"), "{answer}");
+        if method == "textDocument/hover" {
+            assert!(shown.contains("Vec2f"), "{answer}");
+        } else {
+            assert_eq!(answer["result"]["activeParameter"], 1, "{answer}");
+            assert!(shown.contains("midpoint("), "{answer}");
+        }
     }
+    // Uncancelled, the same requests answer the same way.
+    let help = editor.request("textDocument/signatureHelp", at(8, 22));
+    assert_eq!(
+        help["signatures"][0]["label"],
+        "midpoint(a: Vec2f, b: Vec2f): Vec2f"
+    );
     // And the connection is still in order afterwards.
-    assert!(editor.hover(&main, 5, 8).contains("const sum: Vec2f"));
+    assert!(editor.hover(&path, 5, 6).contains("let c: Vec2f"));
 }
 
 // --- Shutting down --------------------------------------------------------------
@@ -773,7 +801,8 @@ fn shutdown_and_exit_stop_both_processes() {
     let id = json!("shutdown-1");
     editor.send(json!({ "jsonrpc": "2.0", "id": id, "method": "shutdown" }));
     let (answer, _) = editor.wait_for(&id, "shutdown");
-    assert!(answer["result"].is_null(), "{answer}");
+    assert!(answer.get("error").is_none(), "{answer}");
+    assert_eq!(answer.get("result"), Some(&Value::Null), "{answer}");
     editor.send(json!({ "jsonrpc": "2.0", "method": "exit" }));
     assert!(wait_until_gone(proxy, Duration::from_secs(5)));
     assert!(wait_until_gone(compiler, Duration::from_secs(5)));
@@ -1002,4 +1031,352 @@ fn closing_tags_land_after_rewritten_code() {
         json!([range((4, 13), (4, 17)), range((4, 31), (4, 35))]),
         "{linked}"
     );
+}
+
+// --- Edits, answers and documents over time ---------------------------------------
+
+/// The edits for `path` in a workspace edit, either way it may be spelled.
+fn edits_for(edit: &Value, path: &Path) -> Value {
+    if let Some(edits) = edit["changes"].get(uri(path)) {
+        return edits.clone();
+    }
+    let changes = edit["documentChanges"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{edit}"));
+    let mut edits = Vec::new();
+    for change in changes {
+        if change["textDocument"]["uri"] == uri(path) {
+            edits.extend(change["edits"].as_array().unwrap().iter().cloned());
+        }
+    }
+    Value::Array(edits)
+}
+
+#[test]
+fn sequential_changes_next_to_a_rewritten_operator() {
+    // The first change cuts into a compound operator; the second is relative
+    // to the text after it, next to a character wider than a byte.
+    for operator in ["+=", "**=", "-="] {
+        let text = format!("'use tsover';\nlet x = 1, é = 2;\nx {operator} é;\n");
+        let after = operator.len() as u32 + 3;
+        let mut pair = Pair::open(
+            &fixture("editor"),
+            "unsaved-sequential.ts",
+            &text,
+            json!({}),
+        );
+        for editor in [&mut pair.tsover, &mut pair.stock] {
+            editor.change(
+                &pair.path,
+                2,
+                json!([
+                    { "range": range((2, 2), (2, 3)), "text": "" },
+                    { "range": range((2, after), (2, after)), "text": "a" },
+                ]),
+            );
+        }
+        let document = json!({ "textDocument": text_document(&pair.path) });
+        let report = pair.same("textDocument/diagnostic", document);
+        assert!(report.to_string().contains("'éa'"), "{report}");
+    }
+}
+
+#[test]
+fn an_answer_is_about_the_text_it_was_asked_about() {
+    let workspace = fixture("editor");
+    let path = workspace.join("unsaved-in-flight.ts");
+    let text = "'use tsover';\nlet a = 1, b = 2;\nconst n = a + b; let tail = b;\n";
+    let mut editor = Editor::start(&workspace);
+    editor.open_text(&path, text);
+    // Renaming `b`, and before the answer comes, the scope goes away.
+    let rename = editor.start_request(
+        "textDocument/rename",
+        json!({ "textDocument": text_document(&path), "position": { "line": 1, "character": 11 }, "newName": "p" }),
+    );
+    let references = editor.start_request(
+        "textDocument/references",
+        json!({ "textDocument": text_document(&path), "position": { "line": 1, "character": 11 },
+            "context": { "includeDeclaration": true } }),
+    );
+    editor.change(
+        &path,
+        2,
+        json!([{ "range": range((0, 0), (0, 13)), "text": "'use strict';" }]),
+    );
+    let edit = editor.result_of(&rename, "textDocument/rename");
+    assert_eq!(
+        apply(text, &edits_for(&edit, &path)),
+        text.replace(" b", " p")
+    );
+    let references = editor.result_of(&references, "textDocument/references");
+    let ranges: Vec<&Value> = references
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|location| &location["range"])
+        .collect();
+    assert_eq!(
+        ranges,
+        [
+            &range((1, 11), (1, 12)),
+            &range((2, 14), (2, 15)),
+            &range((2, 28), (2, 29))
+        ]
+    );
+}
+
+#[test]
+fn formatting_keeps_to_a_scratch_directory_of_its_own() {
+    use std::ffi::OsStr;
+    let workspace = fixture("editor");
+    let path = workspace.join("unsaved-scratch.ts");
+    let temp = common::scratch("scratch-temp");
+    let environment: Vec<(&str, &OsStr)> = ["TMPDIR", "TMP", "TEMP"]
+        .into_iter()
+        .map(|name| (name, temp.as_os_str()))
+        .collect();
+    let mut editor = Editor::launch(
+        Path::new(common::BINARY),
+        &["lsp"],
+        &workspace,
+        &environment,
+    );
+    editor.initialize(&workspace, json!({}));
+    // Someone else's directory, under the name the proxy might pick.
+    let foreign = temp.join(format!("tsover-lsp-{}", editor.pid()));
+    std::fs::create_dir_all(&foreign).unwrap();
+    std::fs::write(foreign.join("format.ts"), "keep me\n").unwrap();
+    std::fs::write(foreign.join("marker"), "").unwrap();
+
+    editor.open_text(&path, UNFORMATTED);
+    let edits = editor.request(
+        "textDocument/formatting",
+        json!({ "textDocument": text_document(&path), "options": { "tabSize": 2, "insertSpaces": true } }),
+    );
+    assert!(apply(UNFORMATTED, &edits).contains("const sum = a + b * 2;"));
+    let own: Vec<std::path::PathBuf> = std::fs::read_dir(&temp)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|entry| entry != &foreign)
+        .collect();
+    assert_eq!(own.len(), 1, "{own:?}");
+    let name = own[0].file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        name.starts_with(&format!("tsover-lsp-{}-", editor.pid())),
+        "{name}"
+    );
+
+    let id = editor.start_request("shutdown", Value::Null);
+    editor.result_of(&id, "shutdown");
+    editor.send(json!({ "jsonrpc": "2.0", "method": "exit" }));
+    assert!(editor.wait_exit(Duration::from_secs(10)).is_some());
+    assert_eq!(
+        std::fs::read_to_string(foreign.join("format.ts")).unwrap(),
+        "keep me\n"
+    );
+    assert!(foreign.join("marker").exists());
+    assert!(!own[0].exists(), "{}", own[0].display());
+}
+
+#[test]
+fn deep_selection_ranges_come_through() {
+    let text = format!(
+        "'use tsover';\nlet a = 1;\nconst x = {}a;\n",
+        "a + ".repeat(45)
+    );
+    let mut pair = Pair::open(&fixture("editor"), "unsaved-deep.ts", &text, json!({}));
+    let ranges = pair.same(
+        "textDocument/selectionRange",
+        json!({ "textDocument": text_document(&pair.path), "positions": [{ "line": 2, "character": 10 }] }),
+    );
+    let mut depth = 0;
+    let mut link = &ranges[0];
+    while link.is_object() {
+        depth += 1;
+        link = &link["parent"];
+    }
+    assert!(depth > 45, "{depth}");
+}
+
+#[test]
+fn malformed_messages_are_answered_and_survived() {
+    let workspace = fixture("editor");
+    let mut editor = Editor::launch(Path::new(common::BINARY), &["lsp"], &workspace, &[]);
+    // A workspace URI that decodes to no text at all, which the server
+    // refuses.
+    let (answer, _) = editor.exchange(
+        "initialize",
+        json!({ "processId": null, "rootUri": "file:///foo%😀", "capabilities": {},
+            "workspaceFolders": [{ "uri": "file:///foo%F0%9F", "name": "odd" }] }),
+    );
+    assert!(
+        answer.get("error").is_some() || answer.get("result").is_some(),
+        "{answer}"
+    );
+    editor.initialize(&workspace, json!({}));
+    // A body that is not JSON.
+    editor.send_raw(b"Content-Length: 1\r\n\r\n{");
+    let (answer, _) = editor.wait_for(&Value::Null, "a parse error");
+    assert_eq!(answer["error"]["code"], -32700, "{answer}");
+    // Parameters of the wrong shape, and a method that is not a string.
+    let (answer, _) = editor.exchange("initialize", json!([]));
+    assert!(
+        answer.get("error").is_some() || answer.get("result").is_some(),
+        "{answer}"
+    );
+    let (answer, _) = editor.exchange(
+        "textDocument/hover",
+        json!({ "textDocument": 7, "position": [] }),
+    );
+    assert!(
+        answer.get("error").is_some() || answer.get("result").is_some(),
+        "{answer}"
+    );
+    editor.send(json!({ "jsonrpc": "2.0", "id": "odd", "method": 4 }));
+    let (answer, _) = editor.wait_for(&json!("odd"), "a request without a method");
+    assert_eq!(answer["error"]["code"], -32600, "{answer}");
+    // Still in order.
+    let main = workspace.join("main.ts");
+    editor.open(&main);
+    assert!(editor.hover(&main, 5, 8).contains("const sum: Vec2f"));
+    // A length nobody can mean: everything after it is its body. The proxy
+    // waits for the rest rather than fail to allocate it.
+    editor.send_raw(b"Content-Length: 18446744073709551615\r\n\r\n{}");
+    assert_eq!(editor.wait_exit(Duration::from_millis(500)), None);
+    editor.close_input();
+    let code = editor.wait_exit(Duration::from_secs(10));
+    assert!(matches!(code, Some(0 | 1)), "{code:?}");
+}
+
+#[test]
+fn renamed_files_and_new_scopes_on_disk_are_noticed() {
+    let workspace = shadow_workspace("shadow-renames");
+    let (library, user) = (workspace.join("lib.ts"), workspace.join("use.ts"));
+    let mut editor = Editor::start(&workspace);
+    editor.open(&user);
+    assert_eq!(double_returns(&mut editor, &user), "Vec2f");
+
+    // Changed on disk, unannounced: the next hover knows.
+    std::thread::sleep(Duration::from_millis(50));
+    std::fs::write(&library, LIBRARY.replace("v + v;", "(v + v).x;")).unwrap();
+    assert_eq!(double_returns(&mut editor, &user), "number");
+    std::fs::write(&library, LIBRARY).unwrap();
+
+    // Renamed by the editor, which says so with `workspace/didRenameFiles`
+    // alone.
+    let renamed = workspace.join("lib2.ts");
+    std::fs::rename(&library, &renamed).unwrap();
+    editor.notify(
+        "workspace/didRenameFiles",
+        json!({ "files": [{ "oldUri": uri(&library), "newUri": uri(&renamed) }] }),
+    );
+    editor.change(
+        &user,
+        2,
+        json!([{ "range": range((1, 24), (1, 29)), "text": "./lib2" }]),
+    );
+    assert_eq!(double_returns(&mut editor, &user), "Vec2f");
+
+    // A file that gains an operator scope on disk, with nobody saying so.
+    let gained = workspace.join("lib3.ts");
+    std::fs::write(&gained, LIBRARY.replace("'use tsover';", "")).unwrap();
+    editor.change(
+        &user,
+        3,
+        json!([{ "range": range((1, 24), (1, 30)), "text": "./lib3" }]),
+    );
+    assert_ne!(double_returns(&mut editor, &user), "Vec2f");
+    std::fs::write(&gained, LIBRARY).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while double_returns(&mut editor, &user) != "Vec2f" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "lib3.ts never got a shadow"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn renames_reach_every_kind_of_assignment() {
+    let text =
+        "'use tsover';\nlet x = 1, y = 2;\nx = x + y; x += y;\nconst w = y satisfies unknown;\n";
+    let mut pair = Pair::open(&fixture("editor"), "unsaved-renames.ts", text, json!({}));
+    for (line, character, name) in [(1, 4, "z"), (1, 11, "__tsover_test"), (3, 6, "v")] {
+        let mut params = pair.at(line, character);
+        params["newName"] = json!(name);
+        let (edit, stock) = pair.ask("textDocument/rename", params);
+        let path = pair.path.clone();
+        assert_eq!(
+            apply(text, &edits_for(&edit, &path)),
+            apply(text, &edits_for(&stock, &path)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn inside_a_compact_operator_there_is_nothing_to_find() {
+    let text = "'use tsover';\nlet a = 1, b=2;\na+=b;\nconst c = a**b;\n";
+    let mut pair = Pair::open(&fixture("editor"), "unsaved-compact.ts", text, json!({}));
+    for (line, character) in [(2, 2), (3, 12)] {
+        let mut params = pair.at(line, character);
+        params["context"] = json!({ "includeDeclaration": true });
+        pair.same("textDocument/references", params);
+        pair.same("textDocument/documentHighlight", pair.at(line, character));
+        pair.same("textDocument/definition", pair.at(line, character));
+        pair.same(
+            "textDocument/selectionRange",
+            json!({ "textDocument": text_document(&pair.path), "positions": [{ "line": line, "character": character }] }),
+        );
+    }
+}
+
+#[test]
+fn files_spelled_differently_by_the_editor_are_one_file() {
+    // Shadows opened by the scan under one spelling, then opened by the
+    // editor under another, all at once: with two spellings the server could
+    // apply a shadow's close after the editor's open, and check the file as
+    // the user wrote it.
+    let workspace = common::scratch("spellings");
+    std::fs::write(
+        workspace.join("tsconfig.json"),
+        r#"{ "extends": "../../../tests/fixtures/tsconfig.base.json", "include": ["*.ts", "../../../tests/fixtures/shared/*.ts"] }"#,
+    )
+    .unwrap();
+    let count = 12;
+    for index in 0..count {
+        std::fs::write(
+            workspace.join(format!("f{index}.ts")),
+            "import { Vec2f } from '../../../tests/fixtures/shared/vec';\n\nexport function f(a: Vec2f, b: Vec2f) {\n  'use tsover';\n  const sum = a + b;\n  return sum;\n}\n",
+        )
+        .unwrap();
+    }
+    let mut editor = Editor::start(&workspace);
+    let spelled = |index: usize| {
+        let plain = uri(&workspace.join(format!("f{index}.ts")));
+        format!("{}%2Ets", plain.strip_suffix(".ts").unwrap())
+    };
+    for index in 0..count {
+        let path = workspace.join(format!("f{index}.ts"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        editor.notify(
+            "textDocument/didOpen",
+            json!({ "textDocument": { "uri": spelled(index), "languageId": "typescript", "version": 1, "text": text } }),
+        );
+    }
+    for index in 0..count {
+        let hover = editor.request(
+            "textDocument/hover",
+            json!({ "textDocument": { "uri": spelled(index) }, "position": { "line": 4, "character": 9 } }),
+        );
+        let shown = hover["contents"]["value"].as_str().unwrap_or_default();
+        assert!(shown.contains("const sum: Vec2f"), "f{index}.ts: {hover}");
+        let report = editor.request(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": spelled(index) } }),
+        );
+        assert_eq!(report["kind"], "full", "{report}");
+        assert_eq!(report["items"], json!([]), "f{index}.ts: {report}");
+    }
 }
