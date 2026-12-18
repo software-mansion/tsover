@@ -48,9 +48,12 @@ fn bad_operands_are_reported_as_operator_errors() {
         lines(&output),
         [
             "errors.ts(5,10): error TS2365: Operator '+' cannot be applied to types 'Vec2f' and 'Vec3f'.",
-            "errors.ts(10,10): error TS2365: Operator '-' cannot be applied to types 'Vec2f' and 'Vec2f'.",
+            // Where no overload applies, the operator is the builtin one,
+            // with the stock checker's diagnostics.
+            "errors.ts(10,10): error TS2362: The left-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
+            "errors.ts(10,14): error TS2363: The right-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
             "errors.ts(15,3): error TS2365: Operator '+=' cannot be applied to types 'Vec2f' and 'number'.",
-            "errors.ts(21,10): error TS2365: Operator '-' cannot be applied to types 'string' and 'number'.",
+            "errors.ts(21,10): error TS2362: The left-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
             "errors.ts(29,12): error TS2365: Operator '+' cannot be applied to types 'Vec2f' and 'number | Vec2f'.",
             "errors.ts(36,9): error TS2322: Type 'Vec2f' is not assignable to type 'string'.",
             "errors.ts(37,16): error TS2304: Cannot find name 'missing'.",
@@ -209,12 +212,11 @@ fn the_language_server_speaks_in_the_users_coordinates() {
             "contentChanges": [{ "range": range((11, 11), (11, 12)), "text": "*" }],
         }),
     );
+    // `Vec2f`'s `*` does not take a `Vec3f`, so it is the builtin `*`.
     let diagnostics = editor.diagnostics(&main);
-    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-    assert_eq!(
-        diagnostics[0]["message"],
-        "Operator '*' cannot be applied to types 'Vec2f' and 'Vec3f'."
-    );
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], 2362);
+    assert_eq!(diagnostics[1]["code"], 2363);
 
     // Fixing the parameter type clears it.
     editor.notify(
