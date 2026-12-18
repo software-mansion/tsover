@@ -51,7 +51,7 @@ fn bad_operands_are_reported_as_operator_errors() {
             "errors.ts(10,10): error TS2365: Operator '-' cannot be applied to types 'Vec2f' and 'Vec2f'.",
             "errors.ts(15,3): error TS2365: Operator '+=' cannot be applied to types 'Vec2f' and 'number'.",
             "errors.ts(21,10): error TS2365: Operator '-' cannot be applied to types 'string' and 'number'.",
-            "errors.ts(29,12): error TS2365: Operator '+' cannot be applied to types 'Vec2f' and 'number'.",
+            "errors.ts(29,12): error TS2365: Operator '+' cannot be applied to types 'Vec2f' and 'number | Vec2f'.",
             "errors.ts(36,9): error TS2322: Type 'Vec2f' is not assignable to type 'string'.",
             "errors.ts(37,16): error TS2304: Cannot find name 'missing'.",
         ]

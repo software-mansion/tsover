@@ -64,9 +64,9 @@ export function narrowedToNumber<T extends Vec2f | number>(value: T): Vec2f | nu
 
 export function typeParameter<T extends Vec2f>(vec: T): Vec2f {
   'use tsover';
-  // The result stays a deferred type until T is known, but it is usable as
-  // what the overload returns.
-  const result: Vec2f = vec * 2;
+  // Resolved through the constraint, like the patched checker did.
+  const result = vec * 2;
+  expectType<Vec2f>()(result);
   return result;
 }
 

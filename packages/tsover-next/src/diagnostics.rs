@@ -1,8 +1,8 @@
 //! Turns what the stock compiler says about rewritten code back into what a
 //! user of operator overloading expects to read.
 //!
-//! The compiler sees `__tsover_add(a, b)`, so a bad operand pair comes back as
-//! "Argument of type ... is not assignable to parameter of type
+//! The compiler sees `__tsover_add(a, b).__tsover_add()`, so a bad operand
+//! pair comes back as "Property '__tsover_add' does not exist on type
 //! `OperatorNotApplicable<"+", A, B>`". This module recognises those marker
 //! types and produces the familiar operator diagnostics, positioned on the
 //! code the user actually wrote.
@@ -114,8 +114,57 @@ fn not_applicable_message(operator: &str, operands: Option<(&str, &str)>) -> Str
     }
 }
 
-/// The compiler reports operand types widened (`number`, not `2`).
-fn widen_literal(type_text: &str) -> &str {
+/// The compiler reports operand types widened (`number`, not `2`), also inside
+/// a union (`1 | 2 | Vec2f` reads `number | Vec2f`).
+fn widen_literal(type_text: &str) -> String {
+    let members = split_top_level(type_text, b'|');
+    if members.len() < 2 {
+        return widen_literal_member(type_text).to_string();
+    }
+    let mut widened: Vec<&str> = Vec::with_capacity(members.len());
+    for member in members {
+        let member = widen_literal_member(member);
+        if !widened.contains(&member) {
+            widened.push(member);
+        }
+    }
+    widened.join(" | ")
+}
+
+/// Splits `text` at `separator` where it is not nested in brackets or quotes.
+fn split_top_level(text: &str, separator: u8) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            quote @ (b'"' | b'\'' | b'`') => {
+                index += 1;
+                while index < bytes.len() && bytes[index] != quote {
+                    if bytes[index] == b'\\' {
+                        index += 1;
+                    }
+                    index += 1;
+                }
+            }
+            b'<' | b'(' | b'[' | b'{' => depth += 1,
+            b'>' if index > 0 && bytes[index - 1] == b'=' => {}
+            b'>' | b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            byte if byte == separator && depth == 0 => {
+                parts.push(text[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    parts.push(text[start..].trim());
+    parts
+}
+
+fn widen_literal_member(type_text: &str) -> &str {
     let text = type_text.trim();
     let bytes = text.as_bytes();
     let Some(&first) = bytes.first() else {
@@ -184,36 +233,81 @@ fn parse_type_arguments(text: &str) -> Option<Vec<&str>> {
     None
 }
 
-fn find_marker(message: &str) -> Option<Marker<'_>> {
-    const NOT_APPLICABLE: &str = "OperatorNotApplicable<";
-    const DISABLED: &str = "OverloadingDisabled<";
-    let (disabled, at, name) = match (message.find(NOT_APPLICABLE), message.find(DISABLED)) {
-        (Some(a), Some(b)) if b < a => (true, b, DISABLED),
-        (Some(a), _) => (false, a, NOT_APPLICABLE),
-        (None, Some(b)) => (true, b, DISABLED),
-        (None, None) => return None,
-    };
-    let rest = &message[at + name.len()..];
-    // The operator is always printed first, as a string literal type.
-    let after_quote = rest.strip_prefix('"')?;
-    let operator_text = &after_quote[..after_quote.find('"')?];
-    let operator = Operator::from_token(operator_text)?;
-    let operands = parse_type_arguments(rest)
-        .filter(|arguments| arguments.len() == 3)
-        .filter(|arguments| !arguments[1].contains("...") && !arguments[2].contains("..."))
-        .map(|arguments| (arguments[1], arguments[2]));
-    Some(Marker {
-        disabled,
-        operator,
-        operands,
-    })
+/// Types in `globals.d.ts` that name an operator and the operand types as
+/// written, in that order, as their first three type arguments.
+const MARKERS: [(&str, bool); 5] = [
+    // A pair with no applicable operator.
+    ("OperatorNotApplicable<", false),
+    // A pair with an overload while `tsover-runtime/disable` is in effect.
+    ("OverloadingDisabled<", true),
+    // What a rewritten call returns. It only shows up in a complaint while it
+    // is deferred, i.e. an operand is a type parameter, and then only when
+    // even its constraint offers no operator.
+    ("Apply<", false),
+    ("ApplyRight<", false),
+    ("SameApply<", false),
+];
+
+/// Every marker occurrence in `message`, in order.
+fn marker_occurrences(message: &str) -> impl Iterator<Item = Marker<'_>> {
+    let mut found = Vec::new();
+    for (name, disabled) in MARKERS {
+        let mut from = 0;
+        while let Some(at) = message[from..].find(name).map(|at| at + from) {
+            from = at + name.len();
+            // A whole name, possibly qualified: not `MyApply<`.
+            let preceding = message[..at].bytes().next_back();
+            if preceding
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$')
+            {
+                continue;
+            }
+            let rest = &message[from..];
+            // The operator is always printed first, as a string literal type.
+            let Some(after_quote) = rest.strip_prefix('"') else {
+                continue;
+            };
+            let Some(operator) = after_quote
+                .find('"')
+                .and_then(|end| Operator::from_token(&after_quote[..end]))
+            else {
+                continue;
+            };
+            let operands = parse_type_arguments(rest)
+                .filter(|arguments| arguments.len() >= 3)
+                .filter(|arguments| !arguments[1].contains("...") && !arguments[2].contains("..."))
+                .map(|arguments| (arguments[1], arguments[2]));
+            found.push((
+                at,
+                Marker {
+                    disabled,
+                    operator,
+                    operands,
+                },
+            ));
+        }
+    }
+    found.sort_by_key(|(at, _)| *at);
+    found.into_iter().map(|(_, marker)| marker)
 }
 
-/// A guard the checker could not evaluate because an operand is still a type
-/// parameter. The patched checker resolved those through the constraint; here
-/// the honest answer is "unknown", so the complaint is not shown.
-fn is_deferred_guard(message: &str) -> bool {
-    message.contains("CheckOf<")
+/// The operator a complaint is about, and the operand types if the compiler
+/// printed them in full somewhere in the message. A long message may elide
+/// parts of a type in one place and print it whole in another.
+fn find_marker(message: &str) -> Option<Marker<'_>> {
+    let mut result: Option<Marker<'_>> = None;
+    for marker in marker_occurrences(message) {
+        match &mut result {
+            None => result = Some(marker),
+            Some(found) => {
+                found.disabled |= marker.disabled;
+                if found.operands.is_none() && marker.operator == found.operator {
+                    found.operands = marker.operands;
+                }
+            }
+        }
+    }
+    result
 }
 
 fn token_text(site: &OperatorSite) -> String {
@@ -226,10 +320,21 @@ fn token_text(site: &OperatorSite) -> String {
 
 fn rewrite_for_marker(
     transformed: &Transformed,
+    virtual_start: u32,
     original_start: u32,
     operator: Operator,
 ) -> Option<&Rewrite> {
-    // The complaint is about the second argument, which is the right operand.
+    // The complaint is about reading the result, from the member the rewrite
+    // appended.
+    if let Some(rewrite) = transformed
+        .rewrites
+        .iter()
+        .find(|rewrite| rewrite.helper.start <= virtual_start && virtual_start < rewrite.helper.end)
+    {
+        return Some(rewrite);
+    }
+    // Complaints about the right operand, the way earlier helper
+    // declarations reported them.
     transformed
         .rewrite_with_right_operand_at(original_start)
         .filter(|rewrite| rewrite.site.operator == operator)
@@ -267,37 +372,47 @@ pub fn rewrite(
     let map = &transformed.map;
     let (start, end) = map.to_original_range(virtual_range.start, virtual_range.end);
 
-    if let Some(marker) = find_marker(message) {
-        if let Some(rewrite) = rewrite_for_marker(transformed, start, marker.operator) {
-            let site = &rewrite.site;
-            let operator = token_text(site);
-            let mut added = vec![Synthetic {
-                range: site.expression.clone(),
-                severity: Severity::Error,
-                code: OPERATOR_NOT_APPLICABLE,
-                message: not_applicable_message(&operator, marker.operands),
-            }];
-            if marker.disabled {
-                added.push(Synthetic {
-                    range: site.token.clone(),
-                    severity: Severity::Warning,
-                    code: WARNING_EXPLICITLY_DISABLED,
-                    message: disabled_message(&operator),
-                });
-            }
-            return Outcome { keep: None, added };
+    let marker = find_marker(message);
+    let rewrite = match &marker {
+        Some(marker) => {
+            rewrite_for_marker(transformed, virtual_range.start, start, marker.operator)
         }
-    }
-
-    if is_deferred_guard(message) {
-        return Outcome::default();
+        // Whatever else the compiler says about the member a rewrite reads
+        // the result from, it means the operator does not apply. Better
+        // vague than silent.
+        None => transformed.rewrites.iter().find(|rewrite| {
+            rewrite.helper.start <= virtual_range.start
+                && virtual_range.start < rewrite.helper.end
+                && rewrite.helper != rewrite.callee
+        }),
+    };
+    if let Some(rewrite) = rewrite {
+        let disabled = marker.as_ref().is_some_and(|marker| marker.disabled);
+        let operands = marker.and_then(|marker| marker.operands);
+        let site = &rewrite.site;
+        let operator = token_text(site);
+        let mut added = vec![Synthetic {
+            range: site.expression.clone(),
+            severity: Severity::Error,
+            code: OPERATOR_NOT_APPLICABLE,
+            message: not_applicable_message(&operator, operands),
+        }];
+        if disabled {
+            added.push(Synthetic {
+                range: site.token.clone(),
+                severity: Severity::Warning,
+                code: WARNING_EXPLICITLY_DISABLED,
+                message: disabled_message(&operator),
+            });
+        }
+        return Outcome { keep: None, added };
     }
 
     if map.is_synthesized(virtual_range.start, virtual_range.end) {
         // Something about the helper call itself, e.g. the helper is missing
         // because the lib overlay is not in use. Point at the operator.
         let helper = transformed.rewrites.iter().find(|rewrite| {
-            rewrite.helper.start <= virtual_range.start && virtual_range.end <= rewrite.helper.end
+            rewrite.callee.start <= virtual_range.start && virtual_range.end <= rewrite.callee.end
         });
         return Outcome {
             // Anything else in inserted text repeats a diagnostic that is
@@ -390,6 +505,11 @@ mod tests {
         assert_eq!(marker.operands, None);
 
         assert!(find_marker("Type 'string' is not assignable to type 'number'.").is_none());
+        // Only whole names count.
+        assert!(find_marker("Type 'MyApply<\"+\", A, B>' is not assignable.").is_none());
+        let marker = find_marker("'__tsover.Apply<\"%\", T, number, T, number>'").unwrap();
+        assert_eq!(marker.operator, Operator::Mod);
+        assert_eq!(marker.operands, Some(("T", "number")));
     }
 
     #[test]
@@ -407,6 +527,15 @@ mod tests {
         assert_eq!(widen_literal("\"a\""), "string");
         assert_eq!(widen_literal("true"), "boolean");
         assert_eq!(widen_literal("Vec2f"), "Vec2f");
+        assert_eq!(widen_literal("1 | 2"), "number");
+        assert_eq!(
+            widen_literal("Vec2f | 1 | \"a\" | 2n"),
+            "Vec2f | number | string | bigint"
+        );
+        assert_eq!(
+            widen_literal("Map<1 | 2, string> | (() => 3)"),
+            "Map<1 | 2, string> | (() => 3)"
+        );
     }
 
     #[test]
@@ -462,19 +591,89 @@ mod tests {
         );
     }
 
-    #[test]
-    fn drops_guards_the_checker_could_not_evaluate() {
-        let source = "'use tsover';\nconst c = a * 2;";
+    /// What the compiler says when reading the result of `source`'s only
+    /// rewrite fails with `message`.
+    fn complain_about_member(source: &str, message: &str) -> Outcome {
         let transformed = transform(source, "file.ts", Mode::Check).unwrap();
         let context = FileContext::new("file.ts", source, Some(&transformed), false);
-        let two = transformed.text.rfind('2').unwrap() as u32;
-        let outcome = rewrite(
-            &context,
-            two..two + 1,
-            2345,
-            "Argument of type '2' is not assignable to parameter of type '2 & NoInfer<CheckOf<Pairs<T, 2, \"*\">>>'.",
+        let member = transformed.rewrites[0].helper.clone();
+        assert_ne!(member, transformed.rewrites[0].callee);
+        rewrite(&context, member, 2339, message)
+    }
+
+    #[test]
+    fn reports_failed_reads_of_the_result_as_operator_errors() {
+        let source = "'use tsover';\nconst c = a * 2;";
+        let outcome = complain_about_member(
+            source,
+            "Property '__tsover_mul' does not exist on type 'OperatorNotApplicable<\"*\", Vec2f, 2>'.",
         );
-        assert_eq!(outcome, Outcome::default());
+        assert_eq!(outcome.keep, None);
+        assert_eq!(outcome.added.len(), 1);
+        let error = &outcome.added[0];
+        assert_eq!(
+            &source[error.range.start as usize..error.range.end as usize],
+            "a * 2"
+        );
+        assert_eq!(
+            error.message,
+            "Operator '*' cannot be applied to types 'Vec2f' and 'number'."
+        );
+    }
+
+    #[test]
+    fn reports_operands_typed_by_type_parameters() {
+        // The deferred result type itself names the operator and operands.
+        let outcome = complain_about_member(
+            "'use tsover';\nconst c = a + b;",
+            "Property '__tsover_add' does not exist on type 'Apply<\"+\", T, Vec3f, T, Vec3f>'.",
+        );
+        assert_eq!(
+            outcome.added[0].message,
+            "Operator '+' cannot be applied to types 'T' and 'Vec3f'."
+        );
+        let outcome = complain_about_member(
+            "'use tsover';\nconst c = v * v;",
+            "Property '__tsover_mul' does not exist on type 'SameApply<\"*\", T, T>'.",
+        );
+        assert_eq!(
+            outcome.added[0].message,
+            "Operator '*' cannot be applied to types 'T' and 'T'."
+        );
+    }
+
+    #[test]
+    fn reports_union_operands_as_written() {
+        let outcome = complain_about_member(
+            "'use tsover';\nconst c = a + b;",
+            "Property '__tsover_add' does not exist on type 'Add<Vec2f | Vec3f, Vec2f, Vec2f> | OperatorNotApplicable<\"+\", Vec2f | Vec3f, Vec2f>'.\n  Property '__tsover_add' does not exist on type 'OperatorNotApplicable<\"+\", Vec2f | Vec3f, Vec2f>'.",
+        );
+        assert_eq!(
+            outcome.added[0].message,
+            "Operator '+' cannot be applied to types 'Vec2f | Vec3f' and 'Vec2f'."
+        );
+        // An elided occurrence does not hide a complete one further on.
+        let outcome = complain_about_member(
+            "'use tsover';\nconst c = a + b;",
+            "Property '__tsover_add' does not exist on type 'Add<...> | OperatorNotApplicable<\"+\", ..., Vec2f>'.\n  Property '__tsover_add' does not exist on type 'OperatorNotApplicable<\"+\", 1 | 2 | Vec3f, Vec2f>'.",
+        );
+        assert_eq!(
+            outcome.added[0].message,
+            "Operator '+' cannot be applied to types 'number | Vec3f' and 'Vec2f'."
+        );
+    }
+
+    #[test]
+    fn never_drops_a_complaint_about_the_result() {
+        let outcome = complain_about_member(
+            "'use tsover';\nconst c = a - b;",
+            "Something the middleware has never seen before.",
+        );
+        assert_eq!(outcome.keep, None);
+        assert_eq!(
+            outcome.added[0].message,
+            "Operator '-' cannot be applied to these operand types."
+        );
     }
 
     #[test]
@@ -499,8 +698,8 @@ mod tests {
         let source = "'use tsover';\nconst c = a + b;";
         let transformed = transform(source, "file.ts", Mode::Check).unwrap();
         let context = FileContext::new("file.ts", source, Some(&transformed), false);
-        let helper = transformed.rewrites[0].helper.clone();
-        let outcome = rewrite(&context, helper, 2304, "Cannot find name '__tsover_add'.");
+        let callee = transformed.rewrites[0].callee.clone();
+        let outcome = rewrite(&context, callee, 2304, "Cannot find name '__tsover_add'.");
         let kept = outcome.keep.unwrap();
         assert_eq!(&source[kept.start as usize..kept.end as usize], "+");
     }
