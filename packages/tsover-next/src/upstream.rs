@@ -407,7 +407,7 @@ fn build_overlay(compiler: &Path, target: &Path, key: &str) -> io::Result<()> {
             link_lib(&source, &destination)?;
         }
         // Each lib with its size, so a damaged overlay is told apart.
-        marker.push_str(&format!("{name} {}\n", fs::metadata(&destination)?.len()));
+        marker.push_str(&format!("{name} {}\n", lib_entry(&destination, &name)?));
     }
     fs::write(target.join(MARKER), marker)
 }
@@ -439,12 +439,28 @@ fn is_complete(overlay: &Path, key: &str) -> bool {
         return false;
     }
     lines.skip(2).all(|line| {
-        let Some((name, size)) = line.rsplit_once(' ') else {
+        let Some((name, entry)) = line.rsplit_once(' ') else {
             return false;
         };
-        fs::metadata(overlay.join(name))
-            .is_ok_and(|metadata| metadata.is_file() && size.parse() == Ok(metadata.len()))
+        let path = overlay.join(name);
+        path.is_file() && lib_entry(&path, name).is_ok_and(|actual| actual == entry)
     })
+}
+
+/// What the marker records of a lib file: its size, and for the file tsover
+/// patches, a digest of its contents too, since damage there need not
+/// change the size.
+fn lib_entry(path: &Path, name: &str) -> io::Result<String> {
+    if name != "lib.es5.d.ts" {
+        return Ok(fs::metadata(path)?.len().to_string());
+    }
+    let bytes = fs::read(path)?;
+    // FNV-1a: no cryptography needed, only a different number for
+    // different contents.
+    let digest = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    Ok(format!("{}:{digest:016x}", bytes.len()))
 }
 
 /// A name no other process or thread picks at the same time.
@@ -1152,6 +1168,16 @@ mod tests {
             .unwrap()
             .contains("__tsover_add"));
         assert!(is_complete(&overlay, &key));
+        // Or is damaged without changing size.
+        let patched = fs::read_to_string(overlay.join("lib.es5.d.ts")).unwrap();
+        let damaged = patched.replacen("__tsover_add", "__tsover_adX", 1);
+        fs::write(overlay.join("lib.es5.d.ts"), &damaged).unwrap();
+        assert!(!is_complete(&overlay, &key));
+        prepare_in(&cache, &compiler, &key).unwrap();
+        assert_eq!(
+            fs::read_to_string(overlay.join("lib.es5.d.ts")).unwrap(),
+            patched
+        );
     }
 
     #[test]

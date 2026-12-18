@@ -95,26 +95,37 @@ pub fn without_flag(args: &[String], names: &[&str]) -> Vec<String> {
     rest
 }
 
+/// A response file the compiler cannot read, or one that ends inside a
+/// quoted word. The stock compiler reports it (TS5083 or TS6045) and builds
+/// nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BadResponseFile;
+
 /// Expands `@file` arguments the way the compiler does: the words of the
-/// file, separated by whitespace, with double quotes around words that
-/// contain some. A file that cannot be read stays as it is, so the compiler
-/// reports it.
-pub fn expand_response_files(args: &[String]) -> Vec<String> {
-    fn expand(args: &[String], depth: usize, out: &mut Vec<String>) {
+/// file, UTF-8 or UTF-16 after a byte order mark, separated by whitespace,
+/// with double quotes around words that contain some.
+pub fn expand_response_files(args: &[String]) -> Result<Vec<String>, BadResponseFile> {
+    fn expand(args: &[String], depth: usize, out: &mut Vec<String>) -> Result<(), BadResponseFile> {
         for argument in args {
-            let file = argument.strip_prefix('@').filter(|_| depth < 16);
-            match file.map(fs::read_to_string) {
-                Some(Ok(text)) => expand(&response_file_words(&text), depth + 1, out),
-                _ => out.push(argument.clone()),
+            match argument.strip_prefix('@').filter(|_| depth < 16) {
+                Some(file) => {
+                    let text = fs::read(file)
+                        .ok()
+                        .and_then(|bytes| report::decode_source(bytes).ok())
+                        .ok_or(BadResponseFile)?;
+                    expand(&response_file_words(&text)?, depth + 1, out)?;
+                }
+                None => out.push(argument.clone()),
             }
         }
+        Ok(())
     }
     let mut out = Vec::new();
-    expand(args, 0, &mut out);
-    out
+    expand(args, 0, &mut out)?;
+    Ok(out)
 }
 
-fn response_file_words(text: &str) -> Vec<String> {
+fn response_file_words(text: &str) -> Result<Vec<String>, BadResponseFile> {
     let mut words = Vec::new();
     let mut chars = text.chars().peekable();
     while let Some(&first) = chars.peek() {
@@ -125,11 +136,12 @@ fn response_file_words(text: &str) -> Vec<String> {
         let mut word = String::new();
         if first == '"' {
             chars.next();
-            for ch in chars.by_ref() {
-                if ch == '"' {
-                    break;
+            loop {
+                match chars.next() {
+                    Some('"') => break,
+                    Some(ch) => word.push(ch),
+                    None => return Err(BadResponseFile),
                 }
-                word.push(ch);
             }
         } else {
             while let Some(ch) = chars.next_if(|ch| *ch > ' ') {
@@ -138,7 +150,13 @@ fn response_file_words(text: &str) -> Vec<String> {
         }
         words.push(word);
     }
-    words
+    Ok(words)
+}
+
+/// Hands a command line with a response file tsover cannot expand to the
+/// stock compiler, which says what is wrong with it.
+pub fn reject_response_files(upstream: &Upstream, args: &[String]) -> i32 {
+    passthrough(upstream, &without_flag(args, &[REWRITE_FLAG]))
 }
 
 pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
@@ -150,7 +168,9 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
     {
         return build::run(upstream, &args[1..]);
     }
-    let args = expand_response_files(args);
+    let Ok(args) = expand_response_files(args) else {
+        return reject_response_files(upstream, args);
+    };
     // tsover's own flag means nothing to the stock compiler.
     let (args, rewrite_operators) = take_rewrite_flag(&args);
     if has_flag(&args, PASSTHROUGH_FLAGS) {
@@ -162,7 +182,7 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
     // `--watch false` is not watching, and the compiler's own parser takes it
     // the same way.
 
-    let mut session = match Session::start(upstream, &[]) {
+    let mut session = match Session::start(upstream, &[], api::never) {
         Ok(session) => session,
         Err(error) => {
             eprintln!("tsover: {error}");
@@ -220,14 +240,21 @@ fn incremental_build_args(args: &[String], config: &Path, rewrite_operators: boo
 /// One API process, reused across compilations in watch mode.
 pub struct Session {
     pub api: Api,
+    /// The stock compiler, for what only its command line can tell.
+    pub compiler: PathBuf,
     pub cwd_text: String,
     pub files: Files,
     snapshots: Vec<Value>,
 }
 
 impl Session {
-    pub fn start(upstream: &Upstream, callbacks: &[&str]) -> Result<Self, String> {
-        Self::start_with(upstream, callbacks, |_| {})
+    /// Starts the compiler. Starting gives up once `cancelled` says so.
+    pub fn start(
+        upstream: &Upstream,
+        callbacks: &[&str],
+        cancelled: api::Cancelled,
+    ) -> Result<Self, String> {
+        Self::start_with(upstream, callbacks, |_| {}, cancelled)
     }
 
     /// [`Session::start`], calling `started` as soon as the compiler runs.
@@ -235,10 +262,11 @@ impl Session {
         upstream: &Upstream,
         callbacks: &[&str],
         started: impl FnOnce(api::Stopper),
+        cancelled: api::Cancelled,
     ) -> Result<Self, String> {
         let cwd = std::env::current_dir()
             .map_err(|error| format!("cannot read the working directory: {error}"))?;
-        let mut api = Api::spawn(upstream, &cwd, callbacks)?;
+        let mut api = Api::spawn(upstream, &cwd, callbacks, cancelled)?;
         started(api.stopper());
         let initialized = api.request("initialize", Value::Null)?;
         let cwd_text = initialized
@@ -248,6 +276,7 @@ impl Session {
             .unwrap_or_else(|| cwd.to_string_lossy().replace('\\', "/"));
         Ok(Self {
             api,
+            compiler: upstream.exe.clone(),
             cwd_text,
             files: Files::new(upstream.lib_dir.to_string_lossy().replace('\\', "/")),
             snapshots: Vec::new(),
@@ -332,7 +361,8 @@ fn program_diagnostics(
     method: &str,
     program: &Program,
 ) -> Result<Vec<Value>, String> {
-    api::list(method, program_request(session, method, program)?)
+    let response = program_request(session, method, program)?;
+    api::diagnostics(method, Some(&response))
 }
 
 /// The files of a program, in the compiler's order.
@@ -364,6 +394,8 @@ pub struct Parsed {
     pub file_names: Vec<String>,
     pub errors: Vec<Value>,
     pub project_references: Value,
+    /// The config as written, for its `include` patterns.
+    pub raw: Value,
 }
 
 impl Parsed {
@@ -380,15 +412,12 @@ impl Parsed {
         Ok(Self {
             options: options.clone(),
             file_names,
-            errors: response
-                .get("errors")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
+            errors: api::diagnostics(method, response.get("errors"))?,
             project_references: response
                 .get("projectReferences")
                 .cloned()
                 .unwrap_or(Value::Null),
+            raw: response.get("raw").cloned().unwrap_or(Value::Null),
         })
     }
 }
@@ -473,6 +502,11 @@ impl Rewritten {
         self.files.contains_key(file)
     }
 
+    /// The rewritten files.
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.files.keys()
+    }
+
     pub fn insert(&mut self, file: &str, original: String, transformed: transform::Transformed) {
         self.files.insert(file.to_string(), (original, transformed));
     }
@@ -544,6 +578,31 @@ impl Default for Rewritten {
     }
 }
 
+/// Where an emitted file comes among the outputs of its source, in the
+/// order the compiler writes them: JavaScript, then declarations, each
+/// after its map. Anything else (build info) comes last.
+pub fn output_kind(file: &str) -> usize {
+    let lower = file.to_ascii_lowercase();
+    let (mapped, is_map) = match lower.strip_suffix(".map") {
+        Some(mapped) => (mapped, true),
+        None => (lower.as_str(), false),
+    };
+    let kind = if is_declaration(mapped) {
+        2
+    } else if is_javascript(mapped) {
+        0
+    } else {
+        return 4;
+    };
+    kind + usize::from(!is_map)
+}
+
+fn is_declaration(path: &str) -> bool {
+    [".d.ts", ".d.mts", ".d.cts"]
+        .iter()
+        .any(|extension| path.ends_with(extension))
+}
+
 pub fn is_javascript(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     [".js", ".mjs", ".cjs", ".jsx"]
@@ -613,15 +672,21 @@ impl SourceDirs {
             return Some(normalize_path(&directory.join(source)));
         }
         let output = normalize_path(Path::new(output));
+        // The project the map belongs to writes into the innermost directory
+        // around it: one project's `outDir` can hold another's.
+        let depth = |project: &SourceProject| {
+            project
+                .output_roots
+                .iter()
+                .filter(|root| is_within(&output, root))
+                .map(String::len)
+                .max()
+        };
+        let innermost = self.projects.iter().filter_map(depth).max()?;
         let mut found = self
             .projects
             .iter()
-            .filter(|project| {
-                project
-                    .output_roots
-                    .iter()
-                    .any(|root| is_within(&output, root))
-            })
+            .filter(|project| depth(project) == Some(innermost))
             .map(|project| normalize_path(&Path::new(&project.common_source_dir).join(source)));
         let first = found.next()?;
         // Projects that share an output directory: the entry must name the
@@ -742,11 +807,15 @@ pub struct Compiled {
     pub emitted: Vec<String>,
     pub program_files: Vec<String>,
     pub list_files: bool,
+    /// What `--explainFiles` prints.
+    pub explanation: Option<String>,
     pub list_emitted_files: bool,
     pub statistics: Vec<(String, String)>,
     /// What a watcher needs to look at.
     pub config_file: Option<PathBuf>,
     pub root_files: Vec<String>,
+    /// Where new inputs could appear besides the config's own directory.
+    pub watch_directories: Vec<PathBuf>,
     pub options: Map<String, Value>,
     pub preserve_watch_output: bool,
 }
@@ -789,9 +858,17 @@ const BUILD_COMPATIBLE_OPTIONS: &[&str] = &[
     "emitDeclarationOnly",
 ];
 
-/// Options that decide which files a config's `include` matches. Stock `tsc`
-/// applies the command line's before it looks for files.
-const DISCOVERY_OPTIONS: &[&str] = &["allowJs", "resolveJsonModule"];
+/// Options that decide which files a config's `include` matches: the
+/// extensions it looks for (`checkJs` implies `allowJs`), and the output
+/// directories it leaves out unless the config says what to exclude. Stock
+/// `tsc` applies the command line's before it looks for files.
+const DISCOVERY_OPTIONS: &[&str] = &[
+    "allowJs",
+    "checkJs",
+    "resolveJsonModule",
+    "outDir",
+    "declarationDir",
+];
 
 /// TS18003, "No inputs were found in config file".
 const NO_INPUTS: i64 = 18003;
@@ -811,7 +888,9 @@ pub fn is_set(options: &Map<String, Value>, key: &str) -> bool {
 }
 
 /// Parses `config` with the command line's file discovery options applied,
-/// for the files and the errors that depend on them.
+/// for the files and the errors that depend on them. The command line's
+/// paths come absolute from the compiler, so they mean the same in the
+/// config's directory.
 fn discover_files(
     session: &mut Session,
     config: &str,
@@ -862,6 +941,7 @@ pub fn compile(
     let command_line_options = options.clone();
     let mut root_files = command_line.file_names;
     let mut project_references = Value::Null;
+    let mut config_raw = Value::Null;
     let mut config_errors = command_line.errors;
     let mut config_file = None;
     // Errors that stop stock `tsc` before it builds a program.
@@ -943,6 +1023,7 @@ pub fn compile(
             }
             root_files = parsed.file_names;
             project_references = parsed.project_references;
+            config_raw = parsed.raw;
             config_errors.extend(parsed.errors);
             // Options given on the command line win over the config file's.
             let mut merged = parsed.options;
@@ -984,6 +1065,9 @@ pub fn compile(
     }
 
     let mut emit_skipped = no_emit;
+    // Whether outputs on disk were replaced.
+    let mut wrote_outputs = false;
+    let mut explanation = None;
     let mut emitted: Vec<String> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     let mut statistics = Vec::new();
@@ -1082,6 +1166,8 @@ pub fn compile(
                 match &checked {
                     None => {
                         let response = emit(session, &plain, None)?;
+                        wrote_outputs =
+                            response.get("emitSkipped").and_then(Value::as_bool) != Some(true);
                         let files = api::array_field("emit", &response, "emittedFiles")?;
                         emitted.extend(
                             files
@@ -1130,29 +1216,30 @@ pub fn compile(
                         }
                         responses.push((response, true));
 
-                        // Write in the compiler's order: file by file.
+                        // Write in the compiler's order: file by file, and each
+                        // file's map before what it maps.
                         let order: HashMap<&str, usize> = names
                             .iter()
                             .enumerate()
                             .map(|(index, name)| (name.as_str(), index))
                             .collect();
                         outputs.sort_by_key(|output| {
-                            output
+                            let source = output
                                 .source
                                 .as_deref()
                                 .and_then(|source| order.get(source).copied())
-                                .unwrap_or(usize::MAX)
+                                .unwrap_or(usize::MAX);
+                            (source, output_kind(&output.file))
                         });
                         emitted.extend(write_outputs(&outputs, &mut all));
+                        wrote_outputs = !emitted.is_empty();
                     }
                 }
                 for (response, virtual_text) in &responses {
                     let mut errors = false;
-                    if let Some(items) = response.get("diagnostics").and_then(Value::as_array) {
-                        for item in items {
-                            errors |= item.get("category").and_then(Value::as_i64) == Some(1);
-                            report::convert(item, &mut session.files, *virtual_text, &mut all);
-                        }
+                    for item in &api::diagnostics("emit", response.get("diagnostics"))? {
+                        errors |= item.get("category").and_then(Value::as_i64) == Some(1);
+                        report::convert(item, &mut session.files, *virtual_text, &mut all);
                     }
                     if errors && response.get("emitSkipped").and_then(Value::as_bool) == Some(true)
                     {
@@ -1165,9 +1252,14 @@ pub fn compile(
         if is_true(&options, "diagnostics") || is_true(&options, "extendedDiagnostics") {
             statistics = program_statistics(session, program, &names, started)?;
         }
+        // The rewrite changes no import, so the stock compiler can explain
+        // why each file is in the program.
+        if is_true(&options, "explainFiles") {
+            explanation = Some(explain_files(session, args));
+        }
     }
 
-    if !stopped && (is_true(&options, "incremental") || is_true(&options, "composite")) {
+    if wrote_outputs {
         forget_build_info(session, &options);
     }
 
@@ -1191,9 +1283,14 @@ pub fn compile(
         quiet: is_true(&options, "quiet"),
         emitted,
         program_files: names,
-        list_files: is_true(&options, "listFiles") || is_true(&options, "explainFiles"),
+        list_files: is_true(&options, "listFiles"),
+        explanation,
         list_emitted_files: is_true(&options, "listEmittedFiles"),
         statistics,
+        watch_directories: config_file
+            .as_deref()
+            .map(|config| include_directories(config, &config_raw))
+            .unwrap_or_default(),
         config_file,
         root_files,
         preserve_watch_output: is_true(&options, "preserveWatchOutput")
@@ -1203,10 +1300,13 @@ pub fn compile(
     })))
 }
 
-/// A compilation the API ran has no build info to write. Whatever build
-/// info the project has describes outputs from before, which were just
-/// replaced, so it goes: the next build starts over instead of trusting it.
+/// A compilation the API ran has no build info to write. Build info that
+/// describes the outputs it replaced, whether from an incremental
+/// compilation or from `tsc -b` (which keeps build info for every project),
+/// is stale, so it goes: the next build starts over instead of trusting it.
 fn forget_build_info(session: &mut Session, options: &Map<String, Value>) {
+    let mut options = options.clone();
+    options.insert("incremental".to_string(), json!(true));
     if let Ok(path) = session.api.request(
         "getTsBuildInfoEmitOutputFilePath",
         json!({ "compilerOptions": options }),
@@ -1215,6 +1315,49 @@ fn forget_build_info(session: &mut Session, options: &Map<String, Value>) {
             let _ = fs::remove_file(path);
         }
     }
+}
+
+/// What `--explainFiles` prints for the program `args` describe, from the
+/// stock compiler, which stops after listing files.
+fn explain_files(session: &Session, args: &[String]) -> String {
+    let output = Command::new(&session.compiler)
+        .args(args)
+        .arg("--listFilesOnly")
+        .current_dir(&session.cwd_text)
+        .stdin(std::process::Stdio::null())
+        .output();
+    output
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+/// The directories new inputs of a config could appear in: those its
+/// `include` patterns start from, which may be outside its own directory.
+pub fn include_directories(config: &Path, raw: &Value) -> Vec<PathBuf> {
+    let Some(directory) = config.parent() else {
+        return Vec::new();
+    };
+    let included = as_strings(raw.get("include")).into_iter().map(|pattern| {
+        let path = directory.join(pattern);
+        let fixed: PathBuf = path
+            .components()
+            .take_while(|part| !part.as_os_str().to_string_lossy().contains(['*', '?']))
+            .collect();
+        // A pattern without wildcards names a directory or a file.
+        if fixed == path && !path.is_dir() {
+            fixed.parent().map(Path::to_path_buf).unwrap_or(fixed)
+        } else {
+            fixed
+        }
+    });
+    // A file the config lists can appear later too.
+    let listed = as_strings(raw.get("files"))
+        .into_iter()
+        .filter_map(|file| Some(directory.join(file).parent()?.to_path_buf()));
+    included
+        .chain(listed)
+        .map(|path| PathBuf::from(normalize_path(&path)))
+        .collect()
 }
 
 /// Stock `tsc` names a missing root file the way the command line did; the
@@ -1378,6 +1521,9 @@ pub fn print(
                 writeln!(out, "{file}")?;
             }
         }
+        if let Some(explanation) = &compiled.explanation {
+            out.write_all(explanation.as_bytes())?;
+        }
         // Even `--quiet` ends with the error summary.
         if compiled.pretty {
             let errors: Vec<&Diagnostic> = compiled
@@ -1438,6 +1584,23 @@ mod tests {
         assert_eq!(
             sources.resolve("/x/a.js.map", "/somewhere/", "/p/a.ts"),
             Some("/p/a.ts".to_string())
+        );
+    }
+
+    #[test]
+    fn a_map_belongs_to_the_project_with_the_innermost_output_directory() {
+        let mut sources = SourceDirs::default();
+        let x = strings(&["/p/x/a.ts"]);
+        let y = strings(&["/p/y/a.ts"]);
+        sources.add(&options(json!({ "outDir": "/p/out" })), None, &x);
+        sources.add(&options(json!({ "outDir": "/p/out/y" })), None, &y);
+        assert_eq!(
+            sources.resolve("/p/out/y/a.d.ts.map", "https://example.net/src", "a.ts"),
+            Some("/p/y/a.ts".to_string())
+        );
+        assert_eq!(
+            sources.resolve("/p/out/a.d.ts.map", "https://example.net/src", "a.ts"),
+            Some("/p/x/a.ts".to_string())
         );
     }
 
@@ -1508,7 +1671,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            expand_response_files(&strings(&["--noEmit", &format!("@{}", outer.display())])),
+            expand_response_files(&strings(&["--noEmit", &format!("@{}", outer.display())]))
+                .ok()
+                .unwrap(),
             [
                 "--noEmit",
                 "-p",
@@ -1518,11 +1683,27 @@ mod tests {
                 "--rewriteOperators"
             ]
         );
-        // The compiler reports a file it cannot read.
-        assert_eq!(
-            expand_response_files(&strings(&["@missing.txt"])),
-            ["@missing.txt"]
-        );
+        // Byte order marks are not part of the first argument.
+        let utf8 = dir.join("utf8.txt");
+        fs::write(&utf8, b"\xEF\xBB\xBF--pretty").unwrap();
+        let utf16 = dir.join("utf16.txt");
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend("--pretty".encode_utf16().flat_map(u16::to_le_bytes));
+        fs::write(&utf16, bytes).unwrap();
+        for file in [utf8, utf16] {
+            let argument = format!("@{}", file.display());
+            assert_eq!(
+                expand_response_files(&strings(&[&argument])).ok().unwrap(),
+                ["--pretty"]
+            );
+        }
+        // The compiler reports a file it cannot read, and an unterminated
+        // quote.
+        assert!(expand_response_files(&strings(&["@missing.txt"])).is_err());
+        let quoted = dir.join("quoted.txt");
+        fs::write(&quoted, "-p \"open").unwrap();
+        let argument = format!("@{}", quoted.display());
+        assert!(expand_response_files(&strings(&[&argument])).is_err());
     }
 
     #[test]

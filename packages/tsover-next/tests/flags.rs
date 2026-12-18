@@ -238,3 +238,120 @@ fn referenced_projects_are_read_from_their_outputs() {
     assert_eq!(output.code, 2, "{}", output.stdout);
     assert!(output.stdout.contains("error TS6305"), "{}", output.stdout);
 }
+
+/// A source with an operator scope that stock `tsc` compiles the same way,
+/// so tsover's checked path can be compared with it.
+const SCOPED: &str = "'use tsover';\nexport const x = 1 + 2;\n";
+
+#[test]
+fn options_that_imply_inputs_and_outputs_find_the_same_files() {
+    for (name, source) in [("plain", "export const x = 1;\n"), ("scoped", SCOPED)] {
+        // `--checkJs` implies `--allowJs`.
+        let mut files = plain_project("", source);
+        files.push((
+            "b.js".to_string(),
+            "/** @type {number} */ const y = \"x\";\n".to_string(),
+        ));
+        same_as_stock_everywhere(&format!("flags-check-js-{name}"), &files, &["--checkJs"]);
+        same_as_stock_everywhere(
+            &format!("flags-check-js-no-emit-{name}"),
+            &files,
+            &["--checkJs", "--noEmit"],
+        );
+        // An output directory from the command line is not an input.
+        let mut files = plain_project("", source);
+        files.push((
+            "dest/stale.ts".to_string(),
+            "const z: string = 1;\n".to_string(),
+        ));
+        same_as_stock_everywhere(
+            &format!("flags-out-dir-{name}"),
+            &files,
+            &["--outDir", "dest"],
+        );
+        same_as_stock_everywhere(
+            &format!("flags-declaration-dir-{name}"),
+            &files,
+            &[
+                "--declaration",
+                "--emitDeclarationOnly",
+                "--declarationDir",
+                "dest",
+            ],
+        );
+    }
+}
+
+#[test]
+fn emitted_files_are_listed_in_the_stock_order() {
+    let files = plain_project("", SCOPED);
+    same_as_stock_everywhere(
+        "flags-listed-order",
+        &files,
+        &[
+            "--sourceMap",
+            "--declaration",
+            "--declarationMap",
+            "--listEmittedFiles",
+        ],
+    );
+    same_as_stock_everywhere(
+        "flags-listed-order-build",
+        &files,
+        &[
+            "-b",
+            "--sourceMap",
+            "--declaration",
+            "--declarationMap",
+            "--listEmittedFiles",
+        ],
+    );
+    // A directory stands where the JavaScript goes, so writing it fails.
+    let mut files = plain_project("", "export const x = 1;\n");
+    files.push(("out/a.js/blocked".to_string(), String::new()));
+    for (case, args) in [
+        ("compile", &["--listEmittedFiles"][..]),
+        ("build", &["-b", "--listEmittedFiles"]),
+    ] {
+        same_as_stock_everywhere(&format!("flags-listed-failure-{case}"), &files, args);
+    }
+}
+
+#[test]
+fn bad_response_files_are_reported_like_the_stock_compiler() {
+    for (name, source) in [("plain", "export const x = 1;\n"), ("scoped", SCOPED)] {
+        let mut files = plain_project("", source);
+        files.push(("quoted".to_string(), "\".".to_string()));
+        files.push(("marked".to_string(), "\u{feff}-p .".to_string()));
+        for (case, args) in [
+            ("missing", &["@missing"][..]),
+            ("missing-build", &["-b", "@missing"]),
+            ("quoted", &["@quoted"]),
+            ("quoted-build", &["-b", "@quoted"]),
+            ("marked", &["@marked"]),
+        ] {
+            same_as_stock_everywhere(&format!("flags-response-{case}-{name}"), &files, args);
+        }
+    }
+}
+
+#[test]
+fn an_invalid_locale_is_rejected() {
+    for (name, source) in [("plain", "export const x = 1;\n"), ("scoped", SCOPED)] {
+        let files = plain_project("", source);
+        for (case, args) in [
+            ("build", &["-b", "--locale", "banana"][..]),
+            ("compile", &["--locale", "banana"]),
+            ("valid", &["-b", "--locale", "EN_us"]),
+        ] {
+            same_as_stock_everywhere(&format!("flags-locale-{case}-{name}"), &files, args);
+        }
+    }
+}
+
+#[test]
+fn files_are_explained_for_projects_with_operator_scopes() {
+    let files = plain_project("", SCOPED);
+    same_as_stock_everywhere("flags-explain-build", &files, &["-b", "--explainFiles"]);
+    same_as_stock_everywhere("flags-explain-compile", &files, &["--explainFiles"]);
+}

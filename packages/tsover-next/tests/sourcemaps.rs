@@ -280,3 +280,39 @@ fn maps_embed_the_source_they_name() {
         }
     }
 }
+
+#[test]
+fn maps_belong_to_the_project_that_emitted_them() {
+    // One project's output directory is inside the other's.
+    let source = "'use tsover'; export const x = 1 + 2, marker = 2;";
+    let options = |out: &str| {
+        options_with(&format!(
+            r#", "outDir": "{out}", "composite": true, "sourceMap": true, "declarationMap": true, "inlineSources": true, "sourceRoot": "https://example.net/src""#
+        ))
+        .replace(r#", "outDir": "out""#, "")
+    };
+    let directory = project(
+        "sourcemaps-nested-outputs",
+        &[
+            (
+                "tsconfig.json",
+                r#"{ "files": [], "references": [{ "path": "./x" }, { "path": "./y" }] }"#,
+            ),
+            ("x/tsconfig.json", &options("../out")),
+            ("x/a.ts", source),
+            ("y/tsconfig.json", &options("../out/y")),
+            ("y/a.ts", source),
+        ],
+    );
+    let output = tsover(&["-b", "--rewriteOperators", "--builders", "1"], &directory);
+    assert_eq!((output.code, output.stdout.as_str()), (0, ""));
+    for out in ["out", "out/y"] {
+        let declarations = fs::read_to_string(directory.join(out).join("a.d.ts")).unwrap();
+        let map = read_map(&directory.join(out).join("a.d.ts.map"));
+        assert_eq!(
+            origin(&declarations, &map, "marker", "marker"),
+            in_text(source, "marker", "marker"),
+            "{out}"
+        );
+    }
+}

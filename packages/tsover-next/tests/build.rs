@@ -294,6 +294,11 @@ fn command_line_options_reach_rewritten_javascript() {
 
 #[test]
 fn dry_and_verbose_builds_know_the_mode_that_built() {
+    if !can_link() {
+        // Status queries then run on the live tree, which they never change,
+        // and call tsover's build info out of date.
+        return;
+    }
     let directory = copy_fixture("build", "build-dry");
     assert_eq!(tsover(&["-b", "--rewriteOperators"], &directory).code, 0);
     let dry = tsover(&["-b", "--dry", "--rewriteOperators"], &directory);
@@ -478,5 +483,277 @@ fn incremental_on_the_command_line_keeps_build_info() {
             tree(&stock).keys().collect::<Vec<_>>(),
             "{args:?}"
         );
+    }
+}
+
+/// Bytes, modification time and permissions of a file.
+fn snapshot(path: &std::path::Path) -> (Vec<u8>, std::time::SystemTime, bool) {
+    let metadata = fs::metadata(path).unwrap();
+    (
+        fs::read(path).unwrap(),
+        metadata.modified().unwrap(),
+        metadata.permissions().readonly(),
+    )
+}
+
+/// Whether this system lets tsover link files, which its status queries
+/// need to read build info the way tsover does (Windows can forbid it).
+fn can_link() -> bool {
+    let directory = scratch("build-link-probe");
+    fs::write(directory.join("target"), "").unwrap();
+    let link = directory.join("link");
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(directory.join("target"), &link);
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(directory.join("target"), &link);
+    linked.is_ok()
+}
+
+#[test]
+fn status_queries_never_touch_build_info() {
+    let directory = project(
+        "build-status-read-only",
+        &[
+            ("tsconfig.json", &options_with(r#", "incremental": true"#)),
+            ("a.ts", DEFAULT_SOURCE),
+        ],
+    );
+    assert_eq!(tsover(&["-b", "--rewriteOperators"], &directory).code, 0);
+    let build_info = directory.join("out/tsconfig.tsbuildinfo");
+    let writable = fs::metadata(&build_info).unwrap().permissions();
+    let mut permissions = writable.clone();
+    permissions.set_readonly(true);
+    fs::set_permissions(&build_info, permissions).unwrap();
+    let before = snapshot(&build_info);
+
+    // Another process watches the file the whole time: it never reads as
+    // stock `tsc`'s.
+    let watched = build_info.clone();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watching = {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                let text = fs::read_to_string(&watched).unwrap_or_default();
+                assert!(text.contains("+tsover-rewriteOperators\""), "{text}");
+            }
+        })
+    };
+    for args in [
+        &["-b", "--dry", "--rewriteOperators"][..],
+        &["-b", "--verbose", "--rewriteOperators"],
+        &["-b", "--dry"],
+    ] {
+        let output = tsover(args, &directory);
+        assert_eq!(output.code, 0, "{args:?}: {}", output.stdout);
+        if can_link() && args.contains(&"--rewriteOperators") {
+            assert!(
+                output.stdout.contains("is up to date"),
+                "{args:?}: {}",
+                output.stdout
+            );
+        }
+    }
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    watching.join().unwrap();
+    assert!(snapshot(&build_info) == before, "the build info changed");
+    // So the next run can clean up.
+    fs::set_permissions(&build_info, writable).unwrap();
+}
+
+#[test]
+fn build_info_is_written_after_what_it_describes() {
+    let directory = project(
+        "build-info-last",
+        &[
+            ("tsconfig.json", &options_with(r#", "incremental": true"#)),
+            ("a.ts", DEFAULT_SOURCE),
+        ],
+    );
+    let mut child = std::process::Command::new(BINARY)
+        .args(["tsc", "-b", "--rewriteOperators"])
+        .current_dir(&directory)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let build_info = directory.join("out/tsconfig.tsbuildinfo");
+    let javascript = directory.join("out/a.js");
+    // Stopped the moment its build info appears, the build has written the
+    // JavaScript the build info calls up to date.
+    while child.try_wait().unwrap().is_none() {
+        if build_info.exists() {
+            let _ = child.kill();
+            break;
+        }
+    }
+    let _ = child.wait();
+    if build_info.exists() {
+        let text = fs::read_to_string(&javascript).unwrap_or_default();
+        assert!(text.contains("__tsover_add(1, 2)"), "{text}");
+    }
+}
+
+#[test]
+fn a_compilation_outside_build_mode_invalidates_build_info_of_any_project() {
+    let directory = project(
+        "build-after-compile-plain",
+        &[
+            ("tsconfig.json", &options_with("")),
+            ("a.ts", DEFAULT_SOURCE),
+        ],
+    );
+    assert_eq!(tsover(&["-b"], &directory).code, 0);
+    let output = tsover(&["-p", ".", "--rewriteOperators"], &directory);
+    assert_eq!(output.code, 0, "{}", output.stdout);
+    let output = tsover(&["-b", "--verbose"], &directory);
+    assert!(
+        output.stdout.contains("Building project"),
+        "{}",
+        output.stdout
+    );
+    let text = fs::read_to_string(directory.join("out/a.js")).unwrap();
+    assert!(!text.contains("__tsover_add"), "{text}");
+}
+
+#[test]
+fn a_check_without_emit_keeps_build_info() {
+    let directory = copy_fixture("build", "build-check-only");
+    assert_eq!(tsover(&["-b"], &directory).code, 0);
+    let build_info = directory.join("out/app/tsconfig.tsbuildinfo");
+    let before = fs::read(&build_info).unwrap();
+    let output = tsover(&["-p", "app", "--noEmit"], &directory);
+    assert_eq!(output.code, 0, "{}", output.stdout);
+    assert_eq!(fs::read(&build_info).unwrap(), before);
+}
+
+#[test]
+fn build_info_named_like_a_map_records_the_mode() {
+    let directory = project(
+        "build-info-map-name",
+        &[
+            (
+                "tsconfig.json",
+                &options_with(r#", "incremental": true, "tsBuildInfoFile": "out/test.map""#),
+            ),
+            ("a.ts", DEFAULT_SOURCE),
+        ],
+    );
+    assert_eq!(tsover(&["-b", "--rewriteOperators"], &directory).code, 0);
+    let cache = fs::read_to_string(directory.join("out/test.map")).unwrap();
+    assert!(cache.contains("+tsover-rewriteOperators\""), "{cache}");
+    // Stock `tsc` does not take it for its own.
+    let stock = run(&stock_tsc(), &["-b", "--listEmittedFiles"], &directory);
+    assert!(stock.stdout.contains("out/a.js"), "{}", stock.stdout);
+}
+
+#[test]
+fn json_data_keeps_its_lib_entries() {
+    let directory = project(
+        "build-json-lib",
+        &[
+            (
+                "tsconfig.json",
+                &options_with(r#", "resolveJsonModule": true"#),
+            ),
+            (
+                "a.ts",
+                "import data from './data.json';\nexport const q = data;\n",
+            ),
+            ("data.json", r#"{"lib":["tsover","foo"]}"#),
+        ],
+    );
+    let output = tsover(&["-b", "--pretty", "false"], &directory);
+    assert_eq!((output.code, output.stdout.as_str()), (0, ""));
+    let data = fs::read_to_string(directory.join("out/data.json")).unwrap();
+    assert!(data.contains("\"tsover\""), "{data}");
+}
+
+#[test]
+fn the_legacy_lib_entry_is_found_past_comments() {
+    let config = options_with(r#", "noEmitOnError": true"#).replace(
+        r#""lib": ["ES2022"]"#,
+        r#""lib" /* legacy */ : ["ES2022", "tsover", ]"#,
+    );
+    let directory = project(
+        "build-legacy-lib-comments",
+        &[("tsconfig.json", &config), ("a.ts", DEFAULT_SOURCE)],
+    );
+    let output = tsover(&["-b", "--pretty", "false"], &directory);
+    assert_eq!((output.code, output.stdout.as_str()), (0, ""));
+    assert!(directory.join("out/a.js").is_file());
+}
+
+#[test]
+fn javascript_is_replaced_by_the_source_it_comes_from() {
+    let directory = project(
+        "build-helper-names",
+        &[
+            ("tsconfig.json", &options_with("")),
+            ("a.ts", DEFAULT_SOURCE),
+            ("b.ts", "export const s = \"__tsover_add(1, 2)\";\n"),
+        ],
+    );
+    for args in [&["-b"][..], &["-b", "--force", "--rewriteOperators"]] {
+        let output = tsover(args, &directory);
+        assert_eq!((output.code, output.stdout.as_str()), (0, ""), "{args:?}");
+        let text = fs::read_to_string(directory.join("out/b.js")).unwrap();
+        assert!(text.contains("\"__tsover_add(1, 2)\""), "{text}");
+    }
+    let text = fs::read_to_string(directory.join("out/a.js")).unwrap();
+    assert!(text.contains("__tsover_add(1, 2)"), "{text}");
+}
+
+#[test]
+fn a_failed_javascript_write_stops_dependents() {
+    for args in [
+        &["-b", "--stopBuildOnErrors"][..],
+        &["-b", "--stopBuildOnErrors", "--listEmittedFiles"],
+    ] {
+        let directory = copy_fixture("build", "build-stop-on-write-error");
+        fs::create_dir_all(directory.join("out/vec/index.js")).unwrap();
+        let output = tsover(args, &directory);
+        assert_eq!(output.code, 2, "{args:?}: {}", output.stdout);
+        assert!(output.stdout.contains("TS5033"), "{}", output.stdout);
+        assert!(!directory.join("out/app/main.js").exists(), "{args:?}");
+        // And nothing claims the failed project is up to date.
+        assert!(!directory.join("out/vec/tsconfig.tsbuildinfo").exists());
+    }
+}
+
+#[test]
+fn response_files_with_byte_order_marks_name_projects() {
+    let directory = project(
+        "build-response-utf16",
+        &[
+            ("tsconfig.json", &options_with(r#", "incremental": true"#)),
+            ("a.ts", DEFAULT_SOURCE),
+        ],
+    );
+    let mut bytes = vec![0xFF, 0xFE];
+    bytes.extend(".".encode_utf16().flat_map(u16::to_le_bytes));
+    fs::write(directory.join("args"), bytes).unwrap();
+    let output = tsover(&["-b", "@args", "--pretty", "false"], &directory);
+    assert_eq!((output.code, output.stdout.as_str()), (0, ""));
+    let text = fs::read_to_string(directory.join("out/a.js")).unwrap();
+    assert!(text.contains("1 + 2"), "{text}");
+}
+
+#[test]
+fn build_statistics_are_printed_for_projects_with_operator_scopes() {
+    let directory = project(
+        "build-diagnostics",
+        &[
+            ("tsconfig.json", &options_with("")),
+            ("a.ts", DEFAULT_SOURCE),
+        ],
+    );
+    let output = tsover(&["-b", "--diagnostics"], &directory);
+    assert_eq!(output.code, 0, "{}", output.stdout);
+    for line in [
+        "Projects in scope:",
+        "Projects built:",
+        "Timestamps only updates:",
+    ] {
+        assert!(output.stdout.contains(line), "{}", output.stdout);
     }
 }

@@ -6,10 +6,11 @@
 //! how build mode hands the compiler rewritten text it reads from "disk".
 
 use std::fs;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
@@ -57,21 +58,29 @@ fn parse_version(text: &str) -> Option<(u32, u32, String)> {
     Some((major, minor, version.to_string()))
 }
 
+/// Says whether the caller has been asked to stop, e.g. a watcher that got
+/// SIGTERM. Checked while waiting for the compiler.
+pub type Cancelled = fn() -> bool;
+
+/// For callers that are never asked to stop while starting.
+pub fn never() -> bool {
+    false
+}
+
+/// The error for work given up because the caller was asked to stop.
+const STOPPED: &str = "stopped before the compiler answered";
+
 /// The compiler's version, cached in the lib overlay (which is keyed by the
 /// compiler's identity, so a different compiler gets a different cache).
-pub fn compiler_version(upstream: &Upstream) -> Result<String, String> {
+/// Asking a compiler that is slow to start gives up once `cancelled` says so.
+pub fn compiler_version(upstream: &Upstream, cancelled: Cancelled) -> Result<String, String> {
     let cache = upstream.lib_dir.join(VERSION_CACHE);
     if let Ok(text) = fs::read_to_string(&cache) {
         if parse_version(&text).is_some() {
             return Ok(text.trim().to_string());
         }
     }
-    let output = Command::new(&upstream.exe)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("cannot run {}: {error}", upstream.exe.display()))?;
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = version_output(upstream, cancelled)?;
     let (_, _, version) = parse_version(&text).ok_or_else(|| {
         format!(
             "cannot tell the version of {} (it printed {:?})",
@@ -83,12 +92,40 @@ pub fn compiler_version(upstream: &Upstream) -> Result<String, String> {
     Ok(version)
 }
 
+/// What `tsc --version` prints, waiting for it in small steps so that being
+/// asked to stop ends the wait (and the process) at once.
+fn version_output(upstream: &Upstream, cancelled: Cancelled) -> Result<String, String> {
+    let cannot_run = |error: io::Error| format!("cannot run {}: {error}", upstream.exe.display());
+    let mut child = Command::new(&upstream.exe)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(cannot_run)?;
+    loop {
+        if child.try_wait().map_err(cannot_run)?.is_some() {
+            break;
+        }
+        if cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(STOPPED.to_string());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut text = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut text);
+    }
+    Ok(text)
+}
+
 /// Fails unless the compiler speaks the API version this code was written for.
-pub fn check_version(upstream: &Upstream) -> Result<(), String> {
+pub fn check_version(upstream: &Upstream, cancelled: Cancelled) -> Result<(), String> {
     if std::env::var_os(SKIP_VERSION_CHECK).is_some_and(|value| value != "0") {
         return Ok(());
     }
-    let version = compiler_version(upstream)?;
+    let version = compiler_version(upstream, cancelled)?;
     match parse_version(&version) {
         Some((major, minor, _)) if (major, minor) == SUPPORTED => Ok(()),
         _ => Err(format!(
@@ -104,8 +141,13 @@ pub fn check_version(upstream: &Upstream) -> Result<(), String> {
 impl Api {
     /// Starts the API server. `callbacks` names the file system operations
     /// the server should delegate to this process.
-    pub fn spawn(upstream: &Upstream, cwd: &Path, callbacks: &[&str]) -> Result<Self, String> {
-        check_version(upstream)?;
+    pub fn spawn(
+        upstream: &Upstream,
+        cwd: &Path,
+        callbacks: &[&str],
+        cancelled: Cancelled,
+    ) -> Result<Self, String> {
+        check_version(upstream, cancelled)?;
         let mut command = Command::new(&upstream.exe);
         command.arg("--api").arg("--async").arg("--cwd").arg(cwd);
         if !callbacks.is_empty() {
@@ -268,9 +310,39 @@ pub fn list(method: &str, value: Value) -> Result<Vec<Value>, String> {
     }
 }
 
+/// A list of diagnostics in the answer to `method`, where `null` or nothing
+/// means none. Every entry needs a code, a category and a message: one
+/// without them would print as a nameless warning and hide a failure.
+pub fn diagnostics(method: &str, value: Option<&Value>) -> Result<Vec<Value>, String> {
+    let items = list(method, value.cloned().unwrap_or(Value::Null))?;
+    if items.iter().all(is_diagnostic) {
+        Ok(items)
+    } else {
+        Err(malformed(method))
+    }
+}
+
+fn is_diagnostic(item: &Value) -> bool {
+    item.get("code").is_some_and(Value::is_i64)
+        && item.get("category").is_some_and(Value::is_i64)
+        && item.get("text").is_some_and(Value::is_string)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_version;
+    use super::{diagnostics, parse_version};
+    use serde_json::json;
+
+    #[test]
+    fn diagnostics_need_a_code_a_category_and_a_message() {
+        let good = json!([{ "code": 2322, "category": 1, "text": "x" }]);
+        assert_eq!(diagnostics("build", Some(&good)).unwrap().len(), 1);
+        assert!(diagnostics("build", None).unwrap().is_empty());
+        assert!(diagnostics("build", Some(&json!(null))).unwrap().is_empty());
+        assert!(diagnostics("build", Some(&json!([{}]))).is_err());
+        assert!(diagnostics("build", Some(&json!([{ "code": 1, "text": "x" }]))).is_err());
+        assert!(diagnostics("build", Some(&json!({}))).is_err());
+    }
 
     #[test]
     fn reads_compiler_versions() {

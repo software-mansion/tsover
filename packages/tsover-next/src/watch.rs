@@ -344,7 +344,7 @@ fn status(out: &mut impl Write, message: &str, pretty: bool, clear: bool) {
 pub fn compile(upstream: &Upstream, args: &[String], rewrite_operators: bool) -> i32 {
     install_signal_handlers();
     watch_stdin();
-    let mut session = match Session::start_with(upstream, &[], stop_compiler_on_stop) {
+    let mut session = match Session::start_with(upstream, &[], stop_compiler_on_stop, stopped) {
         Ok(session) => session,
         Err(error) => return failed(&error),
     };
@@ -428,7 +428,18 @@ fn watched_for_compile(session: &Session, compiled: &Compiled) -> Watched {
         .filter(|name| !name.starts_with(&lib_dir))
         .map(PathBuf::from)
         .collect();
-    let mut roots = Vec::new();
+    // Where new inputs could appear: the config's directory and those its
+    // patterns start from, or without a config, those of the root files,
+    // where a missing import could appear.
+    let mut roots = compiled.watch_directories.clone();
+    if compiled.config_file.is_none() {
+        roots.extend(
+            compiled
+                .root_files
+                .iter()
+                .filter_map(|file| Some(Path::new(file).parent()?.to_path_buf())),
+        );
+    }
     if let Some(config) = &compiled.config_file {
         files.push(config.clone());
         files.extend(extended_configs(config));
@@ -511,6 +522,7 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
         flags.clone(),
         rewrite_operators,
         stop_compiler_on_stop,
+        stopped,
     );
     let mut builder = match started {
         Ok(builder) => builder,
