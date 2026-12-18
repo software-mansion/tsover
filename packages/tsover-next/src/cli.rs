@@ -603,7 +603,9 @@ impl SourceDirs {
     /// names, when it can be told for certain.
     pub fn resolve(&self, output: &str, source_root: &str, source: &str) -> Option<String> {
         let source = source.strip_prefix("file://").unwrap_or(source);
-        if Path::new(source).is_absolute() {
+        // Rooted is enough: on Windows a map may name `/p/a.ts`, which has no
+        // drive and so is not "absolute" there.
+        if Path::new(source).has_root() {
             return Some(normalize_path(Path::new(source)));
         }
         if source_root.is_empty() {
