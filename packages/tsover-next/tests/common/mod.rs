@@ -372,7 +372,13 @@ impl Drop for Editor {
 }
 
 pub fn uri(path: &Path) -> String {
-    format!("file://{}", path.to_str().unwrap())
+    // `D:\dir\file.ts` is `file:///D:/dir/file.ts`.
+    let text = path.to_str().unwrap().replace('\\', "/");
+    if text.starts_with('/') {
+        format!("file://{text}")
+    } else {
+        format!("file:///{text}")
+    }
 }
 
 pub fn range(start: (u32, u32), end: (u32, u32)) -> Value {
