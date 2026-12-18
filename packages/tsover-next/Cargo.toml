@@ -1,0 +1,25 @@
+[package]
+name = "tsover"
+version = "0.0.0"
+edition = "2021"
+description = "Operator overloading for TypeScript, as middleware around the native TypeScript 7 compiler"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "tsover"
+path = "src/main.rs"
+
+[dependencies]
+oxc_allocator = "0.158.0"
+oxc_ast = "0.158.0"
+oxc_ast_visit = "0.158.0"
+oxc_parser = "0.158.0"
+oxc_span = "0.158.0"
+oxc_syntax = "0.158.0"
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

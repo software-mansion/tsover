@@ -1,0 +1,19 @@
+{
+  "name": "tsover-next",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Proof of concept: tsover as middleware around the native TypeScript 7 compiler",
+  "license": "Apache-2.0",
+  "bin": {
+    "tsc": "./bin/tsc.js"
+  },
+  "type": "module",
+  "scripts": {
+    "build:native": "cargo build --release",
+    "test:native": "cargo build --release && cargo test --release"
+  },
+  "devDependencies": {
+    "tsover-runtime": "workspace:*",
+    "typescript-native": "npm:typescript@7.1.2"
+  }
+}
