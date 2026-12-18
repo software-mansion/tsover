@@ -567,8 +567,10 @@ fn label_text(label: &Value) -> String {
     }
 }
 
-/// Hovering an overloaded operator is answered with the helper call the
-/// checker resolved. Present it as the operator it stands for.
+/// Hovering an overloaded operator is answered from the member the rewritten
+/// code reads the result from, `__tsover_add<L, R>(): Result`, with the
+/// operand types as its type arguments. Present it as the operator it stands
+/// for: `(operator) +<L, R>: Result`.
 fn present_operator_hover(result: &mut Value, token: (Position, Position)) {
     if !result.is_object() {
         return;
@@ -583,36 +585,89 @@ fn present_operator_hover(result: &mut Value, token: (Position, Position)) {
             .to_string(),
         _ => return,
     };
-    let Some(signature) = text.lines().find(|line| line.contains("__tsover_")) else {
-        return;
-    };
-    let Some(arguments) = signature
-        .find('<')
-        .and_then(|at| signature[at + 1..].split_once(">("))
-    else {
-        return;
-    };
-    let Some((_, result_type)) = signature.rsplit_once("): ") else {
-        return;
-    };
-    let Some(operator) = signature
-        .find("__tsover_")
-        .and_then(|at| signature[at..].split(['<', '(']).next())
-        .and_then(|helper| {
-            ["add", "sub", "mul", "div", "pow", "mod"]
-                .iter()
-                .zip(["+", "-", "*", "/", "**", "%"])
-                .find(|(name, _)| helper.ends_with(*name))
-                .map(|(_, token)| token)
-        })
+    let Some((operator, operands, result_type)) = text.lines().find_map(parse_operator_signature)
     else {
         return;
     };
     let presented = format!(
-        "```typescript\n(operator) {operator}<{}>: {}\n```\nResolved by tsover.",
-        arguments.0, result_type
+        "```typescript\n(operator) {operator}<{operands}>: {result_type}\n```\nResolved by tsover."
     );
     result["contents"] = json!({ "kind": "markdown", "value": presented });
+}
+
+/// Finds `__tsover_mul<A, B>(...): R` in a hover line, in any of the shapes
+/// the server prints it: a method (`(method) ...__tsover_mul<A, B>(): R`), a
+/// property of a union (`(property) ...__tsover_mul: <A, B>() => R`) or the
+/// helper function itself. Returns the operator token, `A, B` and `R`.
+fn parse_operator_signature(line: &str) -> Option<(&'static str, &str, &str)> {
+    const OPERATORS: [(&str, &str); 6] = [
+        ("add", "+"),
+        ("sub", "-"),
+        ("mul", "*"),
+        ("div", "/"),
+        ("pow", "**"),
+        ("mod", "%"),
+    ];
+    let mut from = 0;
+    while let Some(at) = line[from..].find("__tsover_").map(|at| at + from) {
+        from = at + "__tsover_".len();
+        let Some((operator, rest)) = OPERATORS
+            .iter()
+            .find_map(|(name, token)| line[from..].strip_prefix(name).map(|rest| (*token, rest)))
+        else {
+            continue;
+        };
+        let rest = rest.strip_prefix(": ").unwrap_or(rest);
+        if !rest.starts_with('<') {
+            continue;
+        }
+        let close = closing_bracket(rest, 0)?;
+        let operands = rest[1..close].trim();
+        let after = &rest[close + 1..];
+        if !after.starts_with('(') {
+            continue;
+        }
+        let parameters_end = closing_bracket(after, 0)?;
+        let after = &after[parameters_end + 1..];
+        let result_type = after
+            .strip_prefix(": ")
+            .or_else(|| after.strip_prefix(" => "))?
+            .trim();
+        return Some((operator, operands, result_type));
+    }
+    None
+}
+
+/// The index of the bracket closing the one at `open`, skipping nested
+/// brackets, string literals and the `>` of `=>`.
+fn closing_bracket(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut index = open;
+    while index < bytes.len() {
+        match bytes[index] {
+            quote @ (b'"' | b'\'' | b'`') => {
+                index += 1;
+                while index < bytes.len() && bytes[index] != quote {
+                    if bytes[index] == b'\\' {
+                        index += 1;
+                    }
+                    index += 1;
+                }
+            }
+            b'<' | b'(' | b'[' | b'{' => depth += 1,
+            b'>' if index > 0 && bytes[index - 1] == b'=' => {}
+            b'>' | b')' | b']' | b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
 }
 
 // --- Shadow documents -------------------------------------------------------
@@ -1196,7 +1251,7 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(
             sent[0]["params"]["textDocument"]["text"],
-            "'use tsover';\nconst c = __tsover_add(a satisfies unknown , b satisfies unknown);\nc.x;"
+            "'use tsover';\nconst c = __tsover_add(a satisfies unknown , b satisfies unknown).__tsover_add();\nc.x;"
         );
     }
 
@@ -1215,7 +1270,7 @@ mod tests {
         );
         assert_eq!(
             sent[0]["params"]["contentChanges"],
-            json!([{ "text": "'use tsover';\nconst c = __tsover_mul(a satisfies unknown , b satisfies unknown);\nc.x;" }])
+            json!([{ "text": "'use tsover';\nconst c = __tsover_mul(a satisfies unknown , b satisfies unknown).__tsover_mul();\nc.x;" }])
         );
     }
 

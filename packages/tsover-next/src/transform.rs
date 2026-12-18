@@ -117,9 +117,12 @@ pub struct OperatorSite {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rewrite {
     pub site: OperatorSite,
-    /// Where the helper's name ended up in the virtual text. Hovering the
-    /// operator is answered from here.
+    /// Where the name the result is read from ended up in the virtual text.
+    /// In check mode that is the trailing `.__tsover_add()`, otherwise the
+    /// helper call itself. Hovering the operator is answered from here.
     pub helper: Range<u32>,
+    /// Where the name of the called helper ended up in the virtual text.
+    pub callee: Range<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -209,10 +212,24 @@ enum EditText {
     Mark(u32),
 }
 
+/// A name inserted by an edit: its offset inside the edit's text, and the
+/// edit's sequence number.
+#[derive(Clone, Copy, Default)]
+struct Inserted {
+    offset: u32,
+    sequence: u32,
+}
+
+struct PendingRewrite {
+    site: OperatorSite,
+    callee: Inserted,
+    /// The trailing member read in check mode.
+    member: Option<Inserted>,
+}
+
 struct Collected {
     edits: Vec<Edit>,
-    /// Rewrites with the helper name's offset inside its edit's text.
-    rewrites: Vec<(OperatorSite, u32, u32)>,
+    rewrites: Vec<PendingRewrite>,
     outside: Vec<OperatorSite>,
 }
 
@@ -366,6 +383,37 @@ impl<'s> Collector<'s> {
         suffix
     }
 
+    /// Closes the helper call after the right operand. In check mode the
+    /// result is then read from a member named like the helper: reading a
+    /// member is what makes the checker resolve operands typed by a type
+    /// parameter through their constraint (see `globals.d.ts`).
+    fn close_call(&mut self, right: &Expression<'_>, operator: Operator, rewrite: usize) {
+        let mut suffix = self.operand_suffix(right, true);
+        if self.mode == Some(Mode::Check) {
+            let offset = suffix.len() as u32 + 1;
+            suffix.push('.');
+            suffix.push_str(operator.helper());
+            suffix.push_str("()");
+            self.push(
+                right.span().end,
+                0,
+                EditKind::Suffix,
+                EditText::Text(suffix),
+            );
+            self.collected.rewrites[rewrite].member = Some(Inserted {
+                offset,
+                sequence: self.sequence,
+            });
+        } else {
+            self.push(
+                right.span().end,
+                0,
+                EditKind::Suffix,
+                EditText::Text(suffix),
+            );
+        }
+    }
+
     fn binary(&mut self, expression: &BinaryExpression<'_>, operator: Operator) {
         let left = expression.left.span();
         let right = expression.right.span();
@@ -408,15 +456,21 @@ impl<'s> Collector<'s> {
             (format!("{}(", operator.helper()), 0)
         };
 
-        let rewrite_index = self.collected.rewrites.len() as u32;
-        self.collected.rewrites.push((site, helper_offset, 0));
+        let rewrite_index = self.collected.rewrites.len();
         self.push(
             expression.span.start,
             0,
             EditKind::Prefix,
             EditText::Text(prefix),
         );
-        self.collected.rewrites[rewrite_index as usize].2 = self.sequence;
+        self.collected.rewrites.push(PendingRewrite {
+            site,
+            callee: Inserted {
+                offset: helper_offset,
+                sequence: self.sequence,
+            },
+            member: None,
+        });
 
         let left_suffix = self.operand_suffix(&expression.left, false);
         if !left_suffix.is_empty() {
@@ -428,8 +482,7 @@ impl<'s> Collector<'s> {
             EditKind::Replace,
             EditText::Text(",".to_string()),
         );
-        let right_suffix = self.operand_suffix(&expression.right, true);
-        self.push(right.end, 0, EditKind::Suffix, EditText::Text(right_suffix));
+        self.close_call(&expression.right, operator, rewrite_index);
     }
 
     fn assignment(&mut self, expression: &AssignmentExpression<'_>, operator: Operator) {
@@ -480,7 +533,6 @@ impl<'s> Collector<'s> {
             String::new()
         };
         let rewrite_index = self.collected.rewrites.len();
-        self.collected.rewrites.push((site, helper_offset, 0));
         self.push(
             left.end,
             0,
@@ -491,15 +543,21 @@ impl<'s> Collector<'s> {
                 suffix,
             },
         );
-        self.collected.rewrites[rewrite_index].2 = self.sequence;
+        self.collected.rewrites.push(PendingRewrite {
+            site,
+            callee: Inserted {
+                offset: helper_offset,
+                sequence: self.sequence,
+            },
+            member: None,
+        });
         self.push(
             token.start,
             token.end - token.start,
             EditKind::Replace,
             EditText::Text(",".to_string()),
         );
-        let right_suffix = self.operand_suffix(&expression.right, true);
-        self.push(right.end, 0, EditKind::Suffix, EditText::Text(right_suffix));
+        self.close_call(&expression.right, operator, rewrite_index);
     }
 }
 
@@ -618,18 +676,25 @@ fn apply(source: &str, collected: Collected) -> Transformed {
     }
     text.push_str(&source[cursor..]);
 
+    let locate = |inserted: Inserted, len: u32| {
+        let start = inserted_at
+            .iter()
+            .find(|(edit, _)| *edit == inserted.sequence)
+            .map(|(_, start)| start + inserted.offset)
+            .unwrap_or(0);
+        start..start + len
+    };
     let rewrites = rewrites
         .into_iter()
-        .map(|(site, helper_offset, sequence)| {
-            let start = inserted_at
-                .iter()
-                .find(|(edit, _)| *edit == sequence)
-                .map(|(_, start)| start + helper_offset)
-                .unwrap_or(0);
-            let len = site.operator.helper().len() as u32;
+        .map(|pending| {
+            let len = pending.site.operator.helper().len() as u32;
+            let callee = locate(pending.callee, len);
             Rewrite {
-                site,
-                helper: start..start + len,
+                helper: pending
+                    .member
+                    .map_or_else(|| callee.clone(), |member| locate(member, len)),
+                callee,
+                site: pending.site,
             }
         })
         .collect();
@@ -667,7 +732,7 @@ mod tests {
     fn rewrites_inside_a_file_level_scope() {
         assert_eq!(
             check("'use tsover';\nconst c = f() + g();"),
-            "'use tsover';\nconst c = __tsover_add(f() , g());"
+            "'use tsover';\nconst c = __tsover_add(f() , g()).__tsover_add();"
         );
     }
 
@@ -676,7 +741,7 @@ mod tests {
         let source = "const x = a + b;\nfunction f() { 'use tsover'; return a + b; }\nconst y = () => { 'use gpu'; return () => a * 2; };";
         assert_eq!(
             check(source),
-            "const x = a + b;\nfunction f() { 'use tsover'; return __tsover_add(a satisfies unknown , b satisfies unknown); }\nconst y = () => { 'use gpu'; return () => __tsover_mul(a satisfies unknown , 2); };"
+            "const x = a + b;\nfunction f() { 'use tsover'; return __tsover_add(a satisfies unknown , b satisfies unknown).__tsover_add(); }\nconst y = () => { 'use gpu'; return () => __tsover_mul(a satisfies unknown , 2).__tsover_mul(); };"
         );
     }
 
@@ -732,7 +797,7 @@ mod tests {
         );
         assert_eq!(
             check("'use tsover';\nthis.p.v **= 2;"),
-            "'use tsover';\nthis.p.v = __tsover_pow(this.p.v satisfies unknown , 2);"
+            "'use tsover';\nthis.p.v = __tsover_pow(this.p.v satisfies unknown , 2).__tsover_pow();"
         );
     }
 
@@ -748,16 +813,16 @@ mod tests {
     fn marks_two_reads_of_one_reference() {
         assert_eq!(
             check("'use tsover';\nx = v * v;"),
-            "'use tsover';\nx = (__tsover_mul as __tsover.Same<\"*\">)(v satisfies unknown , v satisfies unknown);"
+            "'use tsover';\nx = (__tsover_mul as __tsover.Same<\"*\">)(v satisfies unknown , v satisfies unknown).__tsover_mul();"
         );
         assert_eq!(
             check("'use tsover';\nx = a.b + (a.b);"),
-            "'use tsover';\nx = (__tsover_add as __tsover.Same<\"+\">)(a.b satisfies unknown , (a.b) satisfies unknown);"
+            "'use tsover';\nx = (__tsover_add as __tsover.Same<\"+\">)(a.b satisfies unknown , (a.b) satisfies unknown).__tsover_add();"
         );
         // Calls may return something different each time.
         assert_eq!(
             check("'use tsover';\nx = f() * f();"),
-            "'use tsover';\nx = __tsover_mul(f() , f());"
+            "'use tsover';\nx = __tsover_mul(f() , f()).__tsover_mul();"
         );
     }
 
@@ -789,10 +854,20 @@ mod tests {
             &source[rewrite.site.token.start as usize..rewrite.site.token.end as usize],
             "+"
         );
+        // The operator is answered from the member the result is read from.
         assert_eq!(
             &output.text[rewrite.helper.start as usize..rewrite.helper.end as usize],
             "__tsover_add"
         );
+        assert_eq!(&output.text[rewrite.helper.end as usize..], "();");
+        assert_eq!(
+            &output.text[rewrite.callee.start as usize..rewrite.callee.end as usize],
+            "__tsover_add"
+        );
+        assert!(output.text[rewrite.callee.end as usize..].starts_with("(a satisfies"));
+        // Runtime text has no member read.
+        let runtime = transform(source, "file.ts", Mode::Runtime).unwrap();
+        assert_eq!(runtime.rewrites[0].helper, runtime.rewrites[0].callee);
         let a = source.find("a +").unwrap() as u32;
         let virtual_a = output.map.to_virtual(a);
         assert_eq!(
