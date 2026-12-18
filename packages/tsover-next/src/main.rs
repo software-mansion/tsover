@@ -5,9 +5,12 @@
 //! * `tsc ...` - the command line compiler, driven through the compiler's API
 //!   and its virtual file system.
 //! * `tsc --lsp --stdio` - a proxy in front of the stock language server.
+//! * `tsc --api` - a proxy in front of the stock API server, for the
+//!   `typescript` package's programmatic API.
 //! * `tsover transform` - the runtime rewrite on its own, for bundlers.
 
 mod api;
+mod api_server;
 mod build;
 mod cli;
 mod diagnostics;
@@ -31,6 +34,8 @@ tsover - operator overloading for TypeScript, without forking the compiler
 Usage:
   tsover tsc [tsc options]          Type-check and emit, like `tsc`
   tsover tsc --lsp --stdio          Run the language server
+  tsover tsc --api [--async]        Serve the programmatic API (used by the
+                                    `typescript` package's API clients)
   tsover transform [--check] FILE   Print FILE with operators rewritten into
                                     tsover-runtime calls (`-` reads stdin)
   tsover transform --stdio          Serve rewrites to a bundler plugin
@@ -70,9 +75,7 @@ fn tsc(args: &[String]) -> ExitCode {
     if has("--lsp") {
         with_upstream(|upstream| lsp::run(upstream, args))
     } else if has("--api") {
-        // API clients talk to the stock compiler directly. They still get
-        // tsover's declarations through the lib overlay.
-        with_upstream(|upstream| cli::passthrough(upstream, args))
+        with_upstream(|upstream| api_server::run(upstream, args))
     } else {
         with_upstream(|upstream| cli::run(upstream, args))
     }

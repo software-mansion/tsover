@@ -1,0 +1,234 @@
+//! `tsc --api`: a proxy in front of the stock compiler's API server.
+//!
+//! The client (the `typescript` package's `sync` or `async` API) talks to
+//! tsover exactly as it would to `tsc --api`. tsover starts the stock server on
+//! a pair of pipes and forwards every message. Requests that need tsover's
+//! rewrite (see [`core`]) are answered with the help of extra requests to the
+//! server; everything else is copied through without being decoded.
+
+mod core;
+mod encoded;
+mod pipe;
+mod stdio_async;
+mod stdio_sync;
+mod wire;
+
+use std::io::{BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+
+use crate::upstream::Upstream;
+
+pub use self::core::Core;
+
+/// The `--api` options tsover needs to know about. Everything else is the
+/// server's business and is handed to it unchanged.
+struct Options {
+    asynchronous: bool,
+    pipe: Option<String>,
+    cwd: Option<String>,
+    case_sensitive: Option<bool>,
+    /// `--callbacks` includes a `writeFile` the client implements.
+    write_callback: bool,
+    /// Arguments for the stock server, without `--pipe`.
+    forwarded: Vec<String>,
+}
+
+/// Go's `flag` package: one or two dashes, `-name=value` or `-name value`,
+/// and booleans only take the `=` form.
+fn parse(args: &[String]) -> Options {
+    let mut options = Options {
+        asynchronous: false,
+        pipe: None,
+        cwd: None,
+        case_sensitive: None,
+        write_callback: false,
+        forwarded: Vec::new(),
+    };
+    let mut index = 0;
+    while index < args.len() {
+        let argument = &args[index];
+        index += 1;
+        let Some(flag) = argument
+            .strip_prefix("--")
+            .or_else(|| argument.strip_prefix('-'))
+            .filter(|flag| !flag.is_empty() && !argument.starts_with("---"))
+        else {
+            options.forwarded.push(argument.clone());
+            continue;
+        };
+        let (name, inline) = match flag.split_once('=') {
+            Some((name, value)) => (name, Some(value.to_string())),
+            None => (flag, None),
+        };
+        let boolean = |inline: &Option<String>| {
+            inline
+                .as_deref()
+                .is_none_or(|value| matches!(value, "1" | "t" | "T" | "true" | "TRUE" | "True"))
+        };
+        match name {
+            "pipe" | "cwd" => {
+                let value = inline.or_else(|| {
+                    let value = args.get(index).cloned();
+                    index += 1;
+                    value
+                });
+                if name == "pipe" {
+                    options.pipe = value;
+                    continue;
+                }
+                options.forwarded.push(argument.clone());
+                if !argument.contains('=') {
+                    if let Some(value) = &value {
+                        options.forwarded.push(value.clone());
+                    }
+                }
+                options.cwd = value;
+            }
+            "async" => {
+                options.asynchronous = boolean(&inline);
+                options.forwarded.push(argument.clone());
+            }
+            "useCaseSensitiveFileNames" => {
+                options.case_sensitive = Some(boolean(&inline));
+                options.forwarded.push(argument.clone());
+            }
+            "callbacks" => {
+                let value = inline.clone().or_else(|| {
+                    let value = args.get(index).cloned();
+                    index += 1;
+                    value
+                });
+                options.forwarded.push(argument.clone());
+                if inline.is_none() {
+                    if let Some(value) = &value {
+                        options.forwarded.push(value.clone());
+                    }
+                }
+                options.write_callback = value
+                    .is_some_and(|value| value.split(',').any(|name| name.trim() == "writeFile"));
+            }
+            _ => options.forwarded.push(argument.clone()),
+        }
+    }
+    options
+}
+
+fn default_case_sensitivity() -> bool {
+    !(cfg!(windows) || cfg!(target_os = "macos"))
+}
+
+fn spawn(upstream: &Upstream, args: &[String]) -> std::io::Result<Child> {
+    Command::new(&upstream.exe)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+}
+
+pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
+    let options = parse(args);
+    let cwd = options.cwd.clone().unwrap_or_else(|| {
+        std::env::current_dir()
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    });
+    let cwd = if Path::new(&cwd).is_absolute() {
+        cwd
+    } else {
+        std::env::current_dir()
+            .map(|dir| dir.join(&cwd).to_string_lossy().into_owned())
+            .unwrap_or(cwd)
+    };
+    let core = Core::new(
+        upstream.lib_dir.to_string_lossy().replace('\\', "/"),
+        cwd.replace('\\', "/"),
+        options
+            .case_sensitive
+            .unwrap_or_else(default_case_sensitivity),
+        options.write_callback,
+    );
+
+    let (client_in, client_out): (Box<dyn Read + Send>, Box<dyn Write + Send>) = match &options.pipe
+    {
+        Some(path) => match pipe::accept(path) {
+            Ok(streams) => streams,
+            Err(error) => {
+                eprintln!("tsover: failed to create pipe transport: {error}");
+                return 1;
+            }
+        },
+        None => (Box::new(std::io::stdin()), Box::new(std::io::stdout())),
+    };
+
+    let mut child = match spawn(upstream, &options.forwarded) {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("tsover: cannot run {}: {error}", upstream.exe.display());
+            return 1;
+        }
+    };
+    let server_in = child.stdin.take().expect("piped stdin");
+    let server_out = BufReader::new(child.stdout.take().expect("piped stdout"));
+
+    let result = if options.asynchronous {
+        stdio_async::run(core, client_in, client_out, server_in, server_out)
+    } else {
+        stdio_sync::run(core, client_in, client_out, server_in, server_out)
+    };
+    if let Err(error) = &result {
+        eprintln!("tsover: {error}");
+        let _ = child.kill();
+    }
+    let status = child.wait().ok().and_then(|status| status.code());
+    pipe::cleanup(options.pipe.as_deref());
+    match (result, status) {
+        (Err(_), _) => 1,
+        (Ok(()), Some(code)) => code,
+        (Ok(()), None) => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn pipe_is_taken_and_the_rest_forwarded() {
+        let options = parse(&strings(&[
+            "--api",
+            "--pipe",
+            r"\\.\pipe\typescript-sync-1-ab",
+            "--cwd",
+            "/w",
+            "--useCaseSensitiveFileNames=false",
+            "--callbacks=readFile,fileExists",
+        ]));
+        assert_eq!(
+            options.pipe.as_deref(),
+            Some(r"\\.\pipe\typescript-sync-1-ab")
+        );
+        assert_eq!(options.cwd.as_deref(), Some("/w"));
+        assert_eq!(options.case_sensitive, Some(false));
+        assert!(!options.asynchronous);
+        assert_eq!(
+            options.forwarded,
+            strings(&[
+                "--api",
+                "--cwd",
+                "/w",
+                "--useCaseSensitiveFileNames=false",
+                "--callbacks=readFile,fileExists"
+            ])
+        );
+        let options = parse(&strings(&["--api", "-async", "--pipe=/tmp/x"]));
+        assert!(options.asynchronous);
+        assert_eq!(options.pipe.as_deref(), Some("/tmp/x"));
+        assert_eq!(options.forwarded, strings(&["--api", "-async"]));
+    }
+}
