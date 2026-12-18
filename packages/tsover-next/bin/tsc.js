@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Stand-in for the launcher a published `tsover` package would ship: it hands
-// control to the native binary, which then behaves like `tsc`.
+// Development launcher: runs the cargo build output as `tsc`. The published
+// launchers are npm/typescript/lib/tsc.js (`tsc` of @tsover/typescript) and
+// npm/tsover/bin/tsover.js (`tsover`); scripts/pack.mjs assembles them.
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
