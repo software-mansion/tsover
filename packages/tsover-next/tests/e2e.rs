@@ -4,62 +4,15 @@
 //! They need `pnpm install` (for the native compiler and `tsover-runtime`) and
 //! a built `tsover-runtime` (`pnpm --filter tsover-runtime build`).
 
-#[path = "../src/rpc.rs"]
-#[allow(dead_code)]
-mod rpc;
+mod common;
 
 use std::fs;
-use std::io::{BufReader, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
-use std::thread;
-use std::time::Duration;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 use serde_json::{json, Value};
 
-const BINARY: &str = env!("CARGO_BIN_EXE_tsover");
-
-fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join(name)
-}
-
-fn scratch(name: &str) -> PathBuf {
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("e2e")
-        .join(name);
-    let _ = fs::remove_dir_all(&directory);
-    fs::create_dir_all(&directory).unwrap();
-    directory
-}
-
-struct Output {
-    code: i32,
-    stdout: String,
-}
-
-fn tsc(project: &str, extra: &[&str]) -> Output {
-    let output = Command::new(BINARY)
-        .args(["tsc", "-p", ".", "--pretty", "false"])
-        .args(extra)
-        .current_dir(fixture(project))
-        .output()
-        .expect("the tsover binary runs");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
-    Output {
-        code: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-    }
-}
-
-fn lines(output: &Output) -> Vec<&str> {
-    output.stdout.lines().collect()
-}
+use common::{fixture, lines, range, scratch, tsc, uri, Editor, BINARY};
 
 #[test]
 fn overloads_resolve_like_the_fork() {
@@ -217,153 +170,6 @@ fn transform_prints_the_runtime_rewrite() {
 }
 
 // --- Language server --------------------------------------------------------
-
-struct Editor {
-    child: Child,
-    stdin: ChildStdin,
-    messages: Receiver<Value>,
-    next_id: u64,
-}
-
-impl Editor {
-    fn start(workspace: &Path) -> Self {
-        let mut child = Command::new(BINARY)
-            .args(["tsc", "--lsp", "--stdio"])
-            .current_dir(workspace)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("the tsover binary runs");
-        let stdin = child.stdin.take().unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let (sender, messages) = mpsc::channel();
-        thread::spawn(move || {
-            while let Ok(Some(message)) = rpc::read_message(&mut stdout) {
-                if sender.send(message).is_err() {
-                    break;
-                }
-            }
-        });
-        let mut editor = Self {
-            child,
-            stdin,
-            messages,
-            next_id: 0,
-        };
-        let root = uri(workspace);
-        editor.request(
-            "initialize",
-            json!({
-                "processId": null,
-                "rootUri": root,
-                "workspaceFolders": [{ "uri": root, "name": "workspace" }],
-                "capabilities": {
-                    "textDocument": {
-                        "diagnostic": {},
-                        "hover": { "contentFormat": ["markdown", "plaintext"] },
-                    },
-                    "workspace": { "configuration": true, "workspaceFolders": true },
-                },
-            }),
-        );
-        editor.notify("initialized", json!({}));
-        editor
-    }
-
-    fn send(&mut self, message: Value) {
-        rpc::write_message(&mut self.stdin, &message).unwrap();
-    }
-
-    fn notify(&mut self, method: &str, params: Value) {
-        self.send(json!({ "jsonrpc": "2.0", "method": method, "params": params }));
-    }
-
-    fn request(&mut self, method: &str, params: Value) -> Value {
-        self.next_id += 1;
-        let id = self.next_id;
-        self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
-        loop {
-            let message = self
-                .messages
-                .recv_timeout(Duration::from_secs(30))
-                .unwrap_or_else(|_| panic!("no answer to {method}"));
-            if message.get("method").is_some() {
-                // Play a minimal editor for the server's own requests.
-                if let Some(request_id) = message.get("id") {
-                    let result = match message["method"].as_str() {
-                        Some("workspace/configuration") => {
-                            let count = message["params"]["items"].as_array().map_or(0, Vec::len);
-                            json!(vec![Value::Null; count])
-                        }
-                        _ => Value::Null,
-                    };
-                    self.send(json!({ "jsonrpc": "2.0", "id": request_id, "result": result }));
-                }
-                continue;
-            }
-            if message.get("id").and_then(Value::as_u64) == Some(id) {
-                assert!(message.get("error").is_none(), "{method} failed: {message}");
-                return message["result"].clone();
-            }
-        }
-    }
-
-    fn open(&mut self, path: &Path) -> String {
-        let text = fs::read_to_string(path).unwrap();
-        self.notify(
-            "textDocument/didOpen",
-            json!({ "textDocument": { "uri": uri(path), "languageId": "typescript", "version": 1, "text": text } }),
-        );
-        text
-    }
-
-    fn diagnostics(&mut self, path: &Path) -> Vec<Value> {
-        let report = self.request(
-            "textDocument/diagnostic",
-            json!({ "textDocument": { "uri": uri(path) } }),
-        );
-        let items = report["items"].as_array().cloned().unwrap_or_default();
-        // Errors and warnings only: hints such as "unused import" are not the point here.
-        items
-            .into_iter()
-            .filter(|item| {
-                item["severity"]
-                    .as_u64()
-                    .is_some_and(|severity| severity <= 2)
-            })
-            .collect()
-    }
-
-    fn hover(&mut self, path: &Path, line: u32, character: u32) -> String {
-        let result = self.request(
-            "textDocument/hover",
-            json!({ "textDocument": { "uri": uri(path) }, "position": { "line": line, "character": character } }),
-        );
-        result["contents"]["value"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string()
-    }
-}
-
-impl Drop for Editor {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn uri(path: &Path) -> String {
-    format!("file://{}", path.to_str().unwrap())
-}
-
-fn range(start: (u32, u32), end: (u32, u32)) -> Value {
-    json!({
-        "start": { "line": start.0, "character": start.1 },
-        "end": { "line": end.0, "character": end.1 },
-    })
-}
 
 #[test]
 fn the_language_server_speaks_in_the_users_coordinates() {
