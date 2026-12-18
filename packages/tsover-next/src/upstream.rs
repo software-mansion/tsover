@@ -731,9 +731,30 @@ fn check_ownership(_root: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// `fs::canonicalize` answers with a verbatim path on Windows (`\\?\D:\...`).
+/// The compiler does not find its libraries when started under such a name,
+/// and API clients name the same directory without the prefix.
+#[cfg(windows)]
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy().into_owned();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
+#[cfg(not(windows))]
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
+}
+
 /// Returns the overlay for `compiler`, building it on first use.
 pub fn prepare(compiler: &Path) -> Result<Upstream, String> {
     let compiler = fs::canonicalize(compiler)
+        .map(without_verbatim_prefix)
         .map_err(|error| format!("cannot resolve {}: {error}", compiler.display()))?;
     let key = overlay_key(&compiler)
         .map_err(|error| format!("cannot read {}: {error}", compiler.display()))?;
