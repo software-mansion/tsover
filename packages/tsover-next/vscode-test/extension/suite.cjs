@@ -32,26 +32,53 @@ async function waitFor(what, probe, timeout = 60000) {
   }
 }
 
-/** Every process below this extension host, with its parent and command line. */
-function descendants() {
+const windows = process.platform === 'win32';
+
+/** Every process, with its parent and command line (quotes removed). */
+function processes() {
+  if (windows) {
+    const script =
+      'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress';
+    const output = execFileSync('powershell', ['-NoProfile', '-Command', script], {
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    return JSON.parse(output).map((entry) => ({
+      pid: entry.ProcessId,
+      ppid: entry.ParentProcessId,
+      args: (entry.CommandLine ?? '').replaceAll('"', ''),
+    }));
+  }
   const output = execFileSync('ps', ['-A', '-o', 'pid=,ppid=,args='], { encoding: 'utf8' });
-  const processes = output
+  return output
     .split('\n')
     .map((line) => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line))
     .filter(Boolean)
     .map(([, pid, ppid, args]) => ({ pid: Number(pid), ppid: Number(ppid), args }));
+}
+
+/** Whether a process runs `exe` (Windows paths are case-insensitive). */
+function runs(entry, exe) {
+  return windows
+    ? entry.args.toLowerCase().startsWith(exe.toLowerCase())
+    : entry.args.startsWith(exe);
+}
+
+/** Every process below this extension host. */
+function descendants() {
+  const all = processes();
   const below = new Set([process.pid]);
   let grew = true;
   while (grew) {
     grew = false;
-    for (const entry of processes) {
+    for (const entry of all) {
       if (!below.has(entry.pid) && below.has(entry.ppid)) {
         below.add(entry.pid);
         grew = true;
       }
     }
   }
-  return processes.filter((entry) => entry.pid !== process.pid && below.has(entry.pid));
+  return all.filter((entry) => entry.pid !== process.pid && below.has(entry.pid));
 }
 
 function languageServers() {
@@ -96,11 +123,11 @@ async function run() {
   const folder = vscode.workspace.workspaceFolders[0].uri;
   const file = (name) => vscode.Uri.joinPath(folder, 'src', name);
   const platformPackage = `@tsover/typescript-${process.platform}-${process.arch}`;
-  const tsoverExe = fs.realpathSync(
-    path.join(folder.fsPath, 'node_modules', platformPackage, 'lib', 'tsc'),
-  );
 
   try {
+    const tsoverExe = fs.realpathSync(
+      path.join(folder.fsPath, 'node_modules', platformPackage, 'lib', windows ? 'tsc.exe' : 'tsc'),
+    );
     const extension = vscode.extensions.getExtension(extensionId);
     check(`${extensionId} is installed`, extension, 'not installed');
     notes.push(`VS Code ${vscode.version}, ${extensionId} ${extension?.packageJSON.version}`);
@@ -112,7 +139,7 @@ async function run() {
     notes.push(`server before selecting a version: ${before.args}`);
     check(
       'before opting in, the extension runs its own TypeScript 7',
-      !before.args.startsWith(tsoverExe),
+      !runs(before, tsoverExe),
       before.args,
     );
 
@@ -131,7 +158,7 @@ async function run() {
     // from its lib overlay.
     const server = await waitFor(
       'the tsover language server',
-      () => languageServers().find((entry) => entry.args.startsWith(tsoverExe)),
+      () => languageServers().find((entry) => runs(entry, tsoverExe)),
       60000,
     ).catch(() => undefined);
     const servers = languageServers();

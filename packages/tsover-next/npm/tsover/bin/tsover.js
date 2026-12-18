@@ -4,7 +4,7 @@
 // @tsover/typescript-<platform>-<arch>, which is called `tsc` and therefore
 // has to be told that it was started as `tsover`.
 
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
@@ -56,9 +56,33 @@ if (process.platform !== 'win32' && typeof process.execve === 'function') {
   }
 }
 
-const result = spawnSync(exe, args, { argv0: 'tsover', stdio: 'inherit', windowsHide: true });
-if (result.error) {
-  console.error(`tsover: cannot run ${exe}: ${result.error.message}`);
-  process.exit(1);
+runChild(exe, args, { argv0: 'tsover' });
+
+/**
+ * Runs `command` as a child that lives and dies with this process: termination
+ * signals sent to this process are passed on (a process manager or an
+ * editor stopping a watch or a language server signals only this one), and
+ * the child's exit status or signal becomes this process's.
+ */
+function runChild(command, argv, options) {
+  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK'];
+  const child = spawn(command, argv, { ...options, stdio: 'inherit', windowsHide: true });
+  const forward = (signal) => child.kill(signal);
+  for (const signal of signals) {
+    process.on(signal, forward);
+  }
+  child.on('error', (error) => {
+    console.error(`tsover: cannot run ${command}: ${error.message}`);
+    process.exit(1);
+  });
+  child.on('exit', (code, signal) => {
+    for (const name of signals) {
+      process.off(name, forward);
+    }
+    if (signal) {
+      process.kill(process.pid, signal);
+    } else {
+      process.exitCode = code ?? 1;
+    }
+  });
 }
-process.exitCode = result.status ?? 1;

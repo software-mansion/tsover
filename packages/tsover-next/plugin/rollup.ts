@@ -1,11 +1,15 @@
 /**
- * rollup plugin that rewrites overloaded operators into tsover-runtime calls.
+ * Rollup plugin that rewrites overloaded operators into tsover-runtime calls.
+ *
+ * The only export is the default one, so CommonJS gets the plugin itself as
+ * `module.exports`. The options type is exported by `tsover/plugin`. The
+ * type annotation keeps the declarations of this entry point free of
+ * unplugin's types.
  */
 
-import { unplugin } from './index.ts';
+import { rollupPlugin } from './index.ts';
+import type { RollupLikePlugin, TsOverPluginOptions } from './options.ts';
 
-export type { TsOverPluginOptions } from './index.ts';
-
-const plugin: typeof unplugin.rollup = unplugin.rollup;
+const plugin: (options?: TsOverPluginOptions) => RollupLikePlugin = rollupPlugin;
 
 export default plugin;

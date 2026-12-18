@@ -63,17 +63,15 @@ if (!options['no-pack']) {
     stdio: 'inherit',
   });
 }
-const tarball = (prefix) =>
-  join(
-    tarballDir,
-    readdirSync(tarballDir).find((name) =>
-      prefix === 'platform'
-        ? name.startsWith(`tsover-typescript-${platform}`)
-        : prefix === 'typescript'
-          ? name.startsWith('tsover-typescript-') && !name.includes(platform)
-          : name.startsWith('tsover-0') || /^tsover-\d/.test(name),
-    ),
-  );
+// The tarballs scripts/pack.mjs made last, by what they are.
+const packed = JSON.parse(readFileSync(join(tarballDir, 'index.json'), 'utf8'));
+const tarball = (role) =>
+  join(tarballDir, role === 'platform' ? packed.platforms[platform] : packed[role]);
+
+// npm is a batch file on Windows, which only a shell runs.
+const windows = process.platform === 'win32';
+const npm = (args, cwd) =>
+  spawnSync(windows ? 'npm.cmd' : 'npm', args, { cwd, encoding: 'utf8', shell: windows });
 
 // --- The workspace ---------------------------------------------------------------
 
@@ -81,15 +79,14 @@ const workspace = join(cache, 'workspaces', scenario);
 rmSync(workspace, { recursive: true, force: true });
 mkdirSync(join(workspace, 'src'), { recursive: true });
 mkdirSync(cache, { recursive: true });
-const runtimeTarball = join(
-  cache,
-  JSON.parse(
-    execFileSync('npm', ['pack', '--json', '--pack-destination', cache], {
-      cwd: join(repo, 'packages', 'tsover-runtime'),
-      encoding: 'utf8',
-    }),
-  )[0].filename,
+const packedRuntime = npm(
+  ['pack', '--json', '--pack-destination', cache],
+  join(repo, 'packages', 'tsover-runtime'),
 );
+if (packedRuntime.status !== 0) {
+  throw new Error(`npm pack failed:\n${packedRuntime.stdout}${packedRuntime.stderr}`);
+}
+const runtimeTarball = join(cache, JSON.parse(packedRuntime.stdout)[0].filename);
 const devDependencies =
   scenario === 'alias'
     ? { typescript: `file:${tarball('typescript')}` }
@@ -169,10 +166,7 @@ export function sum(a: Vec, b: Vec) {
 for (const [name, text] of Object.entries(sources)) {
   writeFileSync(join(workspace, 'src', name), text);
 }
-const install = spawnSync('npm', ['install', '--no-audit', '--no-fund'], {
-  cwd: workspace,
-  encoding: 'utf8',
-});
+const install = npm(['install', '--no-audit', '--no-fund'], workspace);
 if (install.status !== 0) {
   throw new Error(`npm install failed:\n${install.stdout}${install.stderr}`);
 }
@@ -203,7 +197,7 @@ if (!installed) {
       '--install-extension',
       extensionId,
     ],
-    { stdio: 'inherit', shell: process.platform === 'win32' },
+    { stdio: 'inherit', shell: windows },
   );
 }
 

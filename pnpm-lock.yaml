@@ -140,6 +140,9 @@ importers:
 
   packages/tsover-next:
     devDependencies:
+      '@jridgewell/remapping':
+        specifier: ^2.3.5
+        version: 2.3.5
       '@vscode/test-electron':
         specifier: ^4.0.0
         version: 4.0.0

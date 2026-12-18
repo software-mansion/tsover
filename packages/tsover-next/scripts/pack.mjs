@@ -6,11 +6,17 @@
 //   target/npm/platform-<p>/        @tsover/typescript-<p>       the native binary
 //   target/npm/tsover/              tsover                       CLI and bundler plugins
 //   target/npm/tarballs/*.tgz
+//   target/npm/tarballs/index.json   which tarball is which, for the test harnesses
 //
 // Usage: node scripts/pack.mjs [options]
 //   --binary <path>        tsover executable (default: target/release/tsover[.exe])
 //   --platform <os-arch>   platform of that binary (default: this machine's)
-//   --version <version>    version of all three packages (default: Cargo.toml's)
+//   --version <version>    version of all three packages (default: Cargo.toml's).
+//                          @tsover/typescript stands in for `typescript`, so other
+//                          packages' `typescript` peer ranges must accept it: the
+//                          major and minor are those of the wrapped TypeScript, and
+//                          the patch is tsover's own, never below TypeScript's
+//                          (7.1.2, 7.1.3, ... for TypeScript 7.1.2)
 //   --platforms <list>     platforms the main packages depend on, comma separated,
 //                          or `all` for every published one (default: --platform)
 //   --only-platform        build the platform package only (for CI matrix jobs)
@@ -19,11 +25,13 @@
 
 import { execFileSync } from 'node:child_process';
 import {
+  appendFileSync,
   chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -66,7 +74,6 @@ const binary = resolve(
 const cargoVersion = /^version\s*=\s*"([^"]+)"/m.exec(
   readFileSync(join(root, 'Cargo.toml'), 'utf8'),
 )[1];
-const version = options.version ?? cargoVersion;
 const platforms =
   options.platforms === 'all'
     ? PLATFORMS
@@ -82,12 +89,34 @@ const stockVersion = /^npm:typescript@(\d+\.\d+\.\d+)$/.exec(
 if (!stockVersion) {
   throw new Error('package.json must pin typescript-native to an exact npm:typescript@x.y.z');
 }
+const version = options.version ?? cargoVersion;
+checkVersion(version, stockVersion);
 const stockDir = dirname(require.resolve('typescript-native/package.json'));
 const stockManifest = JSON.parse(readFileSync(join(stockDir, 'package.json'), 'utf8'));
 if (stockManifest.version !== stockVersion) {
   throw new Error(
     `installed typescript-native is ${stockManifest.version}, expected ${stockVersion}: run pnpm install`,
   );
+}
+
+/** `x.y.z` as numbers; nothing for anything else, prereleases included. */
+function parseVersion(text) {
+  return /^(\d+)\.(\d+)\.(\d+)$/.exec(text)?.slice(1).map(Number);
+}
+
+/**
+ * Refuses a version that `typescript` peer dependency ranges would not accept
+ * for TypeScript `stock`, or that misstates which release is wrapped.
+ */
+function checkVersion(candidate, stock) {
+  const [major, minor, patch] = parseVersion(candidate) ?? [];
+  const [stockMajor, stockMinor, stockPatch] = parseVersion(stock);
+  if (major !== stockMajor || minor !== stockMinor || !(patch >= stockPatch)) {
+    throw new Error(
+      `version ${candidate} does not track TypeScript ${stock}: use ${stockMajor}.${stockMinor}.N ` +
+        `with N >= ${stockPatch} (no prerelease), so that \`typescript\` peer ranges accept the drop-in package`,
+    );
+  }
 }
 
 const repository = {
@@ -178,6 +207,10 @@ function typescriptPackage() {
   for (const file of ['getExePath.js', 'getExePath.d.ts', 'version.d.cts']) {
     cpSync(join(stockDir, 'lib', file), join(dir, 'lib', file));
   }
+  appendFileSync(
+    join(dir, 'lib/version.d.cts'),
+    '/** The version of tsover, which wraps TypeScript `version`. */\nexport declare const tsoverVersion: string;\n',
+  );
   cpSync(join(root, 'npm/typescript/lib/tsc.js'), join(dir, 'lib/tsc.js'));
   cpSync(join(root, 'npm/typescript/bin/tsc'), join(dir, 'bin/tsc'));
   chmodSync(join(dir, 'bin/tsc'), 0o755);
@@ -237,6 +270,7 @@ async function tsoverPackage() {
   cpSync(join(root, 'npm/tsover/README.md'), join(dir, 'README.md'));
 
   const entries = ['vite', 'rollup', 'rolldown', 'esbuild', 'webpack', 'rspack'];
+  const dependencies = ['unplugin', 'minimatch', '@jridgewell/remapping'];
   const { build } = await import('tsdown');
   await build({
     config: false,
@@ -244,6 +278,8 @@ async function tsoverPackage() {
     entry: {
       plugin: 'plugin/index.ts',
       ...Object.fromEntries(entries.map((name) => [`plugin/${name}`, `plugin/${name}.ts`])),
+      // The webpack and Rspack loader, which the plugin refers to by path.
+      'plugin/loader': 'plugin/loader.ts',
     },
     outDir: join(dir, 'dist'),
     format: ['esm', 'cjs'],
@@ -252,7 +288,7 @@ async function tsoverPackage() {
     // `import.meta.url` in the CommonJS build.
     shims: true,
     dts: { oxc: true },
-    deps: { neverBundle: ['unplugin', 'minimatch'] },
+    deps: { neverBundle: dependencies },
     logLevel: 'warn',
   });
 
@@ -269,7 +305,7 @@ async function tsoverPackage() {
   });
 
   const pluginDependencies = Object.fromEntries(
-    ['unplugin', 'minimatch'].map((name) => [name, ownManifest.devDependencies[name]]),
+    dependencies.map((name) => [name, ownManifest.devDependencies[name]]),
   );
   writeJson(join(dir, 'package.json'), {
     name: 'tsover',
@@ -302,29 +338,52 @@ async function tsoverPackage() {
 
 // --- Tarballs ------------------------------------------------------------------
 
+/**
+ * Packs each directory into `tarballs/`, replacing earlier tarballs of the
+ * same package, and records which tarball is which in `tarballs/index.json`
+ * (kept across runs, so platform packages packed by separate runs add up).
+ */
 function pack(dirs) {
   const tarballs = join(out, 'tarballs');
   mkdirSync(tarballs, { recursive: true });
+  const indexFile = join(tarballs, 'index.json');
+  const index = existsSync(indexFile)
+    ? JSON.parse(readFileSync(indexFile, 'utf8'))
+    : { platforms: {} };
   const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  for (const dir of dirs) {
+  for (const [role, dir] of dirs) {
+    const { name } = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+    // `npm pack` names a tarball `<scope>-<name>-<version>.tgz`.
+    const stem = name.replace(/^@/, '').replace('/', '-');
+    for (const file of readdirSync(tarballs)) {
+      if (file.startsWith(`${stem}-`) && /^\d/.test(file.slice(stem.length + 1))) {
+        rmSync(join(tarballs, file));
+      }
+    }
     const output = execFileSync(npm, ['pack', '--json', '--pack-destination', tarballs], {
       cwd: dir,
       encoding: 'utf8',
       shell: process.platform === 'win32',
     });
     const [{ filename }] = JSON.parse(output);
+    if (role === 'platform') {
+      index.platforms[platform] = filename;
+    } else {
+      index[role] = filename;
+    }
     console.log(join(tarballs, filename));
   }
+  writeJson(indexFile, index);
 }
 
-const dirs = [platformPackage()];
+const dirs = [['platform', platformPackage()]];
 if (!options['only-platform']) {
-  dirs.push(typescriptPackage(), await tsoverPackage());
+  dirs.push(['typescript', typescriptPackage()], ['tsover', await tsoverPackage()]);
 }
 if (!options['no-tarballs']) {
   pack(dirs);
 } else {
-  for (const dir of dirs) {
+  for (const [, dir] of dirs) {
     console.log(dir);
   }
 }

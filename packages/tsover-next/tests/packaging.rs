@@ -162,7 +162,7 @@ fn project(name: &str) -> PathBuf {
         &fs::canonicalize(tsover_modules.join("tsover-runtime")).unwrap(),
         &modules.join("tsover-runtime"),
     );
-    for dependency in ["unplugin", "minimatch"] {
+    for dependency in ["unplugin", "minimatch", "@jridgewell/remapping"] {
         link_dir(
             &fs::canonicalize(tsover_modules.join(dependency)).unwrap(),
             &modules.join(dependency),
@@ -401,6 +401,12 @@ const results = {
   excluded: plugin.transformInclude(process.cwd() + '/node_modules/x/index.ts'),
   untouched: await plugin.transform.call(context, 'const c = a + b;', id),
   rewritten: await plugin.transform.call(context, "'use tsover';\nconst c = a + b;\n", id),
+  commonjs: Object.fromEntries(
+    ['vite', 'rollup', 'rolldown', 'esbuild', 'webpack', 'rspack'].map((name) => [
+      name,
+      typeof require('tsover/plugin/' + name),
+    ]),
+  ),
   webpack: typeof webpack,
 };
 plugin.buildEnd();
@@ -415,10 +421,13 @@ console.log(JSON.stringify(results));
     assert_eq!(report["excluded"], false);
     assert_eq!(report["untouched"], Value::Null);
     assert_eq!(report["webpack"], "function");
+    for (name, kind) in report["commonjs"].as_object().unwrap() {
+        assert_eq!(kind, "function", "require('tsover/plugin/{name}')");
+    }
     let rewritten = &report["rewritten"];
     assert_eq!(
         rewritten["code"],
-        "'use tsover';\nconst c = __tsover_add(a , b);\n"
+        "'use tsover';import \"tsover-runtime\";\nconst c = __tsover_add(a , b);\n"
     );
     assert_eq!(rewritten["map"]["version"], 3);
     assert_eq!(
@@ -426,4 +435,369 @@ console.log(JSON.stringify(results));
         "'use tsover';\nconst c = a + b;\n"
     );
     assert!(rewritten["map"]["mappings"].as_str().unwrap().contains(';'));
+}
+
+/// Runs a Node script in `dir` and parses the JSON it prints last.
+fn node_json(dir: &Path, name: &str, script: &str, env: &[(&str, &str)]) -> Value {
+    fs::write(dir.join(name), script).unwrap();
+    let output = Command::new(node())
+        .arg(name)
+        .current_dir(dir)
+        .envs(env.iter().copied())
+        .output()
+        .expect("node runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str(stdout.trim().lines().last().unwrap_or_default()).unwrap_or_else(|_| {
+        panic!(
+            "{name} exited with {}:\n{stdout}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+#[test]
+fn plugin_output_loads_the_runtime_it_calls() {
+    let dir = project("packaging-plugin-runtime");
+    let report = node_json(
+        &dir,
+        "build.mjs",
+        r#"import { writeFileSync } from 'node:fs';
+const { default: vite } = await import('tsover/plugin/vite');
+const plugin = vite();
+const id = process.cwd() + '/src/probe.ts';
+// Nothing else in the program imports tsover-runtime.
+const { code } = await plugin.transform.call({ warn() {} }, "'use tsover';\nexport const val = 7 + 2;\n", id);
+plugin.buildEnd();
+writeFileSync('probe.mjs', code);
+const { val } = await import('./probe.mjs');
+console.log(JSON.stringify({ val }));
+"#,
+        &[],
+    );
+    assert_eq!(report["val"], 9);
+}
+
+#[test]
+fn plugin_patterns_are_relative_to_the_working_directory() {
+    let dir = project("packaging-plugin-patterns");
+    let report = node_json(
+        &dir,
+        "patterns.mjs",
+        r#"const { default: vite } = await import('tsover/plugin/vite');
+const cwd = process.cwd();
+const included = vite({ include: 'src/**/*.ts' });
+const excluded = vite({ exclude: ['./src/**/*.ts'] });
+const named = vite({ include: '*.mts' });
+console.log(JSON.stringify({
+  include: [included.transformInclude(cwd + '/src/probe.ts'), included.transformInclude(cwd + '/lib/probe.ts')],
+  exclude: [excluded.transformInclude(cwd + '/src/probe.ts'), excluded.transformInclude(cwd + '/lib/probe.ts')],
+  named: [named.transformInclude(cwd + '/deep/a.mts'), named.transformInclude(cwd + '/deep/a.ts')],
+  query: included.transformInclude(cwd + '/src/probe.ts?v=1'),
+}));
+"#,
+        &[],
+    );
+    assert_eq!(report["include"], serde_json::json!([true, false]));
+    assert_eq!(report["exclude"], serde_json::json!([false, true]));
+    assert_eq!(report["named"], serde_json::json!([true, false]));
+    assert_eq!(report["query"], true);
+}
+
+#[test]
+fn a_failing_transform_server_fails_its_requests_and_nothing_else() {
+    let dir = project("packaging-plugin-crash");
+    let script = r#"const { default: vite } = await import('tsover/plugin/vite');
+const plugin = vite();
+const id = process.cwd() + '/src/main.ts';
+const context = { warn() {} };
+const transform = (code) => plugin.transform.call(context, code, id);
+const outcome = (settled) => settled.status === 'fulfilled' ? 'ok' : settled.reason.message;
+const big = "'use tsover';\n" + 'x = a + b;\n'.repeat(100000);
+const results = {};
+// Writes to a server that dies at once, among them more than a pipe holds.
+results.crashed = (await Promise.allSettled([transform("'use tsover'; a + b"), transform(big)])).map(outcome);
+if (!process.env.TSOVER_BIN) {
+  // A server that exited normally after a build does not fail the next one's requests.
+  await transform("'use tsover'; a + b");
+  plugin.buildEnd();
+  results.reused = outcome((await Promise.allSettled([transform("'use tsover'; c + d")]))[0]);
+  // Code the server cannot read fails alone, and at once.
+  results.surrogate = (await Promise.allSettled([
+    transform("'use tsover'; a + '" + String.fromCharCode(0xd800) + "'"),
+    transform("'use tsover'; a + b"),
+  ])).map(outcome);
+  plugin.buildEnd();
+}
+console.log(JSON.stringify(results));
+"#;
+    // `node transform --stdio` exits at once, like a server that crashed.
+    let report = node_json(
+        &dir,
+        "crash.mjs",
+        script,
+        &[("TSOVER_BIN", node().to_str().unwrap())],
+    );
+    for message in report["crashed"].as_array().unwrap() {
+        let message = message.as_str().unwrap();
+        assert!(
+            message.contains("the transform server exited with code 1"),
+            "{message}"
+        );
+    }
+    let report = node_json(&dir, "crash.mjs", script, &[]);
+    assert_eq!(report["reused"], "ok");
+    let surrogate = report["surrogate"].as_array().unwrap();
+    assert!(
+        surrogate[0]
+            .as_str()
+            .unwrap()
+            .contains("unpaired UTF-16 surrogate"),
+        "{surrogate:?}"
+    );
+    assert_eq!(surrogate[1], "ok");
+}
+
+#[test]
+fn webpack_loader_keeps_and_composes_source_maps() {
+    let dir = project("packaging-plugin-loader");
+    let report = node_json(
+        &dir,
+        "loader.mjs",
+        r#"import { createRequire, SourceMap } from 'node:module';
+const require = createRequire(import.meta.url);
+const { unpluginFactory } = await import('tsover/plugin');
+const id = process.cwd() + '/src/main.ts';
+const results = {};
+for (const framework of ['webpack', 'rspack']) {
+  const plugin = unpluginFactory({}, { framework });
+  // The plugin adds its own rule, not unplugin's transform loader.
+  const rules = [];
+  plugin[framework]({ options: { module: { rules } } });
+  const [rule] = rules;
+  const [use] = rule.use({ resource: id, resourceQuery: '' });
+  const loader = require(use.loader);
+  const run = (code, map) =>
+    new Promise((resolve, reject) => {
+      loader.call(
+        {
+          resource: id,
+          getOptions: () => use.options,
+          emitWarning() {},
+          async: () => (error, code, map) => (error ? reject(error) : resolve({ code, map })),
+        },
+        code,
+        map,
+      );
+    });
+  // Where the rewritten `b` comes from.
+  const origin = ({ code, map }) => {
+    const lines = code.split('\n');
+    const line = lines.findIndex((text) => text.includes('__tsover_add'));
+    const column = lines[line].indexOf(', b)') + 2;
+    const entry = new SourceMap(typeof map === 'string' ? JSON.parse(map) : map).findEntry(line, column);
+    return [entry.originalSource.split('/').pop(), entry.originalLine, entry.originalColumn];
+  };
+  const source = "'use tsover';\nconst c = a + b;\n";
+  // The module arrives as it is on disk...
+  const alone = origin(await run(source));
+  // ...or from an earlier loader that added a line to original.ts.
+  const earlier = {
+    version: 3,
+    sources: ['original.ts'],
+    sourcesContent: ["'use tsover';const c = a + b;\n"],
+    names: [],
+    // Line 1 column 0 is column 13 of line 0, and column 14 (`b`) is 27.
+    mappings: 'AAAA;AAAa,cAAc',
+  };
+  const composed = origin(await run(source, JSON.stringify(earlier)));
+  const untouched = await run('const c = a + b;\n', earlier);
+  plugin.buildEnd();
+  results[framework] = { alone, composed, untouched: untouched.map === earlier, rules: rules.length };
+}
+console.log(JSON.stringify(results));
+"#,
+        &[],
+    );
+    for framework in ["webpack", "rspack"] {
+        let result = &report[framework];
+        assert_eq!(result["rules"], 1);
+        assert_eq!(result["alone"], serde_json::json!(["main.ts", 1, 14]));
+        assert_eq!(
+            result["composed"],
+            serde_json::json!(["original.ts", 0, 27])
+        );
+        assert_eq!(result["untouched"], true);
+    }
+}
+
+#[test]
+fn declarations_match_what_the_modules_export() {
+    let dir = project("packaging-declarations");
+    fs::create_dir(dir.join("types")).unwrap();
+    // A strict consumer that checks libraries, with no bundler installed.
+    fs::write(
+        dir.join("types/tsconfig.json"),
+        r#"{
+  "compilerOptions": {
+    "module": "nodenext",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": false,
+    "types": []
+  },
+  "include": ["*"]
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("types/esm.mts"),
+        r#"import vite from 'tsover/plugin/vite';
+import esbuild from 'tsover/plugin/esbuild';
+import webpack from 'tsover/plugin/webpack';
+import { tsoverVersion, version } from 'typescript';
+
+// `tsover/plugin` exports this type too, but also unplugin itself, whose
+// declarations need every bundler's.
+const options: Parameters<typeof vite>[0] = { include: 'src/**/*.ts' };
+// One plugin, not an array: assignable to a bundler's plugin type.
+const plugin: { name: string } = vite(options);
+const setup: (build: { onLoad(): void }) => void | Promise<void> = esbuild().setup;
+const apply: (compiler: { hooks: object }) => void = webpack().apply;
+export const used: string[] = [plugin.name, typeof setup, typeof apply, tsoverVersion, version];
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("types/cjs.cts"),
+        r#"import vite = require('tsover/plugin/vite');
+import rspack = require('tsover/plugin/rspack');
+
+export const plugins: Array<{ name: string } | { apply(compiler: unknown): void }> = [vite(), rspack()];
+"#,
+    )
+    .unwrap();
+    let tsc = dir.join("node_modules/typescript/bin/tsc");
+    let checked = run(
+        &node(),
+        &[tsc.to_str().unwrap(), "-p", "types", "--pretty", "false"],
+        &dir,
+    );
+    assert_eq!(checked.code, 0, "{}{}", checked.stdout, checked.stderr);
+    // And at runtime: CommonJS gets the function, ESM its default.
+    let report = node_json(
+        &dir,
+        "shape.cjs",
+        r#"const vite = require('tsover/plugin/vite');
+const { tsoverVersion } = require('typescript');
+import('tsover/plugin/vite').then((esm) =>
+  console.log(JSON.stringify({ cjs: typeof vite, esm: typeof esm.default, tsoverVersion })),
+);
+"#,
+        &[],
+    );
+    assert_eq!(report["cjs"], "function");
+    assert_eq!(report["esm"], "function");
+    assert_eq!(
+        report["tsoverVersion"],
+        json(&packages().join("tsover/package.json"))["version"]
+    );
+}
+
+/// Without `process.execve` (Node before 22.15, or Windows) the launchers
+/// run the binary as a child. Stopping the launcher must stop the child, or
+/// a watch or language server outlives its editor.
+#[cfg(unix)]
+#[test]
+fn fallback_launchers_pass_termination_on() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = project("packaging-launchers");
+    fs::write(dir.join("noexecve.cjs"), "process.execve = undefined;\n").unwrap();
+    let launchers = [
+        (
+            "node_modules/typescript/bin/tsc",
+            vec!["--watch", "-p", ".", "--pretty", "false"],
+        ),
+        (
+            "node_modules/tsover/bin/tsover.js",
+            vec!["tsc", "--watch", "-p", ".", "--pretty", "false"],
+        ),
+    ];
+    for (launcher, args) in launchers {
+        let mut child = Command::new(node())
+            .args(["--require", "./noexecve.cjs", launcher])
+            .args(&args)
+            .current_dir(&dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("Watching for file changes") {
+            line.clear();
+            assert_ne!(stdout.read_line(&mut line).unwrap(), 0, "{launcher} ended");
+        }
+        let binaries = common::child_processes(child.id());
+        assert_eq!(binaries.len(), 1, "{launcher}: {binaries:?}");
+
+        Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "{launcher} ignored SIGTERM");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        while common::process_alive(binaries[0]) {
+            if Instant::now() > deadline {
+                common::kill_process(binaries[0]);
+                panic!("{launcher} left its binary running");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+#[test]
+fn api_client_type_checks_overloaded_code() {
+    let dir = project("packaging-api-check");
+    fs::write(dir.join("src/bad.ts"), BAD).unwrap();
+    let report = node_json(
+        &dir,
+        "check.mjs",
+        r#"import path from 'node:path';
+const results = {};
+for (const mode of ['sync', 'async']) {
+  const { API } = await import(`typescript/${mode}`);
+  const api = new API({ cwd: process.cwd() });
+  const errors = async (program) =>
+    (await program.getSemanticDiagnostics()).map((d) => `${path.basename(d.fileName)} ${d.code} ${d.text}`);
+  try {
+    const snapshot = await api.createSnapshot({ openProjects: [path.resolve('tsconfig.json')] });
+    const config = await api.parseConfigFile('tsconfig.json');
+    results[mode] = {
+      snapshot: await errors(snapshot.getProjects()[0].program),
+      program: await errors(await api.createProgram(config.fileNames, config.options)),
+    };
+  } finally {
+    await api.close();
+  }
+}
+console.log(JSON.stringify(results));
+"#,
+        &[],
+    );
+    let expected = serde_json::json!([
+        "bad.ts 2365 Operator '+' cannot be applied to types 'Vec' and 'Date'."
+    ]);
+    for mode in ["sync", "async"] {
+        assert_eq!(report[mode]["snapshot"], expected, "{mode}");
+        assert_eq!(report[mode]["program"], expected, "{mode}");
+    }
 }

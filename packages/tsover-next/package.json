@@ -16,6 +16,7 @@
     "test:vscode": "node vscode-test/run.mjs --scenario alias && node vscode-test/run.mjs --scenario side-by-side --no-pack"
   },
   "devDependencies": {
+    "@jridgewell/remapping": "^2.3.5",
     "@vscode/test-electron": "^4.0.0",
     "minimatch": "^9.0.5",
     "tsdown": "^0.21.0",
