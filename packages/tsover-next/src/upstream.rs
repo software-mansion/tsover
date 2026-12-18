@@ -364,6 +364,7 @@ fn build_overlay(compiler: &Path, target: &Path, key: &str) -> io::Result<()> {
     // The executable must be a real file in the overlay: the compiler resolves
     // symlinks before looking for its libs.
     link_or_copy(compiler, &target.join(EXE_NAME))?;
+    let mut marker = format!("{key}\n{}\n{}\n", compiler.display(), file_stamp(compiler));
     for name in lib_files(source_dir)? {
         let source = source_dir.join(&name);
         let destination = target.join(&name);
@@ -371,15 +372,14 @@ fn build_overlay(compiler: &Path, target: &Path, key: &str) -> io::Result<()> {
             let mut text = fs::read_to_string(&source)?;
             text.push_str("\n\n");
             text.push_str(GLOBALS);
-            fs::write(destination, text)?;
+            fs::write(&destination, text)?;
         } else {
             link_lib(&source, &destination)?;
         }
+        // Each lib with its size, so a damaged overlay is told apart.
+        marker.push_str(&format!("{name} {}\n", fs::metadata(&destination)?.len()));
     }
-    fs::write(
-        target.join(MARKER),
-        format!("{key}\n{}\n{}\n", compiler.display(), file_stamp(compiler)),
-    )
+    fs::write(target.join(MARKER), marker)
 }
 
 /// The size and modification time of a file, as text, or `missing`.
@@ -397,10 +397,24 @@ fn file_stamp(path: &Path) -> String {
     }
 }
 
-/// Whether `overlay` is a finished overlay for `key`.
+/// Whether `overlay` is a finished overlay for `key`, with everything the
+/// marker lists still in place: a lib file that went missing or changed
+/// size gets the overlay rebuilt.
 fn is_complete(overlay: &Path, key: &str) -> bool {
-    fs::read_to_string(overlay.join(MARKER)).is_ok_and(|marker| marker.lines().next() == Some(key))
-        && overlay.join(EXE_NAME).is_file()
+    let Ok(marker) = fs::read_to_string(overlay.join(MARKER)) else {
+        return false;
+    };
+    let mut lines = marker.lines();
+    if lines.next() != Some(key) || !overlay.join(EXE_NAME).is_file() {
+        return false;
+    }
+    lines.skip(2).all(|line| {
+        let Some((name, size)) = line.rsplit_once(' ') else {
+            return false;
+        };
+        fs::metadata(overlay.join(name))
+            .is_ok_and(|metadata| metadata.is_file() && size.parse() == Ok(metadata.len()))
+    })
 }
 
 /// A name no other process or thread picks at the same time.
@@ -793,6 +807,29 @@ mod tests {
         let upstream = prepare_in(&cache, &compiler, &key).unwrap();
         assert_eq!(fs::read_to_string(upstream.exe).unwrap(), "v1");
         assert!(is_complete(&cache.join(&key), &key));
+    }
+
+    #[test]
+    fn damaged_overlay_is_rebuilt() {
+        let root = temp("damaged");
+        let compiler = platform_package_at(&root.join("compiler"), "v1");
+        let cache = root.join("cache");
+        let key = overlay_key(&compiler).unwrap();
+        let overlay = prepare_in(&cache, &compiler, &key).unwrap().lib_dir;
+        // The executable survives, a lib goes missing.
+        fs::remove_file(overlay.join("lib.es5.d.ts")).unwrap();
+        assert!(!is_complete(&overlay, &key));
+        prepare_in(&cache, &compiler, &key).unwrap();
+        assert!(fs::read_to_string(overlay.join("lib.es5.d.ts"))
+            .unwrap()
+            .contains("__tsover_add"));
+        // Or comes back short.
+        fs::write(overlay.join("lib.es5.d.ts"), "interface Array<T> {}").unwrap();
+        prepare_in(&cache, &compiler, &key).unwrap();
+        assert!(fs::read_to_string(overlay.join("lib.es5.d.ts"))
+            .unwrap()
+            .contains("__tsover_add"));
+        assert!(is_complete(&overlay, &key));
     }
 
     #[test]

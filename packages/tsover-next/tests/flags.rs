@@ -80,3 +80,161 @@ fn introspection_flags_match_the_stock_compiler() {
     );
     assert!(output.stdout.contains("Check time:"), "{}", output.stdout);
 }
+
+fn plain_project(extra_options: &str, source: &str) -> Vec<(String, String)> {
+    vec![
+        ("tsconfig.json".to_string(), options_with(extra_options)),
+        ("a.ts".to_string(), source.to_string()),
+    ]
+}
+
+fn as_files(files: &[(String, String)]) -> Vec<(&str, &str)> {
+    files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect()
+}
+
+/// Expects tsover to print, exit and write what stock `tsc` does.
+fn same_as_stock_everywhere(name: &str, files: &[(String, String)], args: &[&str]) {
+    let (stock_dir, ours_dir) = same_as_stock_for(name, &as_files(files), args);
+    let (expected, actual) = (tree(&stock_dir), tree(&ours_dir));
+    assert_eq!(
+        actual.keys().collect::<Vec<_>>(),
+        expected.keys().collect::<Vec<_>>(),
+        "files after {args:?}"
+    );
+    for (path, contents) in &expected {
+        assert!(actual[path] == *contents, "{path} differs after {args:?}");
+    }
+}
+
+#[test]
+fn file_discovery_options_on_the_command_line_find_files() {
+    let mut files = plain_project("", "export const x = 1;\n");
+    files.push((
+        "b.js".to_string(),
+        "/** @type {number} */ const y = \"x\";\n".to_string(),
+    ));
+    same_as_stock_everywhere("flags-allow-js", &files, &["--allowJs", "--checkJs"]);
+    same_as_stock_everywhere(
+        "flags-allow-js-no-emit",
+        &files,
+        &["--allowJs", "--checkJs", "--noEmit"],
+    );
+}
+
+#[test]
+fn watching_can_be_turned_off_explicitly() {
+    let files = plain_project("", "export const a: string = 1;\n");
+    same_as_stock_everywhere("flags-watch-false", &files, &["--watch", "false"]);
+    same_as_stock_everywhere("flags-w-false", &files, &["-w", "false", "--pretty"]);
+    same_as_stock_everywhere(
+        "flags-build-watch-false",
+        &plain_project(r#", "composite": true"#, "export const a: string = 1;\n"),
+        &["-b", "--watch", "false"],
+    );
+}
+
+#[test]
+fn output_flags_match_the_stock_compiler() {
+    let files = plain_project("", "export const a: string = 1;\n");
+    same_as_stock_everywhere("flags-quiet", &files, &["--quiet"]);
+    same_as_stock_everywhere("flags-quiet-pretty", &files, &["-q", "--pretty"]);
+    same_as_stock_everywhere(
+        "flags-quiet-listed",
+        &files,
+        &["--quiet", "--listEmittedFiles"],
+    );
+    // Errors that make the compiler skip emit exit differently.
+    same_as_stock_everywhere(
+        "flags-ts4094",
+        &plain_project(
+            r#", "noEmitOnError": true, "declaration": true"#,
+            "export const fail = class { private x = 1 };\n",
+        ),
+        &[],
+    );
+
+    let (_, ours) = same_as_stock_for(
+        "flags-generate-trace",
+        &as_files(&plain_project("", "export const x = 1;\n")),
+        &["--generateTrace", "trace"],
+    );
+    assert!(ours.join("trace").is_dir());
+
+    let directory = copy_fixture("plain", "flags-show-config");
+    let ours = tsover(&["--showConfig", "--rewriteOperators"], &directory);
+    let stock = run(&stock_tsc(), &["--showConfig"], &directory);
+    assert_eq!((ours.code, ours.stdout), (stock.code, stock.stdout));
+}
+
+#[test]
+fn line_separators_count_like_the_stock_compiler() {
+    for separator in ["\u{2028}", "\u{2029}"] {
+        let source = format!(
+            "'use tsover';\nexport const x = 1 + 2;\nconst a: string = 1;{separator}const b: number = 'abc';\n"
+        );
+        same_as_stock_everywhere("flags-separators", &plain_project("", &source), &[]);
+    }
+}
+
+#[test]
+fn utf16_sources_are_rewritten() {
+    let source = "'use tsover';\nexport const x = 1 + 2;\n";
+    let mut bytes = vec![0xFF, 0xFE];
+    bytes.extend(source.encode_utf16().flat_map(u16::to_le_bytes));
+    for (name, args) in [
+        ("flags-utf16", &["-p", ".", "--rewriteOperators"][..]),
+        ("flags-utf16-build", &["-b", "--rewriteOperators"]),
+    ] {
+        let directory = project(
+            name,
+            &[("tsconfig.json", &options_with(r#", "composite": true"#))],
+        );
+        std::fs::write(directory.join("a.ts"), &bytes).unwrap();
+        let output = tsover(args, &directory);
+        assert_eq!((output.code, output.stdout.as_str()), (0, ""), "{args:?}");
+        let javascript = std::fs::read_to_string(directory.join("out/a.js")).unwrap();
+        assert!(
+            javascript.contains("__tsover_add(1, 2)"),
+            "{args:?}: {javascript}"
+        );
+    }
+}
+
+#[test]
+fn no_emit_on_error_accepts_overloads() {
+    let directory = copy_fixture("build", "flags-no-emit-on-error");
+    let output = tsover(
+        &["-p", "vec", "--noEmitOnError", "--pretty", "false"],
+        &directory,
+    );
+    assert_eq!((output.code, output.stdout.as_str()), (0, ""));
+    assert!(directory.join("out/vec/index.js").is_file());
+    assert!(directory.join("out/vec/index.d.ts").is_file());
+
+    // The fixture shares files with its neighbours.
+    let root = scratch("flags-no-emit-on-error-rewrite");
+    copy_dir(&fixture("emit"), &root.join("emit"));
+    copy_dir(&fixture("shared"), &root.join("shared"));
+    std::fs::copy(
+        fixture("tsconfig.base.json"),
+        root.join("tsconfig.base.json"),
+    )
+    .unwrap();
+    let directory = root.join("emit");
+    let output = tsover(
+        &["--rewriteOperators", "--noEmitOnError", "--pretty", "false"],
+        &directory,
+    );
+    assert_eq!((output.code, output.stdout.as_str()), (0, ""));
+}
+
+#[test]
+fn referenced_projects_are_read_from_their_outputs() {
+    let directory = copy_fixture("build", "flags-missing-reference");
+    let output = tsover(&["-p", "app", "--noEmit", "--pretty", "false"], &directory);
+    assert_eq!(output.code, 2, "{}", output.stdout);
+    assert!(output.stdout.contains("error TS6305"), "{}", output.stdout);
+}

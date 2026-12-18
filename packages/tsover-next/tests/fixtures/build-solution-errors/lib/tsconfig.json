@@ -1,0 +1,12 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "esnext",
+    "lib": ["ES2022"],
+    "types": [],
+    "composite": true,
+    "rootDir": ".",
+    "outDir": "out"
+  },
+  "include": ["*.ts"]
+}

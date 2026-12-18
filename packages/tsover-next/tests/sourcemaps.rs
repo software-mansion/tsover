@@ -66,6 +66,12 @@ fn mappings(map: &Value) -> Vec<Vec<(i64, i64, i64)>> {
     lines
 }
 
+/// The column of `token` in `line`, in UTF-16 code units like source maps
+/// count them.
+fn column_of(line: &str, token: &str) -> usize {
+    line[..line.find(token).unwrap()].encode_utf16().count()
+}
+
 /// Where `token`, the first time it appears on the generated line that
 /// contains `line_marker`, comes from in the source.
 fn origin(generated: &str, map: &Value, line_marker: &str, token: &str) -> (usize, usize) {
@@ -74,7 +80,7 @@ fn origin(generated: &str, map: &Value, line_marker: &str, token: &str) -> (usiz
         .enumerate()
         .find(|(_, text)| text.contains(line_marker))
         .unwrap_or_else(|| panic!("no line with {line_marker:?} in\n{generated}"));
-    let column = text.find(token).unwrap() as i64;
+    let column = column_of(text, token) as i64;
     let segment = mappings(map)[line]
         .iter()
         .rev()
@@ -85,14 +91,19 @@ fn origin(generated: &str, map: &Value, line_marker: &str, token: &str) -> (usiz
     (segment.1 as usize, segment.2 as usize)
 }
 
-/// Line and column of `token` on the source line containing `line_marker`.
-fn in_source(line_marker: &str, token: &str) -> (usize, usize) {
-    let (line, text) = SOURCE
+/// Line and column of `token` on the line of `source` containing
+/// `line_marker`.
+fn in_text(source: &str, line_marker: &str, token: &str) -> (usize, usize) {
+    let (line, text) = source
         .lines()
         .enumerate()
         .find(|(_, text)| text.contains(line_marker))
         .unwrap();
-    (line, text.find(token).unwrap())
+    (line, column_of(text, token))
+}
+
+fn in_source(line_marker: &str, token: &str) -> (usize, usize) {
+    in_text(SOURCE, line_marker, token)
 }
 
 fn read_map(path: &Path) -> Value {
@@ -177,4 +188,95 @@ fn inline_maps_point_at_the_original_text() {
         in_source("marker =", "marker")
     );
     assert_eq!(map["sourcesContent"][0].as_str(), Some(SOURCE));
+}
+
+/// Columns count UTF-16 code units, which characters outside ASCII on the
+/// line make different from bytes and from characters.
+#[test]
+fn maps_count_columns_in_utf16() {
+    let directory = copy_fixture("sourcemaps", "sourcemaps-utf16");
+    let source = SOURCE.replace(
+        "export const total = one + one + one, marker = one;",
+        "export const total = /* \u{e9}\u{1F600} */ one + one + one, marker = one;",
+    );
+    fs::write(directory.join("main.ts"), &source).unwrap();
+    for args in [
+        &["-p", ".", "--outDir", "compiled", "--rewriteOperators"][..],
+        &["-b", "--rewriteOperators"],
+    ] {
+        let output = tsover(args, &directory);
+        assert_eq!((output.code, output.stdout.as_str()), (0, ""), "{args:?}");
+        let out = directory.join(if args[0] == "-b" { "out" } else { "compiled" });
+        let javascript = fs::read_to_string(out.join("main.js")).unwrap();
+        let map = read_map(&out.join("main.js.map"));
+        assert_eq!(
+            origin(&javascript, &map, "marker =", "marker"),
+            in_text(&source, "marker =", "marker"),
+            "{args:?}"
+        );
+        let declarations = fs::read_to_string(out.join("main.d.ts")).unwrap();
+        let map = read_map(&out.join("main.d.ts.map"));
+        assert_eq!(
+            origin(&declarations, &map, "marker", "marker"),
+            in_text(&source, "marker =", "marker"),
+            "{args:?}"
+        );
+    }
+}
+
+/// Two files with the same name, one rewritten: each map embeds its own
+/// source, also when a `sourceRoot` hides where the sources are.
+#[test]
+fn maps_embed_the_source_they_name() {
+    let root = "export const unmodified = 123;\n";
+    let nested = "'use tsover';\nexport const x = 1 + 2;\n";
+    let config = options_with(
+        r#", "composite": true, "sourceMap": true, "inlineSources": true, "sourceRoot": "https://example.net/src""#,
+    );
+    for (name, args) in [
+        (
+            "sourcemaps-same-name",
+            &["-p", ".", "--rewriteOperators", "--outDir", "out"][..],
+        ),
+        ("sourcemaps-same-name-build", &["-b", "--rewriteOperators"]),
+        (
+            "sourcemaps-same-name-inline",
+            &[
+                "-p",
+                ".",
+                "--rewriteOperators",
+                "--outDir",
+                "out",
+                "--sourceMap",
+                "false",
+                "--inlineSourceMap",
+            ],
+        ),
+    ] {
+        let directory = project(
+            name,
+            &[
+                ("tsconfig.json", &config),
+                ("a.ts", root),
+                ("sub/a.ts", nested),
+            ],
+        );
+        let output = tsover(args, &directory);
+        assert_eq!((output.code, output.stdout.as_str()), (0, ""), "{args:?}");
+        for (file, source) in [("out/a.js", root), ("out/sub/a.js", nested)] {
+            let javascript = fs::read_to_string(directory.join(file)).unwrap();
+            let map = match javascript
+                .split("//# sourceMappingURL=data:application/json;base64,")
+                .nth(1)
+            {
+                Some(data) => serde_json::from_slice(&base64(data.trim())).unwrap(),
+                None => read_map(&directory.join(format!("{file}.map"))),
+            };
+            assert_eq!(
+                map["sourcesContent"][0].as_str(),
+                Some(source),
+                "{file} after {args:?}"
+            );
+        }
+    }
 }

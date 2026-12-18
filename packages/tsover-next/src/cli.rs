@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use serde_json::{json, Map, Value};
 
-use crate::api::Api;
+use crate::api::{self, Api};
 use crate::report::{self, Diagnostic, Files, Printer};
 use crate::sourcemap::{self, TextMapping};
 use crate::transform::{self, Mode};
@@ -62,17 +62,83 @@ pub fn passthrough(upstream: &Upstream, args: &[String]) -> i32 {
     }
 }
 
-/// Splits off tsover's own flags.
+/// Splits off tsover's own flags, with an explicit `true` or `false` after
+/// them.
 pub fn take_rewrite_flag(args: &[String]) -> (Vec<String>, bool) {
-    let rewrite = args
-        .iter()
-        .any(|argument| normalized_flag(argument) == REWRITE_FLAG);
-    let rest = args
-        .iter()
-        .filter(|argument| normalized_flag(argument) != REWRITE_FLAG)
-        .cloned()
-        .collect();
-    (rest, rewrite)
+    let rewrite = flag_value(args, &[REWRITE_FLAG]).unwrap_or(false);
+    (without_flag(args, &[REWRITE_FLAG]), rewrite)
+}
+
+/// Whether a boolean flag is on, as its last occurrence says: a flag alone,
+/// or followed by an explicit `true` or `false`.
+pub fn flag_value(args: &[String], names: &[&str]) -> Option<bool> {
+    let mut value = None;
+    for (index, argument) in args.iter().enumerate() {
+        if names.contains(&normalized_flag(argument).as_str()) {
+            value = Some(args.get(index + 1).map(String::as_str) != Some("false"));
+        }
+    }
+    value
+}
+
+/// `args` without a boolean flag and its explicit `true` or `false`.
+pub fn without_flag(args: &[String], names: &[&str]) -> Vec<String> {
+    let mut rest = Vec::new();
+    let mut arguments = args.iter().peekable();
+    while let Some(argument) = arguments.next() {
+        if names.contains(&normalized_flag(argument).as_str()) {
+            arguments.next_if(|next| matches!(next.as_str(), "true" | "false"));
+        } else {
+            rest.push(argument.clone());
+        }
+    }
+    rest
+}
+
+/// Expands `@file` arguments the way the compiler does: the words of the
+/// file, separated by whitespace, with double quotes around words that
+/// contain some. A file that cannot be read stays as it is, so the compiler
+/// reports it.
+pub fn expand_response_files(args: &[String]) -> Vec<String> {
+    fn expand(args: &[String], depth: usize, out: &mut Vec<String>) {
+        for argument in args {
+            let file = argument.strip_prefix('@').filter(|_| depth < 16);
+            match file.map(fs::read_to_string) {
+                Some(Ok(text)) => expand(&response_file_words(&text), depth + 1, out),
+                _ => out.push(argument.clone()),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    expand(args, 0, &mut out);
+    out
+}
+
+fn response_file_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(&first) = chars.peek() {
+        if first <= ' ' {
+            chars.next();
+            continue;
+        }
+        let mut word = String::new();
+        if first == '"' {
+            chars.next();
+            for ch in chars.by_ref() {
+                if ch == '"' {
+                    break;
+                }
+                word.push(ch);
+            }
+        } else {
+            while let Some(ch) = chars.next_if(|ch| *ch > ' ') {
+                word.push(ch);
+            }
+        }
+        words.push(word);
+    }
+    words
 }
 
 pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
@@ -84,13 +150,17 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
     {
         return build::run(upstream, &args[1..]);
     }
-    if has_flag(args, PASSTHROUGH_FLAGS) {
-        return passthrough(upstream, args);
+    let args = expand_response_files(args);
+    // tsover's own flag means nothing to the stock compiler.
+    let (args, rewrite_operators) = take_rewrite_flag(&args);
+    if has_flag(&args, PASSTHROUGH_FLAGS) {
+        return passthrough(upstream, &args);
     }
-    let (args, rewrite_operators) = take_rewrite_flag(args);
-    if has_flag(&args, &["--watch", "-w"]) {
+    if flag_value(&args, &["--watch", "-w"]) == Some(true) {
         return watch::compile(upstream, &args, rewrite_operators);
     }
+    // `--watch false` is not watching, and the compiler's own parser takes it
+    // the same way.
 
     let mut session = match Session::start(upstream, &[]) {
         Ok(session) => session,
@@ -157,9 +227,19 @@ pub struct Session {
 
 impl Session {
     pub fn start(upstream: &Upstream, callbacks: &[&str]) -> Result<Self, String> {
+        Self::start_with(upstream, callbacks, |_| {})
+    }
+
+    /// [`Session::start`], calling `started` as soon as the compiler runs.
+    pub fn start_with(
+        upstream: &Upstream,
+        callbacks: &[&str],
+        started: impl FnOnce(api::Stopper),
+    ) -> Result<Self, String> {
         let cwd = std::env::current_dir()
             .map_err(|error| format!("cannot read the working directory: {error}"))?;
         let mut api = Api::spawn(upstream, &cwd, callbacks)?;
+        started(api.stopper());
         let initialized = api.request("initialize", Value::Null)?;
         let cwd_text = initialized
             .get("currentDirectory")
@@ -220,10 +300,12 @@ pub fn create_program(
         params["fileSystem"] = json!({ "kind": "layer", "files": files });
     }
     let response = session.api.request("createSnapshot", params)?;
-    let snapshot = response.get("snapshot").cloned().unwrap_or(Value::Null);
-    if !snapshot.is_null() {
-        session.snapshots.push(snapshot.clone());
-    }
+    let snapshot = response
+        .get("snapshot")
+        .filter(|snapshot| snapshot.is_u64())
+        .cloned()
+        .ok_or_else(|| api::malformed("createSnapshot"))?;
+    session.snapshots.push(snapshot.clone());
     let project = response
         .get("projects")
         .and_then(Value::as_array)
@@ -250,10 +332,70 @@ fn program_diagnostics(
     method: &str,
     program: &Program,
 ) -> Result<Vec<Value>, String> {
-    Ok(program_request(session, method, program)?
-        .as_array()
-        .cloned()
-        .unwrap_or_default())
+    api::list(method, program_request(session, method, program)?)
+}
+
+/// The files of a program, in the compiler's order.
+pub fn source_file_names(
+    api: &mut Api,
+    snapshot: &Value,
+    project: &Value,
+) -> Result<Vec<String>, String> {
+    let names = api::list(
+        "getSourceFileNames",
+        api.request(
+            "getSourceFileNames",
+            json!({ "snapshot": snapshot, "project": project }),
+        )?,
+    )?;
+    names
+        .iter()
+        .map(|name| {
+            name.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| api::malformed("getSourceFileNames"))
+        })
+        .collect()
+}
+
+/// What the compiler made of a command line or a config file.
+pub struct Parsed {
+    pub options: Map<String, Value>,
+    pub file_names: Vec<String>,
+    pub errors: Vec<Value>,
+    pub project_references: Value,
+}
+
+impl Parsed {
+    pub fn from_response(method: &str, response: &Value) -> Result<Self, String> {
+        let options = api::object(method, response.get("options").unwrap_or(&Value::Null))?;
+        let file_names = api::array_field(method, response, "fileNames")?
+            .iter()
+            .map(|name| {
+                name.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| api::malformed(method))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            options: options.clone(),
+            file_names,
+            errors: response
+                .get("errors")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            project_references: response
+                .get("projectReferences")
+                .cloned()
+                .unwrap_or(Value::Null),
+        })
+    }
+}
+
+pub fn parse_config_file(api: &mut Api, config: &str) -> Result<Parsed, String> {
+    let response = api.request("parseConfigFile", json!({ "file": config }))?;
+    Parsed::from_response("parseConfigFile", &response)
 }
 
 /// One emitted file, before it is written.
@@ -263,26 +405,24 @@ pub struct Output {
     pub source: Option<String>,
 }
 
-fn outputs_of(response: &Value) -> Vec<Output> {
-    response
-        .get("outputFiles")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    Some(Output {
-                        file: item.get("fileName")?.as_str()?.to_string(),
-                        text: item.get("text")?.as_str()?.to_string(),
-                        source: item
-                            .get("sourceFileName")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                    })
+/// The files of an `emitToString` or `getJavaScriptEmit` answer.
+pub fn outputs_of(method: &str, response: &Value) -> Result<Vec<Output>, String> {
+    api::array_field(method, response, "outputFiles")?
+        .iter()
+        .map(|item| {
+            let output = || {
+                Some(Output {
+                    file: item.get("fileName")?.as_str()?.to_string(),
+                    text: item.get("text")?.as_str()?.to_string(),
+                    source: item
+                        .get("sourceFileName")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                 })
-                .collect()
+            };
+            output().ok_or_else(|| api::malformed(method))
         })
-        .unwrap_or_default()
+        .collect()
 }
 
 /// Lexically normalizes an absolute path with forward slashes.
@@ -345,13 +485,9 @@ impl Rewritten {
             if !files.is_user_source(name) {
                 continue;
             }
-            let Ok(text) = fs::read_to_string(name) else {
+            let Ok(text) = report::read_source(name) else {
                 continue;
             };
-            let text = text
-                .strip_prefix('\u{feff}')
-                .map(str::to_string)
-                .unwrap_or(text);
             if let Some(output) = transform::transform(&text, name, mode) {
                 layer.insert(name.clone(), Value::String(output.text.clone()));
                 rewritten.insert(name, text, output);
@@ -362,7 +498,8 @@ impl Rewritten {
 
     /// Translates the source maps of `output` (a `.map` file, or JavaScript
     /// with an inline map) from rewritten text back to the original.
-    pub fn remap(&self, output: &mut Output) {
+    /// `sources` says where the `sources` entries of a map are relative to.
+    pub fn remap(&self, output: &mut Output, sources: &SourceDirs) {
         if self.files.is_empty() {
             return;
         }
@@ -376,31 +513,24 @@ impl Rewritten {
                 )
             })
             .collect();
-        let directory = Path::new(&output.file)
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
         let lower = output.file.to_ascii_lowercase();
-        let remapped = if lower.ends_with(".map") {
-            let source_root = serde_json::from_str::<Value>(&output.text)
-                .ok()
-                .and_then(|map| map.get("sourceRoot")?.as_str().map(str::to_string))
-                .unwrap_or_default();
-            sourcemap::remap_text(&output.text, |_, source| {
-                resolve_source(&directory, &source_root, source, &mappings)
-                    .and_then(|name| mappings.get(name))
-            })
-        } else if lower.ends_with(".js")
-            || lower.ends_with(".mjs")
-            || lower.ends_with(".cjs")
-            || lower.ends_with(".jsx")
-        {
-            sourcemap::remap_inline(&output.text, |_, source| {
-                resolve_source(&directory, "", source, &mappings)
-                    .and_then(|name| mappings.get(name))
-            })
+        let is_map = lower.ends_with(".map");
+        if !is_map && !is_javascript(&lower) {
+            return;
+        }
+        let resolve = |count: usize, source: &str| {
+            // An emitted file has one source; the compiler says which.
+            if let (Some(known), 1) = (&output.source, count) {
+                return mappings.get(known.as_str());
+            }
+            sources
+                .resolve(&output.file, &source_root_of(&output.text, is_map), source)
+                .and_then(|name| mappings.get(name.as_str()))
+        };
+        let remapped = if is_map {
+            sourcemap::remap_text(&output.text, resolve)
         } else {
-            None
+            sourcemap::remap_inline(&output.text, resolve)
         };
         if let Some(text) = remapped {
             output.text = text;
@@ -414,37 +544,177 @@ impl Default for Rewritten {
     }
 }
 
-/// Finds which rewritten file a source map's `sources` entry names.
-fn resolve_source<'a, T>(
-    directory: &Path,
-    source_root: &str,
-    source: &str,
-    candidates: &'a HashMap<&str, T>,
-) -> Option<&'a str> {
-    let source = source.strip_prefix("file://").unwrap_or(source);
-    let resolved = if Path::new(source).is_absolute() {
-        normalize_path(Path::new(source))
+pub fn is_javascript(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".js", ".mjs", ".cjs", ".jsx"]
+        .iter()
+        .any(|extension| lower.ends_with(extension))
+}
+
+/// The `sourceRoot` of a map file, or of the map inlined into JavaScript.
+fn source_root_of(text: &str, is_map: bool) -> String {
+    let map = if is_map {
+        serde_json::from_str::<Value>(text).ok()
     } else {
-        let mut base = directory.to_path_buf();
-        if !source_root.is_empty() && !source_root.contains("://") {
-            base = base.join(source_root);
-        }
-        normalize_path(&base.join(source))
+        sourcemap::inline_map(text)
     };
-    if let Some((name, _)) = candidates.get_key_value(resolved.as_str()) {
-        return Some(name);
+    map.and_then(|map| map.get("sourceRoot")?.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// Where the `sources` of emitted source maps point.
+///
+/// Without `sourceRoot`, an entry is relative to the map's directory. With
+/// one, the compiler writes it relative to the project's common source
+/// directory instead, which the map does not record, so it comes from the
+/// project that emitted the map.
+#[derive(Default)]
+pub struct SourceDirs {
+    projects: Vec<SourceProject>,
+}
+
+struct SourceProject {
+    /// Directories the project's outputs are written under.
+    output_roots: Vec<String>,
+    common_source_dir: String,
+}
+
+impl SourceDirs {
+    /// One project, or the program of a `tsc -p` compilation.
+    pub fn add(&mut self, options: &Map<String, Value>, config: Option<&str>, files: &[String]) {
+        let Some(common_source_dir) = common_source_directory(options, config, files) else {
+            return;
+        };
+        let mut output_roots: Vec<String> = ["declarationDir", "outDir"]
+            .iter()
+            .filter_map(|key| options.get(*key).and_then(Value::as_str))
+            .map(|dir| normalize_path(Path::new(dir)))
+            .collect();
+        if output_roots.is_empty() {
+            output_roots.push(common_source_dir.clone());
+        }
+        self.projects.push(SourceProject {
+            output_roots,
+            common_source_dir,
+        });
     }
-    // With `sourceRoot`, entries are relative to a directory the map does
-    // not record. Fall back to an unambiguous suffix match.
-    let mut rest = source;
-    while let Some(stripped) = rest.strip_prefix("../").or_else(|| rest.strip_prefix("./")) {
-        rest = stripped;
+
+    /// The file a `sources` entry of the map in (or inlined into) `output`
+    /// names, when it can be told for certain.
+    pub fn resolve(&self, output: &str, source_root: &str, source: &str) -> Option<String> {
+        let source = source.strip_prefix("file://").unwrap_or(source);
+        if Path::new(source).is_absolute() {
+            return Some(normalize_path(Path::new(source)));
+        }
+        if source_root.is_empty() {
+            let directory = Path::new(output).parent()?;
+            return Some(normalize_path(&directory.join(source)));
+        }
+        let output = normalize_path(Path::new(output));
+        let mut found = self
+            .projects
+            .iter()
+            .filter(|project| {
+                project
+                    .output_roots
+                    .iter()
+                    .any(|root| is_within(&output, root))
+            })
+            .map(|project| normalize_path(&Path::new(&project.common_source_dir).join(source)));
+        let first = found.next()?;
+        // Projects that share an output directory: the entry must name the
+        // same file for each of them.
+        found.all(|other| other == first).then_some(first)
     }
-    let suffix = format!("/{rest}");
-    let mut matches = candidates.keys().filter(|name| name.ends_with(&suffix));
-    match (matches.next(), matches.next()) {
-        (Some(name), None) => Some(name),
-        _ => None,
+}
+
+fn is_within(path: &str, directory: &str) -> bool {
+    path.strip_prefix(directory.trim_end_matches('/'))
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The directory the compiler mirrors into `outDir`: `rootDir`, the config
+/// file's directory for a composite project, or else the longest common
+/// directory of the files it emits.
+pub fn common_source_directory(
+    options: &Map<String, Value>,
+    config: Option<&str>,
+    files: &[String],
+) -> Option<String> {
+    if let Some(root) = options.get("rootDir").and_then(Value::as_str) {
+        return Some(normalize_path(Path::new(root)));
+    }
+    if let (true, Some(config)) = (is_true(options, "composite"), config) {
+        return Path::new(config).parent().map(normalize_path);
+    }
+    let mut common: Option<Vec<&str>> = None;
+    for file in files {
+        let lower = file.to_ascii_lowercase();
+        let emitted = !lower.contains("/node_modules/")
+            && (transform::is_supported_file(file) || is_javascript(file));
+        if !emitted {
+            continue;
+        }
+        let directory: Vec<&str> = file
+            .rsplit_once('/')
+            .map_or("", |(dir, _)| dir)
+            .split('/')
+            .collect();
+        common = Some(match common {
+            None => directory,
+            Some(previous) => previous
+                .iter()
+                .zip(&directory)
+                .take_while(|(a, b)| a == b)
+                .map(|(a, _)| *a)
+                .collect(),
+        });
+    }
+    common.map(|parts| {
+        let joined = parts.join("/");
+        if joined.is_empty() {
+            "/".to_string()
+        } else {
+            joined
+        }
+    })
+}
+
+/// An I/O error as the compiler words it: `open <path>: is a directory`.
+pub fn describe_write_error(path: &str, error: &io::Error) -> String {
+    let text = error.to_string();
+    let text = match text.find(" (os error") {
+        Some(end) => &text[..end],
+        None => &text,
+    };
+    let mut chars = text.chars();
+    let text = match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    };
+    format!("Could not write file '{path}': open {path}: {text}.")
+}
+
+/// Writes one emitted file, reporting a failure like the compiler does.
+pub fn write_output(output: &Output) -> Result<(), Diagnostic> {
+    let path = Path::new(&output.file);
+    let result = match path.parent() {
+        Some(parent) => fs::create_dir_all(parent),
+        None => Ok(()),
+    }
+    .and_then(|()| fs::write(path, &output.text));
+    result.map_err(|error| write_error(describe_write_error(&output.file, &error)))
+}
+
+/// The compiler's diagnostic for a file it could not write.
+pub fn write_error(message: String) -> Diagnostic {
+    Diagnostic {
+        location: None,
+        severity: crate::diagnostics::Severity::Error,
+        code: 5033,
+        message,
+        chain: Vec::new(),
+        related: Vec::new(),
     }
 }
 
@@ -452,22 +722,9 @@ fn resolve_source<'a, T>(
 pub fn write_outputs(outputs: &[Output], diagnostics: &mut Vec<Diagnostic>) -> Vec<String> {
     let mut written = Vec::new();
     for output in outputs {
-        let path = Path::new(&output.file);
-        let result = match path.parent() {
-            Some(parent) => fs::create_dir_all(parent),
-            None => Ok(()),
-        }
-        .and_then(|()| fs::write(path, &output.text));
-        match result {
+        match write_output(output) {
             Ok(()) => written.push(output.file.clone()),
-            Err(error) => diagnostics.push(Diagnostic {
-                location: None,
-                severity: crate::diagnostics::Severity::Error,
-                code: 5033,
-                message: format!("Could not write file '{}': {error}.", output.file),
-                chain: Vec::new(),
-                related: Vec::new(),
-            }),
+            Err(error) => diagnostics.push(error),
         }
     }
     written
@@ -478,6 +735,8 @@ pub struct Compiled {
     pub diagnostics: Vec<Diagnostic>,
     pub exit_code: i32,
     pub pretty: bool,
+    /// `--quiet`: no diagnostics, only the summary.
+    pub quiet: bool,
     pub emitted: Vec<String>,
     pub program_files: Vec<String>,
     pub list_files: bool,
@@ -492,7 +751,7 @@ pub struct Compiled {
 
 /// What `compile` decided to do.
 pub enum Compilation {
-    Compiled(Compiled),
+    Compiled(Box<Compiled>),
     /// The stock compiler answers, with the same arguments: its usage text,
     /// or output only it can produce for a project with nothing to rewrite.
     Stock,
@@ -512,12 +771,71 @@ const STOCK_OUTPUT_OPTIONS: &[&str] = &[
     "generateCpuProfile",
 ];
 
-/// Command line options that `tsc -b` understands the same way, so an
-/// incremental project given only these can be built instead.
-const BUILD_COMPATIBLE_OPTIONS: &[&str] = &["project", "pretty", "listEmittedFiles", "incremental"];
+/// Command line options that `tsc -b` accepts and understands the same way,
+/// so an incremental project given only these can be built instead, which
+/// writes its build info like `tsc -p` does.
+const BUILD_COMPATIBLE_OPTIONS: &[&str] = &[
+    "project",
+    "pretty",
+    "listEmittedFiles",
+    "incremental",
+    "noEmit",
+    "sourceMap",
+    "inlineSourceMap",
+    "declaration",
+    "declarationMap",
+    "emitDeclarationOnly",
+];
+
+/// Options that decide which files a config's `include` matches. Stock `tsc`
+/// applies the command line's before it looks for files.
+const DISCOVERY_OPTIONS: &[&str] = &["allowJs", "resolveJsonModule"];
+
+/// TS18003, "No inputs were found in config file".
+const NO_INPUTS: i64 = 18003;
 
 fn fatal(code: u32, text: String) -> Value {
     json!({ "code": code, "category": 1, "text": text })
+}
+
+/// Whether an option is given: `true`, or a path for options such as
+/// `generateTrace`.
+pub fn is_set(options: &Map<String, Value>, key: &str) -> bool {
+    match options.get(key) {
+        Some(Value::Bool(value)) => *value,
+        Some(Value::String(value)) => !value.is_empty(),
+        _ => false,
+    }
+}
+
+/// Parses `config` with the command line's file discovery options applied,
+/// for the files and the errors that depend on them.
+fn discover_files(
+    session: &mut Session,
+    config: &str,
+    overrides: &Map<String, Value>,
+) -> Result<Parsed, String> {
+    let read = session
+        .api
+        .request("readConfigFile", json!({ "file": config }))?;
+    let mut json = read
+        .get("config")
+        .filter(|config| config.is_object())
+        .cloned()
+        .ok_or_else(|| api::malformed("readConfigFile"))?;
+    let compiler_options = json
+        .as_object_mut()
+        .map(|config| config.entry("compilerOptions").or_insert(json!({})));
+    if let Some(Value::Object(compiler_options)) = compiler_options {
+        for (key, value) in overrides {
+            compiler_options.insert(key.clone(), value.clone());
+        }
+    }
+    let response = session.api.request(
+        "parseJsonConfigFileContent",
+        json!({ "json": json, "configFileName": config }),
+    )?;
+    Parsed::from_response("parseJsonConfigFileContent", &response)
 }
 
 /// `one_shot` is false in watch mode, which can neither build nor hand a
@@ -532,22 +850,17 @@ pub fn compile(
     session.release_snapshots();
     session.files.clear();
 
-    let command_line = session
-        .api
-        .request("parseCommandLine", json!({ "commandLine": args }))?;
-    let mut options = command_line
-        .get("options")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let command_line_options: Vec<String> = options.keys().cloned().collect();
-    let mut root_files = as_strings(command_line.get("fileNames"));
+    let command_line = Parsed::from_response(
+        "parseCommandLine",
+        &session
+            .api
+            .request("parseCommandLine", json!({ "commandLine": args }))?,
+    )?;
+    let mut options = command_line.options;
+    let command_line_options = options.clone();
+    let mut root_files = command_line.file_names;
     let mut project_references = Value::Null;
-    let mut config_errors: Vec<Value> = command_line
-        .get("errors")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let mut config_errors = command_line.errors;
     let mut config_file = None;
     // Errors that stop stock `tsc` before it builds a program.
     let mut stopped = !config_errors.is_empty();
@@ -607,27 +920,30 @@ pub fn compile(
 
         if let Some(config) = config {
             let config_text = config.to_string_lossy().replace('\\', "/");
-            let parsed = session
-                .api
-                .request("parseConfigFile", json!({ "file": config_text }))?;
-            root_files = as_strings(parsed.get("fileNames"));
-            project_references = parsed
-                .get("projectReferences")
-                .cloned()
-                .unwrap_or(Value::Null);
-            config_errors.extend(
+            let mut parsed = parse_config_file(&mut session.api, &config_text)?;
+            let overrides: Map<String, Value> = DISCOVERY_OPTIONS
+                .iter()
+                .filter_map(|key| Some((key.to_string(), command_line_options.get(*key)?.clone())))
+                .filter(|(key, value)| parsed.options.get(key) != Some(value))
+                .collect();
+            if !overrides.is_empty() {
+                let discovered = discover_files(session, &config_text, &overrides)?;
+                parsed.file_names = discovered.file_names;
                 parsed
-                    .get("errors")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default(),
-            );
+                    .errors
+                    .retain(|error| error.get("code") != Some(&json!(NO_INPUTS)));
+                parsed.errors.extend(
+                    discovered
+                        .errors
+                        .into_iter()
+                        .filter(|error| error.get("code") == Some(&json!(NO_INPUTS))),
+                );
+            }
+            root_files = parsed.file_names;
+            project_references = parsed.project_references;
+            config_errors.extend(parsed.errors);
             // Options given on the command line win over the config file's.
-            let mut merged = parsed
-                .get("options")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
+            let mut merged = parsed.options;
             for (key, value) in options {
                 merged.insert(key, value);
             }
@@ -641,7 +957,7 @@ pub fn compile(
                 && !has_references
                 && config_errors.is_empty()
                 && command_line_options
-                    .iter()
+                    .keys()
                     .all(|key| BUILD_COMPATIBLE_OPTIONS.contains(&key.as_str()))
             {
                 return Ok(Compilation::Incremental(config));
@@ -671,18 +987,20 @@ pub fn compile(
     let mut statistics = Vec::new();
     if !root_files.is_empty() && !stopped {
         let mut definition = json!({ "rootFiles": root_files, "compilerOptions": options });
-        if !project_references.is_null() {
+        if project_references
+            .as_array()
+            .is_some_and(|references| !references.is_empty())
+        {
             definition["options"] = json!({ "projectReferences": project_references });
+            // Like stock `tsc`, and unlike an editor, read what referenced
+            // projects built, not their sources.
+            definition["compilerOptions"]["disableSourceOfProjectReferenceRedirect"] = json!(true);
         }
 
         // The untouched program: it says which files exist, and its JavaScript
         // is exactly what the stock compiler would have produced.
         let plain = create_program(session, &definition, None)?;
-        names = as_strings(Some(&program_request(
-            session,
-            "getSourceFileNames",
-            &plain,
-        )?));
+        names = source_file_names(&mut session.api, &plain.snapshot, &plain.project)?;
         session.files.disabled = names
             .iter()
             .any(|name| name.contains("tsover-runtime") && name.ends_with("/disable.d.ts"));
@@ -700,7 +1018,7 @@ pub fn compile(
             && !rewrite_operators
             && STOCK_OUTPUT_OPTIONS
                 .iter()
-                .any(|option| is_true(&options, option))
+                .any(|option| is_set(&options, option))
         {
             return Ok(Compilation::Stock);
         }
@@ -734,8 +1052,8 @@ pub fn compile(
                     program,
                 )?);
             }
-            // Otherwise emitting reports them.
-            if raw.is_empty() && no_emit && declarations {
+            // Otherwise emitting reports them, unless errors stop emitting.
+            if raw.is_empty() && (no_emit || no_emit_on_error) && declarations {
                 raw.extend(program_diagnostics(
                     session,
                     "getDeclarationDiagnostics",
@@ -747,6 +1065,12 @@ pub fn compile(
             report::convert(diagnostic, &mut session.files, true, &mut all);
         }
 
+        let mut sources = SourceDirs::default();
+        sources.add(
+            &options,
+            config_file.as_deref().and_then(Path::to_str),
+            &names,
+        );
         let has_errors = all.iter().any(Diagnostic::is_error);
         if !no_emit {
             if no_emit_on_error && has_errors {
@@ -756,7 +1080,12 @@ pub fn compile(
                 match &checked {
                     None => {
                         let response = emit(session, &plain, None)?;
-                        emitted.extend(as_strings(response.get("emittedFiles")));
+                        let files = api::array_field("emit", &response, "emittedFiles")?;
+                        emitted.extend(
+                            files
+                                .iter()
+                                .filter_map(|file| file.as_str().map(str::to_string)),
+                        );
                         responses.push((response, true));
                     }
                     Some(checked) => {
@@ -764,29 +1093,37 @@ pub fn compile(
                         if !declaration_only {
                             // JavaScript never comes from the text the checker
                             // saw: that text carries its type-only scaffolding
-                            // and rewrites 'use gpu' functions too.
+                            // and rewrites 'use gpu' functions too. The checked
+                            // program decided whether there are errors; the
+                            // original operators are no reason to hold it back.
+                            let mut javascript = definition.clone();
+                            javascript["compilerOptions"]["noEmitOnError"] = json!(false);
                             let (runtime_files, runtime_layer) = if rewrite_operators {
                                 Rewritten::collect(&names, &session.files, Mode::Runtime)
                             } else {
                                 (Rewritten::new(), Map::new())
                             };
-                            let response = if runtime_layer.is_empty() {
-                                emit_to_string(session, &plain, EMIT_ONLY_JS)?
+                            let program = if runtime_layer.is_empty() && !no_emit_on_error {
+                                None
                             } else {
-                                let runtime =
-                                    create_program(session, &definition, Some(&runtime_layer))?;
-                                emit_to_string(session, &runtime, EMIT_ONLY_JS)?
+                                let layer = (!runtime_layer.is_empty()).then_some(&runtime_layer);
+                                Some(create_program(session, &javascript, layer)?)
                             };
-                            for mut output in outputs_of(&response) {
-                                runtime_files.remap(&mut output);
+                            let response = emit_to_string(
+                                session,
+                                program.as_ref().unwrap_or(&plain),
+                                EMIT_ONLY_JS,
+                            )?;
+                            for mut output in outputs_of("emitToString", &response)? {
+                                runtime_files.remap(&mut output, &sources);
                                 outputs.push(output);
                             }
                             responses.push((response, false));
                         }
                         // Declarations need the types of overloaded operators.
                         let response = emit_to_string(session, checked, EMIT_ONLY_DTS)?;
-                        for mut output in outputs_of(&response) {
-                            checked_files.remap(&mut output);
+                        for mut output in outputs_of("emitToString", &response)? {
+                            checked_files.remap(&mut output, &sources);
                             outputs.push(output);
                         }
                         responses.push((response, true));
@@ -808,10 +1145,16 @@ pub fn compile(
                     }
                 }
                 for (response, virtual_text) in &responses {
+                    let mut errors = false;
                     if let Some(items) = response.get("diagnostics").and_then(Value::as_array) {
                         for item in items {
+                            errors |= item.get("category").and_then(Value::as_i64) == Some(1);
                             report::convert(item, &mut session.files, *virtual_text, &mut all);
                         }
+                    }
+                    if errors && response.get("emitSkipped").and_then(Value::as_bool) == Some(true)
+                    {
+                        emit_skipped = true;
                     }
                 }
             }
@@ -820,6 +1163,10 @@ pub fn compile(
         if is_true(&options, "diagnostics") || is_true(&options, "extendedDiagnostics") {
             statistics = program_statistics(session, program, &names, started)?;
         }
+    }
+
+    if !stopped && (is_true(&options, "incremental") || is_true(&options, "composite")) {
+        forget_build_info(session, &options);
     }
 
     if config_file.is_none() {
@@ -835,10 +1182,11 @@ pub fn compile(
         2
     };
 
-    Ok(Compilation::Compiled(Compiled {
+    Ok(Compilation::Compiled(Box::new(Compiled {
         diagnostics: all,
         exit_code,
         pretty,
+        quiet: is_true(&options, "quiet"),
         emitted,
         program_files: names,
         list_files: is_true(&options, "listFiles") || is_true(&options, "explainFiles"),
@@ -850,7 +1198,21 @@ pub fn compile(
             || is_true(&options, "diagnostics")
             || is_true(&options, "extendedDiagnostics"),
         options,
-    }))
+    })))
+}
+
+/// A compilation the API ran has no build info to write. Whatever build
+/// info the project has describes outputs from before, which were just
+/// replaced, so it goes: the next build starts over instead of trusting it.
+fn forget_build_info(session: &mut Session, options: &Map<String, Value>) {
+    if let Ok(path) = session.api.request(
+        "getTsBuildInfoEmitOutputFilePath",
+        json!({ "compilerOptions": options }),
+    ) {
+        if let Some(path) = path.as_str() {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// Stock `tsc` names a missing root file the way the command line did; the
@@ -1001,7 +1363,9 @@ pub fn print(
         pretty: compiled.pretty,
     };
     let result = (|| -> io::Result<()> {
-        printer.print_all(&compiled.diagnostics, out)?;
+        if !compiled.quiet {
+            printer.print_all(&compiled.diagnostics, out)?;
+        }
         if compiled.list_emitted_files {
             for file in &compiled.emitted {
                 writeln!(out, "TSFILE: {file}")?;
@@ -1012,6 +1376,7 @@ pub fn print(
                 writeln!(out, "{file}")?;
             }
         }
+        // Even `--quiet` ends with the error summary.
         if compiled.pretty {
             let errors: Vec<&Diagnostic> = compiled
                 .diagnostics
@@ -1035,29 +1400,139 @@ mod tests {
         assert_eq!(normalize_path(Path::new("/a/b/../c/./d.ts")), "/a/c/d.ts");
     }
 
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    fn options(value: Value) -> Map<String, Value> {
+        value.as_object().cloned().unwrap()
+    }
+
     #[test]
     fn finds_the_source_of_a_map_entry() {
-        let mut candidates: HashMap<&str, ()> = HashMap::new();
-        candidates.insert("/p/src/main.ts", ());
-        candidates.insert("/p/lib/main.ts", ());
+        let mut sources = SourceDirs::default();
+        let files = strings(&["/p/a.ts", "/p/sub/a.ts"]);
+        sources.add(
+            &options(json!({ "outDir": "/p/out", "rootDir": "/p" })),
+            Some("/p/tsconfig.json"),
+            &files,
+        );
+        // Without a source root, entries are relative to the map.
         assert_eq!(
-            resolve_source(
-                Path::new("/p/out/src"),
-                "",
-                "../../src/main.ts",
-                &candidates
-            ),
-            Some("/p/src/main.ts")
+            sources.resolve("/p/out/sub/a.js.map", "", "../../sub/a.ts"),
+            Some("/p/sub/a.ts".to_string())
+        );
+        // With one, to the directory the compiler mirrors into `outDir`,
+        // never to whatever file has the same name.
+        assert_eq!(
+            sources.resolve("/p/out/a.js.map", "/somewhere/", "a.ts"),
+            Some("/p/a.ts".to_string())
         );
         assert_eq!(
-            resolve_source(Path::new("/x"), "/somewhere/", "lib/main.ts", &candidates),
-            Some("/p/lib/main.ts")
+            sources.resolve("/p/out/sub/a.js.map", "/somewhere/", "sub/a.ts"),
+            Some("/p/sub/a.ts".to_string())
         );
+        assert_eq!(sources.resolve("/x/a.js.map", "/somewhere/", "a.ts"), None);
         assert_eq!(
-            resolve_source(Path::new("/x"), "/somewhere/", "main.ts", &candidates),
+            sources.resolve("/x/a.js.map", "/somewhere/", "/p/a.ts"),
+            Some("/p/a.ts".to_string())
+        );
+    }
+
+    #[test]
+    fn projects_sharing_an_output_directory_must_agree() {
+        let mut sources = SourceDirs::default();
+        sources.add(
+            &options(json!({ "outDir": "/p/out" })),
             None,
-            "ambiguous"
+            &strings(&["/p/a/x.ts"]),
         );
+        sources.add(
+            &options(json!({ "outDir": "/p/out" })),
+            None,
+            &strings(&["/p/b/x.ts"]),
+        );
+        assert_eq!(sources.resolve("/p/out/x.js.map", "/r/", "x.ts"), None);
+    }
+
+    #[test]
+    fn finds_the_common_source_directory() {
+        let files = strings(&["/p/src/a.ts", "/p/src/sub/b.ts", "/p/types.d.ts"]);
+        assert_eq!(
+            common_source_directory(&Map::new(), None, &files),
+            Some("/p/src".to_string())
+        );
+        assert_eq!(
+            common_source_directory(&options(json!({ "rootDir": "/p" })), None, &files),
+            Some("/p".to_string())
+        );
+        assert_eq!(
+            common_source_directory(
+                &options(json!({ "composite": true })),
+                Some("/q/tsconfig.json"),
+                &files
+            ),
+            Some("/q".to_string())
+        );
+    }
+
+    #[test]
+    fn reads_boolean_flags_like_the_compiler() {
+        let args = strings(&["--watch", "false", "-p", "."]);
+        assert_eq!(flag_value(&args, &["--watch", "-w"]), Some(false));
+        assert_eq!(without_flag(&args, &["--watch", "-w"]), ["-p", "."]);
+        let args = strings(&["-w", "--pretty", "false"]);
+        assert_eq!(flag_value(&args, &["--watch", "-w"]), Some(true));
+        assert_eq!(flag_value(&args, &["--pretty"]), Some(false));
+        assert_eq!(flag_value(&args, &["--force"]), None);
+        // The last one counts.
+        let args = strings(&["--watch", "--watch", "false"]);
+        assert_eq!(flag_value(&args, &["--watch"]), Some(false));
+    }
+
+    #[test]
+    fn expands_response_files() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("unit")
+            .join("response-files");
+        fs::create_dir_all(&dir).unwrap();
+        let inner = dir.join("inner.txt");
+        fs::write(&inner, "--rewriteOperators").unwrap();
+        let outer = dir.join("outer.txt");
+        fs::write(
+            &outer,
+            format!("-p \"my project\"\n  --pretty\tfalse @{}", inner.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            expand_response_files(&strings(&["--noEmit", &format!("@{}", outer.display())])),
+            [
+                "--noEmit",
+                "-p",
+                "my project",
+                "--pretty",
+                "false",
+                "--rewriteOperators"
+            ]
+        );
+        // The compiler reports a file it cannot read.
+        assert_eq!(
+            expand_response_files(&strings(&["@missing.txt"])),
+            ["@missing.txt"]
+        );
+    }
+
+    #[test]
+    fn describes_write_errors_like_the_compiler() {
+        let error = io::Error::from_raw_os_error(13);
+        let message = describe_write_error("/p/out/a.js", &error);
+        assert!(
+            message.starts_with("Could not write file '/p/out/a.js': open /p/out/a.js: "),
+            "{message}"
+        );
+        assert!(!message.contains("os error"), "{message}");
+        assert!(message.ends_with('.'), "{message}");
     }
 
     #[test]

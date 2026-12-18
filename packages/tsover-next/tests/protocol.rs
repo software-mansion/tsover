@@ -96,3 +96,111 @@ fn a_compiler_error_is_reported() {
     let run = tsover_with(&exe, &cache, &[], false);
     expect_failure(&run, "the compiler API failed to answer initialize: boom");
 }
+
+/// A fake API server that answers each method with what `answers` gives
+/// for it (a shell `case` body setting `result`), and stalls on anything
+/// else.
+fn scripted_api(answers: &str) -> String {
+    format!(
+        r#"while true; do
+  length=
+  while IFS= read -r line; do
+    line=$(printf '%s' "$line" | tr -d '\r')
+    [ -z "$line" ] && break
+    case "$line" in Content-Length:*) length=${{line#Content-Length: }};; esac
+  done
+  [ -z "$length" ] && exit 0
+  body=$(dd bs=1 count="$length" 2>/dev/null)
+  id=$(printf '%s' "$body" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  method=$(printf '%s' "$body" | sed -n 's/^{{"jsonrpc":"2.0","id":[0-9]*,"method":"\([^"]*\)".*/\1/p')
+  result=
+  case "$method" in
+    initialize) result='{{}}' ;;
+{answers}
+  esac
+  [ -z "$result" ] && exec sleep 600
+  reply="{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}}"
+  printf 'Content-Length: %d\r\n\r\n%s' "${{#reply}}" "$reply"
+done"#
+    )
+}
+
+#[test]
+fn malformed_answers_fail_the_build() {
+    let project = r#"    createBuildOrchestrator) result='{"buildOrchestratorID":1}' ;;
+    parseConfigFile) result='{"options":{},"fileNames":[],"errors":[]}' ;;
+    getTsBuildInfoEmitOutputFilePath) result='null' ;;"#;
+    for (name, build) in [
+        ("status", r#"'{"status":"done"}'"#),
+        ("missing-status", r#"'{}'"#),
+        ("diagnostics", r#"'{"status":0,"diagnostics":{}}'"#),
+    ] {
+        let api = scripted_api(&format!("{project}\n    build) result={build} ;;"));
+        let (exe, cache) = fake_compiler(&format!("malformed-{name}"), "7.1.9", &api);
+        let run = tsover_with(&exe, &cache, &["-b"], false);
+        expect_failure(&run, "the compiler API gave a malformed answer to build");
+    }
+}
+
+#[test]
+fn a_stalled_compiler_does_not_keep_a_watcher_alive() {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    // The compiler never answers anything but `initialize`.
+    let (exe, cache) = fake_compiler("stalled", "7.1.9", &scripted_api(""));
+    for (args, signal) in [
+        (&["--watch"][..], None),
+        (&["-b", "--watch"], None),
+        (&["--watch"], Some("-TERM")),
+    ] {
+        let mut child = Command::new(BINARY)
+            .arg("tsc")
+            .args(args)
+            .current_dir(fixture("plain"))
+            .env("TSOVER_TSC", &exe)
+            .env("TSOVER_CACHE_DIR", &cache)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let compilers = child_processes(child.id());
+        assert_eq!(compilers.len(), 1, "{args:?}");
+        match signal {
+            Some(signal) => {
+                let status = Command::new("kill")
+                    .args([signal, &child.id().to_string()])
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            None => drop(child.stdin.take()),
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("the watcher waited for the compiler: {args:?}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert_eq!(status.code(), Some(0), "{args:?}: {stderr}");
+        assert_eq!(stderr, "", "{args:?}");
+        for pid in compilers {
+            assert!(!process_alive(pid), "{args:?}: compiler {pid} survived");
+        }
+    }
+}
