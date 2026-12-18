@@ -1,0 +1,6 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": { "sourceMap": true },
+  "include": ["*.ts"],
+  "references": [{ "path": "../vec" }]
+}

@@ -4,20 +4,24 @@
 //! contain an operator scope are handed to it through the API's per-snapshot
 //! virtual file system, so nothing is written to disk and the compiler itself
 //! never learns that the text it checks differs from the text on disk.
+//!
+//! `--build` lives in `build.rs` and `--watch` in `watch.rs`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
-use std::io::{self, BufReader, IsTerminal, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
 
 use serde_json::{json, Map, Value};
 
-use crate::diagnostics::{self, FileContext, Severity};
-use crate::mapping::{LineIndex, Position};
-use crate::rpc;
-use crate::transform::{self, Mode, Transformed};
+use crate::api::Api;
+use crate::report::{self, Diagnostic, Files, Printer};
+use crate::sourcemap::{self, TextMapping};
+use crate::transform::{self, Mode};
 use crate::upstream::Upstream;
+use crate::{build, watch};
 
 /// Flags the stock compiler answers on its own, without building a program.
 const PASSTHROUGH_FLAGS: &[&str] = &[
@@ -34,13 +38,18 @@ const PASSTHROUGH_FLAGS: &[&str] = &[
 
 /// tsover's own flag: emit JavaScript with operators already rewritten into
 /// `tsover-runtime` calls, so no bundler plugin is needed afterwards.
-const REWRITE_FLAG: &str = "--rewriteoperators";
+pub const REWRITE_FLAG: &str = "--rewriteoperators";
 
-const EMIT_ONLY_JS: u32 = 1;
-const EMIT_ONLY_DTS: u32 = 2;
+pub const EMIT_ONLY_JS: u32 = 1;
+pub const EMIT_ONLY_DTS: u32 = 2;
 
-fn normalized_flag(argument: &str) -> String {
+pub fn normalized_flag(argument: &str) -> String {
     argument.to_ascii_lowercase()
+}
+
+pub fn has_flag(args: &[String], names: &[&str]) -> bool {
+    args.iter()
+        .any(|argument| names.contains(&normalized_flag(argument).as_str()))
 }
 
 pub fn passthrough(upstream: &Upstream, args: &[String]) -> i32 {
@@ -53,484 +62,138 @@ pub fn passthrough(upstream: &Upstream, args: &[String]) -> i32 {
     }
 }
 
-struct Api {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    next_id: u64,
-}
-
-impl Api {
-    fn spawn(upstream: &Upstream, cwd: &Path) -> io::Result<Self> {
-        let mut child = Command::new(&upstream.exe)
-            .arg("--api")
-            .arg("--async")
-            .arg("--cwd")
-            .arg(cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()?;
-        let stdin = child.stdin.take().expect("piped stdin");
-        let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-        Ok(Self {
-            child,
-            stdin,
-            stdout,
-            next_id: 0,
-        })
-    }
-
-    fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        self.next_id += 1;
-        let id = self.next_id;
-        let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        rpc::write_message(&mut self.stdin, &message)
-            .map_err(|error| format!("{method}: {error}"))?;
-        loop {
-            let reply = rpc::read_message(&mut self.stdout)
-                .map_err(|error| format!("{method}: {error}"))?
-                .ok_or_else(|| format!("{method}: the compiler exited unexpectedly"))?;
-            if reply.get("id").and_then(Value::as_u64) != Some(id) {
-                continue;
-            }
-            if let Some(error) = reply.get("error") {
-                let text = error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown error");
-                return Err(format!("{method}: {text}"));
-            }
-            return Ok(reply.get("result").cloned().unwrap_or(Value::Null));
-        }
-    }
-}
-
-impl Drop for Api {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// A source file as read from disk, plus what the compiler was given instead.
-struct SourceFile {
-    original: String,
-    lines: LineIndex,
-    transformed: Option<Transformed>,
-    virtual_lines: Option<LineIndex>,
-}
-
-impl SourceFile {
-    fn load(path: &str, mode: Option<Mode>) -> Option<Self> {
-        let text = fs::read_to_string(path).ok()?;
-        let original = text
-            .strip_prefix('\u{feff}')
-            .map(str::to_string)
-            .unwrap_or(text);
-        let transformed = mode.and_then(|mode| transform::transform(&original, path, mode));
-        let virtual_lines = transformed
-            .as_ref()
-            .map(|output| LineIndex::new(&output.text));
-        Some(Self {
-            lines: LineIndex::new(&original),
-            original,
-            transformed,
-            virtual_lines,
-        })
-    }
-
-    /// Offset in the text the compiler saw.
-    fn compiler_offset(&self, position: Position) -> u32 {
-        match (&self.transformed, &self.virtual_lines) {
-            (Some(output), Some(lines)) => lines.offset(&output.text, position),
-            _ => self.lines.offset(&self.original, position),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Location {
-    file: String,
-    start: u32,
-    end: u32,
-}
-
-#[derive(Clone, Debug)]
-struct Diagnostic {
-    location: Option<Location>,
-    severity: Severity,
-    /// Printed code prefix: `TS` for the compiler's own diagnostics.
-    code: i64,
-    message: String,
-    /// Elaboration lines with their nesting depth.
-    chain: Vec<(usize, String)>,
-    related: Vec<Diagnostic>,
-}
-
-struct Files {
-    lib_dir: String,
-    disabled: bool,
-    cache: HashMap<String, Option<SourceFile>>,
-}
-
-impl Files {
-    fn is_user_source(&self, path: &str) -> bool {
-        transform::is_supported_file(path)
-            && !path.starts_with(&self.lib_dir)
-            && !path.contains("/node_modules/")
-    }
-
-    /// Loads a file the way the checked snapshot saw it.
-    fn get(&mut self, path: &str) -> Option<&SourceFile> {
-        if !self.cache.contains_key(path) {
-            let mode = self.is_user_source(path).then_some(Mode::Check);
-            self.cache
-                .insert(path.to_string(), SourceFile::load(path, mode));
-        }
-        self.cache.get(path).and_then(Option::as_ref)
-    }
-}
-
-fn position_of(value: Option<&Value>) -> Option<Position> {
-    let value = value?;
-    Some(Position {
-        line: value.get("line")?.as_u64()? as u32,
-        character: value.get("character")?.as_u64()? as u32,
-    })
-}
-
-fn flatten_chain(chain: Option<&Value>, depth: usize, out: &mut Vec<(usize, String)>) {
-    let Some(items) = chain.and_then(Value::as_array) else {
-        return;
-    };
-    for item in items {
-        if let Some(text) = item.get("text").and_then(Value::as_str) {
-            out.push((depth, text.to_string()));
-        }
-        flatten_chain(item.get("messageChain"), depth + 1, out);
-    }
-}
-
-/// Converts one diagnostic from the API into zero or more to print.
-fn convert(raw: &Value, files: &mut Files, virtual_text: bool, out: &mut Vec<Diagnostic>) {
-    let code = raw.get("code").and_then(Value::as_i64).unwrap_or(0);
-    let message = raw
-        .get("text")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let severity = match raw.get("category").and_then(Value::as_i64) {
-        Some(1) => Severity::Error,
-        _ => Severity::Warning,
-    };
-    let mut chain = Vec::new();
-    flatten_chain(raw.get("messageChain"), 1, &mut chain);
-
-    let mut related = Vec::new();
-    if let Some(items) = raw.get("relatedInformation").and_then(Value::as_array) {
-        for item in items {
-            convert(item, files, virtual_text, &mut related);
-        }
-    }
-
-    let file_name = raw
-        .get("fileName")
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty());
-    let (Some(file_name), Some(start), Some(end)) = (
-        file_name,
-        position_of(raw.get("startPosition")),
-        position_of(raw.get("endPosition")),
-    ) else {
-        out.push(Diagnostic {
-            location: None,
-            severity,
-            code,
-            message,
-            chain,
-            related,
-        });
-        return;
-    };
-
-    let disabled = files.disabled;
-    let Some(file) = files.get(file_name) else {
-        out.push(Diagnostic {
-            location: None,
-            severity,
-            code,
-            message: format!("{file_name}: {message}"),
-            chain,
-            related,
-        });
-        return;
-    };
-
-    if !virtual_text || file.transformed.is_none() {
-        let (from, to) = (
-            file.lines.offset(&file.original, start),
-            file.lines.offset(&file.original, end),
-        );
-        let flagged = file.original.get(from as usize..to as usize).unwrap_or("");
-        if diagnostics::is_legacy_lib_complaint(code, flagged) {
-            return;
-        }
-    }
-
-    let (range, transformed) = if virtual_text {
-        (
-            file.compiler_offset(start)..file.compiler_offset(end),
-            file.transformed.as_ref(),
-        )
-    } else {
-        // This snapshot was given the file exactly as it is on disk.
-        (
-            file.lines.offset(&file.original, start)..file.lines.offset(&file.original, end),
-            None,
-        )
-    };
-
-    let mut full_message = message.clone();
-    for (_, line) in &chain {
-        full_message.push('\n');
-        full_message.push_str(line);
-    }
-    let context = FileContext::new(file_name, &file.original, transformed, disabled);
-    let outcome = diagnostics::rewrite(&context, range, code, &full_message);
-
-    if let Some(range) = outcome.keep {
-        out.push(Diagnostic {
-            location: Some(Location {
-                file: file_name.to_string(),
-                start: range.start,
-                end: range.end,
-            }),
-            severity,
-            code,
-            message,
-            chain,
-            related,
-        });
-    }
-    for synthetic in outcome.added {
-        out.push(Diagnostic {
-            location: Some(Location {
-                file: file_name.to_string(),
-                start: synthetic.range.start,
-                end: synthetic.range.end,
-            }),
-            severity: synthetic.severity,
-            code: synthetic.code,
-            message: synthetic.message,
-            chain: Vec::new(),
-            related: Vec::new(),
-        });
-    }
-}
-
-fn relative_path(path: &str, base: &str) -> String {
-    let base = base.trim_end_matches('/');
-    if let Some(rest) = path.strip_prefix(base) {
-        if let Some(rest) = rest.strip_prefix('/') {
-            return rest.to_string();
-        }
-    }
-    let path_parts: Vec<&str> = path.split('/').collect();
-    let base_parts: Vec<&str> = base.split('/').collect();
-    let common = path_parts
+/// Splits off tsover's own flags.
+pub fn take_rewrite_flag(args: &[String]) -> (Vec<String>, bool) {
+    let rewrite = args
         .iter()
-        .zip(&base_parts)
-        .take_while(|(a, b)| a == b)
-        .count();
-    if common <= 1 {
-        return path.to_string();
-    }
-    let mut parts: Vec<&str> = vec![".."; base_parts.len() - common];
-    parts.extend(&path_parts[common..]);
-    parts.join("/")
+        .any(|argument| normalized_flag(argument) == REWRITE_FLAG);
+    let rest = args
+        .iter()
+        .filter(|argument| normalized_flag(argument) != REWRITE_FLAG)
+        .cloned()
+        .collect();
+    (rest, rewrite)
 }
 
-struct Printer<'a> {
-    files: &'a mut Files,
-    cwd: &'a str,
-    pretty: bool,
+pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
+    // Like stock `tsc`, build mode needs `--build` to come first. Its flags
+    // differ (`-v` is `--verbose` there), so it is told apart first.
+    if args
+        .first()
+        .is_some_and(|first| matches!(normalized_flag(first).as_str(), "--build" | "-b"))
+    {
+        return build::run(upstream, &args[1..]);
+    }
+    if has_flag(args, PASSTHROUGH_FLAGS) {
+        return passthrough(upstream, args);
+    }
+    let (args, rewrite_operators) = take_rewrite_flag(args);
+    if has_flag(&args, &["--watch", "-w"]) {
+        return watch::compile(upstream, &args, rewrite_operators);
+    }
+
+    let mut session = match Session::start(upstream, &[]) {
+        Ok(session) => session,
+        Err(error) => {
+            eprintln!("tsover: {error}");
+            return 1;
+        }
+    };
+    match compile(&mut session, &args, rewrite_operators, true) {
+        Ok(Compilation::Compiled(compiled)) => {
+            let stdout = io::stdout();
+            let mut out = stdout.lock();
+            match print(&mut session, &compiled, &mut out) {
+                Ok(()) => compiled.exit_code,
+                Err(error) => {
+                    eprintln!("tsover: {error}");
+                    1
+                }
+            }
+        }
+        Ok(Compilation::Stock) => {
+            drop(session);
+            passthrough(upstream, &args)
+        }
+        Ok(Compilation::Incremental(config)) => {
+            drop(session);
+            build::run(
+                upstream,
+                &incremental_build_args(&args, &config, rewrite_operators),
+            )
+        }
+        Err(error) => {
+            eprintln!("tsover: {error}");
+            1
+        }
+    }
 }
 
-const RESET: &str = "\x1b[0m";
-const RED: &str = "\x1b[91m";
-const YELLOW: &str = "\x1b[93m";
-const CYAN: &str = "\x1b[96m";
-const GREY: &str = "\x1b[90m";
-const INVERSE: &str = "\x1b[7m";
-
-impl Printer<'_> {
-    fn label(severity: Severity) -> (&'static str, &'static str) {
-        match severity {
-            Severity::Error => ("error", RED),
-            Severity::Warning => ("warning", YELLOW),
-        }
-    }
-
-    fn line_and_column(&mut self, location: &Location) -> (u32, u32) {
-        match self.files.get(&location.file) {
-            Some(file) => {
-                let position = file.lines.position(&file.original, location.start);
-                (position.line + 1, position.character + 1)
-            }
-            None => (1, 1),
-        }
-    }
-
-    fn print(&mut self, diagnostic: &Diagnostic, out: &mut impl Write) -> io::Result<()> {
-        let (label, color) = Self::label(diagnostic.severity);
-        match &diagnostic.location {
-            Some(location) => {
-                let path = relative_path(&location.file, self.cwd);
-                let (line, column) = self.line_and_column(location);
-                if self.pretty {
-                    write!(
-                        out,
-                        "{CYAN}{path}{RESET}:{YELLOW}{line}{RESET}:{YELLOW}{column}{RESET} - {color}{label}{RESET}{GREY} TS{}: {RESET}{}",
-                        diagnostic.code, diagnostic.message
-                    )?;
-                } else {
-                    write!(
-                        out,
-                        "{path}({line},{column}): {label} TS{}: {}",
-                        diagnostic.code, diagnostic.message
-                    )?;
-                }
-            }
-            None => {
-                if self.pretty {
-                    write!(
-                        out,
-                        "{color}{label}{RESET}{GREY} TS{}: {RESET}{}",
-                        diagnostic.code, diagnostic.message
-                    )?;
-                } else {
-                    write!(out, "{label} TS{}: {}", diagnostic.code, diagnostic.message)?;
-                }
-            }
-        }
-        writeln!(out)?;
-        for (depth, line) in &diagnostic.chain {
-            writeln!(out, "{}{line}", "  ".repeat(*depth))?;
-        }
-        if self.pretty {
-            if let Some(location) = &diagnostic.location {
-                self.print_frame(location, color, "", out)?;
-            }
-            for related in &diagnostic.related {
-                if let Some(location) = &related.location {
-                    let path = relative_path(&location.file, self.cwd);
-                    let (line, column) = self.line_and_column(location);
-                    writeln!(
-                        out,
-                        "  {CYAN}{path}{RESET}:{YELLOW}{line}{RESET}:{YELLOW}{column}{RESET}"
-                    )?;
-                    self.print_frame(location, CYAN, "    ", out)?;
-                }
-                writeln!(out, "    {}", related.message)?;
-            }
-            writeln!(out)?;
-        }
-        Ok(())
-    }
-
-    fn print_frame(
-        &mut self,
-        location: &Location,
-        color: &str,
-        indent: &str,
-        out: &mut impl Write,
-    ) -> io::Result<()> {
-        let Some(file) = self.files.get(&location.file) else {
-            return Ok(());
-        };
-        let start = file.lines.position(&file.original, location.start);
-        let end = file.lines.position(&file.original, location.end);
-        let text = file
-            .lines
-            .line_text(&file.original, start.line)
-            .replace('\t', " ");
-        let line_length = text.encode_utf16().count() as u32;
-        let last = if end.line == start.line {
-            end.character
+/// `tsc -b` arguments that build `config` with the flags of a `tsc -p`
+/// command line made only of `BUILD_COMPATIBLE_OPTIONS`.
+fn incremental_build_args(args: &[String], config: &Path, rewrite_operators: bool) -> Vec<String> {
+    let mut build_args = vec![config.to_string_lossy().into_owned()];
+    let mut rest = args.iter();
+    while let Some(argument) = rest.next() {
+        if matches!(normalized_flag(argument).as_str(), "-p" | "--project") {
+            rest.next();
         } else {
-            line_length
-        };
-        let width = last.saturating_sub(start.character).max(1);
-        let number = (start.line + 1).to_string();
-        writeln!(out)?;
-        writeln!(out, "{indent}{INVERSE}{number}{RESET} {text}")?;
-        writeln!(
-            out,
-            "{indent}{INVERSE}{}{RESET} {color}{}{}{RESET}",
-            " ".repeat(number.len()),
-            " ".repeat(start.character as usize),
-            "~".repeat(width as usize),
-        )
+            build_args.push(argument.clone());
+        }
+    }
+    if rewrite_operators {
+        build_args.push("--rewriteOperators".to_string());
+    }
+    build_args
+}
+
+/// One API process, reused across compilations in watch mode.
+pub struct Session {
+    pub api: Api,
+    pub cwd_text: String,
+    pub files: Files,
+    snapshots: Vec<Value>,
+}
+
+impl Session {
+    pub fn start(upstream: &Upstream, callbacks: &[&str]) -> Result<Self, String> {
+        let cwd = std::env::current_dir()
+            .map_err(|error| format!("cannot read the working directory: {error}"))?;
+        let mut api = Api::spawn(upstream, &cwd, callbacks)?;
+        let initialized = api.request("initialize", Value::Null)?;
+        let cwd_text = initialized
+            .get("currentDirectory")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| cwd.to_string_lossy().replace('\\', "/"));
+        Ok(Self {
+            api,
+            cwd_text,
+            files: Files::new(upstream.lib_dir.to_string_lossy().replace('\\', "/")),
+            snapshots: Vec::new(),
+        })
     }
 
-    fn summary(&mut self, errors: &[&Diagnostic], out: &mut impl Write) -> io::Result<()> {
-        if errors.is_empty() {
-            return Ok(());
-        }
-        let mut per_file: BTreeMap<String, (usize, u32)> = BTreeMap::new();
-        let mut order = Vec::new();
-        for error in errors {
-            if let Some(location) = &error.location {
-                let (line, _) = self.line_and_column(location);
-                let path = relative_path(&location.file, self.cwd);
-                if !per_file.contains_key(&path) {
-                    order.push(path.clone());
-                }
-                per_file.entry(path).or_insert((0, line)).0 += 1;
-            }
-        }
-        let count = errors.len();
-        match (count, order.len()) {
-            (1, 1) => {
-                let (_, line) = per_file[&order[0]];
-                writeln!(out, "Found 1 error in {}{GREY}:{line}{RESET}\n", order[0])
-            }
-            (_, 1) => {
-                let (_, line) = per_file[&order[0]];
-                writeln!(
-                    out,
-                    "Found {count} errors in the same file, starting at: {}{GREY}:{line}{RESET}\n",
-                    order[0]
-                )
-            }
-            (1, _) => writeln!(out, "Found 1 error.\n"),
-            (_, 0) => writeln!(out, "Found {count} errors.\n"),
-            (_, files) => {
-                writeln!(out, "Found {count} errors in {files} files.\n")?;
-                writeln!(out, "Errors  Files")?;
-                for path in &order {
-                    let (errors, line) = per_file[path];
-                    writeln!(out, "{errors:>6}  {path}{GREY}:{line}{RESET}")?;
-                }
-                writeln!(out)
-            }
+    /// Releases the snapshots of the previous compilation.
+    pub fn release_snapshots(&mut self) {
+        for snapshot in std::mem::take(&mut self.snapshots) {
+            let _ = self.api.request("release", json!({ "snapshot": snapshot }));
         }
     }
 }
 
-fn find_config(start: &Path) -> Option<PathBuf> {
+pub fn find_config(start: &Path) -> Option<PathBuf> {
     start
         .ancestors()
         .map(|dir| dir.join("tsconfig.json"))
         .find(|candidate| candidate.is_file())
 }
 
-fn is_true(options: &Map<String, Value>, key: &str) -> bool {
+pub fn is_true(options: &Map<String, Value>, key: &str) -> bool {
     options.get(key).and_then(Value::as_bool) == Some(true)
 }
 
-fn as_strings(value: Option<&Value>) -> Vec<String> {
+pub fn as_strings(value: Option<&Value>) -> Vec<String> {
     value
         .and_then(Value::as_array)
         .map(|items| {
@@ -542,13 +205,13 @@ fn as_strings(value: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-struct Program {
-    snapshot: Value,
-    project: Value,
+pub struct Program {
+    pub snapshot: Value,
+    pub project: Value,
 }
 
-fn create_program(
-    api: &mut Api,
+pub fn create_program(
+    session: &mut Session,
     definition: &Value,
     layer: Option<&Map<String, Value>>,
 ) -> Result<Program, String> {
@@ -556,7 +219,11 @@ fn create_program(
     if let Some(files) = layer {
         params["fileSystem"] = json!({ "kind": "layer", "files": files });
     }
-    let response = api.request("createSnapshot", params)?;
+    let response = session.api.request("createSnapshot", params)?;
+    let snapshot = response.get("snapshot").cloned().unwrap_or(Value::Null);
+    if !snapshot.is_null() {
+        session.snapshots.push(snapshot.clone());
+    }
     let project = response
         .get("projects")
         .and_then(Value::as_array)
@@ -564,110 +231,316 @@ fn create_program(
         .and_then(|project| project.get("handle"))
         .cloned()
         .ok_or("createSnapshot: no project was created")?;
-    Ok(Program {
-        snapshot: response.get("snapshot").cloned().unwrap_or(Value::Null),
-        project,
-    })
+    Ok(Program { snapshot, project })
 }
 
-fn program_request(api: &mut Api, method: &str, program: &Program) -> Result<Vec<Value>, String> {
-    let response = api.request(
+pub fn program_request(
+    session: &mut Session,
+    method: &str,
+    program: &Program,
+) -> Result<Value, String> {
+    session.api.request(
         method,
         json!({ "snapshot": program.snapshot, "project": program.project }),
-    )?;
-    Ok(response.as_array().cloned().unwrap_or_default())
+    )
 }
 
-fn emit(api: &mut Api, program: &Program, only: Option<u32>) -> Result<Value, String> {
-    let mut params = json!({ "snapshot": program.snapshot, "project": program.project });
-    if let Some(only) = only {
-        params["emitOnly"] = json!(only);
-    }
-    api.request("emit", params)
-}
-
-/// Builds the virtual file system layer for one rewriting mode.
-fn build_layer(names: &[String], files: &Files, mode: Mode) -> Map<String, Value> {
-    let mut layer = Map::new();
-    for name in names {
-        if !files.is_user_source(name) {
-            continue;
-        }
-        let Ok(text) = fs::read_to_string(name) else {
-            continue;
-        };
-        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        if let Some(output) = transform::transform(text, name, mode) {
-            layer.insert(name.clone(), Value::String(output.text));
-        }
-    }
-    layer
-}
-
-pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
-    let flags: Vec<String> = args
-        .iter()
-        .map(|argument| normalized_flag(argument))
-        .collect();
-    if flags
-        .iter()
-        .any(|flag| PASSTHROUGH_FLAGS.contains(&flag.as_str()))
-    {
-        return passthrough(upstream, args);
-    }
-    for (unsupported, name) in [
-        (["--build", "-b"], "--build"),
-        (["--watch", "-w"], "--watch"),
-    ] {
-        if flags
-            .iter()
-            .any(|flag| unsupported.contains(&flag.as_str()))
-        {
-            eprintln!("tsover: {name} is not supported by this proof of concept yet.");
-            return 1;
-        }
-    }
-    let rewrite_operators = flags.iter().any(|flag| flag == REWRITE_FLAG);
-    let args: Vec<String> = args
-        .iter()
-        .filter(|argument| normalized_flag(argument) != REWRITE_FLAG)
+fn program_diagnostics(
+    session: &mut Session,
+    method: &str,
+    program: &Program,
+) -> Result<Vec<Value>, String> {
+    Ok(program_request(session, method, program)?
+        .as_array()
         .cloned()
-        .collect();
+        .unwrap_or_default())
+}
 
-    match compile(upstream, &args, rewrite_operators) {
-        Ok(Some(code)) => code,
-        Ok(None) => passthrough(upstream, &args),
-        Err(error) => {
-            eprintln!("tsover: {error}");
-            1
+/// One emitted file, before it is written.
+pub struct Output {
+    pub file: String,
+    pub text: String,
+    pub source: Option<String>,
+}
+
+fn outputs_of(response: &Value) -> Vec<Output> {
+    response
+        .get("outputFiles")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some(Output {
+                        file: item.get("fileName")?.as_str()?.to_string(),
+                        text: item.get("text")?.as_str()?.to_string(),
+                        source: item
+                            .get("sourceFileName")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Lexically normalizes an absolute path with forward slashes.
+pub fn normalize_path(path: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::CurDir | Component::RootDir => {}
+            Component::Prefix(prefix) => {
+                parts.push(prefix.as_os_str().to_string_lossy().into_owned());
+            }
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+        }
+    }
+    let joined = parts.join("/");
+    if cfg!(windows)
+        && path
+            .components()
+            .next()
+            .is_some_and(|c| matches!(c, Component::Prefix(_)))
+    {
+        joined
+    } else {
+        format!("/{joined}")
+    }
+}
+
+/// Rewritten sources, keyed by file name, for remapping source maps.
+pub struct Rewritten {
+    files: HashMap<String, (String, transform::Transformed)>,
+}
+
+impl Rewritten {
+    pub fn new() -> Self {
+        Self {
+            files: HashMap::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    pub fn contains(&self, file: &str) -> bool {
+        self.files.contains_key(file)
+    }
+
+    pub fn insert(&mut self, file: &str, original: String, transformed: transform::Transformed) {
+        self.files.insert(file.to_string(), (original, transformed));
+    }
+
+    /// Rewrites `names` in `mode`, keeping the rewritten text for a layer.
+    pub fn collect(names: &[String], files: &Files, mode: Mode) -> (Self, Map<String, Value>) {
+        let mut rewritten = Self::new();
+        let mut layer = Map::new();
+        for name in names {
+            if !files.is_user_source(name) {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(name) else {
+                continue;
+            };
+            let text = text
+                .strip_prefix('\u{feff}')
+                .map(str::to_string)
+                .unwrap_or(text);
+            if let Some(output) = transform::transform(&text, name, mode) {
+                layer.insert(name.clone(), Value::String(output.text.clone()));
+                rewritten.insert(name, text, output);
+            }
+        }
+        (rewritten, layer)
+    }
+
+    /// Translates the source maps of `output` (a `.map` file, or JavaScript
+    /// with an inline map) from rewritten text back to the original.
+    pub fn remap(&self, output: &mut Output) {
+        if self.files.is_empty() {
+            return;
+        }
+        let mappings: HashMap<&str, TextMapping> = self
+            .files
+            .iter()
+            .map(|(name, (original, transformed))| {
+                (
+                    name.as_str(),
+                    TextMapping::new(original, &transformed.text, &transformed.map),
+                )
+            })
+            .collect();
+        let directory = Path::new(&output.file)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let lower = output.file.to_ascii_lowercase();
+        let remapped = if lower.ends_with(".map") {
+            let source_root = serde_json::from_str::<Value>(&output.text)
+                .ok()
+                .and_then(|map| map.get("sourceRoot")?.as_str().map(str::to_string))
+                .unwrap_or_default();
+            sourcemap::remap_text(&output.text, |_, source| {
+                resolve_source(&directory, &source_root, source, &mappings)
+                    .and_then(|name| mappings.get(name))
+            })
+        } else if lower.ends_with(".js")
+            || lower.ends_with(".mjs")
+            || lower.ends_with(".cjs")
+            || lower.ends_with(".jsx")
+        {
+            sourcemap::remap_inline(&output.text, |_, source| {
+                resolve_source(&directory, "", source, &mappings)
+                    .and_then(|name| mappings.get(name))
+            })
+        } else {
+            None
+        };
+        if let Some(text) = remapped {
+            output.text = text;
         }
     }
 }
 
-/// Returns `None` when there is nothing to compile and the stock compiler
-/// should answer instead (it prints its usage text).
-fn compile(
-    upstream: &Upstream,
+impl Default for Rewritten {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Finds which rewritten file a source map's `sources` entry names.
+fn resolve_source<'a, T>(
+    directory: &Path,
+    source_root: &str,
+    source: &str,
+    candidates: &'a HashMap<&str, T>,
+) -> Option<&'a str> {
+    let source = source.strip_prefix("file://").unwrap_or(source);
+    let resolved = if Path::new(source).is_absolute() {
+        normalize_path(Path::new(source))
+    } else {
+        let mut base = directory.to_path_buf();
+        if !source_root.is_empty() && !source_root.contains("://") {
+            base = base.join(source_root);
+        }
+        normalize_path(&base.join(source))
+    };
+    if let Some((name, _)) = candidates.get_key_value(resolved.as_str()) {
+        return Some(name);
+    }
+    // With `sourceRoot`, entries are relative to a directory the map does
+    // not record. Fall back to an unambiguous suffix match.
+    let mut rest = source;
+    while let Some(stripped) = rest.strip_prefix("../").or_else(|| rest.strip_prefix("./")) {
+        rest = stripped;
+    }
+    let suffix = format!("/{rest}");
+    let mut matches = candidates.keys().filter(|name| name.ends_with(&suffix));
+    match (matches.next(), matches.next()) {
+        (Some(name), None) => Some(name),
+        _ => None,
+    }
+}
+
+/// Writes emitted files, reporting failures like the compiler does.
+pub fn write_outputs(outputs: &[Output], diagnostics: &mut Vec<Diagnostic>) -> Vec<String> {
+    let mut written = Vec::new();
+    for output in outputs {
+        let path = Path::new(&output.file);
+        let result = match path.parent() {
+            Some(parent) => fs::create_dir_all(parent),
+            None => Ok(()),
+        }
+        .and_then(|()| fs::write(path, &output.text));
+        match result {
+            Ok(()) => written.push(output.file.clone()),
+            Err(error) => diagnostics.push(Diagnostic {
+                location: None,
+                severity: crate::diagnostics::Severity::Error,
+                code: 5033,
+                message: format!("Could not write file '{}': {error}.", output.file),
+                chain: Vec::new(),
+                related: Vec::new(),
+            }),
+        }
+    }
+    written
+}
+
+/// The outcome of one compilation, ready to print.
+pub struct Compiled {
+    pub diagnostics: Vec<Diagnostic>,
+    pub exit_code: i32,
+    pub pretty: bool,
+    pub emitted: Vec<String>,
+    pub program_files: Vec<String>,
+    pub list_files: bool,
+    pub list_emitted_files: bool,
+    pub statistics: Vec<(String, String)>,
+    /// What a watcher needs to look at.
+    pub config_file: Option<PathBuf>,
+    pub root_files: Vec<String>,
+    pub options: Map<String, Value>,
+    pub preserve_watch_output: bool,
+}
+
+/// What `compile` decided to do.
+pub enum Compilation {
+    Compiled(Compiled),
+    /// The stock compiler answers, with the same arguments: its usage text,
+    /// or output only it can produce for a project with nothing to rewrite.
+    Stock,
+    /// An incremental project. `tsc -b <config>` does the same work, prints
+    /// the same thing and keeps the build info the API would otherwise lose.
+    Incremental(PathBuf),
+}
+
+/// Flags whose output the API cannot reproduce. When nothing in the project
+/// needs rewriting, a one-shot run hands them to the stock compiler.
+const STOCK_OUTPUT_OPTIONS: &[&str] = &[
+    "explainFiles",
+    "diagnostics",
+    "extendedDiagnostics",
+    "traceResolution",
+    "generateTrace",
+    "generateCpuProfile",
+];
+
+/// Command line options that `tsc -b` understands the same way, so an
+/// incremental project given only these can be built instead.
+const BUILD_COMPATIBLE_OPTIONS: &[&str] = &["project", "pretty", "listEmittedFiles", "incremental"];
+
+fn fatal(code: u32, text: String) -> Value {
+    json!({ "code": code, "category": 1, "text": text })
+}
+
+/// `one_shot` is false in watch mode, which can neither build nor hand a
+/// project over to the stock compiler.
+pub fn compile(
+    session: &mut Session,
     args: &[String],
     rewrite_operators: bool,
-) -> Result<Option<i32>, String> {
-    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    let mut api = Api::spawn(upstream, &cwd)
-        .map_err(|error| format!("cannot start {}: {error}", upstream.exe.display()))?;
+    one_shot: bool,
+) -> Result<Compilation, String> {
+    let started = Instant::now();
+    session.release_snapshots();
+    session.files.clear();
 
-    let initialized = api.request("initialize", Value::Null)?;
-    let cwd_text = initialized
-        .get("currentDirectory")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| cwd.to_string_lossy().replace('\\', "/"));
-
-    let command_line = api.request("parseCommandLine", json!({ "commandLine": args }))?;
+    let command_line = session
+        .api
+        .request("parseCommandLine", json!({ "commandLine": args }))?;
     let mut options = command_line
         .get("options")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    let command_line_options: Vec<String> = options.keys().cloned().collect();
     let mut root_files = as_strings(command_line.get("fileNames"));
     let mut project_references = Value::Null;
     let mut config_errors: Vec<Value> = command_line
@@ -675,70 +548,128 @@ fn compile(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let mut config_file = None;
+    // Errors that stop stock `tsc` before it builds a program.
+    let mut stopped = !config_errors.is_empty();
 
-    if root_files.is_empty() {
+    if !stopped {
+        let files_given = !root_files.is_empty();
         let config = match options.get("project").and_then(Value::as_str) {
+            Some(_) if files_given => {
+                config_errors.push(fatal(
+                    5042,
+                    "Option 'project' cannot be mixed with source files on a command line."
+                        .to_string(),
+                ));
+                None
+            }
             Some(project) => {
                 let path = PathBuf::from(project);
                 if path.is_dir() {
-                    path.join("tsconfig.json")
+                    let config = path.join("tsconfig.json");
+                    if config.is_file() {
+                        Some(config)
+                    } else {
+                        config_errors.push(fatal(
+                            5081,
+                            format!(
+                                "Cannot find a tsconfig.json file at the current directory: {}.",
+                                config.to_string_lossy().replace('\\', "/")
+                            ),
+                        ));
+                        None
+                    }
+                } else if path.is_file() {
+                    Some(path)
                 } else {
-                    path
+                    config_errors.push(fatal(
+                        5058,
+                        format!("The specified path does not exist: '{project}'."),
+                    ));
+                    None
                 }
             }
-            None => match find_config(Path::new(&cwd_text)) {
-                Some(config) => config,
-                None => return Ok(None),
+            None if files_given && is_true(&options, "ignoreConfig") => None,
+            None => match find_config(Path::new(&session.cwd_text)) {
+                Some(_) if files_given => {
+                    config_errors.push(fatal(
+                        5112,
+                        "tsconfig.json is present but will not be loaded if files are specified on commandline. Use '--ignoreConfig' to skip this error.".to_string(),
+                    ));
+                    None
+                }
+                Some(config) => Some(config),
+                None if files_given => None,
+                None => return Ok(Compilation::Stock),
             },
         };
-        let config_text = config.to_string_lossy().replace('\\', "/");
-        let parsed = api.request("parseConfigFile", json!({ "file": config_text }))?;
-        root_files = as_strings(parsed.get("fileNames"));
-        project_references = parsed
-            .get("projectReferences")
-            .cloned()
-            .unwrap_or(Value::Null);
-        config_errors.extend(
-            parsed
-                .get("errors")
-                .and_then(Value::as_array)
+        stopped = !config_errors.is_empty();
+
+        if let Some(config) = config {
+            let config_text = config.to_string_lossy().replace('\\', "/");
+            let parsed = session
+                .api
+                .request("parseConfigFile", json!({ "file": config_text }))?;
+            root_files = as_strings(parsed.get("fileNames"));
+            project_references = parsed
+                .get("projectReferences")
                 .cloned()
-                .unwrap_or_default(),
-        );
-        // Options given on the command line win over the config file's.
-        let mut merged = parsed
-            .get("options")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        for (key, value) in options {
-            merged.insert(key, value);
+                .unwrap_or(Value::Null);
+            config_errors.extend(
+                parsed
+                    .get("errors")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+            // Options given on the command line win over the config file's.
+            let mut merged = parsed
+                .get("options")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            for (key, value) in options {
+                merged.insert(key, value);
+            }
+            options = merged;
+
+            let has_references = project_references
+                .as_array()
+                .is_some_and(|references| !references.is_empty());
+            if one_shot
+                && (is_true(&options, "incremental") || is_true(&options, "composite"))
+                && !has_references
+                && config_errors.is_empty()
+                && command_line_options
+                    .iter()
+                    .all(|key| BUILD_COMPATIBLE_OPTIONS.contains(&key.as_str()))
+            {
+                return Ok(Compilation::Incremental(config));
+            }
+            config_file = Some(config);
         }
-        options = merged;
     }
     options.remove("project");
 
-    let pretty = match options.get("pretty").and_then(Value::as_bool) {
-        Some(pretty) => pretty,
-        None => io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
-    };
+    let pretty = options
+        .get("pretty")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(report::default_pretty);
     let no_emit = is_true(&options, "noEmit");
     let no_emit_on_error = is_true(&options, "noEmitOnError");
     let declaration_only = is_true(&options, "emitDeclarationOnly");
     let declarations = is_true(&options, "declaration") || is_true(&options, "composite");
 
-    let mut files = Files {
-        lib_dir: upstream.lib_dir.to_string_lossy().replace('\\', "/"),
-        disabled: false,
-        cache: HashMap::new(),
-    };
     let mut all: Vec<Diagnostic> = Vec::new();
     for error in &config_errors {
-        convert(error, &mut files, false, &mut all);
+        report::convert(error, &mut session.files, false, &mut all);
     }
 
     let mut emit_skipped = no_emit;
-    if !root_files.is_empty() {
+    let mut emitted: Vec<String> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut statistics = Vec::new();
+    if !root_files.is_empty() && !stopped {
         let mut definition = json!({ "rootFiles": root_files, "compilerOptions": options });
         if !project_references.is_null() {
             definition["options"] = json!({ "projectReferences": project_references });
@@ -746,143 +677,403 @@ fn compile(
 
         // The untouched program: it says which files exist, and its JavaScript
         // is exactly what the stock compiler would have produced.
-        let plain = create_program(&mut api, &definition, None)?;
-        let names = as_strings(Some(&api.request(
+        let plain = create_program(session, &definition, None)?;
+        names = as_strings(Some(&program_request(
+            session,
             "getSourceFileNames",
-            json!({ "snapshot": plain.snapshot, "project": plain.project }),
+            &plain,
         )?));
-        files.disabled = names
+        session.files.disabled = names
             .iter()
             .any(|name| name.contains("tsover-runtime") && name.ends_with("/disable.d.ts"));
 
-        let check_layer = build_layer(&names, &files, Mode::Check);
+        let (checked_files, check_layer) = Rewritten::collect(&names, &session.files, Mode::Check);
         let checked = if check_layer.is_empty() {
             None
         } else {
-            Some(create_program(&mut api, &definition, Some(&check_layer))?)
+            Some(create_program(session, &definition, Some(&check_layer))?)
         };
         let program = checked.as_ref().unwrap_or(&plain);
 
-        let mut raw = program_request(&mut api, "getConfigFileParsingDiagnostics", program)?;
-        raw.extend(program_request(&mut api, "getProgramDiagnostics", program)?);
-        let syntactic = program_request(&mut api, "getSyntacticDiagnostics", program)?;
-        if syntactic.is_empty() {
-            raw.extend(program_request(
-                &mut api,
-                "getSemanticDiagnostics",
+        if one_shot
+            && check_layer.is_empty()
+            && !rewrite_operators
+            && STOCK_OUTPUT_OPTIONS
+                .iter()
+                .any(|option| is_true(&options, option))
+        {
+            return Ok(Compilation::Stock);
+        }
+
+        // The order of `GetDiagnosticsOfAnyProgram`: each kind only when the
+        // ones before it found nothing.
+        for diagnostic in &program_diagnostics(session, "getConfigFileParsingDiagnostics", program)?
+        {
+            report::convert(diagnostic, &mut session.files, true, &mut all);
+        }
+        let mut raw = program_diagnostics(session, "getSyntacticDiagnostics", program)?;
+        if raw.is_empty() {
+            raw = program_diagnostics(session, "getProgramDiagnostics", program)?;
+            raw.extend(program_diagnostics(
+                session,
+                "getGlobalDiagnostics",
                 program,
             )?);
-            raw.extend(program_request(&mut api, "getGlobalDiagnostics", program)?);
-            if raw.is_empty() && declarations {
-                raw.extend(program_request(
-                    &mut api,
+            if let Some(config) = &config_file {
+                locate_option_diagnostics(session, config, &mut raw);
+            }
+            if raw.is_empty() {
+                raw.extend(program_diagnostics(
+                    session,
+                    "getSemanticDiagnostics",
+                    program,
+                )?);
+                raw.extend(program_diagnostics(
+                    session,
+                    "getGlobalDiagnostics",
+                    program,
+                )?);
+            }
+            // Otherwise emitting reports them.
+            if raw.is_empty() && no_emit && declarations {
+                raw.extend(program_diagnostics(
+                    session,
                     "getDeclarationDiagnostics",
                     program,
                 )?);
             }
-        } else {
-            raw.extend(syntactic);
         }
         for diagnostic in &raw {
-            convert(diagnostic, &mut files, true, &mut all);
+            report::convert(diagnostic, &mut session.files, true, &mut all);
         }
 
-        let has_errors = all
-            .iter()
-            .any(|diagnostic| diagnostic.severity == Severity::Error);
+        let has_errors = all.iter().any(Diagnostic::is_error);
         if !no_emit {
             if no_emit_on_error && has_errors {
                 emit_skipped = true;
             } else {
-                let mut emitted: Vec<(Value, bool)> = Vec::new();
+                let mut responses: Vec<(Value, bool)> = Vec::new();
                 match &checked {
-                    None => emitted.push((emit(&mut api, &plain, None)?, true)),
+                    None => {
+                        let response = emit(session, &plain, None)?;
+                        emitted.extend(as_strings(response.get("emittedFiles")));
+                        responses.push((response, true));
+                    }
                     Some(checked) => {
+                        let mut outputs: Vec<Output> = Vec::new();
                         if !declaration_only {
                             // JavaScript never comes from the text the checker
                             // saw: that text carries its type-only scaffolding
                             // and rewrites 'use gpu' functions too.
-                            let runtime_layer = if rewrite_operators {
-                                build_layer(&names, &files, Mode::Runtime)
+                            let (runtime_files, runtime_layer) = if rewrite_operators {
+                                Rewritten::collect(&names, &session.files, Mode::Runtime)
                             } else {
-                                Map::new()
+                                (Rewritten::new(), Map::new())
                             };
-                            if runtime_layer.is_empty() {
-                                emitted.push((emit(&mut api, &plain, Some(EMIT_ONLY_JS))?, false));
+                            let response = if runtime_layer.is_empty() {
+                                emit_to_string(session, &plain, EMIT_ONLY_JS)?
                             } else {
                                 let runtime =
-                                    create_program(&mut api, &definition, Some(&runtime_layer))?;
-                                emitted
-                                    .push((emit(&mut api, &runtime, Some(EMIT_ONLY_JS))?, false));
+                                    create_program(session, &definition, Some(&runtime_layer))?;
+                                emit_to_string(session, &runtime, EMIT_ONLY_JS)?
+                            };
+                            for mut output in outputs_of(&response) {
+                                runtime_files.remap(&mut output);
+                                outputs.push(output);
                             }
+                            responses.push((response, false));
                         }
                         // Declarations need the types of overloaded operators.
-                        emitted.push((emit(&mut api, checked, Some(EMIT_ONLY_DTS))?, true));
+                        let response = emit_to_string(session, checked, EMIT_ONLY_DTS)?;
+                        for mut output in outputs_of(&response) {
+                            checked_files.remap(&mut output);
+                            outputs.push(output);
+                        }
+                        responses.push((response, true));
+
+                        // Write in the compiler's order: file by file.
+                        let order: HashMap<&str, usize> = names
+                            .iter()
+                            .enumerate()
+                            .map(|(index, name)| (name.as_str(), index))
+                            .collect();
+                        outputs.sort_by_key(|output| {
+                            output
+                                .source
+                                .as_deref()
+                                .and_then(|source| order.get(source).copied())
+                                .unwrap_or(usize::MAX)
+                        });
+                        emitted.extend(write_outputs(&outputs, &mut all));
                     }
                 }
-                for (result, virtual_text) in &emitted {
-                    if let Some(items) = result.get("diagnostics").and_then(Value::as_array) {
+                for (response, virtual_text) in &responses {
+                    if let Some(items) = response.get("diagnostics").and_then(Value::as_array) {
                         for item in items {
-                            convert(item, &mut files, *virtual_text, &mut all);
+                            report::convert(item, &mut session.files, *virtual_text, &mut all);
                         }
                     }
                 }
             }
         }
+
+        if is_true(&options, "diagnostics") || is_true(&options, "extendedDiagnostics") {
+            statistics = program_statistics(session, program, &names, started)?;
+        }
     }
 
-    // Stable, readable order: global diagnostics first, then by position.
-    all.sort_by(|a, b| {
-        let key = |diagnostic: &Diagnostic| {
-            diagnostic
-                .location
-                .as_ref()
-                .map(|location| (location.file.clone(), location.start))
-        };
-        key(a).cmp(&key(b))
-    });
-    all.dedup_by(|a, b| a.location == b.location && a.code == b.code && a.message == b.message);
-
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-    let mut printer = Printer {
-        files: &mut files,
-        cwd: &cwd_text,
-        pretty,
-    };
-    for diagnostic in &all {
-        printer
-            .print(diagnostic, &mut out)
-            .map_err(|error| error.to_string())?;
+    if config_file.is_none() {
+        name_root_files_as_given(&mut all, args, &session.cwd_text);
     }
-    let errors: Vec<&Diagnostic> = all
-        .iter()
-        .filter(|diagnostic| diagnostic.severity == Severity::Error)
-        .collect();
-    if pretty {
-        printer
-            .summary(&errors, &mut out)
-            .map_err(|error| error.to_string())?;
-    }
-
-    Ok(Some(if errors.is_empty() {
+    report::sort_and_dedup(&mut all);
+    let has_errors = all.iter().any(Diagnostic::is_error);
+    let exit_code = if !has_errors {
         0
-    } else if emit_skipped && !no_emit {
+    } else if (emit_skipped && !no_emit) || stopped {
         1
     } else {
         2
+    };
+
+    Ok(Compilation::Compiled(Compiled {
+        diagnostics: all,
+        exit_code,
+        pretty,
+        emitted,
+        program_files: names,
+        list_files: is_true(&options, "listFiles") || is_true(&options, "explainFiles"),
+        list_emitted_files: is_true(&options, "listEmittedFiles"),
+        statistics,
+        config_file,
+        root_files,
+        preserve_watch_output: is_true(&options, "preserveWatchOutput")
+            || is_true(&options, "diagnostics")
+            || is_true(&options, "extendedDiagnostics"),
+        options,
     }))
+}
+
+/// Stock `tsc` names a missing root file the way the command line did; the
+/// API only knows its absolute path.
+fn name_root_files_as_given(all: &mut [Diagnostic], args: &[String], cwd: &str) {
+    for diagnostic in all.iter_mut().filter(|diagnostic| diagnostic.code == 6053) {
+        for argument in args.iter().filter(|argument| !argument.starts_with('-')) {
+            let absolute = normalize_path(&Path::new(cwd).join(argument));
+            let quoted = format!("'{absolute}'");
+            if diagnostic.message.contains(&quoted) {
+                diagnostic.message = diagnostic
+                    .message
+                    .replace(&quoted, &format!("'{argument}'"));
+            }
+        }
+    }
+}
+
+/// A synthetic program has no config file, so problems with options come
+/// without a location. Opening the configured project finds where they are.
+fn locate_option_diagnostics(session: &mut Session, config: &Path, raw: &mut [Value]) {
+    if raw.iter().all(|diagnostic| {
+        diagnostic
+            .get("fileName")
+            .and_then(Value::as_str)
+            .is_some_and(|name| !name.is_empty())
+    }) {
+        return;
+    }
+    let config_text = config.to_string_lossy().replace('\\', "/");
+    let Ok(response) = session
+        .api
+        .request("createSnapshot", json!({ "openProjects": [config_text] }))
+    else {
+        return;
+    };
+    let snapshot = response.get("snapshot").cloned().unwrap_or(Value::Null);
+    if snapshot.is_null() {
+        return;
+    }
+    session.snapshots.push(snapshot.clone());
+    let Some(project) = response
+        .get("projects")
+        .and_then(Value::as_array)
+        .and_then(|projects| {
+            projects.iter().find(|project| {
+                project.get("configFileName").and_then(Value::as_str) == Some(&config_text)
+            })
+        })
+        .and_then(|project| project.get("handle"))
+        .cloned()
+    else {
+        return;
+    };
+    let Ok(located) = session.api.request(
+        "getProgramDiagnostics",
+        json!({ "snapshot": snapshot, "project": project }),
+    ) else {
+        return;
+    };
+    let located = located.as_array().cloned().unwrap_or_default();
+    for diagnostic in raw.iter_mut() {
+        if diagnostic.get("fileName").is_some_and(|name| name != "") {
+            continue;
+        }
+        if let Some(found) = located.iter().find(|candidate| {
+            candidate.get("code") == diagnostic.get("code")
+                && candidate.get("text") == diagnostic.get("text")
+        }) {
+            *diagnostic = found.clone();
+        }
+    }
+}
+
+fn emit(session: &mut Session, program: &Program, only: Option<u32>) -> Result<Value, String> {
+    let mut params = json!({ "snapshot": program.snapshot, "project": program.project });
+    if let Some(only) = only {
+        params["emitOnly"] = json!(only);
+    }
+    session.api.request("emit", params)
+}
+
+fn emit_to_string(session: &mut Session, program: &Program, only: u32) -> Result<Value, String> {
+    session.api.request(
+        "emitToString",
+        json!({ "snapshot": program.snapshot, "project": program.project, "emitOnly": only }),
+    )
+}
+
+/// What `--diagnostics` reports, as far as the API can tell.
+fn program_statistics(
+    session: &mut Session,
+    program: &Program,
+    names: &[String],
+    started: Instant,
+) -> Result<Vec<(String, String)>, String> {
+    let counts = program_request(session, "getProgramStatistics", program)?;
+    let count = |key: &str| {
+        counts
+            .get(key)
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .to_string()
+    };
+    let lines: usize = names
+        .iter()
+        .filter_map(|name| fs::read(name).ok())
+        .map(|bytes| bytes.iter().filter(|byte| **byte == b'\n').count() + 1)
+        .sum();
+    Ok(vec![
+        ("Files".to_string(), names.len().to_string()),
+        ("Lines".to_string(), lines.to_string()),
+        ("Identifiers".to_string(), count("identifierCount")),
+        ("Symbols".to_string(), count("symbolCount")),
+        ("Types".to_string(), count("typeCount")),
+        ("Instantiations".to_string(), count("instantiationCount")),
+        (
+            "Total time".to_string(),
+            format!("{:.3}s", started.elapsed().as_secs_f64()),
+        ),
+    ])
+}
+
+/// Prints `name:   value` lines aligned the way `tsc --diagnostics` does.
+pub fn print_statistics(statistics: &[(String, String)], out: &mut impl Write) -> io::Result<()> {
+    let width = statistics
+        .iter()
+        .map(|(name, value)| name.len() + 2 + value.len())
+        .max()
+        .unwrap_or(0);
+    for (name, value) in statistics {
+        let padding = width - name.len() - 1 - value.len();
+        writeln!(out, "{name}:{}{value}", " ".repeat(padding))?;
+    }
+    Ok(())
+}
+
+/// Prints a compilation the way stock `tsc` does: diagnostics, emitted and
+/// listed files, the error summary and statistics.
+pub fn print(
+    session: &mut Session,
+    compiled: &Compiled,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    let mut printer = Printer {
+        files: &mut session.files,
+        cwd: &session.cwd_text,
+        pretty: compiled.pretty,
+    };
+    let result = (|| -> io::Result<()> {
+        printer.print_all(&compiled.diagnostics, out)?;
+        if compiled.list_emitted_files {
+            for file in &compiled.emitted {
+                writeln!(out, "TSFILE: {file}")?;
+            }
+        }
+        if compiled.list_files {
+            for file in &compiled.program_files {
+                writeln!(out, "{file}")?;
+            }
+        }
+        if compiled.pretty {
+            let errors: Vec<&Diagnostic> = compiled
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.is_error())
+                .collect();
+            printer.summary(&errors, out)?;
+        }
+        print_statistics(&compiled.statistics, out)?;
+        out.flush()
+    })();
+    result.map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::relative_path;
+    use super::*;
 
     #[test]
-    fn prints_paths_relative_to_the_working_directory() {
-        assert_eq!(relative_path("/a/b/src/x.ts", "/a/b"), "src/x.ts");
-        assert_eq!(relative_path("/a/b/src/x.ts", "/a/b/"), "src/x.ts");
-        assert_eq!(relative_path("/a/c/x.ts", "/a/b/d"), "../../c/x.ts");
-        assert_eq!(relative_path("/other/x.ts", "/a/b"), "/other/x.ts");
+    fn normalizes_paths() {
+        assert_eq!(normalize_path(Path::new("/a/b/../c/./d.ts")), "/a/c/d.ts");
+    }
+
+    #[test]
+    fn finds_the_source_of_a_map_entry() {
+        let mut candidates: HashMap<&str, ()> = HashMap::new();
+        candidates.insert("/p/src/main.ts", ());
+        candidates.insert("/p/lib/main.ts", ());
+        assert_eq!(
+            resolve_source(
+                Path::new("/p/out/src"),
+                "",
+                "../../src/main.ts",
+                &candidates
+            ),
+            Some("/p/src/main.ts")
+        );
+        assert_eq!(
+            resolve_source(Path::new("/x"), "/somewhere/", "lib/main.ts", &candidates),
+            Some("/p/lib/main.ts")
+        );
+        assert_eq!(
+            resolve_source(Path::new("/x"), "/somewhere/", "main.ts", &candidates),
+            None,
+            "ambiguous"
+        );
+    }
+
+    #[test]
+    fn aligns_statistics() {
+        let mut out = Vec::new();
+        print_statistics(
+            &[
+                ("Files".to_string(), "91".to_string()),
+                ("Memory allocs".to_string(), "272646".to_string()),
+            ],
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Files:             91\nMemory allocs: 272646\n"
+        );
     }
 }
