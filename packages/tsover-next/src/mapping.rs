@@ -2,8 +2,15 @@
 //! and the text handed to the TypeScript compiler ("virtual").
 //!
 //! All offsets are UTF-8 byte offsets. [`LineIndex`] converts them to and from
-//! the `(line, UTF-16 column)` pairs that both the language server protocol and
-//! the compiler's API speak.
+//! the `(line, column)` pairs that both the language server protocol and the
+//! compiler's API speak. Columns count UTF-16 code units unless the language
+//! server negotiated UTF-8.
+//!
+//! [`map_edits`] carries text edits made to the virtual text back to the
+//! original one, which is how anything the compiler *writes* (code fixes,
+//! renames, completions) reaches the user's file.
+
+use std::ops::Range;
 
 /// How an inserted piece of virtual text relates to the original offset it was
 /// inserted at.
@@ -80,6 +87,28 @@ impl SpanMap {
         (i64::from(original) + delta) as u32
     }
 
+    /// Maps an original offset that bounds a range into the virtual text. Text
+    /// that closes an expression ending here is included in the range, text
+    /// that opens one starting here is not, so a range covering an operator
+    /// expression covers the whole call it was rewritten into.
+    pub fn to_virtual_boundary(&self, original: u32) -> u32 {
+        let mut delta: i64 = 0;
+        for segment in &self.segments {
+            if segment.original_start > original {
+                break;
+            }
+            if segment.original_start == original {
+                if segment.kind != EditKind::Suffix {
+                    break;
+                }
+            } else if original < segment.original_end() {
+                return segment.virtual_start;
+            }
+            delta += i64::from(segment.virtual_len) - i64::from(segment.original_len);
+        }
+        (i64::from(original) + delta) as u32
+    }
+
     /// Maps a virtual offset back to the original text. Offsets that fall
     /// inside inserted text collapse onto the original offset it was inserted
     /// at.
@@ -142,16 +171,285 @@ impl SpanMap {
                 && virtual_start < virtual_end
         })
     }
+
+    /// Whether a virtual range can be mapped without losing anything: it
+    /// neither overlaps virtual text that stands in for something else nor
+    /// starts or ends inside it. Touching an edit at its boundary is fine.
+    pub fn is_clean(&self, virtual_start: u32, virtual_end: u32) -> bool {
+        self.segments.iter().all(|segment| {
+            let (start, end) = (segment.virtual_start, segment.virtual_end());
+            if virtual_start == virtual_end {
+                !(start < virtual_start && virtual_start < end)
+            } else {
+                end <= virtual_start || virtual_end <= start
+            }
+        })
+    }
+
+    /// Whether a virtual offset lies strictly inside inserted text, as opposed
+    /// to on one of its edges.
+    pub fn is_inside_insertion(&self, virtual_offset: u32) -> bool {
+        self.segments.iter().any(|segment| {
+            segment.original_len == 0
+                && segment.virtual_start < virtual_offset
+                && virtual_offset < segment.virtual_end()
+        })
+    }
+
+    /// The map after an edit of the original text that replaced
+    /// `original` with `new_len` bytes, and the matching `virtual_range` of
+    /// the virtual text with the same new text. The virtual range must be
+    /// [clean](Self::is_clean).
+    pub fn shifted(&self, original: Range<u32>, virtual_range: Range<u32>, new_len: u32) -> Self {
+        let original_delta = i64::from(new_len) - i64::from(original.end - original.start);
+        let virtual_delta = i64::from(new_len) - i64::from(virtual_range.end - virtual_range.start);
+        let segments = self
+            .segments
+            .iter()
+            .map(|segment| {
+                if segment.virtual_end() <= virtual_range.start
+                    && !(segment.virtual_start == virtual_range.start
+                        && virtual_range.start == virtual_range.end)
+                {
+                    segment.clone()
+                } else {
+                    Segment {
+                        original_start: (i64::from(segment.original_start) + original_delta) as u32,
+                        virtual_start: (i64::from(segment.virtual_start) + virtual_delta) as u32,
+                        ..segment.clone()
+                    }
+                }
+            })
+            .collect();
+        Self::new(segments)
+    }
 }
 
-/// Converts between byte offsets and `(line, UTF-16 column)` positions.
+/// Moves an offset across an edit that replaced `edit` with `new_len` bytes.
+/// Offsets inside the replaced text collapse onto its start.
+pub fn shift_offset(offset: u32, edit: &Range<u32>, new_len: u32) -> u32 {
+    if offset < edit.start || (offset == edit.start && edit.start != edit.end) {
+        offset
+    } else if offset >= edit.end {
+        (i64::from(offset) + i64::from(new_len) - i64::from(edit.end - edit.start)) as u32
+    } else {
+        edit.start
+    }
+}
+
+// --- Edits ------------------------------------------------------------------
+
+/// A replacement of a byte range, in whichever text the range refers to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextEdit {
+    pub range: Range<u32>,
+    pub text: String,
+}
+
+/// Applies a set of edits the way LSP does: ranges refer to the text before
+/// any of them, must not overlap, and insertions at one offset keep their
+/// order. `None` if the set is not well formed.
+pub fn apply_edits(text: &str, edits: &[TextEdit]) -> Option<String> {
+    let mut order: Vec<&TextEdit> = edits.iter().collect();
+    order.sort_by_key(|edit| (edit.range.start, edit.range.end));
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for edit in order {
+        let (start, end) = (edit.range.start as usize, edit.range.end as usize);
+        if start < cursor
+            || end < start
+            || end > text.len()
+            || !text.is_char_boundary(start)
+            || !text.is_char_boundary(end)
+        {
+            return None;
+        }
+        out.push_str(&text[cursor..start]);
+        out.push_str(&edit.text);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    Some(out)
+}
+
+/// The smallest single edit that turns `from` into `to`. It never splits a
+/// character or a CRLF pair.
+pub fn diff(from: &str, to: &str) -> Option<TextEdit> {
+    if from == to {
+        return None;
+    }
+    let (a, b) = (from.as_bytes(), to.as_bytes());
+    let mut prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    while !from.is_char_boundary(prefix)
+        || (prefix > 0 && a[prefix - 1] == b'\r' && a.get(prefix) == Some(&b'\n'))
+    {
+        prefix -= 1;
+    }
+    let mut suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    while !from.is_char_boundary(a.len() - suffix)
+        || !to.is_char_boundary(b.len() - suffix)
+        || (suffix > 0
+            && suffix < a.len()
+            && a[a.len() - suffix] == b'\n'
+            && a[a.len() - suffix - 1] == b'\r')
+    {
+        suffix -= 1;
+    }
+    Some(TextEdit {
+        range: prefix as u32..(a.len() - suffix) as u32,
+        text: to[prefix..b.len() - suffix].to_string(),
+    })
+}
+
+/// The original text recovered from an edited virtual text, with the map
+/// between the two (original side: the recovered text).
+pub struct Inverse {
+    pub text: String,
+    pub map: SpanMap,
+}
+
+/// Knows what the virtual text adds to the original one, and how to take it
+/// out again.
+pub trait Inverter {
+    /// How much scaffolding a text contains. Edits must never add to it.
+    fn scaffolding(&self, text: &str) -> usize;
+    /// Turns virtual text back into original text. `fresh` marks text the
+    /// edits wrote, which may be tidied up more freely than text the user
+    /// wrote.
+    fn invert(&self, virtual_text: &str, fresh: &[Range<u32>]) -> Option<Inverse>;
+    /// Whether inverting the unedited virtual text gives back the original
+    /// exactly. Edits are only judged against originals that do.
+    fn round_trips(&self, original: &str, virtual_text: &str) -> bool {
+        self.invert(virtual_text, &[])
+            .is_some_and(|inverse| inverse.text == original)
+    }
+}
+
+/// An edit of the original text, and which of the edits given to
+/// [`map_edits`] it stands for (`None` when it stands for all of them).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MappedEdit {
+    pub source: Option<usize>,
+    pub edit: TextEdit,
+}
+
+/// Carries edits of the virtual text over to the original text.
+///
+/// Edits that only touch text both sides share are mapped one by one. Anything
+/// else is checked as a whole: the edited virtual text is turned back into
+/// original text, and the result is only accepted if it contains no
+/// scaffolding the original did not. Edits that only touched scaffolding
+/// disappear. Returns `None` when the edits cannot be expressed in the
+/// original text; callers must then drop the whole set.
+pub fn map_edits(
+    original: &str,
+    virtual_text: &str,
+    map: &SpanMap,
+    edits: &[TextEdit],
+    inverter: &dyn Inverter,
+) -> Option<Vec<MappedEdit>> {
+    let edited = apply_edits(virtual_text, edits)?;
+    let simple = edits.iter().all(|edit| {
+        map.is_clean(edit.range.start, edit.range.end) && inverter.scaffolding(&edit.text) == 0
+    });
+    if simple {
+        return Some(
+            edits
+                .iter()
+                .enumerate()
+                .map(|(index, edit)| {
+                    let (start, end) = map.to_original_range(edit.range.start, edit.range.end);
+                    MappedEdit {
+                        source: Some(index),
+                        edit: TextEdit {
+                            range: start..end,
+                            text: edit.text.clone(),
+                        },
+                    }
+                })
+                .collect(),
+        );
+    }
+
+    // Where each edit's new text ended up in the edited virtual text.
+    let mut order: Vec<usize> = (0..edits.len()).collect();
+    order.sort_by_key(|&index| (edits[index].range.start, edits[index].range.end));
+    let mut fresh = vec![0..0; edits.len()];
+    let mut delta: i64 = 0;
+    for &index in &order {
+        let edit = &edits[index];
+        let start = (i64::from(edit.range.start) + delta) as u32;
+        fresh[index] = start..start + edit.text.len() as u32;
+        delta += edit.text.len() as i64 - i64::from(edit.range.end - edit.range.start);
+    }
+
+    // The user's text must survive a round trip untouched, or the comparison
+    // below would attribute the difference to the edits.
+    if !inverter.round_trips(original, virtual_text) {
+        return None;
+    }
+    let inverse = inverter.invert(&edited, &fresh)?;
+    if inverter.scaffolding(&inverse.text) > inverter.scaffolding(original) {
+        return None;
+    }
+
+    // Prefer edits that correspond one to one to the given ones.
+    let mut granular = Vec::with_capacity(edits.len());
+    for (index, (edit, fresh)) in edits.iter().zip(&fresh).enumerate() {
+        let (start, end) = map.to_original_range(edit.range.start, edit.range.end);
+        let (from, to) = if fresh.start == fresh.end {
+            (0, 0)
+        } else {
+            inverse.map.to_original_range(fresh.start, fresh.end)
+        };
+        let Some(text) = inverse.text.get(from as usize..to as usize) else {
+            granular.clear();
+            break;
+        };
+        if start != end || !text.is_empty() {
+            granular.push(MappedEdit {
+                source: Some(index),
+                edit: TextEdit {
+                    range: start..end,
+                    text: text.to_string(),
+                },
+            });
+        }
+    }
+    let plain: Vec<TextEdit> = granular.iter().map(|mapped| mapped.edit.clone()).collect();
+    if apply_edits(original, &plain).as_deref() == Some(inverse.text.as_str()) {
+        return Some(granular);
+    }
+    Some(
+        diff(original, &inverse.text)
+            .map(|edit| MappedEdit { source: None, edit })
+            .into_iter()
+            .collect(),
+    )
+}
+
+/// How LSP positions count columns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Encoding {
+    #[default]
+    Utf16,
+    Utf8,
+}
+
+/// Converts between byte offsets and `(line, column)` positions.
 #[derive(Clone, Debug)]
 pub struct LineIndex {
     line_starts: Vec<u32>,
     len: u32,
+    encoding: Encoding,
 }
 
-/// A zero-based line and UTF-16 column, as used by LSP.
+/// A zero-based line and column, as used by LSP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Position {
     pub line: u32,
@@ -159,7 +457,12 @@ pub struct Position {
 }
 
 impl LineIndex {
+    /// An index with UTF-16 columns.
     pub fn new(text: &str) -> Self {
+        Self::with_encoding(text, Encoding::Utf16)
+    }
+
+    pub fn with_encoding(text: &str, encoding: Encoding) -> Self {
         let mut line_starts = vec![0];
         let bytes = text.as_bytes();
         let mut index = 0;
@@ -179,6 +482,7 @@ impl LineIndex {
         Self {
             line_starts,
             len: text.len() as u32,
+            encoding,
         }
     }
 
@@ -203,11 +507,16 @@ impl LineIndex {
             Err(next) => next - 1,
         };
         let start = self.line_starts[line] as usize;
-        let mut end = offset as usize;
+        // Never point between the two halves of a CRLF.
+        let line_end = start + self.line_text(text, line as u32).len();
+        let mut end = (offset as usize).min(line_end);
         while !text.is_char_boundary(end) {
             end -= 1;
         }
-        let character = text[start..end].encode_utf16().count() as u32;
+        let character = match self.encoding {
+            Encoding::Utf16 => text[start..end].encode_utf16().count() as u32,
+            Encoding::Utf8 => (end - start) as u32,
+        };
         Position {
             line: line as u32,
             character,
@@ -225,7 +534,10 @@ impl LineIndex {
             if units >= position.character {
                 return (start + index) as u32;
             }
-            units += ch.len_utf16() as u32;
+            units += match self.encoding {
+                Encoding::Utf16 => ch.len_utf16() as u32,
+                Encoding::Utf8 => ch.len_utf8() as u32,
+            };
         }
         (start + line.len()) as u32
     }
