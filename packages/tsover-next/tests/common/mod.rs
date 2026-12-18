@@ -188,6 +188,180 @@ impl Editor {
             .unwrap_or_default()
             .to_string()
     }
+
+    /// The stock compiler, as `tsover where` names it: what tsover is
+    /// compared against.
+    pub fn stock_compiler() -> PathBuf {
+        let location = Command::new(BINARY).arg("where").output().unwrap();
+        let location = String::from_utf8_lossy(&location.stdout).into_owned();
+        PathBuf::from(
+            location
+                .lines()
+                .find_map(|line| line.strip_prefix("compiler: "))
+                .expect("`tsover where` names the compiler"),
+        )
+    }
+
+    /// The stock language server, with nothing in between.
+    pub fn start_stock(workspace: &Path) -> Self {
+        Self::start_program(
+            &Self::stock_compiler(),
+            &["--lsp", "--stdio"],
+            workspace,
+            json!({}),
+        )
+    }
+
+    /// tsover's language server, with extra client capabilities.
+    pub fn start_with(workspace: &Path, capabilities: Value) -> Self {
+        Self::start_program(Path::new(BINARY), &["lsp"], workspace, capabilities)
+    }
+
+    /// Starts a language server and initializes it like `start` does, with
+    /// `capabilities` merged into the client capabilities.
+    pub fn start_program(
+        program: &Path,
+        args: &[&str],
+        workspace: &Path,
+        capabilities: Value,
+    ) -> Self {
+        let mut child = Command::new(program)
+            .args(args)
+            .current_dir(workspace)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the language server runs");
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let (sender, messages) = mpsc::channel();
+        thread::spawn(move || {
+            while let Ok(Some(message)) = rpc::read_message(&mut stdout) {
+                if sender.send(message).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut editor = Self {
+            child,
+            stdin,
+            messages,
+            next_id: 0,
+        };
+        let root = uri(workspace);
+        let mut client = json!({
+            "textDocument": {
+                "diagnostic": {},
+                "hover": { "contentFormat": ["markdown", "plaintext"] },
+            },
+            "workspace": { "configuration": true, "workspaceFolders": true },
+        });
+        Self::merge(&mut client, capabilities);
+        editor.request(
+            "initialize",
+            json!({
+                "processId": null,
+                "rootUri": root,
+                "workspaceFolders": [{ "uri": root, "name": "workspace" }],
+                "capabilities": client,
+            }),
+        );
+        editor.notify("initialized", json!({}));
+        editor
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn open_text(&mut self, path: &Path, text: &str) {
+        self.notify(
+            "textDocument/didOpen",
+            json!({ "textDocument": { "uri": uri(path), "languageId": "typescript", "version": 1, "text": text } }),
+        );
+    }
+
+    pub fn change(&mut self, path: &Path, version: i64, changes: Value) {
+        self.notify(
+            "textDocument/didChange",
+            json!({ "textDocument": { "uri": uri(path), "version": version }, "contentChanges": changes }),
+        );
+    }
+
+    pub fn configure(&mut self, typescript: Value) {
+        self.notify(
+            "workspace/didChangeConfiguration",
+            json!({ "settings": { "typescript": typescript } }),
+        );
+    }
+
+    /// Sends a request and waits for its answer, which may be an error. The
+    /// server's requests and notifications seen meanwhile come back too.
+    pub fn exchange(&mut self, method: &str, params: Value) -> (Value, Vec<Value>) {
+        self.next_id += 1;
+        let id = json!(format!("request-{}", self.next_id));
+        self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        self.wait_for(&id, method)
+    }
+
+    /// Waits for the answer to the request with `id`.
+    pub fn wait_for(&mut self, id: &Value, method: &str) -> (Value, Vec<Value>) {
+        let mut seen = Vec::new();
+        loop {
+            let message = self
+                .messages
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap_or_else(|_| panic!("no answer to {method}"));
+            if message.get("method").is_some() {
+                if let Some(request_id) = message.get("id") {
+                    let result = match message["method"].as_str() {
+                        Some("workspace/configuration") => {
+                            let count = message["params"]["items"].as_array().map_or(0, Vec::len);
+                            json!(vec![Value::Null; count])
+                        }
+                        _ => Value::Null,
+                    };
+                    self.send(json!({ "jsonrpc": "2.0", "id": request_id, "result": result }));
+                }
+                seen.push(message);
+                continue;
+            }
+            if message.get("id") == Some(id) {
+                return (message, seen);
+            }
+        }
+    }
+
+    /// Lets the server settle, returning what it said meanwhile.
+    pub fn idle(&mut self, time: Duration) -> Vec<Value> {
+        let mut seen = Vec::new();
+        let deadline = std::time::Instant::now() + time;
+        while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+            match self.messages.recv_timeout(left) {
+                Ok(message) => {
+                    if let (Some(id), Some(_)) = (message.get("id"), message.get("method")) {
+                        self.send(json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null }));
+                    }
+                    seen.push(message);
+                }
+                Err(_) => break,
+            }
+        }
+        seen
+    }
+
+    /// Adds `extra` into `base`, object by object.
+    pub fn merge(base: &mut Value, extra: Value) {
+        match (base, extra) {
+            (Value::Object(base), Value::Object(extra)) => {
+                for (key, value) in extra {
+                    Self::merge(base.entry(key).or_insert(Value::Null), value);
+                }
+            }
+            (base, extra) => *base = extra,
+        }
+    }
 }
 
 impl Drop for Editor {

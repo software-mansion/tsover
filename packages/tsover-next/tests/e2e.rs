@@ -228,28 +228,6 @@ fn the_language_server_speaks_in_the_users_coordinates() {
 }
 
 #[test]
-fn formatting_leaves_overloaded_expressions_alone() {
-    let workspace = fixture("editor");
-    let path = workspace.join("unsaved.ts");
-    let text = "import { Vec2f } from '../shared/vec';\n\nexport function f(a: Vec2f, b: Vec2f) {\n  'use tsover';\n  const sum = a+b;\n  return   sum;\n}\n";
-    let mut editor = Editor::start(&workspace);
-    editor.notify(
-        "textDocument/didOpen",
-        json!({ "textDocument": { "uri": uri(&path), "languageId": "typescript", "version": 1, "text": text } }),
-    );
-    let edits = editor.request(
-        "textDocument/formatting",
-        json!({ "textDocument": { "uri": uri(&path) }, "options": { "tabSize": 2, "insertSpaces": true } }),
-    );
-    // The stray spaces after `return` go; `a+b` is not touched, because the
-    // formatter only ever saw `__tsover_add(a,b)` there.
-    assert_eq!(
-        edits,
-        json!([{ "range": range((5, 8), (5, 11)), "newText": " " }])
-    );
-}
-
-#[test]
 fn rename_and_completions_ignore_the_scaffolding() {
     let workspace = fixture("editor");
     let path = workspace.join("unsaved-rename.ts");

@@ -5,19 +5,22 @@
 //! every edit is recorded in a [`SpanMap`] so positions can be translated in
 //! both directions.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    AssignmentExpression, AssignmentTarget, BinaryExpression, Directive, Expression, FunctionBody,
-    Program, TSEnumMember,
+    AssignmentExpression, AssignmentTarget, BinaryExpression, CallExpression, Directive,
+    Expression, FunctionBody, Program, TSEnumMember, TSSatisfiesExpression, TSType,
 };
+use oxc_ast::AstKind;
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::operator::{AssignmentOperator, BinaryOperator};
+use oxc_syntax::precedence::{GetPrecedence, Precedence};
 
-use crate::mapping::{EditKind, Segment, SpanMap};
+use crate::mapping::{shift_offset, EditKind, Inverse, Segment, SpanMap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -641,6 +644,500 @@ fn apply(source: &str, collected: Collected) -> Transformed {
     }
 }
 
+// --- Turning rewritten text back into operators -------------------------------
+
+/// What [`try_transform`] made of a source file.
+pub enum Outcome {
+    Rewritten(Transformed),
+    /// Nothing to rewrite.
+    Unchanged,
+    /// The file does not parse, so it is not known what to rewrite.
+    Unparseable,
+}
+
+/// Like [`transform`], but tells a file without operator scopes apart from a
+/// file that cannot be parsed.
+pub fn try_transform(source: &str, file_name: &str, mode: Mode) -> Outcome {
+    if !may_contain_scope(source) || !is_supported_file(file_name) {
+        return Outcome::Unchanged;
+    }
+    match collect(source, file_name, Some(mode)) {
+        None => Outcome::Unparseable,
+        Some(collected) if collected.edits.is_empty() => Outcome::Unchanged,
+        Some(collected) => Outcome::Rewritten(apply(source, collected)),
+    }
+}
+
+impl Transformed {
+    /// The rewrite of an edited original, derived from this one without
+    /// parsing: the edit replaced `original` with `text`, and must map to a
+    /// [clean](SpanMap::is_clean) virtual range. Keeps the rewritten operators
+    /// in place while the file does not parse.
+    pub fn edited(&self, original: Range<u32>, text: &str) -> Option<Transformed> {
+        let virtual_start = self.map.to_virtual(original.start);
+        let virtual_end = self.map.to_virtual(original.end).max(virtual_start);
+        if !self.map.is_clean(virtual_start, virtual_end) {
+            return None;
+        }
+        let virtual_range = virtual_start..virtual_end;
+        let new_len = text.len() as u32;
+        let mut virtual_text = self.text.clone();
+        virtual_text.replace_range(virtual_start as usize..virtual_end as usize, text);
+        let shift = |range: &Range<u32>, edit: &Range<u32>| {
+            let start = shift_offset(range.start, edit, new_len);
+            start..shift_offset(range.end, edit, new_len).max(start)
+        };
+        let rewrites = self
+            .rewrites
+            .iter()
+            .map(|rewrite| Rewrite {
+                site: OperatorSite {
+                    operator: rewrite.site.operator,
+                    compound: rewrite.site.compound,
+                    expression: shift(&rewrite.site.expression, &original),
+                    left: shift(&rewrite.site.left, &original),
+                    token: shift(&rewrite.site.token, &original),
+                    right: shift(&rewrite.site.right, &original),
+                },
+                helper: shift(&rewrite.helper, &virtual_range),
+            })
+            .collect();
+        Some(Transformed {
+            text: virtual_text,
+            map: self.map.shifted(original, virtual_range, new_len),
+            rewrites,
+        })
+    }
+}
+
+/// Every name the rewrite introduces starts with this.
+pub const SCAFFOLDING_PREFIX: &str = "__tsover";
+/// The annotation check mode puts on operands.
+const OPERAND_ANNOTATION: &str = "satisfies unknown";
+
+/// How much of the rewrite's scaffolding a text contains.
+pub fn scaffolding(text: &str) -> usize {
+    text.matches(SCAFFOLDING_PREFIX).count() + text.matches(OPERAND_ANNOTATION).count()
+}
+
+impl Operator {
+    pub fn from_helper(name: &str) -> Option<Self> {
+        [
+            Operator::Add,
+            Operator::Sub,
+            Operator::Mul,
+            Operator::Div,
+            Operator::Pow,
+            Operator::Mod,
+        ]
+        .into_iter()
+        .find(|operator| operator.helper() == name)
+    }
+
+    fn precedence(self) -> Precedence {
+        match self {
+            Operator::Add | Operator::Sub => Precedence::Add,
+            Operator::Mul | Operator::Div | Operator::Mod => Precedence::Multiply,
+            Operator::Pow => Precedence::Exponentiation,
+        }
+    }
+}
+
+/// Turns rewritten text back into operator syntax: helper calls become
+/// operators again, compound assignments are folded back up, and operand
+/// annotations go away. The map relates the result (original side) to
+/// `virtual_text` (virtual side).
+///
+/// `fresh` marks text the compiler wrote rather than the user. There, spacing
+/// around a recovered operator is normalised and stray operand annotations
+/// are removed. Everywhere else the result is exactly what the user wrote, so
+/// `untransform(transform(x)) == x`.
+pub fn untransform(virtual_text: &str, file_name: &str, fresh: &[Range<u32>]) -> Option<Inverse> {
+    let source_type = SourceType::from_path(file_name)
+        .unwrap_or_else(|_| SourceType::ts())
+        .with_typescript(true);
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, virtual_text, source_type).parse();
+    if parsed.fatal_error || !parsed.diagnostics.is_empty() {
+        return None;
+    }
+    let mut inverter = Untransformer {
+        source: virtual_text,
+        fresh,
+        context: HashMap::new(),
+        edits: Vec::new(),
+    };
+    inverter.visit_program(&parsed.program);
+    let mut edits = inverter.edits;
+    edits.sort_by_key(|edit| (edit.range.start, edit.range.end));
+
+    let mut text = String::with_capacity(virtual_text.len());
+    let mut segments = Vec::with_capacity(edits.len());
+    let mut cursor = 0usize;
+    for edit in edits {
+        let (start, end) = (edit.range.start as usize, edit.range.end as usize);
+        if start < cursor {
+            return None;
+        }
+        text.push_str(&virtual_text[cursor..start]);
+        segments.push(Segment {
+            kind: edit.kind,
+            original_start: text.len() as u32,
+            original_len: edit.text.len() as u32,
+            virtual_start: edit.range.start,
+            virtual_len: edit.range.end - edit.range.start,
+        });
+        text.push_str(&edit.text);
+        cursor = end;
+    }
+    text.push_str(&virtual_text[cursor..]);
+    Some(Inverse {
+        text,
+        map: SpanMap::new(segments),
+    })
+}
+
+/// What a parent requires of a child expression, so an operator put in the
+/// place of a call keeps its meaning.
+#[derive(Clone, Copy)]
+enum Slot {
+    /// Only a primary expression fits, like the object of `x.y`.
+    Primary,
+    /// An operand of a binary operator with this precedence.
+    Operand { precedence: Precedence, left: bool },
+}
+
+struct UntransformEdit {
+    range: Range<u32>,
+    text: String,
+    kind: EditKind,
+}
+
+struct Untransformer<'s> {
+    source: &'s str,
+    fresh: &'s [Range<u32>],
+    /// Requirements of parents, by the span of the child.
+    context: HashMap<(u32, u32), Slot>,
+    edits: Vec<UntransformEdit>,
+}
+
+/// The helper a call invokes, if it is one: `__tsover_add(...)` or
+/// `(__tsover_add as __tsover.Same<"+">)(...)`.
+fn helper_of(call: &CallExpression<'_>) -> Option<Operator> {
+    let mut callee = &call.callee;
+    loop {
+        match callee {
+            Expression::ParenthesizedExpression(inner) => callee = &inner.expression,
+            Expression::TSAsExpression(inner) => callee = &inner.expression,
+            Expression::Identifier(identifier) => {
+                return Operator::from_helper(identifier.name.as_str())
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// The two operands of a helper call.
+fn helper_operands<'c, 'a>(
+    call: &'c CallExpression<'a>,
+) -> Option<(Operator, &'c Expression<'a>, &'c Expression<'a>)> {
+    let operator = helper_of(call)?;
+    if call.arguments.len() != 2 {
+        return None;
+    }
+    let left = call.arguments[0].as_expression()?;
+    let right = call.arguments[1].as_expression()?;
+    Some((operator, left, right))
+}
+
+/// An operand without the annotation check mode added to it.
+fn unannotated<'e, 'a>(operand: &'e Expression<'a>) -> &'e Expression<'a> {
+    match operand {
+        Expression::TSSatisfiesExpression(satisfies)
+            if matches!(satisfies.type_annotation, TSType::TSUnknownKeyword(_)) =>
+        {
+            &satisfies.expression
+        }
+        other => other,
+    }
+}
+
+/// How tightly an expression binds, as an operand on the given side.
+fn binding(expression: &Expression<'_>, left: bool) -> Precedence {
+    match expression {
+        Expression::CallExpression(call) => match helper_operands(call) {
+            Some((operator, _, _)) => operator.precedence(),
+            None => Precedence::Call,
+        },
+        Expression::BinaryExpression(binary) => binary.operator.precedence(),
+        Expression::LogicalExpression(logical) => logical.operator.precedence(),
+        Expression::ConditionalExpression(_) => Precedence::Conditional,
+        Expression::AssignmentExpression(_) | Expression::ArrowFunctionExpression(_) => {
+            Precedence::Assign
+        }
+        Expression::YieldExpression(_) => Precedence::Yield,
+        Expression::SequenceExpression(_) => Precedence::Comma,
+        Expression::UnaryExpression(_)
+        | Expression::AwaitExpression(_)
+        | Expression::TSTypeAssertion(_) => Precedence::Prefix,
+        Expression::UpdateExpression(_) | Expression::TSNonNullExpression(_) => Precedence::Postfix,
+        // `x as T + y` reads as `(x as T) + y`, but `y + x as T` as `(y + x) as T`.
+        Expression::TSAsExpression(_) | Expression::TSSatisfiesExpression(_) if !left => {
+            Precedence::Compare
+        }
+        _ => Precedence::Member,
+    }
+}
+
+fn needs_parentheses(child: Precedence, prefix_like: bool, slot: Option<Slot>) -> bool {
+    match slot {
+        None => false,
+        Some(Slot::Primary) => child < Precedence::Postfix,
+        Some(Slot::Operand { precedence, left }) => {
+            let exponent = precedence == Precedence::Exponentiation;
+            child < precedence
+                || (child == precedence && (left == exponent))
+                // `-a ** b` is a syntax error.
+                || (exponent && left && prefix_like)
+        }
+    }
+}
+
+fn is_prefix_like(expression: &Expression<'_>) -> bool {
+    matches!(
+        expression,
+        Expression::UnaryExpression(_)
+            | Expression::AwaitExpression(_)
+            | Expression::TSTypeAssertion(_)
+    )
+}
+
+fn key(span: Span) -> (u32, u32) {
+    (span.start, span.end)
+}
+
+impl Untransformer<'_> {
+    fn is_fresh(&self, offset: u32) -> bool {
+        self.fresh
+            .iter()
+            .any(|range| range.start <= offset && offset < range.end)
+    }
+
+    fn push(&mut self, range: Range<u32>, text: impl Into<String>, kind: EditKind) {
+        self.edits.push(UntransformEdit {
+            range,
+            text: text.into(),
+            kind,
+        });
+    }
+
+    /// The comma between two arguments, skipping comments.
+    fn comma(&self, from: u32, to: u32) -> Option<u32> {
+        let bytes = self.source.as_bytes();
+        let mut index = from as usize;
+        while index < to as usize {
+            match bytes[index] {
+                b',' => return Some(index as u32),
+                b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                    while index < to as usize && bytes[index] != b'\n' {
+                        index += 1;
+                    }
+                }
+                b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                    index += 2;
+                    while index + 1 < to as usize
+                        && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
+                    {
+                        index += 1;
+                    }
+                    index += 2;
+                }
+                _ => index += 1,
+            }
+        }
+        None
+    }
+
+    /// The operator token that replaces the comma.
+    fn operator_text(&self, comma: u32, token: &str) -> String {
+        if !self.is_fresh(comma) {
+            return token.to_string();
+        }
+        let bytes = self.source.as_bytes();
+        let before = comma > 0 && bytes[comma as usize - 1].is_ascii_whitespace();
+        let after = bytes
+            .get(comma as usize + 1)
+            .is_some_and(u8::is_ascii_whitespace);
+        format!(
+            "{}{token}{}",
+            if before { "" } else { " " },
+            if after { "" } else { " " }
+        )
+    }
+
+    /// Handles an operand: drops its annotation, parenthesises it if the
+    /// operator would otherwise bind differently, and visits it.
+    fn operand(&mut self, operand: &Expression<'_>, slot: Option<Slot>, left: bool) {
+        let inner = unannotated(operand);
+        let wrap = match inner {
+            Expression::CallExpression(call) if helper_operands(call).is_some() => {
+                // A nested helper call parenthesises itself.
+                if let Some(slot) = slot {
+                    self.context.insert(key(inner.span()), slot);
+                }
+                false
+            }
+            _ => needs_parentheses(binding(inner, left), is_prefix_like(inner), slot),
+        };
+        let (start, end) = (inner.span().start, inner.span().end);
+        if wrap {
+            self.push(start..start, "(", EditKind::Prefix);
+        }
+        if end < operand.span().end {
+            let close = if wrap { ")" } else { "" };
+            self.push(end..operand.span().end, close, EditKind::Suffix);
+        } else if wrap {
+            self.push(end..end, ")", EditKind::Suffix);
+        }
+        self.visit_expression(inner);
+    }
+
+    fn helper_call(&mut self, call: &CallExpression<'_>) -> bool {
+        let Some((operator, left, right)) = helper_operands(call) else {
+            return false;
+        };
+        let Some(comma) = self.comma(left.span().end, right.span().start) else {
+            return false;
+        };
+        let slot = self.context.get(&key(call.span)).copied();
+        let wrap = needs_parentheses(operator.precedence(), false, slot);
+        let (open, close) = if wrap { ("(", ")") } else { ("", "") };
+        let kind = |text: &str| {
+            if text.is_empty() {
+                EditKind::Prefix
+            } else {
+                EditKind::Replace
+            }
+        };
+        self.push(call.span.start..left.span().start, open, kind(open));
+        let precedence = operator.precedence();
+        self.operand(
+            left,
+            Some(Slot::Operand {
+                precedence,
+                left: true,
+            }),
+            true,
+        );
+        let token = self.operator_text(comma, operator.token());
+        self.push(comma..comma + 1, token, EditKind::Replace);
+        self.operand(
+            right,
+            Some(Slot::Operand {
+                precedence,
+                left: false,
+            }),
+            false,
+        );
+        self.push(right.span().end..call.span.end, close, EditKind::Suffix);
+        true
+    }
+
+    /// `t = __tsover_add(t, x)` is how `t += x` was rewritten.
+    fn compound(&mut self, assignment: &AssignmentExpression<'_>) -> bool {
+        if assignment.operator != AssignmentOperator::Assign {
+            return false;
+        }
+        let Expression::CallExpression(call) = &assignment.right else {
+            return false;
+        };
+        let Some((operator, left, right)) = helper_operands(call) else {
+            return false;
+        };
+        let target = assignment.left.span();
+        let copy = unannotated(left).span();
+        if self.source[target.start as usize..target.end as usize]
+            != self.source[copy.start as usize..copy.end as usize]
+        {
+            return false;
+        }
+        let Some(comma) = self.comma(left.span().end, right.span().start) else {
+            return false;
+        };
+        self.visit_assignment_target(&assignment.left);
+        self.push(target.end..left.span().end, "", EditKind::Suffix);
+        let token = self.operator_text(comma, &format!("{}=", operator.token()));
+        self.push(comma..comma + 1, token, EditKind::Replace);
+        self.operand(right, None, false);
+        self.push(right.span().end..call.span.end, "", EditKind::Suffix);
+        true
+    }
+}
+
+impl<'a> Visit<'a> for Untransformer<'_> {
+    fn enter_node(&mut self, kind: AstKind<'a>) {
+        let primary = |expression: &Expression<'_>| (key(expression.span()), Slot::Primary);
+        let entries: Vec<((u32, u32), Slot)> = match kind {
+            AstKind::StaticMemberExpression(it) => vec![primary(&it.object)],
+            AstKind::ComputedMemberExpression(it) => vec![primary(&it.object)],
+            AstKind::PrivateFieldExpression(it) => vec![primary(&it.object)],
+            AstKind::CallExpression(it) => vec![primary(&it.callee)],
+            AstKind::NewExpression(it) => vec![primary(&it.callee)],
+            AstKind::TaggedTemplateExpression(it) => vec![primary(&it.tag)],
+            AstKind::TSNonNullExpression(it) => vec![primary(&it.expression)],
+            AstKind::UnaryExpression(it) => vec![primary(&it.argument)],
+            AstKind::AwaitExpression(it) => vec![primary(&it.argument)],
+            AstKind::TSTypeAssertion(it) => vec![primary(&it.expression)],
+            AstKind::TSInstantiationExpression(it) => vec![primary(&it.expression)],
+            AstKind::BinaryExpression(it) => {
+                let precedence = it.operator.precedence();
+                vec![
+                    (
+                        key(it.left.span()),
+                        Slot::Operand {
+                            precedence,
+                            left: true,
+                        },
+                    ),
+                    (
+                        key(it.right.span()),
+                        Slot::Operand {
+                            precedence,
+                            left: false,
+                        },
+                    ),
+                ]
+            }
+            _ => Vec::new(),
+        };
+        self.context.extend(entries);
+    }
+
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if !self.helper_call(call) {
+            walk::walk_call_expression(self, call);
+        }
+    }
+
+    fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
+        if !self.compound(assignment) {
+            walk::walk_assignment_expression(self, assignment);
+        }
+    }
+
+    fn visit_ts_satisfies_expression(&mut self, satisfies: &TSSatisfiesExpression<'a>) {
+        let inner = satisfies.expression.span();
+        if matches!(satisfies.type_annotation, TSType::TSUnknownKeyword(_))
+            && self.is_fresh(inner.end)
+        {
+            self.push(inner.end..satisfies.span.end, "", EditKind::Suffix);
+            self.visit_expression(&satisfies.expression);
+        } else {
+            walk::walk_ts_satisfies_expression(self, satisfies);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -827,5 +1324,171 @@ mod tests {
             .map(|site| &source[site.token.start as usize..site.token.end as usize])
             .collect();
         assert_eq!(tokens, ["+", "*="]);
+    }
+
+    fn untransformed(virtual_text: &str) -> String {
+        let everything = 0..virtual_text.len() as u32;
+        untransform(virtual_text, "file.ts", std::slice::from_ref(&everything))
+            .expect("parses")
+            .text
+    }
+
+    #[test]
+    fn untransform_inverts_the_rewrite_exactly() {
+        let mut sources = vec![
+            "'use tsover';\nconst c = a /* plus */ +\n  // the other one\n  b;".to_string(),
+            "'use tsover';\nx = a+b * c-d;\ny = (a + b) * c ** d ** e;".to_string(),
+            "'use tsover';\nm[(a + b).x] -= (c);\nthis.p.v **= 2;\nv+=w;".to_string(),
+            "'use tsover';\nx = v * v; y = a.b + (a.b); z = f() * f();".to_string(),
+            "'use tsover';\nx = x as T + y; y = -(a + b); z = `${a % b}` + await c;".to_string(),
+            "'use tsover';\nconst f = (a: V) => a / 2 + g(a - 1, (b) => b ** 2);".to_string(),
+        ];
+        for directory in ["operators", "editor", "errors", "emit"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(directory);
+            for entry in std::fs::read_dir(path).unwrap().flatten() {
+                if entry.path().extension().is_some_and(|ext| ext == "ts") {
+                    sources.push(std::fs::read_to_string(entry.path()).unwrap());
+                }
+            }
+        }
+        for source in sources {
+            let output = transform(&source, "file.ts", Mode::Check).unwrap();
+            let inverse = untransform(&output.text, "file.ts", &[]).unwrap();
+            assert_eq!(inverse.text, source);
+            // The map points every original character at its virtual twin.
+            let a = source.find("a").unwrap() as u32;
+            let virtual_a = output.map.to_virtual(a);
+            assert_eq!(inverse.map.to_original(virtual_a), a);
+        }
+    }
+
+    #[test]
+    fn untransform_tidies_fresh_text() {
+        assert_eq!(
+            untransformed(
+                "const f = () => __tsover_add(a satisfies unknown, b satisfies unknown);"
+            ),
+            "const f = () => a + b;"
+        );
+        assert_eq!(
+            untransformed("x = (__tsover_mul as __tsover.Same<\"*\">)(v satisfies unknown, v satisfies unknown);"),
+            "x = v * v;"
+        );
+        assert_eq!(
+            untransformed("p = __tsover_add(p satisfies unknown,q);"),
+            "p += q;"
+        );
+        assert_eq!(
+            untransformed("const y = x satisfies unknown;"),
+            "const y = x;"
+        );
+    }
+
+    #[test]
+    fn untransform_keeps_the_meaning_of_moved_calls() {
+        assert_eq!(untransformed("x * __tsover_add(a, b)"), "x * (a + b)");
+        assert_eq!(
+            untransformed("__tsover_mul(__tsover_add(a, b), c)"),
+            "(a + b) * c"
+        );
+        assert_eq!(
+            untransformed("__tsover_add(__tsover_mul(a, b), c)"),
+            "a * b + c"
+        );
+        assert_eq!(untransformed("__tsover_add(a, b).x"), "(a + b).x");
+        assert_eq!(untransformed("-__tsover_add(a, b)"), "-(a + b)");
+        assert_eq!(
+            untransformed("__tsover_sub(a, __tsover_sub(b, c))"),
+            "a - (b - c)"
+        );
+        assert_eq!(
+            untransformed("__tsover_sub(__tsover_sub(a, b), c)"),
+            "a - b - c"
+        );
+        assert_eq!(
+            untransformed("__tsover_pow(__tsover_pow(a, b), c)"),
+            "(a ** b) ** c"
+        );
+        assert_eq!(
+            untransformed("__tsover_pow(a, __tsover_pow(b, c))"),
+            "a ** b ** c"
+        );
+        assert_eq!(untransformed("__tsover_pow(-a, b)"), "(-a) ** b");
+        assert_eq!(
+            untransformed("__tsover_add(a, c ? d : e)"),
+            "a + (c ? d : e)"
+        );
+        assert_eq!(untransformed("__tsover_add(a, x as T)"), "a + (x as T)");
+        assert_eq!(untransformed("__tsover_add(x as T, a)"), "x as T + a");
+        assert_eq!(untransformed("f(__tsover_add(a, b), c)"), "f(a + b, c)");
+    }
+
+    #[test]
+    fn untransform_leaves_text_it_cannot_parse() {
+        assert!(untransform("__tsover_add(a, ", "file.ts", &[]).is_none());
+    }
+
+    fn mapped(source: &str, edit: (&str, &str)) -> Option<String> {
+        use crate::mapping::{apply_edits, map_edits, TextEdit};
+        let output = transform(source, "file.ts", Mode::Check).unwrap();
+        let mut edits = Vec::new();
+        let mut from = 0;
+        while let Some(at) = output.text[from..].find(edit.0) {
+            let start = (from + at) as u32;
+            edits.push(TextEdit {
+                range: start..start + edit.0.len() as u32,
+                text: edit.1.to_string(),
+            });
+            from += at + edit.0.len();
+        }
+        struct Untransform;
+        impl crate::mapping::Inverter for Untransform {
+            fn scaffolding(&self, text: &str) -> usize {
+                scaffolding(text)
+            }
+            fn invert(&self, text: &str, fresh: &[Range<u32>]) -> Option<Inverse> {
+                untransform(text, "file.ts", fresh)
+            }
+        }
+        let inverter = Untransform;
+        let edits = map_edits(source, &output.text, &output.map, &edits, &inverter)?;
+        let edits: Vec<TextEdit> = edits.into_iter().map(|mapped| mapped.edit).collect();
+        apply_edits(source, &edits)
+    }
+
+    #[test]
+    fn server_edits_reach_the_original_text() {
+        // A rename touches the copy of the assignment target too.
+        assert_eq!(
+            mapped("'use tsover';\nposition += velocity;", ("position", "p")).as_deref(),
+            Some("'use tsover';\np += velocity;")
+        );
+        // Replacing a whole rewritten expression replaces the operator expression.
+        let source = "'use tsover';\nconst c = a + b;";
+        let output = transform(source, "file.ts", Mode::Check).unwrap();
+        let call = output.text.find("__tsover_add").unwrap();
+        let end = output.text.rfind(')').unwrap() + 1;
+        let whole = &output.text[call..end];
+        assert_eq!(
+            mapped(source, (whole, "newLocal")).as_deref(),
+            Some("'use tsover';\nconst c = newLocal;")
+        );
+        // New text that holds rewritten code comes back as operators.
+        assert_eq!(
+            mapped(
+                source,
+                (
+                    "const c = ",
+                    "const d = __tsover_mul(a satisfies unknown, 2);\nconst c = "
+                )
+            )
+            .as_deref(),
+            Some("'use tsover';\nconst d = a * 2;\nconst c = a + b;")
+        );
+        // An edit that would leave scaffolding behind is refused as a whole.
+        assert_eq!(mapped(source, ("__tsover_add(", "__tsover_sub(a, ")), None);
+        assert_eq!(mapped(source, ("const c", "const __tsover_c")), None);
     }
 }
