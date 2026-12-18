@@ -204,3 +204,79 @@ fn a_stalled_compiler_does_not_keep_a_watcher_alive() {
         }
     }
 }
+
+#[test]
+fn a_failed_build_stays_failed() {
+    let project = r#"    createBuildOrchestrator) result='{"buildOrchestratorID":1}' ;;
+    parseConfigFile) result='{"options":{},"fileNames":[],"errors":[]}' ;;
+    getTsBuildInfoEmitOutputFilePath) result='null' ;;"#;
+    // Without a diagnostic to say why, or with outputs skipped.
+    for (name, build, code) in [
+        ("errors", r#"'{"status":2,"diagnostics":[]}'"#, 2),
+        ("skipped", r#"'{"status":1}'"#, 1),
+    ] {
+        let api = scripted_api(&format!("{project}\n    build) result={build} ;;"));
+        let (exe, cache) = fake_compiler(&format!("failed-{name}"), "7.1.9", &api);
+        let run = tsover_with(&exe, &cache, &["-b"], false);
+        assert_eq!(run.code, code, "{name}: {}{}", run.stdout, run.stderr);
+    }
+    // A diagnostic without a code, a category or a message is no diagnostic.
+    for (name, diagnostics) in [
+        ("empty", "[{}]"),
+        ("no-text", r#"[{"code":1,"category":1}]"#),
+        ("no-code", r#"[{"category":1,"text":"x"}]"#),
+    ] {
+        let build = format!(r#"'{{"status":0,"diagnostics":{diagnostics}}}'"#);
+        let api = scripted_api(&format!("{project}\n    build) result={build} ;;"));
+        let (exe, cache) = fake_compiler(&format!("malformed-entry-{name}"), "7.1.9", &api);
+        let run = tsover_with(&exe, &cache, &["-b"], false);
+        expect_failure(&run, "the compiler API gave a malformed answer to build");
+    }
+}
+
+#[test]
+fn a_slow_version_check_does_not_keep_a_watcher_alive() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let (exe, _) = fake_compiler("slow-version", "7.1.9", "exec sleep 600");
+    fs::write(
+        &exe,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then sleep 5; echo \"Version 7.1.9\"; exit 0; fi\nexec sleep 600\n",
+    )
+    .unwrap();
+    for signal in [None, Some("-TERM")] {
+        // A fresh cache, so the version is checked.
+        let cache = scratch(&format!("protocol/slow-version-cache-{}", signal.is_some()));
+        let mut child = Command::new(BINARY)
+            .args(["tsc", "--watch"])
+            .current_dir(fixture("plain"))
+            .env("TSOVER_TSC", &exe)
+            .env("TSOVER_CACHE_DIR", &cache)
+            .env_remove("TSOVER_SKIP_VERSION_CHECK")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let stopped = Instant::now();
+        match signal {
+            Some(signal) => {
+                let status = Command::new("kill")
+                    .args([signal, &child.id().to_string()])
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            None => drop(child.stdin.take()),
+        }
+        let status = child.wait().unwrap();
+        assert!(
+            stopped.elapsed() < Duration::from_secs(2),
+            "{signal:?}: stopping took {:?}",
+            stopped.elapsed()
+        );
+        assert_eq!(status.code(), Some(0), "{signal:?}");
+    }
+}

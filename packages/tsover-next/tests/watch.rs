@@ -313,3 +313,71 @@ fn watch_finds_files_in_new_directories() {
     let lines = watcher.wait_for("Watching for file changes.");
     expect_line(&lines, "sub/b.ts(1,14): error TS2322");
 }
+
+#[test]
+fn watch_finds_new_files_included_from_outside_the_project() {
+    for (name, args) in [
+        ("watch-sibling-include", &["--watch"][..]),
+        ("watch-sibling-include-build", &["-b", "--watch"]),
+    ] {
+        let root = scratch(name);
+        let config = options_with(r#", "noEmit": true"#)
+            .replace(r#""rootDir": ".""#, r#""rootDir": "..""#)
+            .replace(" } }", r#" }, "include": ["a.ts", "../shared/*.ts"] }"#);
+        write_files(
+            &root,
+            &[
+                ("app/tsconfig.json", &config),
+                ("app/a.ts", "export const a = 1;\n"),
+            ],
+        );
+        fs::create_dir_all(root.join("shared")).unwrap();
+        let mut watcher = Watcher::start(args, &root.join("app"));
+        let first = settle(&mut watcher);
+        assert!(
+            first
+                .last()
+                .unwrap()
+                .ends_with("Found 0 errors. Watching for file changes."),
+            "{args:?}: {first:?}"
+        );
+        save(&root.join("shared/b.ts"), "export const x: string = 1;\n");
+        let lines = watcher.wait_for("Watching for file changes.");
+        expect_line(&lines, "../shared/b.ts(1,14): error TS2322");
+    }
+}
+
+#[test]
+fn watch_resolves_an_import_of_a_root_file_without_a_config() {
+    let directory = project(
+        "watch-no-config-import",
+        &[("a.ts", "import { b } from './b.js';\nexport const a = b;\n")],
+    );
+    let mut watcher = Watcher::start(
+        &[
+            "--watch",
+            "--ignoreConfig",
+            "a.ts",
+            "--noEmit",
+            "--skipLibCheck",
+            "--types",
+            "",
+            "--module",
+            "esnext",
+            "--moduleResolution",
+            "bundler",
+        ],
+        &directory,
+    );
+    let first = settle(&mut watcher);
+    expect_line(&first, "a.ts(1,19): error TS2307");
+    save(&directory.join("b.ts"), "export const b = 1;\n");
+    let lines = watcher.wait_for("Watching for file changes.");
+    assert!(
+        lines
+            .last()
+            .unwrap()
+            .ends_with("Found 0 errors. Watching for file changes."),
+        "{lines:?}"
+    );
+}

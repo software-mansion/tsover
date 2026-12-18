@@ -6,32 +6,41 @@
 //!
 //! * Reads of user sources with an operator scope are answered with the
 //!   checked rewrite, so the orchestrator type-checks and declares overloads.
-//! * JavaScript written from such a file is held back and replaced by what
-//!   the compiler emits for the original text (or for the runtime rewrite
-//!   with `--rewriteOperators`), so output matches non-build mode. Held
-//!   JavaScript that cannot be replaced is never written.
+//! * JavaScript emitted after a checked rewrite was read is held back until
+//!   the build request ends. What the compiler emitted from a checked
+//!   rewrite, told by the source it comes from, is replaced by what it emits
+//!   for the original text (or for the runtime rewrite with
+//!   `--rewriteOperators`), so output matches non-build mode. tsover writes
+//!   every file itself, so it knows which writes succeeded.
 //! * `.d.ts.map` files are translated back to the original text.
 //! * Build info carries tsover's mode after the compiler version, so neither
-//!   stock `tsc` nor tsover in the other mode takes it for its own.
+//!   stock `tsc` nor tsover in the other mode takes it for its own. It is
+//!   only written once every output it describes is, and build info a
+//!   rebuild is about to replace goes first if it is not tsover's own: an
+//!   interrupted or failed build never leaves build info that calls its
+//!   outputs up to date.
 //! * A config's legacy `"tsover"` lib entry is hidden from the compiler.
 //!
 //! The orchestrator's console output never reaches the API client, so
 //! diagnostics, `--verbose` status lines and summaries are printed here.
-//! `--clean` and `--dry` touch no file contents and go to the stock compiler.
+//! `--clean` touches no file contents and goes to the stock compiler, and so
+//! do `--dry` and the status lines of `--verbose`, run in a private view of
+//! the file system where build info reads the way tsover reads it.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
 use serde_json::{json, Map, Value};
 
 use crate::api::{self, Callbacks};
 use crate::cli::{
-    self, expand_response_files, normalized_flag, outputs_of, passthrough, source_file_names,
-    take_rewrite_flag, without_flag, Output, Rewritten, Session, SourceDirs,
+    self, expand_response_files, normalized_flag, outputs_of, passthrough, reject_response_files,
+    source_file_names, take_rewrite_flag, without_flag, Output, Parsed, Rewritten, Session,
+    SourceDirs,
 };
 use crate::report::{self, Diagnostic, Files, Printer};
 use crate::transform::{self, Mode};
@@ -103,6 +112,18 @@ const VALUE_FLAGS: &[&str] = &[
 /// Of those, the ones whose value is a number.
 const NUMBER_FLAGS: &[&str] = &["--checkers", "--builders"];
 
+/// Flags whose output comes from the stock compiler's own command line and
+/// never reaches the API client.
+const STOCK_OUTPUT_FLAGS: &[&str] = &[
+    "--diagnostics",
+    "--extendeddiagnostics",
+    "--explainfiles",
+    "--traceresolution",
+    "--generatetrace",
+    "--generatecpuprofile",
+    "--pprofdir",
+];
+
 /// The build command line, as far as tsover needs to understand it.
 #[derive(Clone, Debug, Default)]
 pub struct Flags {
@@ -112,6 +133,10 @@ pub struct Flags {
     pretty: Option<bool>,
     /// Compiler options the command line sets for every project.
     compiler_options: Map<String, Value>,
+    /// `--locale`, which only the compiler can validate.
+    locale: Option<String>,
+    /// Whether output only the stock command line prints was asked for.
+    stock_output: bool,
     /// A flag tsover does not know, or a flag without a valid value; the
     /// stock compiler reports it.
     pub unknown: bool,
@@ -129,12 +154,16 @@ impl Flags {
                 continue;
             }
             let name = normalized_flag(argument);
+            flags.stock_output |= STOCK_OUTPUT_FLAGS.contains(&name.as_str());
             if VALUE_FLAGS.contains(&name.as_str()) {
                 match args.get(index) {
                     Some(value)
                         if !NUMBER_FLAGS.contains(&name.as_str())
                             || value.parse::<u32>().is_ok() =>
                     {
+                        if name == "--locale" {
+                            flags.locale = Some(value.clone());
+                        }
                         index += 1
                     }
                     _ => flags.unknown = true,
@@ -192,19 +221,32 @@ impl Flags {
     }
 
     /// Whether output has to be told apart per project, which takes one
-    /// build request per project.
+    /// build request per project. Stopping on errors does too: a project's
+    /// JavaScript is only known to be written once its request ends, and a
+    /// failure to write it has to stop the projects that depend on it.
     pub fn per_project(&self) -> bool {
-        self.has("--verbose") || self.has("--listemittedfiles") || self.has("--listfiles")
+        [
+            "--verbose",
+            "--listemittedfiles",
+            "--listfiles",
+            "--explainfiles",
+            "--stopbuildonerrors",
+        ]
+        .iter()
+        .any(|flag| self.has(flag))
     }
 }
 
 pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
     // The compiler reads response files itself, but tsover has to know what
     // is in them too: which projects to build, and its own flag.
-    let args = expand_response_files(args);
+    let mut stock = vec!["--build".to_string()];
+    let Ok(args) = expand_response_files(args) else {
+        stock.extend(args.iter().cloned());
+        return reject_response_files(upstream, &stock);
+    };
     let (args, rewrite_operators) = take_rewrite_flag(&args);
     let flags = Flags::parse(&args);
-    let mut stock = vec!["--build".to_string()];
     stock.extend(args.iter().cloned());
     // Unknown flags and help are the stock compiler's to report. `--clean`
     // only deletes outputs.
@@ -224,6 +266,24 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
             return 1;
         }
     };
+    // What the stock compiler reports and prints on its own, it says best:
+    // an invalid locale, and the output of diagnostic flags for a build
+    // without operator scopes.
+    let stock_answers = builder.rejects_locale().and_then(|rejects| {
+        Ok(rejects
+            || (builder.flags.stock_output && !rewrite_operators && !builder.has_scopes()?))
+    });
+    match stock_answers {
+        Ok(true) => {
+            drop(builder);
+            return passthrough(upstream, &stock);
+        }
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("tsover: {error}");
+            return 1;
+        }
+    }
     let stdout = io::stdout();
     let mut out = stdout.lock();
     match builder.build(&mut out) {
@@ -240,7 +300,8 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
 }
 
 /// `--dry` only looks at timestamps and build info, never at sources, so the
-/// stock compiler answers. It is shown the build info as tsover reads it.
+/// stock compiler answers, in a view of the file system where build info
+/// reads the way tsover reads it.
 fn dry_run(
     upstream: &Upstream,
     args: &[String],
@@ -248,25 +309,76 @@ fn dry_run(
     rewrite_operators: bool,
     stock: &[String],
 ) -> i32 {
-    let view = Builder::start(upstream, args, flags, rewrite_operators).and_then(|mut builder| {
-        let order = builder.build_order()?.0;
-        builder.prepare(&order)?;
-        Ok(builder.stock_view())
-    });
-    match view {
-        Ok(view) => {
-            let code = passthrough(upstream, stock);
-            drop(view);
-            code
-        }
+    let builder =
+        Builder::start(upstream, args, flags, rewrite_operators).and_then(|mut builder| {
+            let order = builder.build_order()?.0;
+            builder.prepare(&order)?;
+            Ok(builder)
+        });
+    let mut builder = match builder {
+        Ok(builder) => builder,
         Err(error) => {
             eprintln!("tsover: {error}");
-            1
+            return 1;
         }
-    }
+    };
+    let cwd = builder.cwd().to_string();
+    let projects: HashSet<String> = builder.flags.projects.iter().cloned().collect();
+    let view = builder.status_view();
+    let arguments: Vec<String> = stock
+        .iter()
+        .map(|argument| match view {
+            Some(view) if projects.contains(argument) => view.argument(argument),
+            _ => argument.clone(),
+        })
+        .collect();
+    let mut command = Command::new(&upstream.exe);
+    command.args(&arguments);
+    let Some(output) = run_stock(command, &cwd, view) else {
+        eprintln!("tsover: cannot run {}", upstream.exe.display());
+        return 1;
+    };
+    let _ = io::stdout().write_all(output.stdout.as_bytes());
+    let _ = io::stderr().write_all(output.stderr.as_bytes());
+    output.code
 }
 
-const OUTPUT_KINDS: &[&str] = &[".js.map", ".js", ".d.ts.map", ".d.ts"];
+/// What a stock compiler process printed, with paths in a status view put
+/// back to the real ones.
+struct StockOutput {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+/// Runs the stock compiler in `view`, or in `cwd`. Without a view, a status
+/// query may call tsover's build info out of date, but never changes it.
+fn run_stock(
+    mut command: Command,
+    cwd: &str,
+    view: Option<&status_view::View>,
+) -> Option<StockOutput> {
+    command.stdin(Stdio::null());
+    match view {
+        // The compiler takes its working directory from `PWD` when it names
+        // the same directory.
+        Some(view) => command.current_dir(view.cwd()).env("PWD", view.cwd()),
+        None => command.current_dir(cwd),
+    };
+    let output = command.output().ok()?;
+    let text = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes);
+        match view {
+            Some(view) => view.restore(&text),
+            None => text.into_owned(),
+        }
+    };
+    Some(StockOutput {
+        code: output.status.code().unwrap_or(1),
+        stdout: text(&output.stdout),
+        stderr: text(&output.stderr),
+    })
+}
 
 /// Puts emitted files in the order stock `tsc` emits them: source by source in
 /// program order, each source's JavaScript, then its declarations, and
@@ -304,12 +416,10 @@ fn order_outputs(written: &mut [String], sources: &[String]) {
             .count()
     }
     let key = |file: &String| {
-        let kind = OUTPUT_KINDS
-            .iter()
-            .position(|kind| file.to_ascii_lowercase().ends_with(kind));
-        let Some(kind) = kind else {
+        let kind = cli::output_kind(file);
+        if kind == cli::output_kind("") {
             return (usize::MAX, usize::MAX);
-        };
+        }
         let source = sources
             .iter()
             .enumerate()
@@ -344,13 +454,20 @@ fn mark(rewrite_operators: bool) -> &'static str {
 
 /// The build info `text` with `edit` applied to its version.
 fn with_version(text: &str, edit: impl FnOnce(&str) -> String) -> Option<String> {
+    let version = version_of(text)?;
+    let rest = &text[VERSION_PREFIX.len() + version.len()..];
+    Some(format!("{VERSION_PREFIX}{}{rest}", edit(version)))
+}
+
+/// The compiler version build info records.
+fn version_of(text: &str) -> Option<&str> {
     let rest = text.strip_prefix(VERSION_PREFIX)?;
-    let end = rest.find('"')?;
-    Some(format!(
-        "{VERSION_PREFIX}{}{}",
-        edit(&rest[..end]),
-        &rest[end..]
-    ))
+    Some(&rest[..rest.find('"')?])
+}
+
+/// Whether build info was written by tsover in this mode.
+fn is_own(text: &str, rewrite_operators: bool) -> bool {
+    version_of(text).is_some_and(|version| version.ends_with(mark(rewrite_operators)))
 }
 
 /// Build info as tsover's orchestrator reads it: its own, from the same
@@ -367,59 +484,198 @@ fn served_build_info(text: &str, rewrite_operators: bool) -> Option<String> {
     })
 }
 
-/// A config's text with `"tsover"` entries of its `lib` arrays blanked out,
-/// along with a comma, so every other character keeps its position. The
-/// entry used to name the fork's declarations, which every program has now;
-/// left in, the compiler reports an unknown lib, and with `noEmitOnError`
-/// that error alone stops all emit.
+/// A config's text with `"tsover"` entries of `compilerOptions.lib` blanked
+/// out, along with a comma, so every other character keeps its position.
+/// The entry used to name the fork's declarations, which every program has
+/// now; left in, the compiler reports an unknown lib, and with
+/// `noEmitOnError` that error alone stops all emit. The config is read as
+/// the compiler reads it, comments and trailing commas included, and
+/// nothing outside that one array is touched.
 fn without_tsover_lib(text: &str) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
-    let mut bytes = text.as_bytes().to_vec();
-    let mut changed = false;
-    let mut search = 0;
-    while let Some(found) = lower[search..].find("\"lib\"") {
-        let mut index = search + found + "\"lib\"".len();
-        search = index;
-        let skip_space = |bytes: &[u8], mut index: usize| {
-            while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
-                index += 1;
+    let tokens = jsonc::tokens(text)?;
+    let mut blanks = Vec::new();
+    for (open, close) in jsonc::arrays_at(text, &tokens, &["compilerOptions", "lib"]) {
+        for index in open + 1..close {
+            let token = &tokens[index];
+            let value = text[token.start..token.end].trim_matches(['"', '\'']);
+            if !token.is_string() || !value.eq_ignore_ascii_case("tsover") {
+                continue;
             }
-            index
-        };
-        index = skip_space(&bytes, index);
-        if bytes.get(index) != Some(&b':') {
-            continue;
+            blanks.push(index);
+            // A comma on either side goes too; the compiler takes a
+            // trailing one.
+            if tokens[index + 1].is(b',') {
+                blanks.push(index + 1);
+            } else if tokens[index - 1].is(b',') {
+                blanks.push(index - 1);
+            }
         }
-        index = skip_space(&bytes, index + 1);
-        if bytes.get(index) != Some(&b'[') {
-            continue;
+    }
+    if blanks.is_empty() {
+        return None;
+    }
+    let mut bytes = text.as_bytes().to_vec();
+    for index in blanks {
+        bytes[tokens[index].start..tokens[index].end].fill(b' ');
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Just enough of a JSON-with-comments reader to find one array in a
+/// tsconfig: tokens with their spans, and the structure around them.
+mod jsonc {
+    pub struct Token {
+        pub start: usize,
+        pub end: usize,
+        /// The punctuation byte, a quote for a string, or 0 for any other
+        /// literal.
+        kind: u8,
+    }
+
+    impl Token {
+        pub fn is(&self, punctuation: u8) -> bool {
+            self.kind == punctuation
         }
-        let Some(length) = lower[index..].find(']') else {
-            continue;
-        };
-        let end = index + length;
-        let mut cursor = index;
-        while let Some(found) = lower[cursor..end].find("\"tsover\"") {
-            let start = cursor + found;
-            let stop = start + "\"tsover\"".len();
-            bytes[start..stop].fill(b' ');
-            let after = skip_space(&bytes, stop);
-            if bytes.get(after) == Some(&b',') {
-                bytes[after] = b' ';
-            } else if let Some(before) = bytes[index + 1..start]
-                .iter()
-                .rposition(|byte| !byte.is_ascii_whitespace())
-            {
-                if bytes[index + 1 + before] == b',' {
-                    bytes[index + 1 + before] = b' ';
+
+        pub fn is_string(&self) -> bool {
+            matches!(self.kind, b'"' | b'\'')
+        }
+    }
+
+    /// The tokens of `text`, without whitespace and comments, or `None` for
+    /// an unterminated string or comment.
+    pub fn tokens(text: &str) -> Option<Vec<Token>> {
+        let bytes = text.as_bytes();
+        let mut tokens = Vec::new();
+        let mut index = 0;
+        while index < bytes.len() {
+            let start = index;
+            let byte = bytes[index];
+            match byte {
+                b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                    while index < bytes.len() && bytes[index] != b'\n' {
+                        index += 1;
+                    }
+                    continue;
+                }
+                b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                    let end = text[index + 2..].find("*/")?;
+                    index += end + 4;
+                    continue;
+                }
+                b'"' | b'\'' => {
+                    index += 1;
+                    loop {
+                        match bytes.get(index)? {
+                            b'\\' => index += 2,
+                            quote if *quote == byte => break,
+                            _ => index += 1,
+                        }
+                    }
+                    index += 1;
+                    tokens.push(Token {
+                        start,
+                        end: index,
+                        kind: byte,
+                    });
+                }
+                b'{' | b'}' | b'[' | b']' | b':' | b',' => {
+                    index += 1;
+                    tokens.push(Token {
+                        start,
+                        end: index,
+                        kind: byte,
+                    });
+                }
+                _ if byte.is_ascii_whitespace() => index += 1,
+                _ => {
+                    while index < bytes.len()
+                        && !bytes[index].is_ascii_whitespace()
+                        && !b"{}[]:,\"'/".contains(&bytes[index])
+                    {
+                        index += 1;
+                    }
+                    tokens.push(Token {
+                        start,
+                        end: index,
+                        kind: 0,
+                    });
                 }
             }
-            changed = true;
-            cursor = stop;
         }
-        search = end;
+        // An end marker, so a token always has a neighbour.
+        tokens.push(Token {
+            start: bytes.len(),
+            end: bytes.len(),
+            kind: 0,
+        });
+        Some(tokens)
     }
-    changed.then(|| String::from_utf8(bytes).unwrap_or_else(|_| text.to_string()))
+
+    /// The token indices of `[` and `]` of the arrays found at `path`, a
+    /// chain of keys from the top-level object of `text`.
+    pub fn arrays_at(text: &str, tokens: &[Token], path: &[&str]) -> Vec<(usize, usize)> {
+        let mut reader = Reader {
+            text,
+            tokens,
+            path,
+            keys: Vec::new(),
+            found: Vec::new(),
+        };
+        reader.value(0);
+        reader.found
+    }
+
+    struct Reader<'a> {
+        text: &'a str,
+        tokens: &'a [Token],
+        path: &'a [&'a str],
+        /// The keys leading to the value being read.
+        keys: Vec<&'a str>,
+        found: Vec<(usize, usize)>,
+    }
+
+    impl<'a> Reader<'a> {
+        /// Reads the value starting at `index`; returns the index after it.
+        fn value(&mut self, index: usize) -> usize {
+            let tokens = self.tokens;
+            let Some(token) = tokens.get(index) else {
+                return index;
+            };
+            let close = match token.kind {
+                b'{' => b'}',
+                b'[' => b']',
+                _ => return index + 1,
+            };
+            let mut index = index + 1;
+            while index < tokens.len() && !tokens[index].is(close) {
+                if tokens[index].is(b',') {
+                    index += 1;
+                    continue;
+                }
+                let is_member = close == b'}';
+                if is_member {
+                    // A key, a colon and a value.
+                    let key = &tokens[index];
+                    self.keys
+                        .push(self.text[key.start..key.end].trim_matches(['"', '\'']));
+                    index += 1;
+                    if tokens.get(index).is_some_and(|token| token.is(b':')) {
+                        index += 1;
+                    }
+                }
+                let start = index;
+                index = self.value(index);
+                if is_member {
+                    if self.keys == self.path && tokens[start].is(b'[') {
+                        self.found.push((start, index - 1));
+                    }
+                    self.keys.pop();
+                }
+            }
+            index + 1
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -447,20 +703,23 @@ struct Host<'a> {
     /// Build info paths of the projects in the build, beside any file named
     /// `*.tsbuildinfo`.
     build_infos: &'a HashSet<String>,
+    /// The configs of the build and the configs they extend.
+    config_files: &'a HashSet<String>,
     sources: &'a SourceDirs,
     /// Files read with their checked rewrite, for `.d.ts.map` files.
     checked: &'a mut Rewritten,
     /// Runtime rewrites handed out while re-emitting JavaScript.
     runtime: &'a mut Rewritten,
-    /// JavaScript that may have been emitted from rewritten text, held back
-    /// until it is known whether to replace it.
+    /// JavaScript emitted once a checked rewrite was read, held back until
+    /// it is known which of it was emitted from one.
     held: &'a mut Vec<Output>,
+    /// Build info the compiler wrote, with tsover's mark, until everything it
+    /// describes is written. `None` for build info that cannot be marked.
+    staged: &'a mut Vec<(String, Option<String>)>,
     /// Everything written, in order, for `--listEmittedFiles`.
     written: &'a mut Vec<String>,
     /// Everything read outside the compiler's libs, for watch mode.
     reads: &'a mut Vec<String>,
-    /// Files tsover failed to write on the compiler's behalf.
-    errors: &'a mut Vec<Diagnostic>,
     rewrite_operators: bool,
 }
 
@@ -470,9 +729,9 @@ struct Scratch {
     checked: Rewritten,
     runtime: Rewritten,
     held: Vec<Output>,
+    staged: Vec<(String, Option<String>)>,
     written: Vec<String>,
     reads: Vec<String>,
-    errors: Vec<Diagnostic>,
 }
 
 impl Host<'_> {
@@ -488,15 +747,19 @@ impl Host<'_> {
             self.reads.push(path.to_string());
         }
         if self.is_build_info(path) {
-            return match fs::read_to_string(path)
-                .ok()
-                .and_then(|text| served_build_info(&text, self.rewrite_operators))
-            {
+            // What this build wrote so far, though not on disk yet.
+            let staged = self.staged.iter().rev().find(|(file, _)| file == path);
+            let text = match staged {
+                Some((_, Some(text))) => Some(text.clone()),
+                Some((_, None)) => return json!({ "kind": "missing" }),
+                None => fs::read_to_string(path).ok(),
+            };
+            return match text.and_then(|text| served_build_info(&text, self.rewrite_operators)) {
                 Some(text) => value(text),
                 None => use_os(),
             };
         }
-        if path.to_ascii_lowercase().ends_with(".json") {
+        if self.config_files.contains(path) {
             return match fs::read_to_string(path)
                 .ok()
                 .and_then(|text| without_tsover_lib(&text))
@@ -544,54 +807,39 @@ impl Host<'_> {
         ) else {
             return use_os();
         };
-        // JavaScript from a rewritten file always calls an operator helper.
-        if self.phase == Phase::Build && cli::is_javascript(path) && data.contains("__tsover_") {
-            self.written.push(path.to_string());
-            self.held.push(Output {
-                file: path.to_string(),
-                text: data.to_string(),
-                source: None,
-            });
-            return json!({ "kind": "noop" });
-        }
-        let is_map = path.to_ascii_lowercase().ends_with(".map");
-        if !is_map && (self.is_build_info(path) || data.starts_with(VERSION_PREFIX)) {
+        if self.is_build_info(path) {
             let marked = with_version(data, |version| {
                 format!("{version}{}", mark(self.rewrite_operators))
             });
-            if let Some(text) = marked {
-                let output = Output {
-                    file: path.to_string(),
-                    text,
-                    source: None,
-                };
-                match cli::write_output(&output) {
-                    Ok(()) => self.written.push(output.file),
-                    Err(error) => {
-                        // Never leave build info stock `tsc` would trust.
-                        let _ = fs::remove_file(path);
-                        self.errors.push(error);
-                    }
-                }
-                return json!({ "kind": "value", "value": null });
-            }
+            self.staged.push((path.to_string(), marked));
+            return written();
         }
-        if is_map && !self.checked.is_empty() {
-            let mut output = Output {
-                file: path.to_string(),
-                text: data.to_string(),
-                source: None,
-            };
-            self.checked.remap(&mut output, self.sources);
-            if output.text != data && cli::write_output(&output).is_ok() {
+        let mut output = Output {
+            file: path.to_string(),
+            text: data.to_string(),
+            source: None,
+        };
+        // A source is read before anything is emitted from it, so until a
+        // checked rewrite was read, JavaScript is the original's.
+        if cli::is_javascript(path) && !self.checked.is_empty() {
+            self.held.push(output);
+            return json!({ "kind": "noop" });
+        }
+        self.checked.remap(&mut output, self.sources);
+        match cli::write_output(&output) {
+            Ok(()) => {
                 self.written.push(output.file);
-                return json!({ "kind": "value", "value": null });
+                written()
             }
-            // Otherwise the compiler writes it, and reports a failure.
+            // The compiler tries again, and reports why it cannot.
+            Err(_) => use_os(),
         }
-        self.written.push(path.to_string());
-        use_os()
     }
+}
+
+/// The answer to a write tsover did on the compiler's behalf.
+fn written() -> Value {
+    json!({ "kind": "value", "value": null })
 }
 
 impl Callbacks for Host<'_> {
@@ -620,6 +868,8 @@ struct Project {
     config_errors: bool,
     /// Where the project's build info goes.
     build_info: Option<String>,
+    /// The directories its `include` patterns start from.
+    include_directories: Vec<String>,
 }
 
 impl Project {
@@ -654,6 +904,37 @@ fn resolve_config(path: &str, base: &str) -> String {
     }
 }
 
+/// Whether the compiler reading `path` while parsing a config reads a
+/// config: the config itself or one it extends.
+fn is_config_read(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".json") && !lower.ends_with("package.json")
+}
+
+/// Answers the reads of config parsing, noting which configs were read and
+/// hiding their legacy lib entry.
+struct ConfigReads<'a> {
+    configs: &'a mut HashSet<String>,
+}
+
+impl Callbacks for ConfigReads<'_> {
+    fn call(&mut self, method: &str, params: &Value) -> Value {
+        match (method, params.as_str()) {
+            ("readFile", Some(path)) if is_config_read(path) => {
+                self.configs.insert(path.to_string());
+                match fs::read_to_string(path)
+                    .ok()
+                    .and_then(|text| without_tsover_lib(&text))
+                {
+                    Some(text) => value(text),
+                    None => use_os(),
+                }
+            }
+            _ => use_os(),
+        }
+    }
+}
+
 pub struct Outcome {
     pub status: i32,
     pub diagnostics: Vec<Diagnostic>,
@@ -665,69 +946,310 @@ impl Outcome {
     }
 }
 
-/// Build info put on disk the way tsover reads it, for as long as a stock
-/// compiler process looks at it, then put back byte for byte with its
-/// modification time. Stock `tsc` takes no build info of tsover's for its
-/// own, so this is the only way it can say what is up to date for tsover.
-pub struct StockView {
-    files: Vec<(PathBuf, Vec<u8>, SystemTime)>,
+/// The orchestrator's counts, for `--diagnostics`.
+#[derive(Default)]
+struct Statistics {
+    projects: u64,
+    built: u64,
+    timestamp_updates: u64,
 }
 
-impl StockView {
-    fn present<'a>(paths: impl IntoIterator<Item = &'a String>, rewrite_operators: bool) -> Self {
-        let mut files = Vec::new();
-        for path in paths {
-            let path = PathBuf::from(path);
-            let (Ok(bytes), Ok(modified)) = (
-                fs::read(&path),
-                fs::metadata(&path).and_then(|metadata| metadata.modified()),
-            ) else {
-                continue;
-            };
-            let Some(served) = std::str::from_utf8(&bytes)
-                .ok()
-                .and_then(|text| served_build_info(text, rewrite_operators))
-            else {
-                continue;
-            };
-            if served.as_bytes() == bytes.as_slice() {
-                continue;
-            }
-            if replace(&path, served.as_bytes(), modified).is_ok() {
-                files.push((path, bytes, modified));
-            } else {
-                restore(&path, &bytes, modified);
-            }
-        }
-        Self { files }
+impl Statistics {
+    fn add(&mut self, statistics: Option<&Value>) {
+        let count = |key: &str| {
+            statistics
+                .and_then(|statistics| statistics.get(key))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        };
+        // Every request counts the projects it looks at.
+        self.projects = self.projects.max(count("Projects"));
+        self.built += count("ProjectsBuilt");
+        self.timestamp_updates += count("TimestampUpdates");
+    }
+
+    fn lines(&self) -> Vec<(String, String)> {
+        [
+            ("Projects in scope", self.projects),
+            ("Projects built", self.built),
+            ("Timestamps only updates", self.timestamp_updates),
+        ]
+        .iter()
+        .map(|(name, count)| (name.to_string(), count.to_string()))
+        .collect()
     }
 }
 
-fn replace(path: &Path, bytes: &[u8], modified: SystemTime) -> io::Result<()> {
-    fs::write(path, bytes)?;
-    fs::File::options()
-        .write(true)
-        .open(path)?
-        .set_modified(modified)
+/// Writes build info in one step, so it is never seen half written.
+fn commit_build_info(path: &str, text: &str) -> Result<(), Diagnostic> {
+    let temporary = format!("{path}.tsover-{}", std::process::id());
+    let result = Path::new(path)
+        .parent()
+        .map_or(Ok(()), fs::create_dir_all)
+        .and_then(|()| fs::write(&temporary, text))
+        .and_then(|()| fs::rename(&temporary, path));
+    result.map_err(|error| {
+        let _ = fs::remove_file(&temporary);
+        cli::write_error(cli::describe_write_error(path, &error))
+    })
 }
 
-fn restore(path: &Path, bytes: &[u8], modified: SystemTime) {
-    if replace(path, bytes, modified).is_err() {
-        // Without its mark, the build info would pass for stock's.
+/// Removes build info the compiler meant to replace, when what it would
+/// have described was not all written.
+fn forget_staged(staged: &[(String, Option<String>)]) {
+    for (path, _) in staged {
         let _ = fs::remove_file(path);
     }
 }
 
-impl Drop for StockView {
-    fn drop(&mut self) {
-        for (path, bytes, modified) in &self.files {
-            restore(path, bytes, *modified);
+/// The last text staged for each path, in the order paths were first staged.
+fn latest(staged: Vec<(String, Option<String>)>) -> Vec<(String, Option<String>)> {
+    let mut latest: Vec<(String, Option<String>)> = Vec::new();
+    for (path, text) in staged {
+        match latest.iter_mut().find(|(known, _)| *known == path) {
+            Some(entry) => entry.1 = text,
+            None => latest.push((path, text)),
+        }
+    }
+    latest
+}
+
+/// A private view of the file system for the stock compiler's status
+/// queries, in which build info reads the way tsover reads it.
+///
+/// Stock `tsc` takes no build info of tsover's for its own, and the
+/// orchestrator behind the API keeps its status messages to itself. So the
+/// stock compiler answers `--dry` and `--verbose` here: in a temporary
+/// directory that mirrors the file system from its root. The directories
+/// leading to the working directory, to each project and to each build info
+/// file are directories of the view; everything else in them is a link to
+/// the real entry, and build info is a file of the view with its served
+/// text and its real modification time. The view is made once and brought
+/// up to date before each query. The live tree is never touched.
+mod status_view {
+    use std::collections::HashSet;
+    use std::fs;
+    use std::io;
+    use std::path::{Component, Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    pub struct View {
+        root: PathBuf,
+        cwd: PathBuf,
+        /// The directories of the view, shallowest first.
+        directories: Vec<PathBuf>,
+        /// The build info files the view has, with their real paths.
+        files: HashSet<PathBuf>,
+    }
+
+    impl View {
+        /// A view in which the working directory and `directories`, whether
+        /// they exist yet or not, are directories. All paths are absolute.
+        pub fn create(cwd: &Path, directories: &[PathBuf]) -> io::Result<Self> {
+            let mut directories: Vec<PathBuf> = directories
+                .iter()
+                .map(PathBuf::as_path)
+                .chain([cwd])
+                .flat_map(Path::ancestors)
+                .map(Path::to_path_buf)
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            directories.sort_by_key(|directory| directory.components().count());
+            let mut view = Self {
+                root: unique_directory()?,
+                cwd: PathBuf::new(),
+                directories,
+                files: HashSet::new(),
+            };
+            view.cwd = view.mirror(cwd);
+            for directory in &view.directories {
+                fs::create_dir_all(view.mirror(directory))?;
+            }
+            Ok(view)
+        }
+
+        /// Brings the view up to date with the file system, with
+        /// `build_infos` (path, text, modification time) reading as given.
+        pub fn show(&mut self, build_infos: &[(PathBuf, String, SystemTime)]) -> io::Result<()> {
+            let own: HashSet<&Path> = self.directories.iter().map(PathBuf::as_path).collect();
+            let served: HashSet<&Path> = build_infos
+                .iter()
+                .map(|(path, _, _)| path.as_path())
+                .collect();
+            for directory in &self.directories {
+                // Entries that went away, and build info, which is written
+                // again below.
+                for entry in fs::read_dir(self.mirror(directory))? {
+                    let entry = entry?;
+                    let real = directory.join(entry.file_name());
+                    if own.contains(real.as_path()) {
+                        continue;
+                    }
+                    if self.files.contains(&real) || fs::symlink_metadata(&real).is_err() {
+                        fs::remove_file(entry.path())?;
+                    }
+                }
+                let Ok(entries) = fs::read_dir(directory) else {
+                    continue;
+                };
+                for entry in entries {
+                    let real = entry?.path();
+                    let mirrored = self.mirror(&real);
+                    if own.contains(real.as_path())
+                        || served.contains(real.as_path())
+                        || fs::symlink_metadata(&mirrored).is_ok()
+                    {
+                        continue;
+                    }
+                    link(&real, &mirrored)?;
+                }
+            }
+            self.files.clear();
+            for (path, text, modified) in build_infos {
+                let mirrored = self.mirror(path);
+                fs::write(&mirrored, text)?;
+                fs::File::options()
+                    .write(true)
+                    .open(&mirrored)?
+                    .set_modified(*modified)?;
+                self.files.insert(path.clone());
+            }
+            Ok(())
+        }
+
+        /// The working directory in the view.
+        pub fn cwd(&self) -> &Path {
+            &self.cwd
+        }
+
+        /// A command line argument as the view names it: an absolute path
+        /// moves into the view; a relative one already resolves there.
+        pub fn argument(&self, argument: &str) -> String {
+            let path = Path::new(argument);
+            if path.is_absolute() {
+                self.mirror(path).to_string_lossy().into_owned()
+            } else {
+                argument.to_string()
+            }
+        }
+
+        fn mirror(&self, path: &Path) -> PathBuf {
+            let mut mirrored = self.root.clone();
+            for component in path.components() {
+                match component {
+                    // `C:` becomes a directory `C`.
+                    Component::Prefix(prefix) => mirrored.push(
+                        prefix
+                            .as_os_str()
+                            .to_string_lossy()
+                            .trim_start_matches(['\\', '?', '.'])
+                            .trim_end_matches(':'),
+                    ),
+                    Component::RootDir | Component::CurDir => {}
+                    Component::ParentDir => {
+                        mirrored.pop();
+                    }
+                    Component::Normal(name) => mirrored.push(name),
+                }
+            }
+            mirrored
+        }
+
+        /// `text` with paths in the view put back to the real ones.
+        pub fn restore(&self, text: &str) -> String {
+            let root = self.root.to_string_lossy().replace('\\', "/");
+            let mut restored = String::new();
+            let mut rest = text;
+            while let Some(at) = rest.find(&root) {
+                restored.push_str(&rest[..at]);
+                rest = &rest[at + root.len()..];
+                // `<root>/C/...` stands for `C:/...`.
+                let drive = rest
+                    .strip_prefix('/')
+                    .and_then(|after| after.split_once('/'))
+                    .filter(|(drive, _)| cfg!(windows) && drive.len() == 1);
+                match drive {
+                    Some((drive, _)) => {
+                        restored.push_str(drive);
+                        restored.push(':');
+                        rest = &rest[2..];
+                    }
+                    None if !rest.starts_with('/') => restored.push('/'),
+                    None => {}
+                }
+            }
+            restored.push_str(rest);
+            restored
+        }
+    }
+
+    impl Drop for View {
+        fn drop(&mut self) {
+            // Links are removed, not followed.
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// A new directory only this user can enter, with its real path.
+    fn unique_directory() -> io::Result<PathBuf> {
+        let base = std::env::temp_dir();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.subsec_nanos());
+        for attempt in 0..16 {
+            let path = base.join(format!(
+                "tsover-view-{}-{nanos}-{attempt}",
+                std::process::id()
+            ));
+            match create_private(&path) {
+                Ok(()) => return real_path(&path),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::ErrorKind::AlreadyExists.into())
+    }
+
+    #[cfg(unix)]
+    fn create_private(path: &Path) -> io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+
+    #[cfg(not(unix))]
+    fn create_private(path: &Path) -> io::Result<()> {
+        fs::create_dir(path)
+    }
+
+    /// The path the compiler sees for its working directory: the temporary
+    /// directory can be behind a link (`/tmp` on macOS).
+    #[cfg(unix)]
+    fn real_path(path: &Path) -> io::Result<PathBuf> {
+        path.canonicalize()
+    }
+
+    #[cfg(not(unix))]
+    fn real_path(path: &Path) -> io::Result<PathBuf> {
+        Ok(path.to_path_buf())
+    }
+
+    #[cfg(unix)]
+    fn link(target: &Path, link: &Path) -> io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    #[cfg(windows)]
+    fn link(target: &Path, link: &Path) -> io::Result<()> {
+        if target.is_dir() {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
         }
     }
 }
 
 pub struct Builder {
-    upstream_exe: PathBuf,
     session: Session,
     orchestrator: Value,
     pub flags: Flags,
@@ -737,9 +1259,14 @@ pub struct Builder {
     /// The projects of the current build, upstream first.
     order: Vec<Project>,
     build_infos: HashSet<String>,
+    /// The configs read so far, and the configs they extend.
+    config_files: HashSet<String>,
     sources: SourceDirs,
     reads: Vec<String>,
     writes: Vec<String>,
+    statistics: Statistics,
+    /// Where the stock compiler answers status queries, once one was asked.
+    view: Option<status_view::View>,
 }
 
 impl Builder {
@@ -749,18 +1276,21 @@ impl Builder {
         flags: Flags,
         rewrite_operators: bool,
     ) -> Result<Self, String> {
-        Self::start_with(upstream, args, flags, rewrite_operators, |_| {})
+        Self::start_with(upstream, args, flags, rewrite_operators, |_| {}, api::never)
     }
 
-    /// [`Builder::start`], calling `started` as soon as the compiler runs.
+    /// [`Builder::start`], calling `started` as soon as the compiler runs and
+    /// giving up once `cancelled` says so.
     pub fn start_with(
         upstream: &Upstream,
         args: &[String],
         flags: Flags,
         rewrite_operators: bool,
         started: impl FnOnce(api::Stopper),
+        cancelled: api::Cancelled,
     ) -> Result<Self, String> {
-        let mut session = Session::start_with(upstream, &["readFile", "writeFile"], started)?;
+        let mut session =
+            Session::start_with(upstream, &["readFile", "writeFile"], started, cancelled)?;
         // The orchestrator parses the command line itself. Watching is done
         // here: the orchestrator's own watch loop would never return. When
         // projects are built one request at a time, each request would force
@@ -785,7 +1315,6 @@ impl Builder {
             .cloned()
             .ok_or_else(|| api::malformed("createBuildOrchestrator"))?;
         Ok(Self {
-            upstream_exe: upstream.exe.clone(),
             session,
             orchestrator,
             flags,
@@ -793,14 +1322,52 @@ impl Builder {
             force_each,
             order: Vec::new(),
             build_infos: HashSet::new(),
+            config_files: HashSet::new(),
             sources: SourceDirs::default(),
             reads: Vec::new(),
             writes: Vec::new(),
+            statistics: Statistics::default(),
+            view: None,
         })
     }
 
     pub fn cwd(&self) -> &str {
         &self.session.cwd_text
+    }
+
+    /// Whether `--locale` names no locale. The orchestrator ignores it; the
+    /// stock command line rejects it.
+    pub fn rejects_locale(&mut self) -> Result<bool, String> {
+        let Some(locale) = self.flags.locale.clone() else {
+            return Ok(false);
+        };
+        let response = self.session.api.request(
+            "parseCommandLine",
+            json!({ "commandLine": ["--locale", locale] }),
+        )?;
+        Ok(!api::diagnostics("parseCommandLine", response.get("errors"))?.is_empty())
+    }
+
+    /// Whether any project of the build has a source with an operator scope.
+    pub fn has_scopes(&mut self) -> Result<bool, String> {
+        let (order, _) = self.build_order()?;
+        self.prepare(&order)?;
+        for project in &order {
+            let Some(definition) = &project.definition else {
+                continue;
+            };
+            for name in self.source_order(definition) {
+                let files = &mut self.session.files;
+                if files.is_user_source(&name)
+                    && files
+                        .get(&name)
+                        .is_some_and(|file| file.transformed.is_some())
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// The projects named on the command line, as config files.
@@ -825,9 +1392,17 @@ impl Builder {
                 reference_paths: Vec::new(),
                 config_errors: false,
                 build_info: None,
+                include_directories: Vec::new(),
             });
         }
-        let parsed = cli::parse_config_file(&mut self.session.api, config)?;
+        let response = self.session.api.request_with(
+            "parseConfigFile",
+            json!({ "file": config }),
+            &mut ConfigReads {
+                configs: &mut self.config_files,
+            },
+        )?;
+        let parsed = Parsed::from_response("parseConfigFile", &response)?;
         let directory = Path::new(config)
             .parent()
             .map(|dir| dir.to_string_lossy().into_owned())
@@ -880,6 +1455,10 @@ impl Builder {
             reference_paths,
             config_errors: !parsed.errors.is_empty(),
             build_info,
+            include_directories: cli::include_directories(Path::new(config), &parsed.raw)
+                .iter()
+                .map(|directory| directory.to_string_lossy().into_owned())
+                .collect(),
         })
     }
 
@@ -935,16 +1514,94 @@ impl Builder {
         Ok(())
     }
 
-    /// The build's build info on disk as tsover reads it, until dropped.
-    fn stock_view(&self) -> StockView {
-        StockView::present(&self.build_infos, self.rewrite_operators)
+    /// The projects one build request looks at: `config` and everything it
+    /// references, or the whole build.
+    fn scope(&self, config: Option<&str>) -> Vec<Project> {
+        let Some(config) = config else {
+            return self.order.clone();
+        };
+        let mut wanted: HashSet<&str> = HashSet::from([config]);
+        // Upstream comes first, so walking back finds every reference.
+        for project in self.order.iter().rev() {
+            if wanted.contains(project.config.as_str()) {
+                wanted.extend(project.references.iter().map(String::as_str));
+            }
+        }
+        self.order
+            .iter()
+            .filter(|project| wanted.contains(project.config.as_str()))
+            .cloned()
+            .collect()
     }
 
-    fn status_line(&self, message: &str, out: &mut impl Write) -> io::Result<()> {
+    /// The build's build info that exists, as tsover reads it.
+    fn served_build_infos(&self) -> Vec<(PathBuf, String, SystemTime)> {
+        self.build_infos
+            .iter()
+            .filter_map(|path| {
+                let text = fs::read_to_string(path).ok()?;
+                let modified = fs::metadata(path).and_then(|data| data.modified()).ok()?;
+                let served = served_build_info(&text, self.rewrite_operators)?;
+                Some((PathBuf::from(path), served, modified))
+            })
+            .collect()
+    }
+
+    /// A private view of the file system where the build's build info reads
+    /// the way tsover reads it: made once per build and brought up to date
+    /// for each query. `None` when no view can be made here.
+    fn status_view(&mut self) -> Option<&status_view::View> {
+        if self.view.is_none() {
+            let directories: Vec<PathBuf> = self
+                .order
+                .iter()
+                .flat_map(|project| [Some(&project.config), project.build_info.as_ref()])
+                .flatten()
+                .filter_map(|path| Some(Path::new(path).parent()?.to_path_buf()))
+                .collect();
+            self.view = status_view::View::create(Path::new(self.cwd()), &directories).ok();
+        }
+        let build_infos = self.served_build_infos();
+        if self.view.as_mut()?.show(&build_infos).is_err() {
+            self.view = None;
+        }
+        self.view.as_ref()
+    }
+
+    /// The command line's compiler options, as flags.
+    fn option_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        for (option, value) in &self.flags.compiler_options {
+            args.push(format!("--{option}"));
+            args.push((value == &Value::Bool(true)).to_string());
+        }
+        args
+    }
+
+    /// Removes build info of `projects` that tsover did not write in this
+    /// mode. Its outputs are about to be replaced, and if the build stops
+    /// halfway it must not call them up to date. The orchestrator rebuilds
+    /// such projects either way.
+    fn forget_foreign_build_info(&self, projects: &[Project]) {
+        for path in projects
+            .iter()
+            .filter_map(|project| project.build_info.as_ref())
+        {
+            let own = fs::read_to_string(path)
+                .map(|text| is_own(&text, self.rewrite_operators))
+                .unwrap_or(true);
+            if !own {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    fn status_line(&self, message: &str, out: &mut impl Write) -> Result<(), String> {
         if self.flags.has("--quiet") {
             return Ok(());
         }
         out.write_all(report::status(message, self.flags.pretty()).as_bytes())
+            .map_err(|error| error.to_string())
     }
 
     /// Builds everything once. Diagnostics are printed as they come.
@@ -952,6 +1609,8 @@ impl Builder {
         self.session.files.clear();
         self.reads.clear();
         self.writes.clear();
+        self.statistics = Statistics::default();
+        self.view = None;
         let (order, cyclic) = self.build_order()?;
         self.prepare(&order)?;
         let verbose = self.flags.has("--verbose");
@@ -965,11 +1624,13 @@ impl Builder {
                     )
                 })
                 .collect();
-            self.status_line(&format!("Projects in this build: {list}"), out)
-                .map_err(|error| error.to_string())?;
+            self.status_line(&format!("Projects in this build: {list}"), out)?;
         }
         // A cycle is reported for the whole build, which then builds nothing.
         if !self.flags.per_project() || cyclic {
+            if !cyclic {
+                self.forget_foreign_build_info(&order);
+            }
             let step = self.build_request(None, &[])?;
             self.print_step(&step, out)?;
             return Ok(Outcome {
@@ -990,31 +1651,32 @@ impl Builder {
                 // what its references reported already.
                 continue;
             }
-            if verbose && !solution && self.flags.has("--stopbuildonerrors") {
-                // A dry run cannot know that an upstream project just failed.
+            if !solution && self.flags.has("--stopbuildonerrors") {
+                // The orchestrator cannot know that an upstream project's
+                // JavaScript failed to write, nor can a dry run.
                 let blocker = project
                     .references
                     .iter()
                     .zip(&project.reference_paths)
                     .find_map(|(config, path)| failed.get(config).map(|own| (path, *own)));
                 if let Some((path, own_errors)) = blocker {
-                    let relative = report::relative_path(&project.config, self.cwd());
-                    let dependency = report::relative_path(path, self.cwd());
-                    let reason = if own_errors {
-                        "has errors"
-                    } else {
-                        "was not built"
-                    };
-                    self.status_line(
-                        &format!("Project '{relative}' can't be built because its dependency '{dependency}' {reason}"),
-                        out,
-                    )
-                    .map_err(|error| error.to_string())?;
-                    self.status_line(
-                        &format!("Skipping build of project '{relative}' because its dependency '{dependency}' {reason}"),
-                        out,
-                    )
-                    .map_err(|error| error.to_string())?;
+                    if verbose {
+                        let relative = report::relative_path(&project.config, self.cwd());
+                        let dependency = report::relative_path(path, self.cwd());
+                        let reason = if own_errors {
+                            "has errors"
+                        } else {
+                            "was not built"
+                        };
+                        self.status_line(
+                            &format!("Project '{relative}' can't be built because its dependency '{dependency}' {reason}"),
+                            out,
+                        )?;
+                        self.status_line(
+                            &format!("Skipping build of project '{relative}' because its dependency '{dependency}' {reason}"),
+                            out,
+                        )?;
+                    }
                     failed.insert(project.config.clone(), false);
                     status = status.max(1);
                     continue;
@@ -1022,8 +1684,7 @@ impl Builder {
             }
             if verbose && !solution {
                 for line in self.verbose_status(&project.config) {
-                    self.status_line(&line, out)
-                        .map_err(|error| error.to_string())?;
+                    self.status_line(&line, out)?;
                 }
             }
             if self.force_each {
@@ -1031,12 +1692,17 @@ impl Builder {
                     let _ = fs::remove_file(path);
                 }
             }
+            self.forget_foreign_build_info(std::slice::from_ref(project));
             let mut step = self.build_request(Some(&project.config), &reported)?;
             // An upstream project with errors is checked and emitted again by
             // every request that includes it; it was listed the first time.
             step.written.retain(|file| listed.insert(file.clone()));
+            let root_files = project.root_files();
+            let built = step.reads.iter().any(|read| root_files.contains(read));
             let names = match &project.definition {
-                Some(definition) if step.written.len() > 1 || self.flags.has("--listfiles") => {
+                Some(definition)
+                    if step.written.len() > 1 || (built && self.flags.has("--listfiles")) =>
+                {
                     self.source_order(definition)
                 }
                 _ => Vec::new(),
@@ -1045,14 +1711,16 @@ impl Builder {
                 order_outputs(&mut step.written, &names);
             }
             self.print_step(&step, out)?;
-            // The files of a program that was built, as stock `tsc` lists them.
-            let root_files = project.root_files();
-            if self.flags.has("--listfiles")
-                && step.reads.iter().any(|read| root_files.contains(read))
-            {
+            // The files of a program that was built, as stock `tsc` lists and
+            // explains them.
+            if built && self.flags.has("--listfiles") {
                 for name in &names {
                     writeln!(out, "{name}").map_err(|error| error.to_string())?;
                 }
+            }
+            if built && self.flags.has("--explainfiles") {
+                out.write_all(self.explain_files(project).as_bytes())
+                    .map_err(|error| error.to_string())?;
             }
             if step.diagnostics.iter().any(Diagnostic::is_error) {
                 failed.insert(project.config.clone(), true);
@@ -1066,10 +1734,23 @@ impl Builder {
         })
     }
 
+    /// What `--explainFiles` prints for one project, from the stock
+    /// compiler, which explains the program without building it.
+    fn explain_files(&self, project: &Project) -> String {
+        let mut command = Command::new(&self.session.compiler);
+        command
+            .args(["-p", &project.config, "--explainFiles", "--listFilesOnly"])
+            .args(self.option_args());
+        run_stock(command, self.cwd(), None)
+            .map(|output| output.stdout)
+            .unwrap_or_default()
+    }
+
     fn host<'a>(
         session: &'a mut Session,
         phase: Phase,
         build_infos: &'a HashSet<String>,
+        config_files: &'a HashSet<String>,
         sources: &'a SourceDirs,
         scratch: &'a mut Scratch,
         rewrite_operators: bool,
@@ -1081,37 +1762,41 @@ impl Builder {
                 files,
                 phase,
                 build_infos,
+                config_files,
                 sources,
                 checked: &mut scratch.checked,
                 runtime: &mut scratch.runtime,
                 held: &mut scratch.held,
+                staged: &mut scratch.staged,
                 written: &mut scratch.written,
                 reads: &mut scratch.reads,
-                errors: &mut scratch.errors,
                 rewrite_operators,
             },
         )
     }
 
-    /// The project's files in program order, which is the order stock `tsc`
-    /// lists what it emitted. The orchestrator writes files in parallel.
-    fn source_order(&mut self, definition: &Value) -> Vec<String> {
-        let mut scratch = Scratch::default();
+    /// Creates a program for `definition` with the file system as `phase`
+    /// sees it. Returns the snapshot and the program's handle.
+    fn snapshot(
+        &mut self,
+        definition: &Value,
+        phase: Phase,
+        scratch: &mut Scratch,
+    ) -> Result<(Value, Option<Value>), String> {
         let (api, mut host) = Self::host(
             &mut self.session,
-            Phase::Plain,
+            phase,
             &self.build_infos,
+            &self.config_files,
             &self.sources,
-            &mut scratch,
+            scratch,
             self.rewrite_operators,
         );
-        let Ok(response) = api.request_with(
+        let response = api.request_with(
             "createSnapshot",
             json!({ "createPrograms": [definition] }),
             &mut host,
-        ) else {
-            return Vec::new();
-        };
+        )?;
         let snapshot = response.get("snapshot").cloned().unwrap_or(Value::Null);
         let handle = response
             .get("projects")
@@ -1119,24 +1804,42 @@ impl Builder {
             .and_then(|projects| projects.first())
             .and_then(|project| project.get("handle"))
             .cloned();
-        let names = match handle {
-            Some(handle) => {
-                source_file_names(&mut self.session.api, &snapshot, &handle).unwrap_or_default()
-            }
-            None => Vec::new(),
-        };
+        Ok((snapshot, handle))
+    }
+
+    fn release(&mut self, snapshot: Value) {
         if !snapshot.is_null() {
             let _ = self
                 .session
                 .api
                 .request("release", json!({ "snapshot": snapshot }));
         }
+    }
+
+    /// The project's files in program order, which is the order stock `tsc`
+    /// lists what it emitted. The orchestrator writes files in parallel.
+    fn source_order(&mut self, definition: &Value) -> Vec<String> {
+        let Ok((snapshot, handle)) =
+            self.snapshot(definition, Phase::Plain, &mut Scratch::default())
+        else {
+            return Vec::new();
+        };
+        let names = match handle {
+            Some(handle) => {
+                source_file_names(&mut self.session.api, &snapshot, &handle).unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
+        self.release(snapshot);
         names
     }
 
     /// One `build` request, for one project (and what it references) or
     /// everything. Diagnostics in `already_reported` were printed for an
     /// upstream project that the orchestrator checked again.
+    ///
+    /// Build info the compiler wrote is only put on disk once every file it
+    /// describes is written; otherwise the build info at its path goes.
     fn build_request(
         &mut self,
         project: Option<&str>,
@@ -1147,28 +1850,42 @@ impl Builder {
         if let Some(project) = project {
             params["project"] = json!(project);
         }
-        let response = {
+        let answer = {
             let (api, mut host) = Self::host(
                 &mut self.session,
                 Phase::Build,
                 &self.build_infos,
+                &self.config_files,
                 &self.sources,
                 &mut scratch,
                 self.rewrite_operators,
             );
-            api.request_with("build", params, &mut host)?
+            api.request_with("build", params, &mut host)
+        }
+        .and_then(|response| {
+            let status = response
+                .get("status")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| api::malformed("build"))?;
+            let raw = api::diagnostics("build", response.get("diagnostics"))?;
+            Ok((status as i32, raw, response.get("statistics").cloned()))
+        });
+        let (status, raw, statistics) = match answer {
+            Ok(answer) => answer,
+            Err(error) => {
+                forget_staged(&scratch.staged);
+                return Err(error);
+            }
         };
-        let mut status = response
-            .get("status")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| api::malformed("build"))? as i32;
-        let raw = api::list(
-            "build",
-            response.get("diagnostics").cloned().unwrap_or(Value::Null),
-        )?;
+        self.statistics.add(statistics.as_ref());
 
+        let raw_errors = raw
+            .iter()
+            .any(|diagnostic| diagnostic.get("category").and_then(Value::as_i64) == Some(1));
         let mut diagnostics = report::convert_all(&raw, &mut self.session.files, true);
         diagnostics.dedup();
+        // Errors about the checked rewrite that tsover explains away.
+        let explained_away = raw_errors && !diagnostics.iter().any(Diagnostic::is_error);
         for old in already_reported {
             if let Some(index) = diagnostics.iter().position(|new| new == old) {
                 diagnostics.remove(index);
@@ -1177,55 +1894,61 @@ impl Builder {
         let Scratch {
             checked,
             mut held,
+            staged,
             mut written,
             reads,
-            errors,
             ..
         } = scratch;
-        diagnostics.extend(errors);
 
-        if !held.is_empty() {
-            let replaced = self.replace_javascript(&checked, &mut held, &mut diagnostics)?;
-            let mut unwritten = HashSet::new();
-            for (output, replaced) in held.iter().zip(replaced) {
-                let result = if replaced {
-                    cli::write_output(output)
-                } else {
-                    // The held text is only for the type checker. Writing it
-                    // would ship code that does not run.
-                    Err(cli::write_error(format!(
-                        "Could not write file '{}': tsover cannot emit it from the original source.",
-                        output.file
-                    )))
-                };
-                if let Err(error) = result {
+        let maps = if checked.is_empty() || held.is_empty() {
+            Ok(Vec::new())
+        } else {
+            self.replace_javascript(project, &checked, &mut held)
+        };
+        let maps = match maps {
+            Ok(maps) => maps,
+            Err(error) => {
+                forget_staged(&staged);
+                return Err(error);
+            }
+        };
+        let mut complete = true;
+        for output in held.iter().chain(&maps) {
+            match cli::write_output(output) {
+                Ok(()) if !written.contains(&output.file) => written.push(output.file.clone()),
+                Ok(()) => {}
+                Err(error) => {
                     diagnostics.push(error);
-                    unwritten.insert(output.file.clone());
+                    complete = false;
                 }
             }
-            if !unwritten.is_empty() {
-                // The build info written meanwhile says these were emitted.
-                for path in written
-                    .iter()
-                    .filter(|path| self.build_infos.contains(*path))
-                {
-                    let _ = fs::remove_file(path);
-                    unwritten.insert(path.clone());
+        }
+        for (path, text) in latest(staged) {
+            let committed = match text.filter(|_| complete) {
+                Some(text) => {
+                    commit_build_info(&path, &text).map_err(|error| diagnostics.push(error))
+                }
+                None => Err(()),
+            };
+            match committed {
+                Ok(()) => written.push(path),
+                Err(()) => {
+                    let _ = fs::remove_file(&path);
                 }
             }
-            written.retain(|file| !unwritten.contains(file));
         }
         self.reads.extend(reads.iter().cloned());
         self.writes.extend(written.iter().cloned());
 
         let has_errors = diagnostics.iter().any(Diagnostic::is_error);
-        // Errors the middleware explained away do not fail the build, and
-        // errors it found itself do.
-        if matches!(status, 1 | 2) && !has_errors {
-            status = 0;
-        } else if status == 0 && has_errors {
-            status = 2;
-        }
+        // A build that failed only for errors tsover explains away
+        // succeeded, and one with errors tsover found itself failed. A build
+        // whose outputs were skipped stays failed.
+        let status = match status {
+            2 if explained_away && !has_errors => 0,
+            0 if has_errors => 2,
+            status => status,
+        };
         Ok(Step {
             status,
             diagnostics,
@@ -1236,27 +1959,32 @@ impl Builder {
 
     /// Replaces JavaScript the orchestrator emitted from checked rewrites
     /// with what the compiler emits for the original text, or for the
-    /// runtime rewrite with `--rewriteOperators`. Returns which of `held`
-    /// were replaced.
+    /// runtime rewrite with `--rewriteOperators`. Outputs are told apart by
+    /// the source they come from: the compiler names the outputs of each
+    /// rewritten source. Returns the source maps of replaced files, which
+    /// replace the ones written while building.
     fn replace_javascript(
         &mut self,
+        request: Option<&str>,
         checked: &Rewritten,
         held: &mut [Output],
-        diagnostics: &mut Vec<Diagnostic>,
-    ) -> Result<Vec<bool>, String> {
+    ) -> Result<Vec<Output>, String> {
         let mut pending: HashMap<String, usize> = held
             .iter()
             .enumerate()
             .map(|(index, output)| (output.file.clone(), index))
             .collect();
-        let mut replaced = vec![false; held.len()];
+        let mut remaining: HashSet<String> = checked.names().cloned().collect();
+        let mut maps = Vec::new();
         let phase = if self.rewrite_operators {
             Phase::Runtime
         } else {
             Phase::Plain
         };
-        for project in self.order.clone() {
-            if pending.is_empty() {
+        // The project a request is for comes last, and is the likeliest to
+        // have been built.
+        for project in self.scope(request).into_iter().rev() {
+            if remaining.is_empty() {
                 break;
             }
             let Some(mut definition) = project.definition else {
@@ -1266,37 +1994,17 @@ impl Builder {
             // original operators are no reason to hold JavaScript back.
             definition["compilerOptions"]["noEmitOnError"] = json!(false);
             let mut scratch = Scratch::default();
-            let (snapshot, handle) = {
-                let (api, mut host) = Self::host(
-                    &mut self.session,
-                    phase,
-                    &self.build_infos,
-                    &self.sources,
-                    &mut scratch,
-                    self.rewrite_operators,
-                );
-                let response = api.request_with(
-                    "createSnapshot",
-                    json!({ "createPrograms": [definition] }),
-                    &mut host,
-                )?;
-                let snapshot = response.get("snapshot").cloned().unwrap_or(Value::Null);
-                let handle = response
-                    .get("projects")
-                    .and_then(Value::as_array)
-                    .and_then(|projects| projects.first())
-                    .and_then(|project| project.get("handle"))
-                    .cloned();
-                (snapshot, handle)
-            };
+            let (snapshot, handle) = self.snapshot(&definition, phase, &mut scratch)?;
             let runtime = scratch.runtime;
             let result = (|| -> Result<(), String> {
                 let Some(handle) = handle else {
                     return Ok(());
                 };
                 let names = source_file_names(&mut self.session.api, &snapshot, &handle)?;
-                let rewritten: Vec<&String> =
-                    names.iter().filter(|name| checked.contains(name)).collect();
+                let rewritten: Vec<&String> = names
+                    .iter()
+                    .filter(|name| remaining.remove(*name))
+                    .collect();
                 if rewritten.is_empty() {
                     return Ok(());
                 }
@@ -1314,61 +2022,45 @@ impl Builder {
                     runtime.remap(&mut output, &self.sources);
                     if let Some(index) = pending.remove(&output.file) {
                         held[index].text = output.text;
-                        replaced[index] = true;
-                    } else if let Some(javascript) = output.file.strip_suffix(".map") {
-                        // The map of a replaced file was written already.
-                        if replacing.contains(javascript) {
-                            if let Err(error) = cli::write_output(&output) {
-                                diagnostics.push(error);
-                            }
-                        }
+                    } else if output
+                        .file
+                        .strip_suffix(".map")
+                        .is_some_and(|javascript| replacing.contains(javascript))
+                    {
+                        maps.push(output);
                     }
                 }
                 Ok(())
             })();
-            if !snapshot.is_null() {
-                let _ = self
-                    .session
-                    .api
-                    .request("release", json!({ "snapshot": snapshot }));
-            }
+            self.release(snapshot);
             result?;
         }
-        Ok(replaced)
+        Ok(maps)
     }
 
     /// The `--verbose` status lines for one project.
     ///
     /// The orchestrator's own status lines never reach the API client. They
-    /// come from the stock compiler instead: a dry build of the project tells
-    /// why it is or is not up to date, given everything built before it.
-    fn verbose_status(&self, config: &str) -> Vec<String> {
-        let mut command = Command::new(&self.upstream_exe);
-        command
-            .args(["--build", config, "--verbose", "--dry", "--pretty", "false"])
-            .current_dir(&self.session.cwd_text);
+    /// come from the stock compiler instead: a dry build of the project, in
+    /// a view where build info reads the way tsover reads it, tells why it is
+    /// or is not up to date, given everything built before it.
+    fn verbose_status(&mut self, config: &str) -> Vec<String> {
+        let mut command = Command::new(&self.session.compiler);
+        command.args(["--build", "--verbose", "--dry", "--pretty", "false"]);
         for flag in ["--force", "--stopbuildonerrors"] {
             if self.flags.has(flag) {
                 command.arg(flag);
             }
         }
-        for (option, value) in &self.flags.compiler_options {
-            command.arg(format!("--{option}"));
-            command.arg(if value == &Value::Bool(true) {
-                "true"
-            } else {
-                "false"
-            });
-        }
-        let output = {
-            let _view = self.stock_view();
-            command.output()
-        };
-        let Ok(output) = output else {
+        command.args(self.option_args());
+        let cwd = self.cwd().to_string();
+        let view = self.status_view();
+        command.arg(view.map_or_else(|| config.to_string(), |view| view.argument(config)));
+        let Some(output) = run_stock(command, &cwd, view) else {
             return Vec::new();
         };
-        let text = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\u{1}");
-        let relative = report::relative_path(config, &self.session.cwd_text);
+        let text = output.stdout.replace("\r\n", "\u{1}");
+        let relative = report::relative_path(config, self.cwd());
         let mine = format!("Project '{relative}'");
         let mut lines = Vec::new();
         for block in text.split("\n\n") {
@@ -1417,7 +2109,8 @@ impl Builder {
         result.map_err(|error| error.to_string())
     }
 
-    /// The error summary after a build that is not watched.
+    /// The error summary after a build that is not watched, and the build's
+    /// counts with `--diagnostics`.
     pub fn print_summary(&mut self, outcome: &Outcome, out: &mut impl Write) -> io::Result<()> {
         // Even `--quiet` ends with the error summary.
         if self.flags.pretty() {
@@ -1433,6 +2126,9 @@ impl Builder {
             };
             printer.summary(&errors, out)?;
         }
+        if self.flags.has("--diagnostics") || self.flags.has("--extendeddiagnostics") {
+            cli::print_statistics(&self.statistics.lines(), out)?;
+        }
         out.flush()
     }
 
@@ -1447,6 +2143,9 @@ impl Builder {
                     .directories
                     .push(directory.to_string_lossy().into_owned());
             }
+            inputs
+                .directories
+                .extend(project.include_directories.iter().cloned());
             inputs.files.extend(project.root_files());
             let options = project.options();
             inputs.outputs.extend(
@@ -1455,6 +2154,7 @@ impl Builder {
                     .filter_map(|key| options.get(*key)?.as_str().map(str::to_string)),
             );
         }
+        inputs.files.extend(self.config_files.iter().cloned());
         Ok(inputs)
     }
 
@@ -1559,11 +2259,40 @@ mod tests {
         let value: Value = serde_json::from_str(&clean).unwrap();
         assert_eq!(value["compilerOptions"]["lib"], json!(["ES2022"]));
 
-        let first = "{\"lib\": [\n  \"TSOVER\",\n  \"dom\"\n]}";
+        let first = "{\"compilerOptions\": {\"lib\": [\n  \"TSOVER\",\n  \"dom\"\n]}}";
         let value: Value = serde_json::from_str(&without_tsover_lib(first).unwrap()).unwrap();
-        assert_eq!(value["lib"], json!(["dom"]));
-        assert_eq!(without_tsover_lib("{\"lib\": [\"dom\"]}"), None);
+        assert_eq!(value["compilerOptions"]["lib"], json!(["dom"]));
+        assert_eq!(
+            without_tsover_lib("{\"compilerOptions\": {\"lib\": [\"dom\"]}}"),
+            None
+        );
         assert_eq!(without_tsover_lib("{\"name\": \"tsover\"}"), None);
+    }
+
+    #[test]
+    fn reads_configs_with_comments_like_the_compiler() {
+        // Comments anywhere, single quotes and trailing commas.
+        let config = "{\n  // options\n  \"compilerOptions\" /* here */ : {\n    'lib': [\"tsover\", /* x */ \"ES2022\",],\n  },\n}";
+        let clean = without_tsover_lib(config).unwrap();
+        assert_eq!(clean.len(), config.len());
+        assert!(!clean.contains("tsover"), "{clean}");
+        assert!(clean.contains("\"ES2022\""), "{clean}");
+        // A comment that mentions the entry is not the entry.
+        let commented = "{\"compilerOptions\": {\"lib\": [/* \"tsover\" */ \"dom\"]}}";
+        assert_eq!(without_tsover_lib(commented), None);
+    }
+
+    #[test]
+    fn leaves_lib_entries_outside_compiler_options_alone() {
+        for text in [
+            "{\"lib\": [\"tsover\"]}",
+            "{\"compilerOptions\": {\"paths\": {\"lib\": [\"tsover\"]}}}",
+            "{\"other\": {\"compilerOptions\": {\"lib\": [\"tsover\"]}}}",
+            "[\"tsover\"]",
+            "{\"compilerOptions\": {\"lib\": \"tsover\"}}",
+        ] {
+            assert_eq!(without_tsover_lib(text), None, "{text}");
+        }
     }
 
     #[test]
@@ -1591,6 +2320,82 @@ mod tests {
         // A missing or malformed value is the stock compiler's to report.
         assert!(Flags::parse(&strings(&["--builders", "oops"])).unknown);
         assert!(Flags::parse(&strings(&["--checkers"])).unknown);
+        let flags = Flags::parse(&strings(&["--locale", "pl", "--explainFiles"]));
+        assert_eq!(flags.locale.as_deref(), Some("pl"));
+        assert!(flags.stock_output && flags.per_project());
+    }
+
+    #[test]
+    fn a_status_view_shows_build_info_as_served_and_changes_nothing() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("unit")
+            .join("status-view");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("out")).unwrap();
+        fs::write(root.join("a.ts"), "source").unwrap();
+        let info = root.join("out").join("info");
+        fs::write(&info, "real").unwrap();
+        let modified = fs::metadata(&info).unwrap().modified().unwrap();
+        let served = [(info.clone(), "served".to_string(), modified)];
+        // Without links (Windows can forbid them), there is no view.
+        let Ok(mut view) = status_view::View::create(&root, &[root.join("out")]) else {
+            return;
+        };
+        if view.show(&served).is_err() {
+            return;
+        }
+        let mirrored = PathBuf::from(view.argument(&info.to_string_lossy()));
+        assert_ne!(mirrored, info);
+        assert_eq!(fs::read_to_string(&mirrored).unwrap(), "served");
+        assert_eq!(
+            fs::metadata(&mirrored).unwrap().modified().unwrap(),
+            modified
+        );
+        assert_eq!(
+            fs::read_to_string(view.cwd().join("a.ts")).unwrap(),
+            "source"
+        );
+        assert_eq!(view.argument("out/info"), "out/info");
+        let slashes = |path: &Path| path.to_string_lossy().replace('\\', "/");
+        assert_eq!(
+            view.restore(&format!(
+                "'{}' and '{}'",
+                slashes(&mirrored),
+                slashes(view.cwd())
+            )),
+            format!("'{}' and '{}'", slashes(&info), slashes(&root))
+        );
+        // What changes in the real tree shows after the next update.
+        fs::write(root.join("out").join("a.js"), "output").unwrap();
+        fs::remove_file(root.join("a.ts")).unwrap();
+        let served = [(info.clone(), "newer".to_string(), modified)];
+        view.show(&served).unwrap();
+        assert_eq!(fs::read_to_string(&mirrored).unwrap(), "newer");
+        let out = PathBuf::from(view.argument(&root.join("out").to_string_lossy()));
+        assert_eq!(fs::read_to_string(out.join("a.js")).unwrap(), "output");
+        assert!(fs::symlink_metadata(view.cwd().join("a.ts")).is_err());
+        fs::write(root.join("a.ts"), "source").unwrap();
+        drop(view);
+        assert_eq!(fs::read_to_string(&info).unwrap(), "real");
+        assert_eq!(fs::read_to_string(root.join("a.ts")).unwrap(), "source");
+        assert!(!mirrored.exists());
+    }
+
+    #[test]
+    fn staged_build_info_keeps_the_last_text_per_file() {
+        let staged = vec![
+            ("a".to_string(), Some("1".to_string())),
+            ("b".to_string(), None),
+            ("a".to_string(), Some("2".to_string())),
+        ];
+        assert_eq!(
+            latest(staged),
+            [
+                ("a".to_string(), Some("2".to_string())),
+                ("b".to_string(), None)
+            ]
+        );
     }
 
     #[test]
