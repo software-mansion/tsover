@@ -13,9 +13,9 @@ use oxc_ast::ast::{
     ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget,
     AwaitExpression, BinaryExpression, BindingPattern, CallExpression, ChainElement, Directive,
     Expression, ExpressionStatement, ForStatement, ForStatementInit, Function, IdentifierReference,
-    LogicalExpression, MemberExpression, Program, SequenceExpression, TSEnumDeclaration,
-    TSEnumMember, TSEnumMemberName, UnaryExpression, UpdateExpression, VariableDeclaration,
-    VariableDeclarationKind, VariableDeclarator, YieldExpression,
+    LogicalExpression, MemberExpression, ParenthesizedExpression, Program, SequenceExpression,
+    TSEnumDeclaration, TSEnumMember, TSEnumMemberName, UnaryExpression, UpdateExpression,
+    VariableDeclaration, VariableDeclarationKind, VariableDeclarator, YieldExpression,
 };
 use oxc_ast::AstKind;
 use oxc_ast_visit::{walk, Visit};
@@ -2635,15 +2635,39 @@ impl Untransformer<'_> {
         }
     }
 
-    /// `t += __tsover.any`, the write of a target check mode adds.
+    /// `t += __tsover.any`, the write of a target check mode adds, or the
+    /// second write of a variable assigned an operator expression, `x =
+    /// __tsover.base(__tsover.value) + __tsover.base(__tsover.value)` (or
+    /// `x = __tsover.any + __tsover.any`).
     fn adds_any(&self, write: &AssignmentExpression<'_>) -> bool {
         let right = write.right.span();
+        let text = &self.source[right.start as usize..right.end as usize];
+        let any = text.ends_with(&format!("{SCAFFOLDING_PREFIX}.any"));
+        let value = write.operator == AssignmentOperator::Assign
+            && text.ends_with(&format!("{SCAFFOLDING_PREFIX}.value)"));
         matches!(
             write.operator,
             AssignmentOperator::Addition | AssignmentOperator::Assign
         ) && self.is_ours(right.start)
-            && self.source[right.start as usize..right.end as usize]
-                .ends_with(&format!("{SCAFFOLDING_PREFIX}.any"))
+            && (any || value)
+    }
+
+    /// The value in `(__tsover.value = <value>)`, how check mode passes on
+    /// what a variable is assigned (see `adds_any`), if the rewrite made it.
+    fn slot_value<'c, 'a>(
+        &self,
+        parenthesized: &'c ParenthesizedExpression<'a>,
+    ) -> Option<&'c Expression<'a>> {
+        let Expression::AssignmentExpression(write) = &parenthesized.expression else {
+            return None;
+        };
+        let left = write.left.span();
+        let name = &self.source[left.start as usize..left.end as usize];
+        (write.operator == AssignmentOperator::Assign
+            && self.is_ours(parenthesized.span.start)
+            && self.is_ours(left.start)
+            && name.ends_with(&format!("{SCAFFOLDING_PREFIX}.value")))
+        .then_some(&write.right)
     }
 
     /// The assignment inside `__tsover.widened(x = ..., x = __tsover.any +
@@ -2937,6 +2961,17 @@ impl<'a> Visit<'a> for Untransformer<'_> {
             _ => Vec::new(),
         };
         self.context.extend(entries);
+    }
+
+    fn visit_parenthesized_expression(&mut self, parenthesized: &ParenthesizedExpression<'a>) {
+        let Some(value) = self.slot_value(parenthesized) else {
+            walk::walk_parenthesized_expression(self, parenthesized);
+            return;
+        };
+        let span = value.span();
+        self.push(parenthesized.span.start..span.start, "", EditKind::Prefix);
+        self.visit_expression(value);
+        self.push(span.end..parenthesized.span.end, "", EditKind::Suffix);
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
@@ -3528,6 +3563,18 @@ mod tests {
         assert_eq!(
             untransformed(
                 "f(__tsover.widened(x = __tsover_add(a , b).__tsover_add(), x = __tsover.any + __tsover.any));"
+            ),
+            "f(x = a + b);"
+        );
+        assert_eq!(
+            untransformed(
+                "x = (__tsover.value = __tsover_add(a , b).__tsover_add()), x = __tsover.base(__tsover.value) + __tsover.base(__tsover.value);"
+            ),
+            "x = a + b;"
+        );
+        assert_eq!(
+            untransformed(
+                "f(__tsover.widened(x = (globalThis.__tsover.value = __tsover_add(a , b).__tsover_add()), x = globalThis.__tsover.base(globalThis.__tsover.value) + globalThis.__tsover.base(globalThis.__tsover.value)));"
             ),
             "f(x = a + b);"
         );
