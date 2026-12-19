@@ -1303,6 +1303,36 @@ const cases = {
     );
   },
 
+  // Completions inside an operator expression, with and without symbols:
+  // how many, and what the client can do with the symbol of a local (its
+  // type, and its declaration in the client's tree).
+  async 'symbol-completions'() {
+    const text = "'use tsover'; export let x = 1; const a = ({ p: x }).p + x;\n";
+    return run(
+      async (snapshot, project) => {
+        const { languageService, checker } = project;
+        const seen = [];
+        for (const includeSymbol of [false, true]) {
+          const { entries } = await languageService.getCompletionsAtPosition(
+            file,
+            text.indexOf('p: x'),
+            { includeSymbol },
+          );
+          const x = entries.find((entry) => entry.name === 'x');
+          seen.push([
+            entries.length,
+            x?.kind,
+            x?.symbol?.name ?? null,
+            x?.symbol ? await typeText(checker, await checker.getTypeOfSymbol(x.symbol)) : null,
+            x?.symbol ? (await x.symbol.declarations[0].resolve(project)).getText() : null,
+          ]);
+        }
+        return seen;
+      },
+      { text, options: { lib: ['es5'] }, extra: { prepareAutoImports: file } },
+    );
+  },
+
   // What every position of operator expressions answers: operands, their
   // ends, the operator, parentheses, space and comments around them.
   async 'operator-positions'() {

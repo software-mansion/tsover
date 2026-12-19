@@ -1313,11 +1313,17 @@ impl Core {
         if method == "getSourceFile" {
             return Ok(forward(params, Fix::None));
         }
-        if method == "getCompletionsAtPosition" && params.get("includeSymbol") != Some(&json!(true))
-        {
+        if method == "getCompletionsAtPosition" {
             let position = params.get("position").and_then(Value::as_u64);
             if let (Some(file), Some(position)) = (&file, position) {
                 if file.completes_from_user_text(position as u32) {
+                    if params.get("includeSymbol") == Some(&json!(true)) {
+                        return Ok(Plan::Custom {
+                            method: method.to_string(),
+                            params,
+                            snap,
+                        });
+                    }
                     params["snapshot"] = json!(snap.plain);
                     return Ok(Plan::Forward {
                         method: method.to_string(),

@@ -1109,6 +1109,16 @@ fn prepared_snapshots_complete_with_symbols() {
     assert_eq!(seen, json!([[["a", "a"]], [["a", null]]]));
 }
 
+/// Inside an operator expression, asking for symbols keeps the names in
+/// scope, and each symbol leads to its declaration in the client's tree.
+#[test]
+fn completions_with_symbols_inside_operators_keep_the_scope() {
+    let seen = same_as_stock("symbol-completions", &MODES);
+    assert_eq!(seen[1][2], json!("x"));
+    assert_eq!(seen[1][4], json!("x = 1"));
+    assert_eq!(seen[0][0], seen[1][0]);
+}
+
 /// Every position of operator expressions, their operands' ends, the
 /// operator, parentheses, space and comments, answers what the stock checker
 /// finds there, never the helper the rewrite reads the result from.

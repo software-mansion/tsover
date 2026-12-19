@@ -80,7 +80,7 @@ fn asked_helper<'a>(method: &str, params: &'a Value) -> Option<&'a str> {
 
 /// Every meaning a name can have: completions list values, types and
 /// namespaces.
-const ANY_MEANING: u64 = 111551 | 788968 | 1920;
+pub(super) const ANY_MEANING: u64 = 111551 | 788968 | 1920;
 
 impl Core {
     /// Whether a symbol is one of the helpers: declared only in the helper
