@@ -818,3 +818,48 @@ fn a_config_that_starts_to_apply_is_decided_again() {
         }
     }
 }
+
+/// A run that finds a program plain, then waits for another writer while
+/// the program changes, decides again instead of running the stock
+/// compiler on what it no longer found: `B` is rejected and not written.
+#[cfg(unix)]
+#[test]
+fn an_edit_while_waiting_for_another_writer_is_decided_again() {
+    let config = format!(
+        r#"{{ {}, "files": ["a.ts"] }}"#,
+        decided_options(".", r#", "noEmitOnError": true"#)
+    );
+    for args in [
+        &["-p", ".", "--pretty", "false"][..],
+        &["-b", "--pretty", "false"],
+    ] {
+        for remembered in [false, true] {
+            let name = format!("frontdoor-waited{}{remembered}", args[0]);
+            let directory = project(&name, &[("tsconfig.json", &config), ("a.ts", PLAIN_SUM)]);
+            fs::create_dir(directory.join("out")).unwrap();
+            if remembered {
+                expect_code(&tsover(args, &directory), 0);
+            }
+            let [first, last] = lock_order(&directory);
+            let held = fs::File::open(&last).unwrap();
+            held.lock().unwrap();
+            let mut child = std::process::Command::new(BINARY)
+                .arg("tsc")
+                .args(args)
+                .current_dir(&directory)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            until_locked_elsewhere(&first, &mut child);
+            fs::write(directory.join("a.ts"), B).unwrap();
+            drop(held);
+            let output = child.wait_with_output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains(B_ERROR), "{name}: {stdout}");
+            assert_ne!(output.status.code(), Some(0), "{name}");
+            let declaration = fs::read_to_string(directory.join("out/a.d.ts")).unwrap_or_default();
+            assert!(!declaration.contains("y"), "{name}: {declaration}");
+        }
+    }
+}

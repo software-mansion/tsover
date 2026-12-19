@@ -745,3 +745,48 @@ fn watchers_get_the_forks_warnings() {
         );
     }
 }
+
+/// Ctrl-C stops a watcher that waits for another writer's lock, and frees
+/// the locks it already took.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_wait_for_a_lock_frees_the_others() {
+    for (args, incremental) in [
+        (&["-p", ".", "-w"][..], false),
+        (&["-p", ".", "-w"], true),
+        (&["-b", "-w"], false),
+    ] {
+        let name = format!("watch-interrupted-wait{}{incremental}", args[0]);
+        let directory = common::project(
+            &name,
+            &[
+                (
+                    "tsconfig.json",
+                    &common::options_with(&format!(r#", "incremental": {incremental}"#)),
+                ),
+                ("a.ts", "export const x = Number(1) + 2;\n"),
+            ],
+        );
+        fs::create_dir(directory.join("out")).unwrap();
+        let [first, last] = common::lock_order(&directory);
+        let held = fs::File::open(&last).unwrap();
+        held.lock().unwrap();
+        let mut watcher = Watcher::start(args, &directory);
+        common::until_locked_elsewhere(&first, &mut watcher.child);
+        let status = Command::new("kill")
+            .args(["-INT", &watcher.child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let deadline = Instant::now() + WAIT;
+        while watcher.child.try_wait().unwrap().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "{name}: the watcher did not stop"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(fs::File::open(&first).unwrap().try_lock().is_ok(), "{name}");
+        drop(held);
+    }
+}

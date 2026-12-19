@@ -233,13 +233,30 @@ pub struct Plain {
     pub locks: Vec<PathBuf>,
     /// Where it writes.
     pub written: Vec<PathBuf>,
+    /// The looks the finding rests on, each with what it saw ([`seen`]).
+    rests_on: Vec<(Lookup, String)>,
+}
+
+impl Plain {
+    /// Whether every look the finding rests on still sees what it saw: what
+    /// a run that waited for other writers checks before it writes.
+    pub fn still_holds(&self) -> bool {
+        self.rests_on
+            .iter()
+            .all(|((method, path), then)| seen(method, Path::new(path)) == *then)
+    }
 }
 
 impl From<&Evidence> for Plain {
     fn from(evidence: &Evidence) -> Self {
+        let lookups = evidence.lookups.iter().flatten();
         Self {
             locks: evidence.locks.clone(),
             written: evidence.written.clone(),
+            rests_on: lookups
+                .filter(|((_, path), _)| !is_build_info(path))
+                .map(|(lookup, then)| (lookup.clone(), then.clone()))
+                .collect(),
         }
     }
 }
@@ -275,7 +292,10 @@ impl Known {
             match (fields.next()?, fields.next()?, fields.next()) {
                 ("lock", path, None) => plain.locks.push(PathBuf::from(path)),
                 ("out", path, None) => plain.written.push(PathBuf::from(path)),
-                (method, then, Some(path)) if seen(method, Path::new(path)) == then => {}
+                (method, then, Some(path)) if seen(method, Path::new(path)) == then => {
+                    let lookup = (method.to_string(), path.to_string());
+                    plain.rests_on.push((lookup, then.to_string()));
+                }
                 _ => return None,
             }
         }
@@ -453,8 +473,9 @@ pub fn answer(stock: &Stock, line: &CommandLine, kind: Kind) -> Handover {
     if line.rewrite_operators {
         return Handover::Takeover;
     }
-    match Known::new(kind, &line.words).recall() {
-        Some(plain) => Handover::Answered(cli::exec_plain(&stock.compiler, &line.stock, &plain)),
+    let plain = Known::new(kind, &line.words).recall();
+    match plain.and_then(|plain| cli::exec_plain(&stock.compiler, &line.stock, &plain)) {
+        Some(code) => Handover::Answered(code),
         None => Handover::Takeover,
     }
 }

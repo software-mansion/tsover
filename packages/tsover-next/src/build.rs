@@ -410,31 +410,40 @@ fn build_through_tsover(
 ) -> i32 {
     let known = handover::Known::new(handover::Kind::Build, args);
     let needed_before = known.needed_before();
-    let remember = match needed_before {
+    let mut remember = match needed_before {
         true => Remember::No,
         false => Remember::Yes,
     };
-    let mut builder = match Builder::start(upstream, args, flags, rewrite_operators, remember) {
-        Ok(builder) => builder,
-        Err(error) => {
-            eprintln!("tsover: {error}");
-            return 1;
+    let mut builder = loop {
+        let started = Builder::start(upstream, args, flags.clone(), rewrite_operators, remember);
+        let mut builder = match started {
+            Ok(builder) => builder,
+            Err(error) => {
+                eprintln!("tsover: {error}");
+                return 1;
+            }
+        };
+        match builder.stock_answers() {
+            Ok(true) => {
+                let evidence = builder.plain_evidence();
+                drop(builder);
+                match cli::run_plain(upstream, stock, &known, &mut remember, evidence) {
+                    Some(code) => return code,
+                    None => continue,
+                }
+            }
+            Ok(false) => {
+                if !needed_before {
+                    known.needed();
+                }
+                break builder;
+            }
+            Err(error) => {
+                eprintln!("tsover: {error}");
+                return 1;
+            }
         }
     };
-    match builder.stock_answers() {
-        Ok(true) => {
-            let evidence = builder.plain_evidence();
-            drop(builder);
-            let plain = cli::remember_plain(&known, evidence);
-            return cli::exec_plain(&cli::stock_compiler(upstream), stock, &plain);
-        }
-        Ok(false) if !needed_before => known.needed(),
-        Ok(false) => {}
-        Err(error) => {
-            eprintln!("tsover: {error}");
-            return 1;
-        }
-    }
     if builder.flags.has("--dry") {
         return dry_run(builder, stock);
     }
@@ -2497,7 +2506,7 @@ impl Builder {
         };
         self.prepare(&order)?;
         let directories: Vec<PathBuf> = order.iter().flat_map(Project::lock_directories).collect();
-        let _locks = cli::lock_projects(&directories)?;
+        let _locks = cli::lock_projects(&directories, self.session.cancelled)?;
         let verbose = self.flags.has("--verbose");
         if verbose {
             let list: String = order
