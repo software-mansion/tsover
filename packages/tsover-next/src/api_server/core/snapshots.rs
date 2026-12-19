@@ -189,6 +189,7 @@ impl Core {
             disabled: HashSet::new(),
             pins: HashMap::new(),
             used: Mutex::new(Vec::new()),
+            stand_ins: Mutex::new(HashMap::new()),
         };
         let previous = base.as_ref().map(|base| &**base.snap);
         let found = self

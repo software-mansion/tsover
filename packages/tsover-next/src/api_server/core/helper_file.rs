@@ -19,10 +19,11 @@ use std::sync::OnceLock;
 /// The name of the file in its directory.
 const NAME: &str = "tsover-helpers.d.ts";
 
-/// A binary expression no rewrite made, where the checker answers its
-/// unknown signature: what the stock checker answers for an operator
-/// expression, whose rewrite is a call. tsover asks here when the file has
-/// no binary expression of its own (see [`FilePair::counterpart`]).
+/// A binary expression, where the checker answers its unknown signature:
+/// what the stock checker answers for an operator expression, whose rewrite
+/// is a call. The binary expressions of a rewritten file may not answer it
+/// (the value of an assignment the rewrite makes, `x += __tsover.any`,
+/// has a signature of its own), so tsover asks here.
 const UNKNOWN_SIGNATURE: &str = "declare enum __tsover_unknown_signature { at = 0 | 0 }\n";
 
 /// Where the checked snapshots have tsover's declarations.
@@ -135,13 +136,18 @@ impl Core {
     }
 
     /// The handle a request names the binary expression of
-    /// [`UNKNOWN_SIGNATURE`] by in the checked program of `snap`.
+    /// [`UNKNOWN_SIGNATURE`] by in the checked program of `project` in
+    /// `snap`.
     pub(super) fn unknown_signature_stand_in(
         &self,
         up: &dyn Upstream,
         snap: &Snap,
         project: Option<&Value>,
     ) -> Result<String, RpcError> {
+        let key = project.map(handle_key).unwrap_or_default();
+        if let Some(known) = lock(&snap.stand_ins).get(&key) {
+            return Ok(known.clone());
+        }
         let name = self.helpers.name();
         let mut request = json!({ "snapshot": snap.id, "project": project, "file": name });
         Self::to_checked(snap, &mut request);
@@ -154,7 +160,9 @@ impl Core {
             .iter()
             .position(|node| node.kind == encoded::KIND_BINARY_EXPRESSION)
             .ok_or_else(|| RpcError::new(format!("tsover: {name} has no binary expression")))?;
-        Ok(format!("{index}.#{}", tree.node_id))
+        let handle = format!("{index}.#{}", tree.node_id);
+        lock(&snap.stand_ins).insert(key, handle.clone());
+        Ok(handle)
     }
 
     /// Drops what an answer to `method` says about the helper file: its name

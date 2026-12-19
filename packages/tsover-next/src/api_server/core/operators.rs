@@ -120,9 +120,9 @@ impl FilePair {
                     return Some(read);
                 }
             }
-            Role::Signature if self.rewrite_of(index).is_some() => {
-                return self.unknown_signature_site();
-            }
+            // The checker's unknown signature, which no node of the rewrite
+            // is sure to answer (see `Core::unknown_signature_stand_in`).
+            Role::Signature if self.rewrite_of(index).is_some() => return None,
             Role::Scope => return self.enclosing_counterpart(index),
             _ => {}
         }
@@ -238,22 +238,6 @@ impl FilePair {
             }
             _ => None,
         }
-    }
-
-    /// A node of the rewritten tree the checker answers about as it does
-    /// about an operator expression when asked for its signature (the
-    /// unknown signature): another binary expression, which is no call (an
-    /// `instanceof` is one). None when the rewrite has none: no other node
-    /// answers so, and the checker fails on the end-of-file token.
-    fn unknown_signature_site(&self) -> Option<u32> {
-        let tree = &self.rewritten;
-        (1..tree.nodes.len() as u32).find(|index| {
-            tree.nodes[*index as usize].kind == KIND_BINARY_EXPRESSION
-                && !tree
-                    .children(*index)
-                    .iter()
-                    .any(|child| tree.nodes[*child as usize].kind == KIND_INSTANCEOF_KEYWORD)
-        })
     }
 
     /// The contextual return type of a function (`getContextualReturnType`):

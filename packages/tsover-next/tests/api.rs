@@ -1182,11 +1182,15 @@ fn operator_expressions_have_no_helper_signature() {
     assert_eq!(seen[0], json!(["(): any", null, 0, "any"]));
 }
 
-/// The same, in a file with no other binary expression to ask at.
+/// The same where the file has no binary expression of the unknown
+/// signature: none at all, or only the assignment a statement's rewrite
+/// makes.
 #[test]
 fn lone_operator_expressions_have_the_unknown_signature() {
     let seen = same_as_stock("lone-operator-signature", &MODES);
-    assert_eq!(seen[0], json!([true, "(): any", null, 0, "any"]));
+    for file in seen.as_array().unwrap() {
+        assert_eq!(file[0], json!([true, "(): any", null, 0, "any"]));
+    }
 }
 
 /// `globalThis.__tsover_add` names nothing, as without tsover.

@@ -343,19 +343,19 @@ impl Core {
         if by_original.is_empty() {
             return Ok(());
         }
-        // An operator expression whose file has no binary expression to ask
-        // for the unknown signature at.
+        // The signature of an operator expression, which the helper file
+        // answers for.
         let signature = operators::role(method, "location");
-        let lone = params
+        let operator = params
             .get("location")
             .and_then(Value::as_str)
             .and_then(parse_handle)
-            .and_then(|handle| Some((by_original.get(&handle.file)?, handle.index)))
-            .is_some_and(|(pair, index)| {
-                pair.rewrite_of(index).is_some() && pair.counterpart(index, signature).is_none()
-            });
+            .and_then(|handle| by_original.get(&handle.file)?.rewrite_of(handle.index))
+            .is_some();
         let stand_in = match signature {
-            Role::Signature if lone => Some(self.unknown_signature_stand_in(up, snap, project)?),
+            Role::Signature if operator => {
+                Some(self.unknown_signature_stand_in(up, snap, project)?)
+            }
             _ => None,
         };
         fn counterpart(
@@ -379,11 +379,9 @@ impl Core {
             let Some(pair) = by_original.get(&parsed.file) else {
                 return Ok(());
             };
-            if let Some(stand_in) = stand_in.filter(|_| {
-                role == Role::Signature
-                    && pair.rewrite_of(parsed.index).is_some()
-                    && pair.counterpart(parsed.index, role).is_none()
-            }) {
+            if let Some(stand_in) = stand_in
+                .filter(|_| role == Role::Signature && pair.rewrite_of(parsed.index).is_some())
+            {
                 *text = stand_in.to_string();
                 return Ok(());
             }

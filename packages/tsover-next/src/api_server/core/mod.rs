@@ -471,6 +471,10 @@ struct Snap {
     /// The paired trees requests about this snapshot used, kept alive as
     /// long as it is (see [`State::pairs`]).
     used: Mutex<Vec<Arc<FilePair>>>,
+    /// Where the checked program of each project answers the unknown
+    /// signature, once asked (see [`Core::unknown_signature_stand_in`]), by
+    /// the project's handle key.
+    stand_ins: Mutex<HashMap<String, String>>,
 }
 
 impl Snap {
