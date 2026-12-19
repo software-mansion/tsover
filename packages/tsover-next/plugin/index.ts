@@ -141,6 +141,8 @@ type Loading = Pick<Request, 'moduleKind' | 'typeOnlyEsm'>;
 interface Core {
   /** Whether the options include the module `id`. */
   transformInclude(id: string): boolean;
+  /** Whether the options exclude the module `id`. */
+  excluded(id: string): boolean;
   /**
    * Rewrites one module, or says there is nothing to rewrite. `loading` is
    * what the bundler tells about how it loads the module.
@@ -162,20 +164,19 @@ function core(options: TsOverPluginOptions): Core {
   const mode: Mode = options.mode ?? 'runtime';
   const client = new TransformClient(() => findBinary(import.meta.url));
 
-  const transformInclude = (id: string): boolean => {
-    if (id.startsWith('\0')) {
-      return false;
-    }
-    // A script block is matched as a file of its language too, so that
-    // `**/*.ts` takes in `Widget.vue?vue&type=script&lang.ts`.
+  // A script block is matched as a file of its language too, so that
+  // `**/*.ts` takes in `Widget.vue?vue&type=script&lang.ts`.
+  const names = (id: string): Subjects[] => {
     const file = fileOf(id);
     const lang = queryLang(id);
-    const names = lang === undefined ? [file] : [file, `${file}.${lang}`];
-    const files = names.map((name) => subjects(name, root));
-    return (
-      !files.some((name) => matches(name, exclude)) && files.some((name) => matches(name, include))
+    return (lang === undefined ? [file] : [file, `${file}.${lang}`]).map((name) =>
+      subjects(name, root),
     );
   };
+  const excluded = (id: string): boolean =>
+    id.startsWith('\0') || names(id).some((name) => matches(name, exclude));
+  const transformInclude = (id: string): boolean =>
+    !excluded(id) && names(id).some((name) => matches(name, include));
 
   const rewrite = async (
     code: string,
@@ -214,7 +215,7 @@ function core(options: TsOverPluginOptions): Core {
     return { code: answer.code, map: answer.map };
   };
 
-  return { transformInclude, rewrite, close: () => client.close() };
+  return { transformInclude, excluded, rewrite, close: () => client.close() };
 }
 
 let instances = 0;
@@ -227,7 +228,7 @@ export const unpluginFactory: UnpluginFactory<TsOverPluginOptions | undefined> =
   options = {},
   meta,
 ): UnpluginOptions => {
-  const { transformInclude, rewrite, close } = core(options);
+  const { transformInclude, excluded, rewrite, close } = core(options);
   const plugin: UnpluginOptions = {
     name: 'tsover',
     enforce: 'pre',
@@ -264,13 +265,71 @@ export const unpluginFactory: UnpluginFactory<TsOverPluginOptions | undefined> =
     // module unless its own syntax says otherwise, and Rolldown's TypeScript
     // transform keeps one with only type-only imports an ES module.
     const loading: Loading = { moduleKind: 'esm', typeOnlyEsm: true };
-    plugin.transformInclude = transformInclude;
+    let serving = false;
+    plugin.vite = {
+      configResolved(config) {
+        serving = config.command === 'serve';
+      },
+    };
+    // Components are read only to say when a scope in them is not rewritten.
+    plugin.transformInclude = (id) => (isComponent(id) ? !excluded(id) : transformInclude(id));
     plugin.transform = async function (code: string, id: string) {
+      if (isComponent(id)) {
+        const reason = unseenScope(code, fileOf(id), serving);
+        if (reason) {
+          this.warn(`[tsover] ${id}: its 'use tsover' scope is not rewritten: ${reason}`);
+        }
+        return null;
+      }
       return rewrite(code, id, loading, (message) => this.warn(message));
     };
   }
   return plugin;
 };
+
+/**
+ * Whether a module id is a component file itself, as a framework's plugin
+ * compiles it (`Widget.vue`), rather than one of its blocks
+ * (`Widget.vue?vue&type=style&index=0&lang.css`).
+ */
+function isComponent(id: string): boolean {
+  return /\.(vue|svelte|astro)$/.test(id);
+}
+
+/**
+ * Why the code of a `'use tsover'` scope in a component never reaches
+ * tsover as a module of its own, if it does not: its framework's plugin
+ * compiles it inside its own transform, which runs after tsover's. Vite and
+ * plugin-vue make a module of a `<script lang="ts">` block in a build, which
+ * tsover rewrites; the dev server compiles it into the component instead.
+ * Svelte compiles every script into the component, and Astro its
+ * frontmatter (its `<script>` tags become modules of their own).
+ */
+function unseenScope(code: string, file: string, serving: boolean): string | undefined {
+  if (!code.includes('use tsover')) {
+    return undefined;
+  }
+  if (file.endsWith('.astro')) {
+    const frontmatter = /^\s*---([\s\S]*?)---/.exec(code)?.[1] ?? '';
+    return frontmatter.includes('use tsover')
+      ? 'Astro compiles the frontmatter into the component. Move the code into a module of its own.'
+      : undefined;
+  }
+  const unseen = [...code.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)].some(
+    ([, attributes = '', body = '']) =>
+      body.includes('use tsover') &&
+      !/\bsrc=/.test(attributes) &&
+      !(file.endsWith('.vue') && !serving && /\blang=["']tsx?["']/.test(attributes)),
+  );
+  if (!unseen) {
+    return undefined;
+  }
+  return file.endsWith('.vue')
+    ? serving
+      ? 'the Vite dev server compiles a Vue script block into the component, so only a build rewrites it. Move the code into a module of its own to have it rewritten here too.'
+      : 'Vite compiles a Vue script block without `lang="ts"` into the component. Give it `lang="ts"`.'
+    : 'Svelte compiles its scripts into the component. Move the code into a module of its own.';
+}
 
 /**
  * The esbuild plugin. esbuild has no transform step: the first plugin whose

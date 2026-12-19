@@ -508,6 +508,7 @@ console.log(JSON.stringify({
     defaults.transformInclude(cwd + '/src/W.vue?vue&type=script&setup=true&lang.ts'),
     defaults.transformInclude(cwd + '/src/W.vue?vue&type=script&lang=tsx'),
     defaults.transformInclude(cwd + '/src/W.vue?vue&type=style&index=0&lang.css'),
+    // Read only to warn of scopes it cannot rewrite.
     defaults.transformInclude(cwd + '/src/W.vue'),
     vite({ exclude: '**/*.vue' }).transformInclude(cwd + '/src/W.vue?vue&type=script&lang.ts'),
     vite({ include: '**/*.js' }).transformInclude(cwd + '/src/W.vue?vue&type=script&lang.js'),
@@ -531,7 +532,7 @@ console.log(JSON.stringify({
         assert_eq!(report["query"], true, "{at}");
         assert_eq!(
             report["blocks"],
-            serde_json::json!([true, true, false, false, false, true]),
+            serde_json::json!([true, true, false, true, false, true]),
             "{at}"
         );
         assert_eq!(
@@ -859,6 +860,104 @@ console.log(JSON.stringify(results));
     }
 }
 
+/// Links dev dependencies of this package, such as bundlers, into a project.
+fn link_dev_dependencies(dir: &Path, dependencies: &[&str]) {
+    let tsover_modules = fs::canonicalize(Path::new(ROOT).join("node_modules")).unwrap();
+    for dependency in dependencies {
+        let installed = fs::canonicalize(tsover_modules.join(dependency))
+            .unwrap_or_else(|_| panic!("{dependency} is a dev dependency: run pnpm install"));
+        link_dir(&installed, &dir.join("node_modules").join(dependency));
+    }
+}
+
+/// A `'use tsover'` scope in a component that tsover never sees as a module
+/// of its own gets a warning instead of being left alone silently: in
+/// Svelte, in Astro's frontmatter, and in Vue under the dev server.
+#[test]
+fn vite_warns_of_component_scopes_it_cannot_rewrite() {
+    let dir = project("packaging-components");
+    link_dev_dependencies(&dir, &["vite", "@vitejs/plugin-vue", "vue"]);
+    fs::write(
+        dir.join("src/Widget.vue"),
+        "<script setup lang=\"ts\">\n'use tsover';\nconst n: number = a + b;\n</script>\n<template><p>{{ n }}</p></template>\n",
+    )
+    .unwrap();
+    let report = node_json(
+        &dir,
+        "components.mjs",
+        r#"import { readFileSync } from 'node:fs';
+const { default: vite } = await import('tsover/plugin/vite');
+const cwd = process.cwd();
+const warned = async (id, code, command = 'build') => {
+  const plugin = vite();
+  plugin.configResolved?.({ command });
+  if (!plugin.transformInclude(id)) return 'excluded';
+  const warnings = [];
+  const result = await plugin.transform.call({ warn: (message) => warnings.push(message) }, code, id);
+  plugin.buildEnd();
+  return result === null ? warnings : 'rewritten';
+};
+const vue = readFileSync('src/Widget.vue', 'utf8');
+const results = {
+  svelte: await warned(cwd + '/src/C.svelte', "<script lang=\"ts\">\n'use tsover';\nlet n = a + b;\n</script>"),
+  astro: await warned(cwd + '/src/A.astro', "---\n'use tsover';\nconst n = a + b;\n---\n<p>{n}</p>"),
+  astroScript: await warned(cwd + '/src/A.astro', "---\nconst n = 1;\n---\n<script>\n'use tsover';\nx = a + b;\n</script>"),
+  vueBuild: await warned(cwd + '/src/Widget.vue', vue),
+  vueServe: await warned(cwd + '/src/Widget.vue', vue, 'serve'),
+  vueWithoutLang: await warned(cwd + '/src/Widget.vue', vue.replace(' lang="ts"', '')),
+  none: await warned(cwd + '/src/C.svelte', '<script>let n = a + b;</script>'),
+  excluded: await warned(cwd + '/node_modules/x/C.svelte', "<script>'use tsover';</script>"),
+};
+// And the real dev server, with plugin-vue.
+const { createServer } = await import('vite');
+const { default: pluginVue } = await import('@vitejs/plugin-vue');
+const logged = [];
+const logger = {
+  info() {}, warn: (message) => logged.push(message), warnOnce: (message) => logged.push(message),
+  error: (message) => logged.push(message), clearScreen() {}, hasErrorLogged: () => false, hasWarned: false,
+};
+const server = await createServer({
+  configFile: false, root: cwd, logLevel: 'warn', customLogger: logger, appType: 'custom',
+  server: { middlewareMode: true, hmr: false, ws: false }, plugins: [vite(), pluginVue()],
+});
+const served = await server.transformRequest('/src/Widget.vue');
+results.devServer = { rewritten: served.code.includes('__tsover_add('), logged };
+console.log(JSON.stringify(results));
+// Closing a middleware-mode server without a WebSocket server never settles.
+process.exit(0);
+"#,
+        &[],
+    );
+    let warning = |name: &str, text: &str| {
+        let warnings = report[name]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name}: {report}"));
+        assert_eq!(warnings.len(), 1, "{name}: {warnings:?}");
+        let warning = warnings[0].as_str().unwrap();
+        assert!(
+            warning.contains("is not rewritten") && warning.contains(text),
+            "{name}: {warning}"
+        );
+    };
+    warning("svelte", "Svelte compiles");
+    warning("astro", "frontmatter");
+    warning("vueServe", "dev server");
+    warning("vueWithoutLang", "lang=\"ts\"");
+    for quiet in ["astroScript", "vueBuild", "none"] {
+        assert_eq!(report[quiet], serde_json::json!([]), "{quiet}");
+    }
+    assert_eq!(report["excluded"], "excluded");
+    let dev = &report["devServer"];
+    assert_eq!(dev["rewritten"], false);
+    let logged = dev["logged"].as_array().unwrap();
+    assert!(
+        logged
+            .iter()
+            .any(|message| message.as_str().unwrap().contains("dev server")),
+        "{logged:?}"
+    );
+}
+
 /// The programs in `tests/fixtures/bundlers/matrix.mjs`, built by every
 /// bundler tsover has a plugin for, as ES modules and as CommonJS where the
 /// bundler takes CommonJS, with production settings, and run under Node.
@@ -868,22 +967,19 @@ console.log(JSON.stringify(results));
 #[test]
 fn bundled_output_runs_under_every_bundler() {
     let dir = project("packaging-bundlers");
-    let tsover_modules = fs::canonicalize(Path::new(ROOT).join("node_modules")).unwrap();
-    let dependencies = [
-        "vite",
-        "rollup",
-        "rolldown",
-        "esbuild",
-        "webpack",
-        "@rspack/core",
-        "@vitejs/plugin-vue",
-        "vue",
-    ];
-    for dependency in dependencies {
-        let installed = fs::canonicalize(tsover_modules.join(dependency))
-            .unwrap_or_else(|_| panic!("{dependency} is a dev dependency: run pnpm install"));
-        link_dir(&installed, &dir.join("node_modules").join(dependency));
-    }
+    link_dev_dependencies(
+        &dir,
+        &[
+            "vite",
+            "rollup",
+            "rolldown",
+            "esbuild",
+            "webpack",
+            "@rspack/core",
+            "@vitejs/plugin-vue",
+            "vue",
+        ],
+    );
     let script =
         fs::read_to_string(Path::new(ROOT).join("tests/fixtures/bundlers/matrix.mjs")).unwrap();
     let report = node_json(&dir, "matrix.mjs", &script, &[]);
