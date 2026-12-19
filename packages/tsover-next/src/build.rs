@@ -300,6 +300,50 @@ impl Flags {
     }
 }
 
+/// `--showConfig` and `--listFilesOnly`, which only inspect a config: the
+/// stock compiler's answer, in a view where configs with the legacy
+/// `"tsover"` lib entry read without it, as tsover reads them. Without such
+/// a config, or where no view can be made, the stock compiler answers on
+/// the real tree.
+pub fn inspect(compiler: &Path, line: &CommandLine) -> i32 {
+    let configs: Vec<(PathBuf, String, SystemTime)> = handover::compile_config(&line.words)
+        .map(|config| handover::config_chain(&config))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|path| {
+            let path = std::path::absolute(path).ok()?;
+            let served = without_tsover_lib(&report::read_source(&path.to_string_lossy()).ok()?)?;
+            let modified = fs::metadata(&path).and_then(|data| data.modified()).ok()?;
+            Some((path, served, modified))
+        })
+        .collect();
+    let view = match (configs.is_empty(), std::env::current_dir()) {
+        (false, Ok(cwd)) => {
+            let directories: Vec<PathBuf> = configs
+                .iter()
+                .filter_map(|(path, _, _)| Some(path.parent()?.to_path_buf()))
+                .collect();
+            status_view::View::create(&cwd, &directories, &[], &configs).ok()
+        }
+        _ => None,
+    };
+    let Some(view) = view else {
+        return cli::exec_stock(compiler, &line.stock);
+    };
+    let mut command = Command::new(compiler);
+    command.args(line.stock.iter().map(|argument| view.argument(argument)));
+    let output = run_stock(command, "", Some(&view));
+    // A termination put off while the view existed happens here.
+    drop(view);
+    let Some(output) = output else {
+        eprintln!("tsover: cannot run {}", compiler.display());
+        return 1;
+    };
+    let _ = io::stdout().write_all(output.stdout.as_bytes());
+    let _ = io::stderr().write_all(output.stderr.as_bytes());
+    output.code
+}
+
 /// What a `tsc --build` command line asks for.
 enum Route {
     /// The stock compiler's to answer, with this command line.

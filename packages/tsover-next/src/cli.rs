@@ -29,17 +29,11 @@ pub mod handover;
 use handover::Handover;
 
 /// Flags the stock compiler answers on its own, without building a program.
-const PASSTHROUGH_FLAGS: &[&str] = &[
-    "--help",
-    "-h",
-    "-?",
-    "--all",
-    "--version",
-    "-v",
-    "--init",
-    "--showconfig",
-    "--listfilesonly",
-];
+const PASSTHROUGH_FLAGS: &[&str] = &["--help", "-h", "-?", "--all", "--version", "-v", "--init"];
+
+/// Flags that only inspect a config, which the stock compiler answers as
+/// tsover reads the config: without the legacy `"tsover"` lib entry.
+const INSPECTION_FLAGS: &[&str] = &["--showconfig", "--listfilesonly"];
 
 /// tsover's own flag: emit JavaScript with operators already rewritten into
 /// `tsover-runtime` calls, so no bundler plugin is needed afterwards.
@@ -190,6 +184,9 @@ impl CommandLine {
 enum Route {
     /// The stock compiler's to answer, with this command line.
     Stock(Vec<String>),
+    /// The stock compiler's to answer, with configs read as tsover reads
+    /// them.
+    Inspect(CommandLine),
     Watch(CommandLine),
     Compile(CommandLine),
 }
@@ -207,6 +204,12 @@ fn route(args: &[String]) -> Route {
         .any(|flag| flag_value(&line.words, &[flag]) == Some(true))
     {
         return Route::Stock(line.stock);
+    }
+    if INSPECTION_FLAGS
+        .iter()
+        .any(|flag| flag_value(&line.words, &[flag]) == Some(true))
+    {
+        return Route::Inspect(line);
     }
     // `--watch false` is not watching, and the compiler's own parser takes it
     // the same way.
@@ -346,6 +349,7 @@ fn front_door(stock: &handover::Stock, args: &[String]) -> Handover {
     }
     match route(args) {
         Route::Stock(args) => Handover::Answered(exec_stock(&stock.compiler, &args)),
+        Route::Inspect(line) => Handover::Answered(build::inspect(&stock.compiler, &line)),
         Route::Watch(_) => Handover::Takeover,
         Route::Compile(line) => handover::compile(stock, &line),
     }
@@ -357,6 +361,7 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
     }
     match route(args) {
         Route::Stock(args) => passthrough(upstream, &args),
+        Route::Inspect(line) => build::inspect(&stock_compiler(upstream), &line),
         Route::Watch(line) => watch::compile(upstream, &line),
         Route::Compile(line) => compile_through_tsover(upstream, &line),
     }

@@ -223,6 +223,31 @@ pub fn resolve_extends(directory: &Path, reference: &str) -> Option<PathBuf> {
     })
 }
 
+/// `config` and the configs it extends, directly or not, as far as they can
+/// be found.
+pub fn config_chain(config: &Path) -> Vec<PathBuf> {
+    let mut chain = vec![config.to_path_buf()];
+    let mut index = 0;
+    while let Some(path) = chain.get(index).cloned() {
+        index += 1;
+        let (Some(value), Some(directory)) = (read_jsonc(&path), path.parent()) else {
+            continue;
+        };
+        let extends = match value.get("extends") {
+            Some(Value::String(single)) => vec![single.as_str()],
+            Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        for reference in extends {
+            match resolve_extends(directory, reference) {
+                Some(base) if !chain.contains(&base) => chain.push(base),
+                _ => {}
+            }
+        }
+    }
+    chain
+}
+
 /// A JSON file with comments and trailing commas, as configs are written.
 fn read_jsonc(path: &Path) -> Option<Value> {
     let text = report::read_source(&path.to_string_lossy()).ok()?;
@@ -768,7 +793,7 @@ fn kept_build_info(config: &Config, words: &[String]) -> Option<PathBuf> {
 /// `tsconfig.json` the compiler finds from the working directory. `None`
 /// when files are named on the command line, told by a word that does not
 /// follow a flag (one that does is taken for its value).
-fn compile_config(args: &[String]) -> Option<PathBuf> {
+pub fn compile_config(args: &[String]) -> Option<PathBuf> {
     let mut project = None;
     let mut after_flag = false;
     for (index, argument) in args.iter().enumerate() {
