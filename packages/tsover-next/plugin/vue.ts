@@ -1,8 +1,9 @@
 /**
- * The script blocks of a Vue component that @vitejs/plugin-vue compiles
- * into the component's own module, where nothing after it sees them as a
- * script of their own. tsover rewrites those in the component's source,
- * before plugin-vue reads it.
+ * The script blocks of a Vue component that its compiler takes from the
+ * component's source rather than from a module tsover sees: @vitejs/plugin-vue
+ * compiles some into the component's own module, and vue-loader compiles
+ * each block from the component's source that its request is given. tsover
+ * rewrites those in the component's source, before the compiler reads it.
  */
 
 import { createRequire } from 'node:module';
@@ -35,21 +36,32 @@ export function vueParser(root: string): VueParse | undefined {
 }
 
 /**
- * The script blocks of a component to rewrite in its source, in the order
- * they are written:
- * those with a `'use tsover'` that plugin-vue compiles into the component's
- * module. That is all of them where it can (`canInlineMain` in plugin-vue):
- * for JavaScript, and for TypeScript under the dev server. Otherwise it
- * makes a module of them (`Widget.vue?vue&type=script&setup=true&lang.ts`),
- * which tsover rewrites like any other: then there are none here.
+ * What compiles a component: plugin-vue in a Vite build or under its dev
+ * server, or vue-loader.
  */
-export function inlineScripts(descriptor: VueDescriptor, serving: boolean): VueBlock[] {
+export type VueCompiler = 'vite build' | 'vite serve' | 'vue-loader';
+
+/**
+ * The script blocks of a component to rewrite in its source, in the order
+ * they are written: those with a `'use tsover'` that its compiler compiles
+ * from that source. For vue-loader that is all of them. plugin-vue compiles
+ * them into the component's module where it can (`canInlineMain` in
+ * plugin-vue): for JavaScript, and for TypeScript under the dev server.
+ * Otherwise it makes a module of them
+ * (`Widget.vue?vue&type=script&setup=true&lang.ts`), which tsover rewrites
+ * like any other: then there are none here.
+ */
+export function sourceScripts(descriptor: VueDescriptor, compiler: VueCompiler): VueBlock[] {
   const { script, scriptSetup } = descriptor;
   if (script?.src || scriptSetup?.src) {
     return [];
   }
   const lang = script?.lang || scriptSetup?.lang;
-  const inline = !lang || lang === 'js' || (lang === 'ts' && serving);
+  const inline =
+    compiler === 'vue-loader' ||
+    !lang ||
+    lang === 'js' ||
+    (lang === 'ts' && compiler === 'vite serve');
   if (!inline) {
     return [];
   }

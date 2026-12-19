@@ -182,6 +182,9 @@ importers:
       vue:
         specifier: 3.5.46
         version: 3.5.46(typescript@5.9.3)
+      vue-loader:
+        specifier: 17.4.2
+        version: 17.4.2(vue@3.5.46(typescript@5.9.3))(webpack@5.114.1(esbuild@0.27.3)(lightningcss@1.31.1))
       webpack:
         specifier: 5.114.1
         version: 5.114.1(esbuild@0.27.3)(lightningcss@1.31.1)
@@ -2865,6 +2868,9 @@ packages:
     resolution: {integrity: sha512-EykJT/Q1KjTWctppgIAgfSO0tKVuZUjhgMr17kqTumMl6Afv3EISleU7qZUzoXDFTAHTDC4NOoG/ZxU3EvlMPQ==}
     engines: {node: '>=8'}
 
+  hash-sum@2.0.0:
+    resolution: {integrity: sha512-WdZTbAByD+pHfl/g9QSsBIIwy8IT+EsPiKDs0KNX+zSHhdDLFKdZu0BQHljvO+0QI/BasbMSUa8wYNCZTvhslg==}
+
   hast-util-from-parse5@8.0.3:
     resolution: {integrity: sha512-3kxEVkEKt0zvcZ3hCRYI8rqrgwtlIOFMWkbclACvjlDw8Li9S2hk/d51OI0nr/gIpdMHNepwgOKqZ/sy0Clpyg==}
 
@@ -4280,6 +4286,18 @@ packages:
       happy-dom:
         optional: true
       jsdom:
+        optional: true
+
+  vue-loader@17.4.2:
+    resolution: {integrity: sha512-yTKOA4R/VN4jqjw4y5HrynFL8AK0Z3/Jt7eOJXEitsm0GMRHDBjCfCiuTiLP7OESvsZYo2pATCWhDqxC5ZrM6w==}
+    peerDependencies:
+      '@vue/compiler-sfc': '*'
+      vue: '*'
+      webpack: ^4.1.0 || ^5.0.0-0
+    peerDependenciesMeta:
+      '@vue/compiler-sfc':
+        optional: true
+      vue:
         optional: true
 
   vue@3.5.46:
@@ -6543,6 +6561,8 @@ snapshots:
 
   has-flag@4.0.0: {}
 
+  hash-sum@2.0.0: {}
+
   hast-util-from-parse5@8.0.3:
     dependencies:
       '@types/hast': 3.0.4
@@ -8337,6 +8357,15 @@ snapshots:
       - terser
       - tsx
       - yaml
+
+  vue-loader@17.4.2(vue@3.5.46(typescript@5.9.3))(webpack@5.114.1(esbuild@0.27.3)(lightningcss@1.31.1)):
+    dependencies:
+      chalk: 4.1.2
+      hash-sum: 2.0.0
+      watchpack: 2.8.1
+      webpack: 5.114.1(esbuild@0.27.3)(lightningcss@1.31.1)
+    optionalDependencies:
+      vue: 3.5.46(typescript@5.9.3)
 
   vue@3.5.46(typescript@5.9.3):
     dependencies:

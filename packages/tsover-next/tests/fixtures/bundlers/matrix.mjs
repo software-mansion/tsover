@@ -444,8 +444,20 @@ ${print}
       },
       js: { type: 'module', files: { 'main.ts': vueMain, 'Widget.vue': widget('js', true) } },
     },
-    builds: { vite: ['ts ssr', 'ts-await ssr', 'js ssr'] },
-    plugins: { vite: async () => [(await load('@vitejs/plugin-vue')).default()] },
+    builds: {
+      vite: ['ts ssr', 'ts-await ssr', 'js ssr'],
+      webpack: ['ts', 'ts-await', 'js'],
+      rspack: ['ts', 'ts-await', 'js'],
+    },
+    plugins: {
+      vite: async () => [(await load('@vitejs/plugin-vue')).default()],
+      // webpack's minifier breaks Vue's server renderer, tsover or not.
+      webpack: () => ({
+        rules: [{ test: /\.vue$/, loader: 'vue-loader' }],
+        plugins: [new (require('vue-loader').VueLoaderPlugin)()],
+        optimization: { minimize: false },
+      }),
+    },
     expected,
     warnings: ['at the start of `<script setup>` or of a function'],
   },
@@ -761,6 +773,7 @@ const bundlers = {
 
 function webpackLike(compile, tsover, program, kind, dir) {
   const sourceMap = Boolean(programs[program].sourceMap);
+  const own = programs[program].plugins?.webpack?.();
   const scripts = /\.[cm]?ts$/;
   const config = {
     mode: 'production',
@@ -769,6 +782,7 @@ function webpackLike(compile, tsover, program, kind, dir) {
     entry: entry(program, kind),
     output: { path: dir, filename: 'bundle.cjs', library: { type: 'commonjs2' } },
     devtool: sourceMap ? 'source-map' : false,
+    optimization: own?.optimization,
     resolve: { extensions: ['.ts', '.js'] },
     module: {
       rules: [
@@ -778,9 +792,10 @@ function webpackLike(compile, tsover, program, kind, dir) {
           ? [{ test: scripts, enforce: 'pre', use: [join(root, 'shift-loader.cjs')] }]
           : []),
         { test: scripts, use: [join(root, 'strip-loader.cjs')] },
+        ...(own?.rules ?? []),
       ],
     },
-    plugins: [tsover()],
+    plugins: [tsover(), ...(own?.plugins ?? [])],
   };
   return new Promise((resolve, reject) => {
     compile(config, (error, stats) => {

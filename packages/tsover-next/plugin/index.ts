@@ -17,7 +17,7 @@ import {
   type SourceMap,
 } from './client.ts';
 import { compose } from './compose.ts';
-import { inlineScripts, leadingDirective, vueParser } from './vue.ts';
+import { leadingDirective, sourceScripts, type VueCompiler, vueParser } from './vue.ts';
 import type { LoaderOptions } from './loader.ts';
 import type {
   EsbuildPlugin,
@@ -265,9 +265,12 @@ const factory: UnpluginFactory<TsOverPluginOptions | undefined> = (
     // these bundlers get a loader that composes.
     const ident = `tsover-${++instances}`;
     const loader = loaderPath();
+    const component = vueLoaderComponents(components(rewrite, root));
     const loaderOptions: LoaderOptions = {
       async transform(code, id, map, moduleType, warn) {
-        const result = await rewrite(code, id, { moduleKind: webpackModuleKind(moduleType) }, warn);
+        const result = isComponent(fileOf(id))
+          ? await component(code, id, warn)
+          : await rewrite(code, id, { moduleKind: webpackModuleKind(moduleType) }, warn);
         return result && { code: result.code, map: compose(result.map, map) };
       },
     };
@@ -276,9 +279,9 @@ const factory: UnpluginFactory<TsOverPluginOptions | undefined> = (
         enforce: 'pre',
         use(data: { resource?: string | null; resourceQuery?: string }) {
           const id = data.resource ? data.resource + (data.resourceQuery ?? '') : undefined;
-          return id !== undefined && transformInclude(id)
-            ? [{ loader, ident, options: loaderOptions }]
-            : [];
+          const included =
+            id !== undefined && (isComponent(fileOf(id)) ? !excluded(id) : transformInclude(id));
+          return included ? [{ loader, ident, options: loaderOptions }] : [];
         },
       });
     }) as never;
@@ -288,8 +291,9 @@ const factory: UnpluginFactory<TsOverPluginOptions | undefined> = (
     // transform keeps one with only type-only imports an ES module.
     const loading: Loading = { moduleKind: 'esm', typeOnlyEsm: true };
     let serving = false;
-    const component = components(rewrite, loading, root);
+    const component = components(rewrite, root);
     const report = onceEach();
+    const compiler = (): VueCompiler => (serving ? 'vite serve' : 'vite build');
     plugin.vite = {
       configResolved(config) {
         serving = config.command === 'serve';
@@ -303,7 +307,7 @@ const factory: UnpluginFactory<TsOverPluginOptions | undefined> = (
         const read = context.read;
         context.read = async () => {
           const code = await read();
-          return (await component(code, context.file, serving, () => {}))?.code ?? code;
+          return (await component(code, context.file, compiler(), () => {}))?.code ?? code;
         };
       },
     };
@@ -312,7 +316,7 @@ const factory: UnpluginFactory<TsOverPluginOptions | undefined> = (
       const warnings: string[] = [];
       const warn = (message: string) => warnings.push(message);
       const result = isComponent(id)
-        ? await component(code, id, serving, warn)
+        ? await component(code, id, compiler(), warn)
         : await rewrite(code, id, loading, warn);
       report(id, warnings, (message) => this.warn(message));
       return result;
@@ -336,12 +340,14 @@ function isComponent(id: string): boolean {
  * first, would otherwise not see them: Vue's, in the component's source
  * (see ./vue.ts). Svelte's and Astro's it cannot, and says so.
  */
-function components(rewrite: Core['rewrite'], loading: Loading, root: string) {
+function components(rewrite: Core['rewrite'], root: string) {
   let parseVue: ReturnType<typeof vueParser> | null = null;
+  // Every block Vue compiles is an ES module.
+  const loading: Loading = { moduleKind: 'esm' };
   return async (
     code: string,
     id: string,
-    serving: boolean,
+    compiler: VueCompiler,
     warn: (message: string) => void,
   ): Promise<Rewritten | null> => {
     if (!code.includes('use tsover')) {
@@ -367,7 +373,7 @@ function components(rewrite: Core['rewrite'], loading: Loading, root: string) {
     let map: SourceMap | undefined;
     // Where the blocks after a rewritten one have moved to.
     let shift = 0;
-    for (const block of inlineScripts(descriptor, serving)) {
+    for (const block of sourceScripts(descriptor, compiler)) {
       const start = block.loc.start.offset + shift;
       const end = block.loc.end.offset + shift;
       let sent = current;
@@ -376,7 +382,7 @@ function components(rewrite: Core['rewrite'], loading: Loading, root: string) {
         // Vue puts `<script setup>` in the same module, behind it, so a
         // directive here would take in what `<script setup>` says too; and
         // where plugin-vue makes a module of the two, imports go in front
-        // of it and it is none. It is left out as it is there.
+        // of it and it is none. It is left out here as it is there.
         warn(
           `[tsover] ${id}: 'use tsover' at the top of <script> is not a directive once Vue adds <script setup> to its module, so the operators it was meant for were not rewritten. Put it at the start of \`<script setup>\` or of a function instead.`,
         );
@@ -392,6 +398,27 @@ function components(rewrite: Core['rewrite'], loading: Loading, root: string) {
       }
     }
     return map ? { code: current, map } : null;
+  };
+}
+
+/**
+ * {@link components} for vue-loader, which compiles each block of a
+ * component from the source that the block's own request is given: every
+ * request of the component gets the same rewrite, made once, so that the
+ * blocks agree (vue-loader derives the component's id from it), and its
+ * warnings go with the component's main request alone.
+ */
+function vueLoaderComponents(component: ReturnType<typeof components>) {
+  const made = new Map<string, { code: string; result: Promise<Rewritten | null> }>();
+  return (code: string, id: string, warn: (message: string) => void) => {
+    const file = fileOf(id);
+    let last = made.get(file);
+    if (last?.code !== code) {
+      const main = file === id;
+      last = { code, result: component(code, file, 'vue-loader', main ? warn : () => {}) };
+      made.set(file, last);
+    }
+    return last.result;
   };
 }
 

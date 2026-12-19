@@ -1044,6 +1044,7 @@ fn bundled_output_runs_under_every_bundler() {
             "@rspack/core",
             "@vitejs/plugin-vue",
             "vue",
+            "vue-loader",
         ],
     );
     let script =
@@ -1158,6 +1159,12 @@ fn bundled_output_runs_under_every_bundler() {
             "vue: vite ts ssr",
             "vue: vite ts-await ssr",
             "vue: vite js ssr",
+            "vue: webpack ts",
+            "vue: webpack ts-await",
+            "vue: webpack js",
+            "vue: rspack ts",
+            "vue: rspack ts-await",
+            "vue: rspack js",
         ]
     );
 }
