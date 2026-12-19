@@ -469,6 +469,18 @@ fn overloads_resolve_like_the_fork() {
                 "export declare function g(a: V | number): any;",
             ],
         },
+        // A generic signature takes no operand of its constraint's types, even
+        // where its result is no type parameter.
+        Recorded {
+            case: Case {
+                name: "generic_only",
+                source: "interface W { [Symbol.operatorPlus]<T extends number>(a: W, b: T): W }\nexport function f(x: W) { return x + 1; }",
+            },
+            diagnostics: &[
+                "(4,34): error TS2365: Operator '+' cannot be applied to types 'W' and 'number'.",
+            ],
+            declarations: &["export declare function f(x: W): any;"],
+        },
         // An asserted operand of the same type parameter pairs up all the same.
         Recorded {
             case: Case {

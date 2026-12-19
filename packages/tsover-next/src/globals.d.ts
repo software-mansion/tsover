@@ -344,11 +344,11 @@ declare namespace __tsover {
           ? Includes<Acc, E> extends true
             ? // Over. If one further is the last signature found once more, that
               // is either generic and the method's first signature, or the
-              // method's only signature. Only a non-generic one takes its own
-              // base signature: a type parameter accepts none of its
-              // constraint's types.
+              // method's only signature. Only a non-generic one is identical
+              // to its own base signature. (A generic one may well be
+              // assignable to it, and the other way round.)
               SameSignature<E, Acc[0]> extends true
-              ? [(...args: P) => Result] extends [F]
+              ? Equals<F, (...args: P) => Result> extends true
                 ? Acc
                 : [[A, B, Result, true, P], ...Rest]
               : Acc
