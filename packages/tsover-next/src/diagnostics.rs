@@ -373,6 +373,9 @@ enum Entry<'m> {
     Assign(Option<(&'m str, &'m str)>),
     /// Overloading turned off by `tsover-runtime/disable`.
     Disabled,
+    /// An operand outside scopes has an overload (see
+    /// [`crate::transform::Options::outside`]).
+    Outside,
     /// Asked for by the rewrite, see [`Rewrite::syntactic`].
     Forced,
 }
@@ -450,6 +453,7 @@ fn parse_entry(text: &str) -> Option<Entry<'_>> {
             Entry::Assign(complete.then_some((value, target)))
         }
         "disabled" => Entry::Disabled,
+        "outside" => Entry::Outside,
         "forced" => Entry::Forced,
         _ => return None,
     })
@@ -645,6 +649,12 @@ fn report_entry(original: &str, rewrite: &Rewrite, entry: &Entry<'_>) -> Option<
             code: WARNING_EXPLICITLY_DISABLED,
             message: disabled_message(&token_text(site)),
         },
+        Entry::Outside => Synthetic {
+            range: site.token.clone(),
+            severity: Severity::Warning,
+            code: WARNING_OUT_OF_SCOPE,
+            message: out_of_scope_message(&token_text(site)),
+        },
         Entry::Forced => return None,
     })
 }
@@ -744,7 +754,8 @@ fn rewrite_for_marker(
                 .rewrites
                 .iter()
                 .filter(|rewrite| {
-                    rewrite.site.operator == operator
+                    !rewrite.outside
+                        && rewrite.site.operator == operator
                         && rewrite.site.expression.start <= original_start
                         && original_start < rewrite.site.expression.end
                 })
@@ -800,7 +811,8 @@ pub fn rewrite(
         // the result from, it means the operator does not apply. Better
         // vague than silent.
         None => transformed.rewrites.iter().find(|rewrite| {
-            rewrite.helper.start <= virtual_range.start
+            !rewrite.outside
+                && rewrite.helper.start <= virtual_range.start
                 && virtual_range.start < rewrite.helper.end
                 && rewrite.helper != rewrite.callee
         }),
@@ -1007,6 +1019,16 @@ fn add_out_of_scope_hint(
         _ => site.right == *original_range,
     });
     let Some(site) = site else { return };
+    // A probed operator reports what the patched checker said about it.
+    let probed = context.transformed.is_some_and(|transformed| {
+        transformed
+            .rewrites
+            .iter()
+            .any(|rewrite| rewrite.outside && rewrite.site == *site)
+    });
+    if probed {
+        return;
+    }
     let operator = token_text(site);
     outcome.added.push(if context.disabled {
         Synthetic {
@@ -1489,6 +1511,68 @@ mod tests {
             2322,
             "Type 'string' is not assignable to type 'number'.",
         );
+        assert!(outcome.added.is_empty());
+    }
+
+    #[test]
+    fn probes_report_what_the_patched_checker_warned_about() {
+        use crate::transform::{transform_with, Options};
+        let source =
+            "const c = v + w;\nconst d = (v * 2, 1);\nfunction f() { 'use tsover'; return v * 2; }";
+        let options = Options {
+            outside: true,
+            ..Options::default()
+        };
+        let transformed = transform_with(source, "file.ts", Mode::Check, &options).unwrap();
+        let context = FileContext::new("file.ts", source, Some(&transformed), false);
+        let probes: Vec<&Rewrite> = transformed
+            .rewrites
+            .iter()
+            .filter(|rewrite| rewrite.outside)
+            .collect();
+        assert_eq!(probes.len(), 2);
+        // The inside of a scope is rewritten as ever.
+        assert_eq!(transformed.rewrites.len(), 3);
+
+        // The compiler complains about the probe's receiver.
+        let receiver = |rewrite: &Rewrite| rewrite.callee.start..rewrite.helper.end;
+        let outcome = rewrite(
+            &context,
+            receiver(probes[0]),
+            2741,
+            "Property '__tsover_report' is missing in type 'Probe<[\"outside\"]>' but required in type 'Report<[\"outside\"]>'.",
+        );
+        assert_eq!(outcome.keep, None);
+        assert_eq!(outcome.added.len(), 1);
+        let warning = &outcome.added[0];
+        assert_eq!(warning.code, WARNING_OUT_OF_SCOPE);
+        assert_eq!(warning.severity, Severity::Warning);
+        assert_eq!(
+            &source[warning.range.start as usize..warning.range.end as usize],
+            "+"
+        );
+        assert_eq!(warning.message, out_of_scope_message("+"));
+
+        // What the stock checker says about the syntax comes along.
+        let outcome = rewrite(
+            &context,
+            receiver(probes[1]),
+            2741,
+            "Property '__tsover_report' is missing in type 'Probe<[\"disabled\"]>' but required in type 'Report<[\"forced\"] | [\"disabled\"]>'.",
+        );
+        let codes: Vec<i64> = outcome.added.iter().map(|added| added.code).collect();
+        assert_eq!(codes, [WARNING_EXPLICITLY_DISABLED, 2695]);
+
+        // The operators stay as they are, and so does what the compiler says
+        // about them, without the guess of the heuristic.
+        let plus = transformed.text.find("v + w").unwrap() as u32;
+        let outcome = rewrite(
+            &context,
+            plus..plus + 5,
+            2365,
+            "Operator '+' cannot be applied to types 'V' and 'V'.",
+        );
+        assert_eq!(outcome.keep, Some(10..15));
         assert!(outcome.added.is_empty());
     }
 

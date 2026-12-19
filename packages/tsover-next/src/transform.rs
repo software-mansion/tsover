@@ -14,8 +14,9 @@ use oxc_ast::ast::{
     AwaitExpression, BinaryExpression, BindingPattern, CallExpression, ChainElement, Directive,
     Expression, ExpressionStatement, ForStatement, ForStatementInit, Function, IdentifierReference,
     LogicalExpression, MemberExpression, Program, SequenceExpression, TSEnumDeclaration,
-    TSEnumMember, TSEnumMemberName, TSSatisfiesExpression, TSType, UpdateExpression,
-    VariableDeclaration, VariableDeclarationKind, VariableDeclarator, YieldExpression,
+    TSEnumMember, TSEnumMemberName, TSSatisfiesExpression, TSType, UnaryExpression,
+    UpdateExpression, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
+    YieldExpression,
 };
 use oxc_ast::AstKind;
 use oxc_ast_visit::{walk, Visit};
@@ -155,6 +156,28 @@ pub struct Rewrite {
     /// What the stock checker reports on the syntax of the operator
     /// expression, which the rewritten call does not have.
     pub syntactic: Vec<Syntactic>,
+    /// The operator is outside any scope and stays as it is: the rewrite
+    /// only probes it (see [`Options::outside`]). `callee` is then where
+    /// `__tsover` of `__tsover.outside(...)` ended up, and `helper` where
+    /// the `__tsover_outside` the operator expression is passed to did.
+    pub outside: bool,
+}
+
+/// What a rewrite does besides the operators inside scopes.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// Check mode: probe the operators outside scopes, which stay as they
+    /// are, for whether an operand has an overload of the operator. The
+    /// patched checker warned about those (TS95198, or TS95199 where
+    /// `tsover-runtime/disable` is imported). `a + b` becomes
+    /// `__tsover.outside('+', <view of a>, <view of b>).__tsover_outside(a +
+    /// b)`. Off by default: it costs a call per operator in every file.
+    pub outside: bool,
+    /// Runtime mode: the operators inside scopes to leave as they are, by
+    /// the start of their token in the original text. See
+    /// [`crate::builtins`] for how to find the ones the builtin operator
+    /// applies to.
+    pub native: HashSet<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -166,9 +189,12 @@ pub struct Transformed {
 
 impl Transformed {
     /// The rewrite whose operator token covers `original` offset, if any.
+    /// Probes of operators outside scopes are no rewrites of them.
     pub fn rewrite_at_token(&self, original: u32) -> Option<&Rewrite> {
         self.rewrites.iter().find(|rewrite| {
-            rewrite.site.token.start <= original && original < rewrite.site.token.end
+            !rewrite.outside
+                && rewrite.site.token.start <= original
+                && original < rewrite.site.token.end
         })
     }
 
@@ -176,7 +202,7 @@ impl Transformed {
     pub fn rewrite_with_right_operand_at(&self, original: u32) -> Option<&Rewrite> {
         self.rewrites
             .iter()
-            .filter(|rewrite| rewrite.site.right.start == original)
+            .filter(|rewrite| !rewrite.outside && rewrite.site.right.start == original)
             .min_by_key(|rewrite| rewrite.site.expression.end - rewrite.site.expression.start)
     }
 }
@@ -211,10 +237,21 @@ fn is_javascript(file_name: &str) -> bool {
 
 /// Rewrites `source`, or returns `None` when there is nothing to rewrite.
 pub fn transform(source: &str, file_name: &str, mode: Mode) -> Option<Transformed> {
-    if !may_contain_scope(source) || !is_supported_file(file_name) {
+    transform_with(source, file_name, mode, &Options::default())
+}
+
+/// [`transform`] with [`Options`].
+pub fn transform_with(
+    source: &str,
+    file_name: &str,
+    mode: Mode,
+    options: &Options,
+) -> Option<Transformed> {
+    let probes = options.outside && mode == Mode::Check;
+    if !(probes || may_contain_scope(source)) || !is_supported_file(file_name) {
         return None;
     }
-    let collected = collect(source, file_name, Some(mode))?;
+    let collected = collect(source, file_name, Some(mode), options)?;
     if collected.edits.is_empty() {
         return None;
     }
@@ -228,7 +265,7 @@ pub fn operators_outside_scopes(source: &str, file_name: &str) -> Vec<OperatorSi
     if !is_supported_file(file_name) {
         return Vec::new();
     }
-    collect(source, file_name, None)
+    collect(source, file_name, None, &Options::default())
         .map(|collected| collected.outside)
         .unwrap_or_default()
 }
@@ -275,6 +312,7 @@ struct PendingRewrite {
     names: [Option<String>; 2],
     syntactic: Vec<Syntactic>,
     assigned: bool,
+    outside: bool,
 }
 
 struct Collected {
@@ -283,7 +321,12 @@ struct Collected {
     outside: Vec<OperatorSite>,
 }
 
-fn collect(source: &str, file_name: &str, mode: Option<Mode>) -> Option<Collected> {
+fn collect(
+    source: &str,
+    file_name: &str,
+    mode: Option<Mode>,
+    options: &Options,
+) -> Option<Collected> {
     let source_type = SourceType::from_path(file_name).ok()?;
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, source_type).parse();
@@ -320,6 +363,8 @@ fn collect(source: &str, file_name: &str, mode: Option<Mode>) -> Option<Collecte
             && source.contains(SCAFFOLDING_PREFIX)
             && !declares("globalThis"),
         javascript: is_javascript(file_name),
+        probes: options.outside && mode == Some(Mode::Check),
+        native: options.native.clone(),
         sentinels: if !declares(SCAFFOLDING_PREFIX) {
             Sentinels::Namespace
         } else if !declares("globalThis") {
@@ -440,6 +485,10 @@ struct Collector<'s> {
     sentinels: Sentinels,
     /// Annotations are written as JSDoc.
     javascript: bool,
+    /// Probe the operators outside scopes (see [`Options::outside`]).
+    probes: bool,
+    /// Operators to leave as they are (see [`Options::native`]).
+    native: HashSet<u32>,
     /// Where the comments are.
     comments: Vec<Span>,
     /// Some comment may be a `@ts-expect-error` or `@ts-ignore` directive.
@@ -637,9 +686,27 @@ struct TargetContents {
     awaits: bool,
     /// `yield`, which no arrow function may hold.
     yields: bool,
+    /// What no copy may hold: a `super()` call, which may run once only, a
+    /// `delete`, or an operator scope, whose operators a copy would leave
+    /// as they are.
+    unique: bool,
 }
 
 impl<'a> Visit<'a> for TargetContents {
+    fn visit_call_expression(&mut self, expression: &CallExpression<'a>) {
+        self.unique |= matches!(expression.callee, Expression::Super(_));
+        walk::walk_call_expression(self, expression);
+    }
+
+    fn visit_unary_expression(&mut self, expression: &UnaryExpression<'a>) {
+        self.unique |= expression.operator == UnaryOperator::Delete;
+        walk::walk_unary_expression(self, expression);
+    }
+
+    fn visit_directive(&mut self, directive: &Directive<'a>) {
+        self.unique |= matches!(directive.directive.as_str(), "use tsover" | "use gpu");
+    }
+
     fn visit_assignment_expression(&mut self, expression: &AssignmentExpression<'a>) {
         self.writes = true;
         walk::walk_assignment_expression(self, expression);
@@ -940,6 +1007,117 @@ impl<'s> Collector<'s> {
         }
     }
 
+    /// What a probe of an operator outside scopes takes for an operand: its
+    /// second view where it has one, else a copy of it, which types the same
+    /// where every operator in it is the builtin one, or `skip` for an
+    /// operand no copy may stand for, and one that is the result of an
+    /// operator. The builtin operators give primitives, which have no
+    /// overloads, and `skip` stands for one.
+    fn probe_view(&self, operand: &Expression<'_>) -> String {
+        let skip = || self.sentinel("skip");
+        let span = operand.span();
+        let cast = self.cast_before(span.start);
+        if cast.is_none() {
+            if let Some(twin) = self.twin(operand) {
+                return twin;
+            }
+        }
+        match strip_parentheses(operand) {
+            Expression::BinaryExpression(_)
+            | Expression::UnaryExpression(_)
+            | Expression::UpdateExpression(_)
+            | Expression::AssignmentExpression(_)
+            | Expression::PrivateInExpression(_) => return skip(),
+            _ => {}
+        }
+        let mut contents = TargetContents::default();
+        contents.visit_expression(operand);
+        if contents.writes || contents.yields || contents.unique {
+            return skip();
+        }
+        let copy = self.copy(span.start, span.end);
+        match cast {
+            Some(cast) => {
+                let comment = self.source[cast.start as usize..cast.end as usize]
+                    .replace(['\n', '\r', '\u{2028}', '\u{2029}'], " ");
+                format!("{comment} {copy}")
+            }
+            None => copy,
+        }
+    }
+
+    /// In JavaScript, the JSDoc comment right in front of `start`: a cast of
+    /// the parenthesized expression there, `/** @type {T} */ (x)`.
+    fn cast_before(&self, start: u32) -> Option<Span> {
+        if !self.javascript {
+            return None;
+        }
+        let before = self
+            .comments
+            .partition_point(|comment| comment.end <= start)
+            .checked_sub(1)?;
+        let comment = self.comments[before];
+        let between = &self.source[comment.end as usize..start as usize];
+        (between.trim().is_empty() && comment.source_text(self.source).starts_with("/**"))
+            .then_some(comment)
+    }
+
+    /// Where text in front of an operator expression goes: in front of a
+    /// JSDoc cast of its left operand, which applies to what follows it.
+    fn front(&self, start: u32) -> u32 {
+        self.cast_before(start).map_or(start, |cast| cast.start)
+    }
+
+    /// Wraps an operator expression outside scopes in a probe of it (see
+    /// [`Options::outside`]), which takes the views of its operands.
+    fn probe(
+        &mut self,
+        site: OperatorSite,
+        span: Span,
+        views: [String; 2],
+        names: [Option<String>; 2],
+    ) {
+        if self.sentinels == Sentinels::Asserted || self.constant_depth > 0 {
+            return;
+        }
+        let syntactic = self.syntactic.remove(&key(span)).unwrap_or_default();
+        let namespace = self.sentinel("outside");
+        let namespace = namespace.strip_suffix(".outside").unwrap_or(&namespace);
+        let offset = namespace.len() - SCAFFOLDING_PREFIX.len();
+        let [left, right] = views;
+        let pieces = vec![
+            format!(
+                "{namespace}.outside('{}', {left}, {right}).",
+                site.operator.token()
+            ),
+            PROBE_METHOD.to_string(),
+            "(".to_string(),
+        ];
+        let sequence = self.push(self.front(span.start), 0, EditKind::Prefix, pieces);
+        let close = if syntactic.is_empty() { ")" } else { ", 4)" };
+        self.push(span.end, 0, EditKind::Suffix, vec![close.to_string()]);
+        self.collected.rewrites.push(PendingRewrite {
+            site,
+            callee: Inserted {
+                sequence,
+                piece: 0,
+                offset: offset as u32,
+            },
+            member: Some(Inserted {
+                sequence,
+                piece: 1,
+                offset: 0,
+            }),
+            read: None,
+            check: None,
+            right_report: None,
+            names,
+            syntactic,
+            assigned: false,
+            outside: true,
+        });
+    }
+
     /// Closes the helper call after the right operand. In check mode the
     /// call also takes the operands' second views, and the result is then
     /// read from a member named like the helper: reading a member is what
@@ -1022,14 +1200,28 @@ impl<'s> Collector<'s> {
             return;
         }
         if !self.in_scope() {
+            if self.probes {
+                let views = [
+                    self.probe_view(&expression.left),
+                    self.probe_view(&expression.right),
+                ];
+                let names = [
+                    entity_name(&expression.left),
+                    entity_name(&expression.right),
+                ];
+                self.probe(site.clone(), expression.span, views, names);
+            }
             self.collected.outside.push(site);
             return;
         }
         let Some(mode) = self.mode else { return };
+        if mode == Mode::Runtime && self.native.contains(&token.start) {
+            return;
+        }
 
         let (helper, callee_offset) = self.helper_name(operator);
         let sequence = self.push(
-            expression.span.start,
+            self.front(expression.span.start),
             0,
             EditKind::Prefix,
             vec![format!("{helper}(")],
@@ -1057,6 +1249,7 @@ impl<'s> Collector<'s> {
             ],
             syntactic,
             assigned: false,
+            outside: false,
         });
 
         self.replace(token, ",");
@@ -1133,10 +1326,26 @@ impl<'s> Collector<'s> {
             return;
         }
         if !self.in_scope() {
+            if self.probes {
+                let mut contents = TargetContents::default();
+                contents.visit_assignment_target(&expression.left);
+                let target_end = self.after_parentheses(left.end, token.start);
+                let target = (!contents.writes)
+                    .then(|| self.view(&self.copy(expression.span.start, target_end)));
+                let views = [
+                    target.unwrap_or_else(|| self.sentinel("skip")),
+                    self.probe_view(&expression.right),
+                ];
+                let names = [name, entity_name(&expression.right)];
+                self.probe(site.clone(), expression.span, views, names);
+            }
             self.collected.outside.push(site);
             return;
         }
         let Some(mode) = self.mode else { return };
+        if mode == Mode::Runtime && self.native.contains(&token.start) {
+            return;
+        }
         let syntactic = self
             .syntactic
             .remove(&key(expression.span))
@@ -1152,6 +1361,7 @@ impl<'s> Collector<'s> {
             names: [name, entity_name(&expression.right)],
             syntactic,
             assigned: false,
+            outside: false,
         };
         if mode == Mode::Check {
             pending.callee.offset = callee_offset;
@@ -1853,8 +2063,13 @@ fn apply(source: &str, collected: Collected) -> Transformed {
     let rewrites = rewrites
         .into_iter()
         .map(|pending| {
-            let len = pending.site.operator.helper().len() as u32;
-            let callee = locate(pending.callee, len);
+            let (callee_len, len) = if pending.outside {
+                (SCAFFOLDING_PREFIX.len() as u32, PROBE_METHOD.len() as u32)
+            } else {
+                let len = pending.site.operator.helper().len() as u32;
+                (len, len)
+            };
+            let callee = locate(pending.callee, callee_len);
             Rewrite {
                 helper: pending
                     .member
@@ -1866,6 +2081,7 @@ fn apply(source: &str, collected: Collected) -> Transformed {
                 names: pending.names,
                 syntactic: pending.syntactic,
                 assigned: pending.assigned,
+                outside: pending.outside,
                 site: pending.site,
             }
         })
@@ -1897,7 +2113,7 @@ pub fn try_transform(source: &str, file_name: &str, mode: Mode) -> Outcome {
     if !may_contain_scope(source) || !is_supported_file(file_name) {
         return Outcome::Unchanged;
     }
-    match collect(source, file_name, Some(mode)) {
+    match collect(source, file_name, Some(mode), &Options::default()) {
         None => Outcome::Unparseable,
         Some(collected) if collected.edits.is_empty() => Outcome::Unchanged,
         Some(collected) => Outcome::Rewritten(apply(source, collected)),
@@ -1959,6 +2175,7 @@ impl Transformed {
                     .map(|receiver| shift(receiver, &virtual_range)),
                 names: rewrite.names.clone(),
                 assigned: rewrite.assigned,
+                outside: rewrite.outside,
                 syntactic: rewrite
                     .syntactic
                     .iter()
@@ -1981,6 +2198,8 @@ impl Transformed {
 pub const SCAFFOLDING_PREFIX: &str = "__tsover";
 /// The annotation check mode puts on operands.
 const OPERAND_ANNOTATION: &str = "satisfies unknown";
+/// The method a probe of an operator outside scopes passes it to.
+const PROBE_METHOD: &str = "__tsover_outside";
 
 fn is_identifier_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_' || ch == '$'
@@ -2873,6 +3092,94 @@ mod tests {
             check("'use tsover';\nconst __tsover = 1;\nfunction f(globalThis) { return a * null; }"),
             "'use tsover';\nconst __tsover = 1;\nfunction f(globalThis) { return __tsover_mul(a , null , /** @satisfies {unknown} */ (a) , /** @type {null} */ (/** @type {any} */ (0))).__tsover_mul(); }"
         );
+    }
+
+    #[test]
+    fn keeps_jsdoc_casts_on_their_operands() {
+        let source = "'use tsover';\nconst c = /** @type {V} */ (z) * 2;";
+        assert_eq!(
+            transform(source, "file.js", Mode::Check).unwrap().text,
+            "'use tsover';\nconst c = __tsover_mul(/** @type {V} */ (z) , 2 , /** @satisfies {unknown} */ ((z)) , __tsover.skip).__tsover_mul();"
+        );
+    }
+
+    #[test]
+    fn probes_operators_outside_scopes() {
+        let options = Options {
+            outside: true,
+            ..Options::default()
+        };
+        let probe = |source: &str, file: &str| {
+            transform_with(source, file, Mode::Check, &options).map(|output| output.text)
+        };
+        // Off by default: a file without scopes is left alone.
+        assert!(transform("const c = a + b;", "file.ts", Mode::Check).is_none());
+        assert!(transform_with("const c = a + b;", "file.ts", Mode::Runtime, &options).is_none());
+        assert_eq!(
+            probe("const c = a + f() * 2;\nx += 1;", "file.ts").unwrap(),
+            "const c = __tsover.outside('+', a satisfies unknown, __tsover.skip).__tsover_outside(a + __tsover.outside('*', f(), 2).__tsover_outside(f() * 2));\n\
+             __tsover.outside('+', x satisfies unknown, 1).__tsover_outside(x += 1);"
+        );
+        // What may not be copied is skipped; the syntax is asked about.
+        assert_eq!(
+            probe("o[i++] + g(j = 1);\nconst c = (a + b, 0);", "file.ts").unwrap(),
+            "__tsover.outside('+', __tsover.skip, __tsover.skip).__tsover_outside(o[i++] + g(j = 1));\n\
+             const c = (__tsover.outside('+', a satisfies unknown, b satisfies unknown).__tsover_outside(a + b, 4), 0);"
+        );
+        // Literals and constant contexts stay as they are.
+        assert_eq!(
+            probe("const c = 1 + 2;\nenum E { B = 1, A = 1 + B }", "file.ts"),
+            None
+        );
+        // In JavaScript a cast stays in front of its operand.
+        assert_eq!(
+            probe("const c = /** @type {V} */ (z) * 2;", "file.js").unwrap(),
+            "const c = __tsover.outside('*', /** @type {V} */ (z), 2).__tsover_outside(/** @type {V} */ (z) * 2);"
+        );
+        // A local `__tsover` is reached through `globalThis`.
+        let output = transform_with(
+            "const __tsover = 1;\nconst c = v * 2;",
+            "file.ts",
+            Mode::Check,
+            &options,
+        )
+        .unwrap();
+        assert!(output.text.contains(
+            "globalThis.__tsover.outside('*', v satisfies unknown, 2).__tsover_outside(v * 2)"
+        ));
+        let probe = output
+            .rewrites
+            .iter()
+            .find(|rewrite| rewrite.outside)
+            .unwrap();
+        let text = |range: &Range<u32>| &output.text[range.start as usize..range.end as usize];
+        assert_eq!(text(&probe.callee), "__tsover");
+        assert_eq!(text(&probe.helper), "__tsover_outside");
+        // Probes are no rewrites of the operators.
+        let token = probe.site.token.start;
+        assert!(output.rewrite_at_token(token).is_none());
+    }
+
+    #[test]
+    fn leaves_native_operators_alone() {
+        let source = "'use tsover';\nconst c = a + b * d;\nx -= 1;";
+        let native = [
+            source.find('*').unwrap() as u32,
+            source.find("-=").unwrap() as u32,
+        ];
+        let options = Options {
+            native: native.into_iter().collect(),
+            ..Options::default()
+        };
+        assert_eq!(
+            transform_with(source, "file.ts", Mode::Runtime, &options)
+                .unwrap()
+                .text,
+            "'use tsover';\nconst c = __tsover_add(a , b * d);\nx -= 1;"
+        );
+        // Check mode rewrites them all.
+        let check = transform_with(source, "file.ts", Mode::Check, &options).unwrap();
+        assert_eq!(check.rewrites.len(), 3);
     }
 
     #[test]

@@ -889,7 +889,9 @@ fn javascript_checks_like_the_fork() {
                   /** @param {string} s */\nexport function h(s) { return v * s; }\n\
                   export function k() { let x = v; x += 1; x *= 's'; return x; }\n\
                   /** @template {import('./v').V} T @param {T} t */\nexport function m(t) { return t * 2; }\n\
-                  /** @param {number} n */\nexport function p(n) { return n * 2 + (n ?? 1); }\n";
+                  /** @param {number} n */\nexport function p(n) { return n * 2 + (n ?? 1); }\n\
+                  /** @type {unknown} */\nconst z = v;\n\
+                  export const q = /** @type {import('./v').V} */ (z) * 2 * 3;\n";
     let options = options_with(
         r#", "allowJs": true, "checkJs": true, "declaration": true, "emitDeclarationOnly": true"#,
     );
@@ -917,6 +919,8 @@ fn javascript_checks_like_the_fork() {
         "export declare function k(): import(\"./v\").V;",
         "export declare function m<T extends import('./v').V>(t: T): import(\"./v\").V;",
         "export declare function p(n: number): number;",
+        // A JSDoc cast stays in front of the operand it applies to.
+        "export declare const q: import(\"./v\").V;",
     ] {
         assert!(declarations.contains(line), "{line}\n{declarations}");
     }
@@ -941,5 +945,192 @@ fn javascript_checks_like_the_fork() {
             .filter(|line| !line.starts_with("[tsover-debug]"))
             .collect();
         assert_eq!(fork, expected);
+    }
+}
+
+const OUTSIDE: &str = "import 'tsover-runtime';
+interface V { x: number; [Symbol.operatorPlus](a: V, b: V): V; [Symbol.operatorStar](a: V | number, b: V | number): V }
+declare const v: V;
+declare const w: V;
+declare function mk(): V;
+declare const n: number;
+let u = v;
+export const a = v + w;
+export const b = v + 'x';
+u += w;
+export const c = v * 2;
+export const d = n * 2;
+export const e = ({}) * 2;
+export const f = mk() * 2;
+export const g = v * w * 2;
+export const h = 2 * mk();
+export function k<T extends V>(t: T) { return t * 2; }
+export function m<T extends V | number>(t: T) { return t * 2; }
+export const p = (v + w, 1);
+export const q = (v + w) ?? 1;
+export const r = 'a' + 1;
+export const s = n + n;
+export function t() { 'use tsover'; return v * 2; }
+export const y = v *
+  w;
+export const z = [v].map((x) => x * x);
+";
+
+const OUTSIDE_DISABLED: &str = "import 'tsover-runtime';
+import 'tsover-runtime/disable';
+interface V { x: number; [Symbol.operatorPlus](a: V, b: V): V }
+declare const v: V;
+export const a = v + v;
+export const b = v + 1;
+export const c = 1 + 1;
+";
+
+/// `(line, code)` of each diagnostic in `--pretty false` output.
+fn lines_and_codes(stdout: &str) -> Vec<(u32, String, &str)> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let (position, rest) = line.strip_prefix("x.ts(")?.split_once("): ")?;
+            let line_number = position.split(',').next()?.parse().ok()?;
+            let code = rest.split(':').next()?.split(' ').nth(1)?.to_string();
+            Some((line_number, code, rest))
+        })
+        .collect()
+}
+
+/// A diagnostic's line and code.
+type Diagnosed = (u32, &'static str);
+
+#[test]
+fn outside_probes_warn_like_the_fork() {
+    // `tsover transform --check --outside` probes the operators outside
+    // scopes. The compiler then complains about the probe where the fork
+    // warned (TS95198, TS95199), and says what the stock checker says about
+    // the operators themselves, which stay as they are. The middleware turns
+    // the complaints into the warnings (see the unit tests of
+    // `diagnostics.rs`); here the complaints are compared by line.
+    let recorded: [(&str, &str, &[Diagnosed]); 2] = [
+        (
+            "outside",
+            OUTSIDE,
+            &[
+                (8, "TS2365"),
+                (8, "TS95198"),
+                (9, "TS95198"),
+                (10, "TS2365"),
+                (10, "TS95198"),
+                (11, "TS2362"),
+                (11, "TS95198"),
+                (13, "TS2362"),
+                (14, "TS2362"),
+                (14, "TS95198"),
+                (15, "TS2362"),
+                (15, "TS95198"),
+                (15, "TS2363"),
+                (16, "TS95198"),
+                (16, "TS2363"),
+                (17, "TS2362"),
+                (17, "TS95198"),
+                (18, "TS2362"),
+                (18, "TS95198"),
+                (19, "TS2365"),
+                (19, "TS2695"),
+                (19, "TS95198"),
+                (20, "TS2365"),
+                (20, "TS2869"),
+                (20, "TS95198"),
+                (24, "TS2362"),
+                (24, "TS95198"),
+                (25, "TS2363"),
+                (26, "TS2362"),
+                (26, "TS95198"),
+                (26, "TS2363"),
+            ],
+        ),
+        (
+            "outside-disabled",
+            OUTSIDE_DISABLED,
+            &[(5, "TS2365"), (5, "TS95199"), (6, "TS2365"), (6, "TS95199")],
+        ),
+    ];
+    let compiler = common::stock_tsc();
+    for (name, source, expected) in recorded {
+        let options = options_with("");
+        let original = project(
+            &format!("ours/parity-{name}"),
+            &[("x.ts", source), ("tsconfig.json", options.as_str())],
+        );
+        let probed = run(
+            Path::new(common::BINARY),
+            &["transform", "--check", "--outside", "x.ts"],
+            &original,
+        );
+        assert_eq!(probed.code, 0, "{}", probed.stderr);
+        let directory = project(
+            &format!("ours/parity-{name}-probed"),
+            &[
+                ("x.ts", probed.stdout.as_str()),
+                ("tsconfig.json", options.as_str()),
+            ],
+        );
+        let output = run(&compiler, &["-p", ".", "--pretty", "false"], &directory);
+        let mut ours: Vec<(u32, String)> = Vec::new();
+        for (line, code, message) in lines_and_codes(&output.stdout) {
+            if !message.contains("'Report<[") {
+                ours.push((line, code));
+                continue;
+            }
+            for (entry, code) in [("[\"outside\"]", "TS95198"), ("[\"disabled\"]", "TS95199")] {
+                if message.contains(&format!("'Report<{entry}"))
+                    || message.contains(&format!("| {entry}>'"))
+                {
+                    ours.push((line, code.to_string()));
+                }
+            }
+            if message.contains("[\"forced\"]") {
+                ours.push((line, "forced".to_string()));
+            }
+        }
+        let mut recorded: Vec<(u32, String)> = expected
+            .iter()
+            .map(|&(line, code)| (line, code.to_string()))
+            .collect();
+        recorded.sort();
+        let mut expected: Vec<(u32, String)> = expected
+            .iter()
+            .map(|&(line, code)| match code {
+                // What the stock checker says about the syntax, as asked for.
+                "TS2695" | "TS2869" => (line, "forced".to_string()),
+                _ => (line, code.to_string()),
+            })
+            .collect();
+        expected.sort();
+        ours.sort();
+        assert_eq!(ours, expected, "{name}:\n{}", output.stdout);
+
+        if let Some(fork) = std::env::var_os("TSOVER_FORK_TSC") {
+            let directory = scratch(&format!("fork/parity-{name}"));
+            write_files(
+                &directory,
+                &[("x.ts", source), ("tsconfig.json", options.as_str())],
+            );
+            let run = run(
+                Path::new("node"),
+                &[
+                    PathBuf::from(fork).to_str().unwrap(),
+                    "-p",
+                    ".",
+                    "--pretty",
+                    "false",
+                ],
+                &directory,
+            );
+            let mut fork: Vec<(u32, String)> = lines_and_codes(&run.stdout)
+                .into_iter()
+                .map(|(line, code, _)| (line, code))
+                .collect();
+            fork.sort();
+            assert_eq!(fork, recorded, "{name}:\n{}", run.stdout);
+        }
     }
 }

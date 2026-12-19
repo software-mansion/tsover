@@ -155,6 +155,8 @@ declare namespace __tsover {
    *   the type its target is read as (TS2322).
    * - `['disabled']`: overloading is turned off by `tsover-runtime/disable`
    *   although an operand has an overload (warning TS95199).
+   * - `['outside']`: an operand of an operator outside scopes has an
+   *   overload of it (warning TS95198, see `OutsideOf`).
    * - `['forced']`: nothing in itself; asked for by the rewrite when the
    *   stock checker reports something about the operator's syntax.
    */
@@ -759,6 +761,53 @@ declare namespace __tsover {
     >
   >;
 
+  // ---- Operators outside scopes ----------------------------------------------
+  //
+  // With the `outside` option of the rewrite, check mode leaves an operator
+  // outside scopes as it is and passes it through a probe of its operands:
+  // `a + b` becomes `__tsover.outside('+', <view of a>, <view of b>)
+  // .__tsover_outside(a + b)`. A view is the second view of a reference (see
+  // `Helper`), a copy of another operand, or `skip` for the result of an
+  // operator: a builtin operator gives a primitive, which has no overloads.
+  // The method gives back the expression as it is, and its `this` type
+  // reports what the patched checker warned about: an operand has an
+  // overload of the operator, which applies only inside a scope (or not at
+  // all once `tsover-runtime/disable` is imported). Mode 4 asks for what the
+  // stock checker reports on the syntax of the operator expression, which
+  // the call around it does not have (see `ForcedOf`).
+
+  /** `['outside']` or `['disabled']`, if the patched checker warned. */
+  type OutsideOf<O extends Op, L, R> = Warning<
+    O,
+    Seen<L>,
+    Seen<R>,
+    Disabled extends true ? ['disabled'] : ['outside']
+  >;
+  /** A view: `skip` stands for a primitive. */
+  type Seen<T> = Is<T, Skip> extends true ? never : T;
+  /** `W`, where an operand has an overload of the operator the builtin one does not stand in for. */
+  type Warning<O extends Op, L, R, W> =
+    HasOverload<L, R, Operators[O]> extends true
+      ? And<PrimitiveLike<L>, And<PrimitiveLike<R>, BuiltinApplies<O, L, R>>> extends true
+        ? never
+        : W
+      : never;
+  interface Probe<E> {
+    __tsover_outside<T, Mode extends number = 0>(
+      this: ReportOf<E | ForcedOf<Mode>>,
+      value: T,
+      mode?: Mode,
+    ): T;
+  }
+  /** Distributes over operands typed by a type parameter, like `GenericLeft`. */
+  type ProbeOf<O extends Op, L, R, LX = L, RX = R> = LX extends infer A
+    ? RX extends infer B
+      ? Probe<OutsideOf<O, A, B>> & Untail
+      : never
+    : never;
+  /** Probes an operator outside scopes. */
+  function outside<O extends Op, L, R>(operator: O, lhs: L, rhs: R): ProbeOf<O, L, R>;
+
   // ---- The method the rewritten code calls ----------------------------------
   //
   // Its name is the helper's, so that hovering the operator can be answered
@@ -829,7 +878,9 @@ declare namespace __tsover {
     ? Equals<T, N>
     : false;
   /** `T` is a bigint literal type, not a branded bigint. */
-  type BigIntLiteral<T> = `${T & bigint}` extends `${infer N extends bigint}` ? Equals<T, N> : false;
+  type BigIntLiteral<T> = `${T & bigint}` extends `${infer N extends bigint}`
+    ? Equals<T, N>
+    : false;
   /** `T` has no members its primitive `P` lacks, as a brand would add. */
   type Unbranded<T, P> = Equals<keyof T, keyof P>;
   /** `A` and `B` are the very same type. */
@@ -860,10 +911,28 @@ declare namespace __tsover {
     ? ['operands' | 'symbol', ...unknown[]]
     : ['arithmetic', ...unknown[]];
   type Blocked<O extends Op, E> = [Extract<E, Blocking<O>>] extends [never] ? false : true;
-  type Compound<Mode> = Mode extends 1 | 2 | 5 | 6 | 9 | 10 | 13 | 14 | 17 | 18 | 21 | 22 | 25 | 26 | 29 | 30
+  type Compound<Mode> = Mode extends
+    | 1
+    | 2
+    | 5
+    | 6
+    | 9
+    | 10
+    | 13
+    | 14
+    | 17
+    | 18
+    | 21
+    | 22
+    | 25
+    | 26
+    | 29
+    | 30
     ? true
     : false;
-  type ForcedOf<Mode> = Mode extends 4 | 5 | 6 | 13 | 14 | 20 | 21 | 22 | 29 | 30 ? ['forced'] : never;
+  type ForcedOf<Mode> = Mode extends 4 | 5 | 6 | 13 | 14 | 20 | 21 | 22 | 29 | 30
+    ? ['forced']
+    : never;
   /** Flag 16: the entries about the right operand are reported apart. */
   type Apart<Mode> = Mode extends 16 | 17 | 18 | 20 | 21 | 22 | 25 | 26 | 29 | 30 ? true : false;
   type OnRight<E> = Extract<E, [unknown, 'right', ...unknown[]]>;
