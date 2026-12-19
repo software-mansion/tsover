@@ -7,8 +7,9 @@
 // `__tsover_add(a , b , a satisfies unknown , b satisfies unknown)
 // .__tsover_add()`, and the types below resolve it. The last two arguments
 // are second views of the operands (see `Helper`); `a += b` becomes
-// `a = __tsover_add(a , b , ...).__tsover_add(1)`, the argument telling the
-// method what kind of expression it types (see `Out`).
+// `__tsover_add((a += __tsover.any, a) , b , ...).__tsover_add(1, ...)`, the
+// arguments telling the method what kind of expression it types and
+// checking the value against the target (see `Check`).
 //
 // The resolution mirrors the checker patch it replaces:
 //   1. Expand unions into the operand pairs that can actually occur.
@@ -110,7 +111,7 @@ declare namespace __tsover {
    * overloads of the helpers that take `T & Concrete<T>` only accept operands
    * whose type is fully known.
    */
-  type Concrete<T> = Is<T, Skip> extends true ? never : T extends infer _ ? unknown : never;
+  type Concrete<T> = [T] extends [infer _] ? (Is<T, Skip> extends true ? never : unknown) : never;
 
   /**
    * What the rewrite passes for the second view of an operand that has none
@@ -127,6 +128,11 @@ declare namespace __tsover {
    */
   const nul: null;
   const undef: undefined;
+  /**
+   * What the rewrite adds to a compound assignment's target, so that the
+   * checker sees the write and nothing else (see the method below).
+   */
+  const any: any;
 
   // ---- What the middleware reports ----------------------------------------
 
@@ -143,10 +149,14 @@ declare namespace __tsover {
    * - `['symbol', side]`: `+` on a symbol (TS2469).
    * - `['operands', left, right, 'as-is' | 'base']`: the operator does not
    *   apply to the two types, printed as they are or widened (TS2365).
+   * - `['pairs', lefts, rights, 'as-is' | 'base']`: nor to any pair of a
+   *   member of the one union and a member of the other (see `Compact`).
    * - `['assign', value, target]`: a compound assignment's value does not fit
-   *   its target (TS2322).
+   *   the type its target is read as (TS2322).
    * - `['disabled']`: overloading is turned off by `tsover-runtime/disable`
    *   although an operand has an overload (warning TS95199).
+   * - `['outside']`: an operand of an operator outside scopes has an
+   *   overload of it (warning TS95198, see `OutsideOf`).
    * - `['forced']`: nothing in itself; asked for by the rewrite when the
    *   stock checker reports something about the operator's syntax.
    */
@@ -338,11 +348,11 @@ declare namespace __tsover {
           ? Includes<Acc, E> extends true
             ? // Over. If one further is the last signature found once more, that
               // is either generic and the method's first signature, or the
-              // method's only signature. Only a non-generic one takes its own
-              // base signature: a type parameter accepts none of its
-              // constraint's types.
+              // method's only signature. Only a non-generic one is identical
+              // to its own base signature. (A generic one may well be
+              // assignable to it, and the other way round.)
               SameSignature<E, Acc[0]> extends true
-              ? [(...args: P) => Result] extends [F]
+              ? Equals<F, (...args: P) => Result> extends true
                 ? Acc
                 : [[A, B, Result, true, P], ...Rest]
               : Acc
@@ -698,8 +708,34 @@ declare namespace __tsover {
   /** Each pair resolved through its overload or, failing that, the builtin operator. */
   type Mixed<O extends Op, L, R, P, LG, Via> =
     PairOutcome<O, P> extends infer X
-      ? Done<O, L, R, ResultOf<X>, EntriesOf<X>, Via, Base<L>, LG>
+      ? Done<O, L, R, ResultOf<X>, Compact<EntriesOf<X>>, Via, Base<L>, LG>
       : never;
+
+  /**
+   * The entries about pairs the operator does not apply to, as few as they
+   * can be: the compiler leaves out members of a long union it prints.
+   * Pairs with the same right operand become one entry with a union of left
+   * operands, and entries with the same left operands one with a union of
+   * right operands. `['pairs', lefts, rights, how]` stands for every pair of
+   * a left and a right operand.
+   */
+  type Compact<E> = ByLeft<ByRight<E>>;
+  type ByRight<E, All = E> = E extends ['operands', unknown, infer RD, infer F]
+    ? ['pairs', LeftsOf<All, RD, F>, RD, F]
+    : E;
+  type LeftsOf<All, RD, F> = All extends ['operands', infer LD, infer R, F]
+    ? Equals<R, RD> extends true
+      ? LD
+      : never
+    : never;
+  type ByLeft<E, All = E> = E extends ['pairs', infer LD, unknown, infer F]
+    ? ['pairs', LD, RightsOf<All, LD, F>, F]
+    : E;
+  type RightsOf<All, LD, F> = All extends ['pairs', infer L, infer RD, F]
+    ? Equals<L, LD> extends true
+      ? RD
+      : never
+    : never;
 
   type DisabledWarning<O extends Op, L, R> =
     HasOverload<L, R, Operators[O]> extends true
@@ -725,6 +761,53 @@ declare namespace __tsover {
     >
   >;
 
+  // ---- Operators outside scopes ----------------------------------------------
+  //
+  // With the `outside` option of the rewrite, check mode leaves an operator
+  // outside scopes as it is and passes it through a probe of its operands:
+  // `a + b` becomes `__tsover.outside('+', <view of a>, <view of b>)
+  // .__tsover_outside(a + b)`. A view is the second view of a reference (see
+  // `Helper`), a copy of another operand, or `skip` for the result of an
+  // operator: a builtin operator gives a primitive, which has no overloads.
+  // The method gives back the expression as it is, and its `this` type
+  // reports what the patched checker warned about: an operand has an
+  // overload of the operator, which applies only inside a scope (or not at
+  // all once `tsover-runtime/disable` is imported). Mode 4 asks for what the
+  // stock checker reports on the syntax of the operator expression, which
+  // the call around it does not have (see `ForcedOf`).
+
+  /** `['outside']` or `['disabled']`, if the patched checker warned. */
+  type OutsideOf<O extends Op, L, R> = Warning<
+    O,
+    Seen<L>,
+    Seen<R>,
+    Disabled extends true ? ['disabled'] : ['outside']
+  >;
+  /** A view: `skip` stands for a primitive. */
+  type Seen<T> = Is<T, Skip> extends true ? never : T;
+  /** `W`, where an operand has an overload of the operator the builtin one does not stand in for. */
+  type Warning<O extends Op, L, R, W> =
+    HasOverload<L, R, Operators[O]> extends true
+      ? And<PrimitiveLike<L>, And<PrimitiveLike<R>, BuiltinApplies<O, L, R>>> extends true
+        ? never
+        : W
+      : never;
+  interface Probe<E> {
+    __tsover_outside<T, Mode extends number = 0>(
+      this: ReportOf<E | ForcedOf<Mode>>,
+      value: T,
+      mode?: Mode,
+    ): T;
+  }
+  /** Distributes over operands typed by a type parameter, like `GenericLeft`. */
+  type ProbeOf<O extends Op, L, R, LX = L, RX = R> = LX extends infer A
+    ? RX extends infer B
+      ? Probe<OutsideOf<O, A, B>> & Untail
+      : never
+    : never;
+  /** Probes an operator outside scopes. */
+  function outside<O extends Op, L, R>(operator: O, lhs: L, rhs: R): ProbeOf<O, L, R>;
+
   // ---- The method the rewritten code calls ----------------------------------
   //
   // Its name is the helper's, so that hovering the operator can be answered
@@ -732,14 +815,39 @@ declare namespace __tsover {
   // tells whether an overload is involved (`'overload'`) or the operator is
   // the builtin one (`'builtin'`).
   //
-  // Its argument, left out for a plain binary expression, says what the
-  // operator expression is (`Mode`), as flags:
+  // Its first argument, left out for a plain binary expression, says what
+  // the operator expression is (`Mode`), as flags:
   //
-  // - 1: a compound assignment whose value is not used, `a += b;`. The
-  //   checker compares the value with the base type of the target as read,
-  //   and the target keeps that type afterwards (`Base`).
-  // - 2: a compound assignment whose value is used.
+  // - 1: a compound assignment whose value is not used, `a += b;`.
+  // - 2: a compound assignment whose value is used. Both are typed alike.
   // - 4 (added): the stock checker reports on the operator's syntax.
+  // - 8 (added to 1 or 2): the target is a property access, or a binding
+  //   that cannot be assigned. The checker compares the value with what the
+  //   target accepts itself (see `Check`).
+  // - 16 (added): the right operand starts on a line of its own, in a file
+  //   with `@ts-expect-error` or `@ts-ignore` comments. The compiler applies
+  //   those by the line a diagnostic starts on, and the stock checker reports
+  //   on the right operand where it is, so what is about the right operand is
+  //   reported apart, on a receiver on the right operand's line (see
+  //   `Right`): `.__tsover_add(16, (__tsover_w, __tsover_r) =>
+  //   __tsover_r.__tsover_right())`, or `(__tsover_w, __tsover_r) =>
+  //   (t = __tsover_w, __tsover_r.__tsover_right())` for a compound
+  //   assignment.
+  //
+  // A compound assignment `t -= v` becomes
+  // `__tsover_sub((t += __tsover.any, t) , v , ...).__tsover_sub(1,
+  // (__tsover_w) => t = __tsover_w)`. The target is written where it is: the
+  // checker reports there what cannot be read or written, and types the
+  // target afterwards as it types it after any compound assignment, as the
+  // base type of what it was. Adding `any` has it report nothing else. A copy
+  // then reads the target as that base type, as the checker reads a compound
+  // assignment's target. A second copy, in a function that never runs, is
+  // assigned the value where the checker compares it with what the target
+  // accepts (`Check`). It does compare with a literal type where the stock
+  // checker compares with its base type; the middleware widens the type it
+  // prints and drops the complaint if the value fits that. Elsewhere the value is `never` there, and the method's
+  // `this` type carries the comparison with the type the target reads as
+  // (`AssignOf`).
 
   /**
    * `getBaseTypeOfLiteralType`: a literal type widens, an enum member stays
@@ -757,12 +865,20 @@ declare namespace __tsover {
           ? number
           : T
         : T extends bigint
-          ? bigint
+          ? Or<Equals<T, bigint>, And<BigIntLiteral<T>, Unbranded<T, bigint>>> extends true
+            ? bigint
+            : T
           : T extends boolean
-            ? boolean
+            ? Or<Equals<T, boolean>, Or<Equals<T, true>, Equals<T, false>>> extends true
+              ? boolean
+              : T
             : T;
   /** `T` is a number literal type, not an enum member or a branded number. */
   type NumericLiteral<T> = `${T & number}` extends `${infer N extends number}`
+    ? Equals<T, N>
+    : false;
+  /** `T` is a bigint literal type, not a branded bigint. */
+  type BigIntLiteral<T> = `${T & bigint}` extends `${infer N extends bigint}`
     ? Equals<T, N>
     : false;
   /** `T` has no members its primitive `P` lacks, as a brand would add. */
@@ -775,8 +891,7 @@ declare namespace __tsover {
    * What the checker compares a compound assignment's value with: the
    * target's type as read, widened, and without null and undefined if the
    * operator checked it for them (`checkNonNullType` replaces the operand's
-   * type). Only for concrete targets: a type parameter is the assignment's
-   * own business (see `Out`).
+   * type).
    */
   type Assignee<O extends Op, L, R, LS, RS> = O extends '+'
     ? Or<Assignable<LS, string>, Assignable<RS, string>> extends true
@@ -796,14 +911,57 @@ declare namespace __tsover {
     ? ['operands' | 'symbol', ...unknown[]]
     : ['arithmetic', ...unknown[]];
   type Blocked<O extends Op, E> = [Extract<E, Blocking<O>>] extends [never] ? false : true;
-  /** A compound assignment's value that does not fit its concrete target. */
-  type AssignOf<O extends Op, T, E, B, G, Mode> = Mode extends 1 | 2 | 5 | 6
-    ? Or<G, Blocked<O, E>> extends true
-      ? never
-      : Assignable<T, B> extends true
-        ? never
-        : ['assign', T, Reported<T, B>]
+  type Compound<Mode> = Mode extends
+    | 1
+    | 2
+    | 5
+    | 6
+    | 9
+    | 10
+    | 13
+    | 14
+    | 17
+    | 18
+    | 21
+    | 22
+    | 25
+    | 26
+    | 29
+    | 30
+    ? true
+    : false;
+  type ForcedOf<Mode> = Mode extends 4 | 5 | 6 | 13 | 14 | 20 | 21 | 22 | 29 | 30
+    ? ['forced']
     : never;
+  /** Flag 16: the entries about the right operand are reported apart. */
+  type Apart<Mode> = Mode extends 16 | 17 | 18 | 20 | 21 | 22 | 25 | 26 | 29 | 30 ? true : false;
+  type OnRight<E> = Extract<E, [unknown, 'right', ...unknown[]]>;
+  /** The entries the method's `this` type reports. */
+  type Here<E, Mode> = Apart<Mode> extends true ? Exclude<E, OnRight<E>> : E;
+  /** Reports the entries about the right operand on the receiver of its call. */
+  interface Right<E> {
+    __tsover_right(this: ReportOf<E>): void;
+  }
+  /** What reports the entries about the right operand, when they are apart. */
+  type RightOf<E, Mode> = Right<Apart<Mode> extends true ? OnRight<E> : never>;
+  /**
+   * The checker compares a compound assignment's value with its target
+   * itself: the target is a property access (flag 8), whose setter takes
+   * the value, or one typed by a type parameter (`G`) or by `never`.
+   */
+  type ByTarget<L, G, Mode> = Or<
+    Mode extends 9 | 10 | 13 | 14 | 25 | 26 | 29 | 30 ? true : false,
+    Or<G, IsNever<L>>
+  >;
+  /** A compound assignment's value that does not fit what its target reads as. */
+  type AssignOf<O extends Op, L, T, E, B, G, Mode> =
+    Compound<Mode> extends true
+      ? Or<ByTarget<L, G, Mode>, Blocked<O, E>> extends true
+        ? never
+        : Assignable<T, B> extends true
+          ? never
+          : ['assign', T, Reported<T, B>]
+      : never;
   /**
    * The target as an assignability error prints it: without null and
    * undefined, unless the value may be one of them or nothing else is left.
@@ -813,62 +971,51 @@ declare namespace __tsover {
       ? B
       : WithoutNullish<B>
     : B;
-  type ForcedOf<Mode> = Mode extends 4 | 5 | 6 ? ['forced'] : never;
-  /**
-   * The method's result. A compound assignment statement keeps its target's
-   * type (`B`). A target typed by a type parameter (`G`) or by `never` is the
-   * checker's to compare the value with, as the stock
-   * checker does, unless the operator failed: then the value is `any` (or
-   * `never`, which a `never` target takes), where the stock checker's would
-   * be the operator's result.
-   */
-  type Out<O extends Op, L, T, E, B, G, Mode> = Mode extends 0 | 4
-    ? T
-    : Or<G, IsNever<L>> extends true
-      ? Blocked<O, E> extends true
-        ? G extends true
-          ? any
-          : never
-        : T
-      : Mode extends 1 | 5
-        ? B
-        : T;
+  /** What the second copy of a compound assignment's target is assigned. */
+  type Check<O extends Op, L, T, E, G, Mode> =
+    And<ByTarget<L, G, Mode>, Not<Blocked<O, E>>> extends true ? T : never;
 
   interface Add<L, R, T, E, Via, B, G> {
     __tsover_add<Lhs = L, Rhs = R, Resolution = Via, Mode extends number = 0>(
-      this: ReportOf<E | AssignOf<'+', T, E, B, G, Mode> | ForcedOf<Mode>>,
+      this: ReportOf<Here<E | AssignOf<'+', L, T, E, B, G, Mode> | ForcedOf<Mode>, Mode>>,
       mode?: Mode,
-    ): Out<'+', L, T, E, B, G, Mode>;
+      check?: (value: Check<'+', L, T, E, G, Mode>, right: RightOf<E, Mode>) => unknown,
+    ): T;
   }
   interface Sub<L, R, T, E, Via, B, G> {
     __tsover_sub<Lhs = L, Rhs = R, Resolution = Via, Mode extends number = 0>(
-      this: ReportOf<E | AssignOf<'-', T, E, B, G, Mode> | ForcedOf<Mode>>,
+      this: ReportOf<Here<E | AssignOf<'-', L, T, E, B, G, Mode> | ForcedOf<Mode>, Mode>>,
       mode?: Mode,
-    ): Out<'-', L, T, E, B, G, Mode>;
+      check?: (value: Check<'-', L, T, E, G, Mode>, right: RightOf<E, Mode>) => unknown,
+    ): T;
   }
   interface Mul<L, R, T, E, Via, B, G> {
     __tsover_mul<Lhs = L, Rhs = R, Resolution = Via, Mode extends number = 0>(
-      this: ReportOf<E | AssignOf<'*', T, E, B, G, Mode> | ForcedOf<Mode>>,
+      this: ReportOf<Here<E | AssignOf<'*', L, T, E, B, G, Mode> | ForcedOf<Mode>, Mode>>,
       mode?: Mode,
-    ): Out<'*', L, T, E, B, G, Mode>;
+      check?: (value: Check<'*', L, T, E, G, Mode>, right: RightOf<E, Mode>) => unknown,
+    ): T;
   }
   interface Div<L, R, T, E, Via, B, G> {
     __tsover_div<Lhs = L, Rhs = R, Resolution = Via, Mode extends number = 0>(
-      this: ReportOf<E | AssignOf<'/', T, E, B, G, Mode> | ForcedOf<Mode>>,
+      this: ReportOf<Here<E | AssignOf<'/', L, T, E, B, G, Mode> | ForcedOf<Mode>, Mode>>,
       mode?: Mode,
-    ): Out<'/', L, T, E, B, G, Mode>;
+      check?: (value: Check<'/', L, T, E, G, Mode>, right: RightOf<E, Mode>) => unknown,
+    ): T;
   }
   interface Pow<L, R, T, E, Via, B, G> {
     __tsover_pow<Lhs = L, Rhs = R, Resolution = Via, Mode extends number = 0>(
-      this: ReportOf<E | AssignOf<'**', T, E, B, G, Mode> | ForcedOf<Mode>>,
+      this: ReportOf<Here<E | AssignOf<'**', L, T, E, B, G, Mode> | ForcedOf<Mode>, Mode>>,
       mode?: Mode,
-    ): Out<'**', L, T, E, B, G, Mode>;
+      check?: (value: Check<'**', L, T, E, G, Mode>, right: RightOf<E, Mode>) => unknown,
+    ): T;
   }
   interface Mod<L, R, T, E, Via, B, G> {
     __tsover_mod<Lhs = L, Rhs = R, Resolution = Via, Mode extends number = 0>(
-      this: ReportOf<E | AssignOf<'%', T, E, B, G, Mode> | ForcedOf<Mode>>,
+      this: ReportOf<Here<E | AssignOf<'%', L, T, E, B, G, Mode> | ForcedOf<Mode>, Mode>>,
       mode?: Mode,
-    ): Out<'%', L, T, E, B, G, Mode>;
+      check?: (value: Check<'%', L, T, E, G, Mode>, right: RightOf<E, Mode>) => unknown,
+    ): T;
   }
   interface Results<L, R, T, E, Via, B, G> {
     '+': Add<L, R, T, E, Via, B, G>;
@@ -941,7 +1088,8 @@ declare namespace __tsover {
    * looked up on the view), or generic (`G`: overloads are looked up on its
    * constraint, see `GenericLeft`). The overloads are tried in that order,
    * left before right. Two operands of the very same type parameter only
-   * ever pair up member by member.
+   * ever pair up member by member, whichever of them has a second view (an
+   * asserted operand, `x!` or `x as T`, has none).
    */
   interface Helper<O extends Op> {
     <L extends Operand, R extends Operand, LT = Skip, RT = Skip>(
@@ -992,6 +1140,13 @@ declare namespace __tsover {
       lt?: unknown,
       rt?: RT,
     ): GenericLeft<O, L, Lit<R, RT>, Lit<R, RT>, false>;
+    // After the overload above: `any` passes for the very same type.
+    <L, R, RT extends Operand>(
+      lhs: L & NoInfer<R>,
+      rhs: R & NoInfer<L>,
+      lt: unknown,
+      rt: RT & Concrete<RT>,
+    ): SameCompute<O, L, RT>;
     <L, R, RT extends Operand>(
       lhs: L,
       rhs: R,

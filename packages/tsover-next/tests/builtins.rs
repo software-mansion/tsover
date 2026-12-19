@@ -450,17 +450,6 @@ fn known_difference(
     ]) {
         return Some("union-constrained type parameter");
     }
-    // The value of `a op= b`, with `a` typed by a type parameter or `never`
-    // and operands the operator does not take, is `any` (or `never`): the
-    // assignment the rewrite writes would otherwise complain, which the
-    // stock checker does not.
-    if case.compound
-        && (case.left.starts_with('T') || case.left == "never")
-        && stock == tsover
-        && (tsover_type.contains("any") || tsover_type.contains("never"))
-    {
-        return Some("compound assignment to a generic or never target with invalid operands");
-    }
     let same_after = |normalize: &dyn Fn(&str) -> String| {
         let normalized = |reported: &[Reported]| -> Vec<Reported> {
             reported

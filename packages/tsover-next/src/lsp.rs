@@ -375,12 +375,9 @@ impl Document {
 const GLOBAL_QUALIFIER: &str = "globalThis.";
 
 /// Where the call a rewrite wrote starts in the virtual text: at its
-/// callee, qualified or not, or for a compound assignment at the target
-/// it assigns to.
+/// callee, qualified or not. A compound assignment's target sits inside the
+/// call, in its left operand.
 fn call_start(output: &Transformed, rewrite: &Rewrite) -> u32 {
-    if rewrite.site.compound {
-        return output.map.to_virtual(rewrite.site.expression.start);
-    }
     let before = &output.text[..rewrite.callee.start as usize];
     let qualifier = if before.ends_with(GLOBAL_QUALIFIER) {
         GLOBAL_QUALIFIER.len()
@@ -391,12 +388,28 @@ fn call_start(output: &Transformed, rewrite: &Rewrite) -> u32 {
 }
 
 /// Where the call a rewrite wrote ends in the virtual text: after the
-/// arguments of its result read.
+/// arguments of its result read. Those are a number, and then functions the
+/// rewrite wrote around a copy of a compound assignment's target and around
+/// the receiver of the right operand's report; what follows the last of
+/// these is the rewrite's own text.
 fn call_end(output: &Transformed, rewrite: &Rewrite) -> u32 {
-    let after = rewrite.helper.end as usize;
+    let ends = [&rewrite.check, &rewrite.right_report];
+    let after = ends
+        .into_iter()
+        .flatten()
+        .map(|range| range.end)
+        .fold(rewrite.helper.end, u32::max) as usize;
+    // `)` of the read; before it `.__tsover_right()` of the report, and the
+    // group that holds it together with the write of a target.
+    let closes = match (&rewrite.check, &rewrite.right_report) {
+        (_, None) => 1,
+        (None, Some(_)) => 2,
+        (Some(_), Some(_)) => 3,
+    };
     output.text[after..]
-        .find(')')
-        .map_or(rewrite.helper.end, |close| (after + close + 1) as u32)
+        .match_indices(')')
+        .nth(closes - 1)
+        .map_or(rewrite.helper.end, |(close, _)| (after + close + 1) as u32)
 }
 
 /// Whether an edit of the original text changes an operand the rewrite
@@ -4363,13 +4376,14 @@ mod tests {
                 "packages/app/src/c.ts",
                 "src/a.ts",
                 "src/b.tsx",
-                "src/nested/generated/kept.ts"
+                "src/nested/generated/kept.ts",
+                "src/plain.js"
             ]
         );
 
         let (shadows, files) = scan_workspace(std::slice::from_ref(&root), Encoding::Utf16);
-        assert_eq!(shadows.len(), 4);
-        assert_eq!(files.len(), 4);
+        assert_eq!(shadows.len(), 5);
+        assert_eq!(files.len(), 5);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -4640,7 +4654,11 @@ mod tests {
                 "a + b",
                 "globalThis.__tsover_add(a … .__tsover_add()",
             ),
-            ("a += b;", "a += b", "a = __tsover_add(a … .__tsover_add(1)"),
+            (
+                "a += b;",
+                "a += b",
+                "__tsover_add((a … (__tsover_w) => a = __tsover_w)",
+            ),
             ("a += b;", "b", "b"),
         ] {
             let source = format!("{head}{code}");
