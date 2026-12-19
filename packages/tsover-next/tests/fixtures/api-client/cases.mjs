@@ -117,6 +117,11 @@ async function sum(project) {
 }
 
 const BINARY = 227;
+const EQUALS = 63;
+const EXPRESSION_STATEMENT = 245;
+const PARENTHESIZED = 218;
+const PROPERTY_ACCESS = 212;
+const ELEMENT_ACCESS = 213;
 
 /** A file with one rewritten operator, and a declaration after it. */
 const PLAIN = "'use tsover'; export const sum = Math.PI + 2; export const after = 42;\n";
@@ -1576,6 +1581,93 @@ const cases = {
       } finally {
         await api.close();
       }
+    }
+    return seen;
+  },
+
+  // Plain assignments of operator expressions, as statements and as values:
+  // the assignment, its target and its value, by node and by position, and
+  // the value's contextual type.
+  async 'assignment-statements'() {
+    const sources = {
+      numbers: "'use tsover'; let a = 1; let x = 0; x = a + 1;\n",
+      used: "'use tsover'; let a = 1; let x = 0; export const value = (x = a + 1);\n",
+      narrowed:
+        "'use tsover'; let y = 1 as 1 | 2 | 3; if (y === 2) y = y + 1; export const after = y;\n",
+      vectors: `${V}export function f(a: V) { 'use tsover'; let x = a; x = a + a; return x; }\n`,
+      // What the stock checker answers for the overloaded operator.
+      vectorsControl: `${V}declare function add(a: V, b: V): V;\nexport function f(a: V) { let x = a; x = add(a, a); return x; }\n`,
+    };
+    const seen = {};
+    const describe = async ({ program, checker }, name, text) => {
+      const sourceFile = await program.getSourceFile(name);
+      const assignments = nodes(sourceFile, BINARY).filter(
+        (node) => node.operatorToken.kind === EQUALS,
+      );
+      const asked = assignments.flatMap((node) => [node, node.left, node.operatorToken, node.right]);
+      const statement = nodes(sourceFile, EXPRESSION_STATEMENT).at(-1);
+      const types = async (found) => Promise.all(found.map((type) => typeText(checker, type)));
+      const at = assignments[0];
+      return [
+        await types(await checker.getTypeAtLocation(asked)),
+        await typeText(checker, await checker.getTypeAtLocation(statement.expression)),
+        await types(
+          await checker.getTypeAtPosition(name, [
+            text.indexOf(' = ', at.pos) - 1,
+            text.indexOf(' = ', at.pos) + 1,
+          ]),
+        ),
+        await typeText(checker, await checker.getContextualType(at.right)),
+        (await program.getSemanticDiagnostics(name)).map((d) => [d.code, d.pos]),
+      ];
+    };
+    for (const [label, text] of Object.entries(sources)) {
+      seen[label] = await run((snapshot, project) => describe(project, file, text), { text });
+    }
+    // The same in a checked JavaScript file.
+    const script = path.join(cwd, 'b.js');
+    const js = "'use tsover'; let a = 1; let x = 0; x = a + 1; export const value = (x = a + 2);\n";
+    seen.js = await run((snapshot, project) => describe(project, script, js), {
+      text: PLAIN,
+      options: { allowJs: true, checkJs: true },
+      more: { [script]: js },
+    });
+    return seen;
+  },
+
+  // An operator expression inside the target of a compound assignment, and
+  // the target itself, by node and by position; `control` is what the stock
+  // checker answers for the overloaded operator written as a call.
+  async 'compound-targets'() {
+    const declarations = `${V.replace('V {', 'V { index: number;')}declare const a: V;\ndeclare const list: number[];\ndeclare function add(a: V, b: V): V;\n`;
+    const seen = {};
+    for (const [label, body] of [
+      ['operator', "export function f() { 'use tsover'; list[(a + a).index] += 1; }\n"],
+      ['control', 'export function f() { list[(add(a, a)).index] += 1; }\n'],
+    ]) {
+      const text = declarations + body;
+      seen[label] = await run(
+        async (snapshot, { program, checker }) => {
+          const sourceFile = await program.getSourceFile(file);
+          const inList = nodes(sourceFile).filter((node) => node.end > text.indexOf('list['));
+          const inner = inList.find((node) => node.kind === PARENTHESIZED).expression;
+          const access = inList.find((node) => node.kind === PROPERTY_ACCESS);
+          const target = inList.find((node) => node.kind === ELEMENT_ACCESS);
+          const index = text.indexOf('index]');
+          return [
+            await Promise.all(
+              (await checker.getTypeAtLocation([inner, access, target])).map((t) =>
+                typeText(checker, t),
+              ),
+            ),
+            await typeText(checker, await checker.getTypeAtPosition(file, index)),
+            (await checker.getSymbolAtPosition(file, index))?.name ?? null,
+            await typeText(checker, await checker.getTypeAtPosition(file, text.indexOf('list['))),
+            (await program.getSemanticDiagnostics(file)).map((d) => d.code),
+          ];
+        },
+        { text },
+      );
     }
     return seen;
   },

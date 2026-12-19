@@ -871,6 +871,48 @@ fn builds_without_operator_scopes_get_the_stock_orchestrator() {
 }
 
 #[test]
+fn plain_assignments_of_operators_answer_like_the_stock_server() {
+    for mode in MODES {
+        let stock = case_with(mode, stock(), "assignment-statements");
+        let tsover = case(mode, "assignment-statements");
+        for label in ["numbers", "used", "js"] {
+            assert_eq!(tsover[label], stock[label], "{label} ({mode})");
+        }
+        // The variable of a narrowed assignment has its base type, as in a
+        // compound assignment. (Its value's contextual type: see below.)
+        for at in [0, 1, 2, 4] {
+            assert_eq!(
+                tsover["narrowed"][at], stock["narrowed"][at],
+                "{at} ({mode})"
+            );
+        }
+        // The overloaded operator answers as a call the user wrote would.
+        assert_eq!(tsover["vectors"], stock["vectorsControl"], "{mode}");
+    }
+}
+
+#[test]
+#[ignore = "needs the check-mode shape of type-fixes-round-3, which writes the variable once \
+            more by a plain assignment: `x = (__tsover.value = <call>), x = __tsover.base(...) + ...`"]
+fn the_value_of_a_narrowed_assignment_has_the_base_type_as_its_context() {
+    for mode in MODES {
+        let stock = case_with(mode, stock(), "assignment-statements");
+        let tsover = case(mode, "assignment-statements");
+        assert_eq!(tsover["narrowed"], stock["narrowed"], "{mode}");
+    }
+}
+
+#[test]
+fn operators_inside_compound_targets_keep_their_overloads() {
+    for mode in MODES {
+        let stock = case_with(mode, stock(), "compound-targets");
+        let tsover = case(mode, "compound-targets");
+        assert_eq!(tsover["operator"], stock["control"], "{mode}");
+        assert_eq!(tsover["control"], stock["control"], "{mode}");
+    }
+}
+
+#[test]
 fn shutdown_with_a_callback_in_flight_ends_the_server() {
     let seen = same_as_stock("eof-callback", &["async"]);
     assert_eq!(seen["callback"], json!("readFile"));

@@ -23,6 +23,7 @@ pub const KIND_COMMA_TOKEN: u32 = 27;
 pub const KIND_AMPERSAND_AMPERSAND_TOKEN: u32 = 55;
 pub const KIND_BAR_BAR_TOKEN: u32 = 56;
 pub const KIND_QUESTION_QUESTION_TOKEN: u32 = 60;
+pub const KIND_EQUALS_TOKEN: u32 = 63;
 pub const KIND_INSTANCEOF_KEYWORD: u32 = 103;
 pub const KIND_ARRAY_LITERAL_EXPRESSION: u32 = 210;
 pub const KIND_OBJECT_LITERAL_EXPRESSION: u32 = 211;
@@ -301,10 +302,22 @@ pub struct Pairing {
     pub b_spans: Vec<(u32, u32)>,
 }
 
+/// Whether a node is a comma expression.
+fn is_comma(tree: &Decoded, index: u32) -> bool {
+    tree.nodes[index as usize].kind == KIND_BINARY_EXPRESSION
+        && tree
+            .children(index)
+            .get(1)
+            .is_some_and(|operator| tree.nodes[*operator as usize].kind == KIND_COMMA_TOKEN)
+}
+
 impl Pairing {
     /// Pairs nodes that cover the same text: same kind, and a range in the
     /// rewrite that maps back onto the original range. The call a rewritten
-    /// operator turned into stands in for the operator expression.
+    /// operator turned into stands in for the operator expression. A comma
+    /// expression the rewrite put around an expression of the user's, to
+    /// write something after it, does not stand for it: the expression
+    /// inside does.
     pub fn new(a: &Decoded, b: &Decoded, map: &SpanMap) -> Self {
         let a_offsets = Offsets::new(&a.text);
         let b_offsets = Offsets::new(&b.text);
@@ -357,7 +370,9 @@ impl Pairing {
                 .find(|candidate| a_to_b[*candidate as usize] == 0)
                 .unwrap_or(candidates[0]);
             b_to_a[index] = chosen;
-            if a_to_b[chosen as usize] == 0 {
+            let paired = a_to_b[chosen as usize];
+            let unwrapped = is_comma(b, paired) && !is_comma(b, index as u32);
+            if paired == 0 || (unwrapped && !is_comma(a, chosen)) {
                 a_to_b[chosen as usize] = index as u32;
             }
         }

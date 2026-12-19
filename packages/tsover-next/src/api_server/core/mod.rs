@@ -397,16 +397,22 @@ impl PairedFile {
     }
 
     /// The UTF-8 offset of a UTF-16 position in the user's text, if it is
-    /// in a rewritten operator expression or at one of its ends. The rewrite
-    /// has no position there that answers like the user's text: what the
-    /// stock checker answers about is found in the user's tree (see
-    /// [`FilePair::touching`]).
+    /// in a rewritten operator expression or at one of its ends, or in the
+    /// plain assignment of one. The rewrite has no position there that
+    /// answers like the user's text: what the stock checker answers about is
+    /// found in the user's tree (see [`FilePair::touching`]).
     fn in_rewrite(&self, position: u32) -> Option<u32> {
         let at = self.original_offsets.to_utf8(position);
         self.transformed
             .rewrites
             .iter()
-            .any(|rewrite| rewrite.site.expression.start <= at && at <= rewrite.site.expression.end)
+            .any(|rewrite| {
+                let start = match &rewrite.target {
+                    Some(target) if rewrite.assigned => target.original.start,
+                    _ => rewrite.site.expression.start,
+                };
+                start <= at && at <= rewrite.site.expression.end
+            })
             .then_some(at)
     }
 
