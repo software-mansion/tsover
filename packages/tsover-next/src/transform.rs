@@ -1278,9 +1278,44 @@ impl<'s> Collector<'s> {
     /// enum, `E.A`, which a constant expression may count on too.
     fn is_constant_operand(&self, expression: &Expression<'_>) -> bool {
         match expression {
-            Expression::StaticMemberExpression(member) => self.is_enum(&member.object),
-            _ => self.is_constant(expression),
+            Expression::StaticMemberExpression(member) => self.may_name_enum(&member.object),
+            _ => self.is_constant(expression) || self.is_imported(expression),
         }
+    }
+
+    /// `expression` names an enum, or may, which only the checker knows: an
+    /// import, or a member of an import or a namespace, `X.E`. A constant
+    /// expression may count on a member of it as on one of a local enum.
+    fn may_name_enum(&self, expression: &Expression<'_>) -> bool {
+        match expression {
+            Expression::StaticMemberExpression(member) => {
+                let mut object = &member.object;
+                while let Expression::StaticMemberExpression(inner) = object {
+                    object = &inner.object;
+                }
+                self.is_imported(object) || self.is_namespace(object)
+            }
+            _ => self.is_enum(expression) || self.is_imported(expression),
+        }
+    }
+
+    /// `expression` names an import, which may be a constant or an enum of
+    /// the module it is imported from.
+    fn is_imported(&self, expression: &Expression<'_>) -> bool {
+        let Expression::Identifier(identifier) = expression else {
+            return false;
+        };
+        self.symbol_flags(identifier)
+            .is_some_and(|flags| flags.intersects(SymbolFlags::Import))
+    }
+
+    /// `expression` names a namespace.
+    fn is_namespace(&self, expression: &Expression<'_>) -> bool {
+        let Expression::Identifier(identifier) = expression else {
+            return false;
+        };
+        self.symbol_flags(identifier)
+            .is_some_and(|flags| flags.intersects(SymbolFlags::ValueModule))
     }
 
     /// `expression` names an enum.
@@ -2728,11 +2763,13 @@ impl<'a> Visit<'a> for Collector<'a> {
         // declared on.
         let constant = |expression: &Expression<'_>| match expression {
             Expression::Identifier(it) => {
-                self.is_constant(expression) || members.contains(&it.name.as_str())
+                self.is_constant(expression)
+                    || self.is_imported(expression)
+                    || members.contains(&it.name.as_str())
             }
             Expression::StaticMemberExpression(member) => {
                 matches!(&member.object, Expression::Identifier(object) if object.name == enum_name)
-                    || self.is_enum(&member.object)
+                    || self.may_name_enum(&member.object)
             }
             _ => false,
         };

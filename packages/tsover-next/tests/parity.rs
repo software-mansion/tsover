@@ -866,6 +866,46 @@ export const result = { xs, i };
     );
 }
 
+/// An enum member counted on by another enum's member keeps its value when
+/// operators are rewritten for running: the operator on it stays as it is,
+/// so the members after it are numbered.
+#[test]
+fn enums_of_other_modules_number_their_members_at_run_time() {
+    let source = "'use tsover';
+import { E } from './e.js';
+namespace X { export enum N { A = 1 } }
+const a = E.A + 1;
+export enum F { A = a, B }
+export enum G { A = X.N.A + 1, B }
+export const values = [F.A, F.B, G.A, G.B];
+";
+    let directory = project(
+        "runtime-enums",
+        &[
+            ("e.ts", "export enum E { A = 1 }\n"),
+            ("main.ts", source),
+            ("tsconfig.json", &options_with("")),
+            ("package.json", "{ \"type\": \"module\" }"),
+        ],
+    );
+    let output = tsover(&["-p", ".", "--rewriteOperators"], &directory);
+    assert_eq!(output.stdout, "");
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    let javascript = fs::read_to_string(directory.join("out").join("main.js")).unwrap();
+    let script = "import 'tsover-runtime'; const { values } = await import('./out/main.js'); console.log(JSON.stringify(values));";
+    let run = Command::new("node")
+        .args(["--input-type=module", "-e", script])
+        .current_dir(&directory)
+        .output()
+        .expect("node is available");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).trim(),
+        "[2,3,2,3]",
+        "{}\n{javascript}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
 /// Every kind of compound assignment target, with receivers and keys that
 /// log their evaluation, in every kind of statement position. Their values
 /// are `any`: the runtime rewrite leaves operators of primitives to the
@@ -1596,6 +1636,56 @@ export function counted(){let n=1; n+=2; n=n*2; return n+'!';}
             ],
             declarations: &["export declare function kept(): string;"],
         }],
+    );
+}
+
+#[test]
+fn enums_of_other_modules_stay_constant_like_the_fork() {
+    // A member of an imported enum, or of an enum in a namespace, and an
+    // imported constant may be counted on by an enum member as a local one:
+    // the operator stays as it is, and the members after it need no
+    // initializer.
+    forked_files(
+        "parity-imported-enums",
+        &declaring(""),
+        &[
+            Recorded {
+                case: Case {
+                    name: "e",
+                    source: "export enum E { A=1 }
+export const enum C { A=1 }
+export const k = 2;
+",
+                },
+                diagnostics: &[],
+                declarations: &[],
+            },
+            Recorded {
+                case: Case {
+                    name: "x",
+                    source: "'use tsover';
+import 'tsover-runtime';
+import { E, C, k } from './e';
+namespace X { export enum N { A=1 } }
+const a=E.A+1;
+export enum F {A=a, B}
+export enum G { A=E.A+1, B }
+export const enum H { A=C.A+1, B }
+const n=X.N.A+1;
+export enum I {A=n, B}
+export enum J { A=k+1, B }
+",
+                },
+                diagnostics: &[],
+                declarations: &[
+                    "export declare enum F {\n    A = 2,\n    B = 3\n}",
+                    "export declare enum G {\n    A = 2,\n    B = 3\n}",
+                    "export declare const enum H {\n    A = 2,\n    B = 3\n}",
+                    "export declare enum I {\n    A = 2,\n    B = 3\n}",
+                    "export declare enum J {\n    A = 3,\n    B = 4\n}",
+                ],
+            },
+        ],
     );
 }
 
