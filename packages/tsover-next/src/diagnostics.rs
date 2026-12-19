@@ -926,7 +926,7 @@ fn assigns_rewritten_operator(
     transformed
         .rewrites
         .iter()
-        .any(|rewrite| !rewrite.site.compound && rewrite.site.expression.start == value_start)
+        .any(|rewrite| rewrite.assigned && rewrite.site.expression.start == value_start)
 }
 
 /// The two types of `Type '{0}' is not assignable to type '{1}'.`

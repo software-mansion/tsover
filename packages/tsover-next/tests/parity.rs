@@ -117,7 +117,13 @@ fn compound_assignments_type_like_the_stock_checker() {
             Case {
                 name: "widened",
                 source: "export function f(x: 1 | 2) { x += 1; return x; }\n\
-                         export function g(x: 1 | 2) { x += 1; const k: 1 | 2 = x; return k; }",
+                         export function g(x: 1 | 2) { x += 1; const k: 1 | 2 = x; return k; }\n\
+                         export function h(x: 1 | 2) { x = x + 1; return x; }",
+            },
+            // Only the whole value of an assignment makes it compound-like.
+            Case {
+                name: "conditional",
+                source: "export function f(n: number) { let x: 1; x = n + 1 ? 2 : 3; return x; }",
             },
             // The value has the operator's type; the target keeps its own.
             Case {

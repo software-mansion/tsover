@@ -144,6 +144,10 @@ pub struct Rewrite {
     /// `entityNameToString` of the left and right operand, where they are
     /// entity names.
     pub names: [Option<String>; 2],
+    /// The operator expression is the value of a plain assignment to a
+    /// variable, `x = a + b`, which the checker calls compound-like: it
+    /// compares the value with the base type of the variable's type.
+    pub assigned: bool,
     /// What the stock checker reports on the syntax of the operator
     /// expression, which the rewritten call does not have.
     pub syntactic: Vec<Syntactic>,
@@ -254,6 +258,7 @@ struct PendingRewrite {
     check: Option<Inserted>,
     names: [Option<String>; 2],
     syntactic: Vec<Syntactic>,
+    assigned: bool,
 }
 
 struct Collected {
@@ -912,6 +917,7 @@ impl<'s> Collector<'s> {
                 entity_name(&expression.right),
             ],
             syntactic,
+            assigned: false,
         });
 
         self.replace(token, ",");
@@ -995,6 +1001,7 @@ impl<'s> Collector<'s> {
             check: None,
             names: [name, entity_name(&expression.right)],
             syntactic,
+            assigned: false,
         };
         if mode == Mode::Check {
             pending.callee.offset = callee_offset;
@@ -1237,6 +1244,35 @@ impl<'s> Collector<'s> {
         }
     }
 
+    /// `x = a + b`, rewritten: the checker compares the value with the base
+    /// type of the variable's type, and types the variable afterwards by it.
+    /// The rewritten value is a call, so in check mode a statement writes the
+    /// variable once more, `x = __tsover_add(a , b), x += __tsover.any`,
+    /// which leaves the base type behind, as after a compound assignment.
+    fn compound_like(&mut self, expression: &AssignmentExpression<'_>) {
+        let AssignmentTarget::AssignmentTargetIdentifier(_) = &expression.left else {
+            return;
+        };
+        let value = strip_parentheses(&expression.right).span();
+        let Some(rewrite) = self.collected.rewrites.last_mut().filter(|rewrite| {
+            !rewrite.site.compound && rewrite.site.expression == (value.start..value.end)
+        }) else {
+            return;
+        };
+        rewrite.assigned = true;
+        if self.mode == Some(Mode::Check) && self.unused.contains(&key(expression.span)) {
+            let left = expression.left.span();
+            let target = self.copy(left.start, left.end);
+            let any = self.sentinel("any");
+            self.push(
+                expression.span.end,
+                0,
+                EditKind::Suffix,
+                vec![format!(", {target} += {any}")],
+            );
+        }
+    }
+
     /// Notes that the value of `expression` is not used.
     fn mark_unused(&mut self, expression: &Expression<'_>) {
         let inner = strip_parentheses(expression);
@@ -1457,6 +1493,8 @@ impl<'a> Visit<'a> for Collector<'a> {
         walk::walk_assignment_expression(self, expression);
         if let Some(operator) = Operator::from_assignment(expression.operator) {
             self.assignment(expression, operator);
+        } else if expression.operator == AssignmentOperator::Assign {
+            self.compound_like(expression);
         }
     }
 }
@@ -1540,6 +1578,7 @@ fn apply(source: &str, collected: Collected) -> Transformed {
                 check: pending.check.map(piece),
                 names: pending.names,
                 syntactic: pending.syntactic,
+                assigned: pending.assigned,
                 site: pending.site,
             }
         })
@@ -1633,6 +1672,7 @@ impl Transformed {
                     .as_ref()
                     .map(|check| shift(check, &virtual_range)),
                 names: rewrite.names.clone(),
+                assigned: rewrite.assigned,
                 syntactic: rewrite
                     .syntactic
                     .iter()
@@ -1924,6 +1964,13 @@ impl Untransformer<'_> {
             }
             _ => None,
         }
+    }
+
+    /// `t += __tsover.any`, the write of a target check mode adds.
+    fn adds_any(&self, write: &AssignmentExpression<'_>) -> bool {
+        let right = write.right.span();
+        let text = &self.source[right.start as usize..right.end as usize];
+        text == "(0 as any)" || text.ends_with(&format!("{SCAFFOLDING_PREFIX}.any"))
     }
 
     /// How tightly a rewritten operator binds.
@@ -2253,6 +2300,25 @@ impl<'a> Visit<'a> for Untransformer<'_> {
         }
     }
 
+    /// `x = __tsover_add(a , b), x += __tsover.any` is how check mode writes
+    /// the statement `x = a + b`: the write after it goes.
+    fn visit_sequence_expression(&mut self, sequence: &SequenceExpression<'a>) {
+        let mut previous: Option<&Expression<'a>> = None;
+        for element in &sequence.expressions {
+            match (previous, element) {
+                (Some(previous), Expression::AssignmentExpression(write))
+                    if write.operator == AssignmentOperator::Addition
+                        && self.is_scaffold(write.span.start)
+                        && self.adds_any(write) =>
+                {
+                    self.push(previous.span().end..write.span.end, "", EditKind::Suffix);
+                }
+                _ => self.visit_expression(element),
+            }
+            previous = Some(element);
+        }
+    }
+
     fn visit_ts_satisfies_expression(&mut self, satisfies: &TSSatisfiesExpression<'a>) {
         let inner = satisfies.expression.span();
         if matches!(satisfies.type_annotation, TSType::TSUnknownKeyword(_))
@@ -2367,18 +2433,18 @@ mod tests {
             // References are read twice; literal `null` and `undefined` have
             // views of their own; anything else has none.
             (
-                "x = a + null;",
-                "x = __tsover_add(a , null , a satisfies unknown , __tsover.nul).__tsover_add();",
+                "o.x = a + null;",
+                "o.x = __tsover_add(a , null , a satisfies unknown , __tsover.nul).__tsover_add();",
             ),
             (
-                "x = f() * undefined;",
-                "x = __tsover_mul(f() , undefined , __tsover.skip , __tsover.undef).__tsover_mul();",
+                "o.x = f() * undefined;",
+                "o.x = __tsover_mul(f() , undefined , __tsover.skip , __tsover.undef).__tsover_mul();",
             ),
             (
-                "x = void 0 - a.b;",
-                "x = __tsover_sub(void 0 , a.b , __tsover.undef , a.b satisfies unknown).__tsover_sub();",
+                "o.x = void 0 - a.b;",
+                "o.x = __tsover_sub(void 0 , a.b , __tsover.undef , a.b satisfies unknown).__tsover_sub();",
             ),
-            ("x = f() % g();", "x = __tsover_mod(f() , g()).__tsover_mod();"),
+            ("o.x = f() % g();", "o.x = __tsover_mod(f() , g()).__tsover_mod();"),
             // A compound assignment, its value unused and used. The target
             // is written where it is, and copies read it and take the value.
             (
@@ -2409,11 +2475,16 @@ mod tests {
             ),
             // The checker reports on the syntax around the operator.
             (
-                "x = (a + 1, 0);",
-                "x = (__tsover_add(a , 1 , a satisfies unknown , __tsover.skip).__tsover_add(4), 0);",
+                "o.x = (a + 1, 0);",
+                "o.x = (__tsover_add(a , 1 , a satisfies unknown , __tsover.skip).__tsover_add(4), 0);",
+            ),
+            // A variable assigned an operator's value is written once more.
+            (
+                "x = a * b;",
+                "x = __tsover_mul(a , b , a satisfies unknown , b satisfies unknown).__tsover_mul(), x += __tsover.any;",
             ),
             // The syntax error stays the checker's.
-            ("x = -a ** 2;", "x = -a ** 2;"),
+            ("o.x = -a ** 2;", "o.x = -a ** 2;"),
             // A local of the helper's name does not hide the helper.
             (
                 "function g(__tsover_add: number) { return a + 1; }",
@@ -2425,8 +2496,8 @@ mod tests {
                 "const __tsover = {}; function g(globalThis: {}) { return __tsover_add(a , 1 , a satisfies unknown , (0 as any as __tsover.Skip)).__tsover_add(); }",
             ),
             (
-                "const __tsover = {}; x = a + 1;",
-                "const __tsover = {}; x = globalThis.__tsover_add(a , 1 , a satisfies unknown , globalThis.__tsover.skip).__tsover_add();",
+                "const __tsover = {}; o.x = a + 1;",
+                "const __tsover = {}; o.x = globalThis.__tsover_add(a , 1 , a satisfies unknown , globalThis.__tsover.skip).__tsover_add();",
             ),
         ] {
             assert_eq!(
@@ -2476,17 +2547,17 @@ mod tests {
     #[test]
     fn marks_two_reads_of_one_reference() {
         assert_eq!(
-            check("'use tsover';\nx = v * v;"),
-            "'use tsover';\nx = __tsover_mul(v , v , v satisfies unknown , v satisfies unknown).__tsover_mul();"
+            check("'use tsover';\no.x = v * v;"),
+            "'use tsover';\no.x = __tsover_mul(v , v , v satisfies unknown , v satisfies unknown).__tsover_mul();"
         );
         assert_eq!(
-            check("'use tsover';\nx = a.b + (a.b);"),
-            "'use tsover';\nx = __tsover_add(a.b , (a.b) , a.b satisfies unknown , (a.b) satisfies unknown).__tsover_add();"
+            check("'use tsover';\no.x = a.b + (a.b);"),
+            "'use tsover';\no.x = __tsover_add(a.b , (a.b) , a.b satisfies unknown , (a.b) satisfies unknown).__tsover_add();"
         );
         // Calls may return something different each time.
         assert_eq!(
-            check("'use tsover';\nx = f() * f();"),
-            "'use tsover';\nx = __tsover_mul(f() , f()).__tsover_mul();"
+            check("'use tsover';\no.x = f() * f();"),
+            "'use tsover';\no.x = __tsover_mul(f() , f()).__tsover_mul();"
         );
     }
 
@@ -2589,6 +2660,7 @@ mod tests {
             "'use tsover';\nx = v * v; y = a.b + (a.b); z = f() * f();".to_string(),
             "'use tsover';\nx = x as T + y; y = -(a + b); z = `${a % b}` + await c;".to_string(),
             "'use tsover';\nconst f = (a: V) => a / 2 + g(a - 1, (b) => b ** 2);".to_string(),
+            "'use tsover';\nx = (a + 1); x = a - b, y = c * d;\nasync function g() { a[await k] -= 1; }".to_string(),
         ];
         for directory in ["operators", "editor", "errors", "emit"] {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
