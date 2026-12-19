@@ -4568,9 +4568,11 @@ fn watch_workspace(session: &Session, mut known: HashMap<PathBuf, Stamp>) {
             }
             thread::sleep(Duration::from_millis(100));
         }
-        let started = Instant::now();
         // The editor may have added or removed folders since.
         let roots = lock(&session.state).roots.clone();
+        // The walk alone sets the pace: time spent waiting for the state,
+        // which a busy editor holds, says nothing of the workspace's size.
+        let started = Instant::now();
         let now = walk_workspace(&roots);
         interval = POLL_INTERVAL.max(started.elapsed() * 20);
         let mut changed: Vec<&PathBuf> = now

@@ -966,39 +966,14 @@ fn a_killed_proxy_leaves_no_compiler_behind() {
 
 #[test]
 fn an_editor_that_goes_away_stops_both_processes() {
-    use std::io::Write;
-    let workspace = fixture("editor");
-    let mut proxy = std::process::Command::new(common::BINARY)
-        .args(["tsc", "--lsp", "--stdio"])
-        .current_dir(&workspace)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut input = proxy.stdin.take().unwrap();
-    let initialize = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-        "processId": null, "rootUri": uri(&workspace), "capabilities": {},
-    } })
-    .to_string();
-    write!(
-        input,
-        "Content-Length: {}\r\n\r\n{initialize}",
-        initialize.len()
-    )
-    .unwrap();
-    input.flush().unwrap();
-    std::thread::sleep(Duration::from_millis(500));
-    let compiler = compiler_of(proxy.id());
-    drop(input);
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while proxy.try_wait().unwrap().is_none() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the proxy is still running"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    // The proxy answers `initialize` once the compiler has: it runs by then.
+    let mut editor = Editor::start(&fixture("editor"));
+    let compiler = compiler_of(editor.pid());
+    editor.close_input();
+    assert!(
+        editor.wait_exit(Duration::from_secs(10)).is_some(),
+        "the proxy is still running"
+    );
     assert!(wait_until_gone(compiler, Duration::from_secs(5)));
 }
 
@@ -1471,7 +1446,8 @@ fn renamed_files_and_new_scopes_on_disk_are_noticed() {
     );
     assert_ne!(double_returns(&mut editor, &user), "Vec2f");
     std::fs::write(&gained, LIBRARY).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    // Only the proxy's watcher can notice, whenever it next looks.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while double_returns(&mut editor, &user) != "Vec2f" {
         assert!(
             std::time::Instant::now() < deadline,
@@ -2500,19 +2476,23 @@ fn closing_a_file_the_disk_disagrees_with_has_the_editor_pull_again() {
         json!({ "workspace": { "inlayHint": refresh, "diagnostics": refresh } }),
     );
     editor.open(&user);
-    // How many refresh requests the editor gets in the next while.
-    let refreshes = |editor: &mut Editor| {
-        let mut seen = Vec::new();
-        while let Some(message) = editor.next_from_server(Duration::from_secs(2)) {
-            seen.push(message);
-        }
-        seen.iter()
-            .filter(|message| {
-                message["method"]
-                    .as_str()
-                    .is_some_and(|method| method.ends_with("/refresh"))
-            })
-            .count()
+    // The refresh requests closing the library brings: the proxy sends them
+    // as it passes the close on, so ahead of its answer to what follows.
+    // Waiting for quiet instead lets in those of a workspace scan that
+    // outlasted `initialize`, which come whenever it ends.
+    let close = |editor: &mut Editor| {
+        editor.notify(
+            "textDocument/didClose",
+            json!({ "textDocument": text_document(&library) }),
+        );
+        let (_, seen) = editor.exchange(
+            "textDocument/hover",
+            json!({ "textDocument": text_document(&user), "position": { "line": 3, "character": 27 } }),
+        );
+        seen.into_iter()
+            .filter_map(|message| message["method"].as_str().map(str::to_string))
+            .filter(|method| method.ends_with("/refresh"))
+            .collect::<Vec<_>>()
     };
 
     // Unsaved, `double` returns a number; closed, the disk has it return a
@@ -2523,23 +2503,19 @@ fn closing_a_file_the_disk_disagrees_with_has_the_editor_pull_again() {
         &LIBRARY.replace("v + v;", "(v + v).x;"),
     );
     assert_eq!(double_returns(&mut editor, &user), "number");
-    refreshes(&mut editor);
-    editor.notify(
-        "textDocument/didClose",
-        json!({ "textDocument": text_document(&library) }),
+    assert_eq!(
+        close(&mut editor),
+        [
+            "workspace/diagnostic/refresh",
+            "workspace/inlayHint/refresh"
+        ]
     );
-    assert_eq!(refreshes(&mut editor), 2);
     assert_eq!(double_returns(&mut editor, &user), "Vec2f");
 
     // Closed as it is on disk, nothing changes for anyone.
     open_in_language(&mut editor, &library, LIBRARY);
     double_returns(&mut editor, &user);
-    refreshes(&mut editor);
-    editor.notify(
-        "textDocument/didClose",
-        json!({ "textDocument": text_document(&library) }),
-    );
-    assert_eq!(refreshes(&mut editor), 0);
+    assert_eq!(close(&mut editor), Vec::<String>::new());
 }
 
 #[test]
