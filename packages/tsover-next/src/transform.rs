@@ -13,8 +13,7 @@ use oxc_ast::ast::{
     ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget,
     BinaryExpression, BindingPattern, CallExpression, Directive, Expression, ExpressionStatement,
     ForStatement, ForStatementInit, Function, LogicalExpression, Program, SequenceExpression,
-    TSEnumDeclaration, TSEnumMemberName, TSSatisfiesExpression, TSType, VariableDeclaration,
-    VariableDeclarationKind,
+    TSEnumDeclaration, TSEnumMemberName, VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_ast::AstKind;
 use oxc_ast_visit::{walk, Visit};
@@ -1540,20 +1539,24 @@ impl Operator {
 }
 
 /// Turns rewritten text back into operator syntax: helper calls become
-/// operators again, compound assignments are folded back up, and operand
-/// annotations go away. The map relates the result (original side) to
-/// `virtual_text` (virtual side).
+/// operators again and compound assignments are folded back up, while their
+/// second views go away with them. The map relates the result (original
+/// side) to `virtual_text` (virtual side).
 ///
-/// `fresh` marks text the compiler wrote rather than the user. There, spacing
-/// around a recovered operator is normalised and stray operand annotations
-/// are removed. Everywhere else the result is exactly what the user wrote, so
-/// `untransform(transform(x)) == x`.
+/// What is the rewrite's is decided by where text came from, never by how
+/// it looks. `scaffold`, when known, marks the text the rewrite inserted:
+/// a helper call is the rewrite's when its callee and result read are
+/// there, a compound assignment when its ` = ` is. `fresh` marks text the
+/// compiler wrote, copied from rewritten code or not: there a helper call is
+/// the rewrite's when its result is read the way the rewrite reads it, and
+/// the read's argument says whether it stood for a compound assignment.
+/// Spacing around a recovered operator is normalised in fresh text only.
+/// Everything else stays exactly as written, `x = x + y` or a `satisfies
+/// unknown` of the user's included, so `untransform(transform(x)) == x`.
+/// Without `scaffold`, any text may be the rewrite's.
 ///
-/// `scaffold`, when known, marks the text the rewrite inserted. Only helper
-/// calls, annotations and expanded compound assignments that start there (or
-/// in fresh text) are turned back: `x = x + y` and a `satisfies unknown` the
-/// user wrote stay as they are. Without it, every one of them is taken for
-/// the rewrite's.
+/// `None` when the text does not parse, or when a compound assignment's
+/// two copies of its target no longer agree, so it cannot be folded back.
 pub fn untransform(
     virtual_text: &str,
     file_name: &str,
@@ -1574,8 +1577,13 @@ pub fn untransform(
         scaffold,
         context: HashMap::new(),
         edits: Vec::new(),
+        operators: Vec::new(),
+        failed: false,
     };
     inverter.visit_program(&parsed.program);
+    if inverter.failed {
+        return None;
+    }
     let mut edits = inverter.edits;
     edits.sort_by_key(|edit| (edit.range.start, edit.range.end));
 
@@ -1599,9 +1607,18 @@ pub fn untransform(
         cursor = end;
     }
     text.push_str(&virtual_text[cursor..]);
+    let map = SpanMap::new(segments);
+    // The operator token replaces the comma, which maps onto its start.
+    let mut operators: Vec<u32> = inverter
+        .operators
+        .iter()
+        .map(|&(comma, space)| map.to_original(comma) + space)
+        .collect();
+    operators.sort_unstable();
     Some(Inverse {
         text,
-        map: SpanMap::new(segments),
+        map,
+        operators,
     })
 }
 
@@ -1621,6 +1638,23 @@ struct UntransformEdit {
     kind: EditKind,
 }
 
+/// A helper call the rewrite made, read apart.
+struct HelperCall<'c, 'a> {
+    operator: Operator,
+    left: &'c Expression<'a>,
+    right: &'c Expression<'a>,
+    /// The argument of the result read: what kind of operator expression the
+    /// call stands for.
+    mode: u32,
+}
+
+impl HelperCall<'_, '_> {
+    /// Whether the call stands for a compound assignment, see `close_call`.
+    fn is_compound(&self) -> bool {
+        self.mode & 3 != 0
+    }
+}
+
 struct Untransformer<'s> {
     source: &'s str,
     fresh: &'s [Range<u32>],
@@ -1628,6 +1662,11 @@ struct Untransformer<'s> {
     /// Requirements of parents, by the span of the child.
     context: HashMap<(u32, u32), Slot>,
     edits: Vec<UntransformEdit>,
+    /// The commas that became operators, and how much space was put in
+    /// front of each.
+    operators: Vec<(u32, u32)>,
+    /// A rewrite was found that cannot be turned back.
+    failed: bool,
 }
 
 /// The helper a call invokes, if it is one: `__tsover_add(...)`, or
@@ -1645,15 +1684,19 @@ fn helper_of(call: &CallExpression<'_>) -> Option<(Operator, u32)> {
     }
 }
 
-/// An operand without the annotation check mode added to it.
-fn unannotated<'e, 'a>(operand: &'e Expression<'a>) -> &'e Expression<'a> {
-    match operand {
-        Expression::TSSatisfiesExpression(satisfies)
-            if matches!(satisfies.type_annotation, TSType::TSUnknownKeyword(_)) =>
-        {
-            &satisfies.expression
-        }
-        other => other,
+/// The kind number a result read takes: none, or a small integer literal.
+fn read_mode(read: &CallExpression<'_>) -> Option<u32> {
+    match read.arguments.as_slice() {
+        [] => Some(0),
+        [argument] => match argument.as_expression()? {
+            Expression::NumericLiteral(number)
+                if number.value.fract() == 0.0 && (0.0..8.0).contains(&number.value) =>
+            {
+                Some(number.value as u32)
+            }
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -1687,73 +1730,55 @@ impl Untransformer<'_> {
             .any(|range| range.start <= offset && offset < range.end)
     }
 
-    /// Whether text starting at `offset` may be the rewrite's rather than the
-    /// user's.
-    fn is_scaffold(&self, offset: u32) -> bool {
-        self.is_fresh(offset)
-            || self.scaffold.is_none_or(|scaffold| {
-                scaffold
-                    .iter()
-                    .any(|range| range.start <= offset && offset < range.end)
-            })
+    /// Whether text starting at `offset` was inserted by the rewrite, as far
+    /// as is known.
+    fn is_inserted(&self, offset: u32) -> bool {
+        self.scaffold.is_none_or(|scaffold| {
+            scaffold
+                .iter()
+                .any(|range| range.start <= offset && offset < range.end)
+        })
     }
 
-    /// The helper call inside `__tsover_add(a, b).__tsover_add(0)`, the shape
-    /// check mode writes: the result is read through a member named like the
-    /// helper, which takes what kind of operator expression it is.
-    fn result_read<'c, 'a>(&self, call: &'c CallExpression<'a>) -> Option<&'c CallExpression<'a>> {
-        if call.arguments.len() > 1 {
-            return None;
-        }
+    /// The helper call of the shape check mode writes,
+    /// `__tsover_add(a, b[, a', b']).__tsover_add(mode?)`, if `call` is one
+    /// the rewrite made: its callee and the name it is read through are the
+    /// rewrite's own text, or were written by the compiler.
+    fn helper_call_of<'c, 'a>(&self, call: &'c CallExpression<'a>) -> Option<HelperCall<'c, 'a>> {
         let Expression::StaticMemberExpression(member) = &call.callee else {
             return None;
         };
         let Expression::CallExpression(inner) = &member.object else {
             return None;
         };
-        let (operator, _) = self.helper(inner)?;
-        (member.property.name.as_str() == operator.helper()
-            && self.is_scaffold(member.property.span.start))
-        .then_some(&**inner)
-    }
-
-    /// The helper a call the rewrite made invokes.
-    fn helper(&self, call: &CallExpression<'_>) -> Option<(Operator, u32)> {
-        helper_of(call).filter(|&(_, name)| self.is_scaffold(name))
-    }
-
-    /// The two operands of a rewritten operator, with or without the trailing
-    /// read of its result. Either way the operands sit at the start of `call`;
-    /// in check mode their second views follow them.
-    fn helper_operands<'c, 'a>(
-        &self,
-        call: &'c CallExpression<'a>,
-    ) -> Option<(Operator, &'c Expression<'a>, &'c Expression<'a>)> {
-        let call = self.result_read(call).unwrap_or(call);
-        let (operator, _) = self.helper(call)?;
-        if call.arguments.len() != 2 && call.arguments.len() != 4 {
+        let (operator, callee) = helper_of(inner)?;
+        let name = member.property.span.start;
+        let ours = |offset: u32| self.is_fresh(offset) || self.is_inserted(offset);
+        if member.property.name.as_str() != operator.helper()
+            || member.optional
+            || inner.optional
+            || !ours(callee)
+            || !ours(name)
+        {
             return None;
         }
-        let left = call.arguments[0].as_expression()?;
-        let right = call.arguments[1].as_expression()?;
-        Some((operator, left, right))
-    }
-
-    /// An operand without the annotation the rewrite added to it.
-    fn unannotated<'e, 'a>(&self, operand: &'e Expression<'a>) -> &'e Expression<'a> {
-        let inner = unannotated(operand);
-        if inner.span().end < operand.span().end && self.is_scaffold(inner.span().end) {
-            inner
-        } else {
-            operand
+        let mode = read_mode(call)?;
+        if inner.arguments.len() != 2 && inner.arguments.len() != 4 {
+            return None;
         }
+        Some(HelperCall {
+            operator,
+            left: inner.arguments[0].as_expression()?,
+            right: inner.arguments[1].as_expression()?,
+            mode,
+        })
     }
 
     /// How tightly an expression binds, as an operand on the given side.
     fn binding(&self, expression: &Expression<'_>, left: bool) -> Precedence {
         match expression {
-            Expression::CallExpression(call) => match self.helper_operands(call) {
-                Some((operator, _, _)) => operator.precedence(),
+            Expression::CallExpression(call) => match self.helper_call_of(call) {
+                Some(helper) => helper.operator.precedence(),
                 None => Precedence::Call,
             },
             Expression::BinaryExpression(binary) => binary.operator.precedence(),
@@ -1813,59 +1838,59 @@ impl Untransformer<'_> {
         None
     }
 
-    /// The operator token that replaces the comma.
-    fn operator_text(&self, comma: u32, token: &str) -> String {
-        if !self.is_fresh(comma) {
-            return token.to_string();
-        }
-        let bytes = self.source.as_bytes();
-        let before = comma > 0 && bytes[comma as usize - 1].is_ascii_whitespace();
-        let after = bytes
-            .get(comma as usize + 1)
-            .is_some_and(u8::is_ascii_whitespace);
-        format!(
-            "{}{token}{}",
-            if before { "" } else { " " },
-            if after { "" } else { " " }
-        )
+    /// Puts the operator token in place of the comma.
+    fn operator(&mut self, comma: u32, token: &str) {
+        let (text, space) = if self.is_fresh(comma) {
+            let bytes = self.source.as_bytes();
+            let before = comma > 0 && bytes[comma as usize - 1].is_ascii_whitespace();
+            let after = bytes
+                .get(comma as usize + 1)
+                .is_some_and(u8::is_ascii_whitespace);
+            let text = format!(
+                "{}{token}{}",
+                if before { "" } else { " " },
+                if after { "" } else { " " }
+            );
+            (text, u32::from(!before))
+        } else {
+            (token.to_string(), 0)
+        };
+        self.push(comma..comma + 1, text, EditKind::Replace);
+        self.operators.push((comma, space));
     }
 
-    /// Handles an operand: drops its annotation, parenthesises it if the
-    /// operator would otherwise bind differently, and visits it.
+    /// Handles an operand: parenthesises it if the operator would otherwise
+    /// bind differently, and visits it.
     fn operand(&mut self, operand: &Expression<'_>, slot: Option<Slot>, left: bool) {
-        let inner = self.unannotated(operand);
-        let wrap = match inner {
-            Expression::CallExpression(call) if self.helper_operands(call).is_some() => {
+        let wrap = match operand {
+            Expression::CallExpression(call) if self.helper_call_of(call).is_some() => {
                 // A nested helper call parenthesises itself.
                 if let Some(slot) = slot {
-                    self.context.insert(key(inner.span()), slot);
+                    self.context.insert(key(operand.span()), slot);
                 }
                 false
             }
-            _ => needs_parentheses(self.binding(inner, left), is_prefix_like(inner), slot),
+            _ => needs_parentheses(self.binding(operand, left), is_prefix_like(operand), slot),
         };
-        let (start, end) = (inner.span().start, inner.span().end);
+        let (start, end) = (operand.span().start, operand.span().end);
         if wrap {
             self.push(start..start, "(", EditKind::Prefix);
-        }
-        if end < operand.span().end {
-            let close = if wrap { ")" } else { "" };
-            self.push(end..operand.span().end, close, EditKind::Suffix);
-        } else if wrap {
             self.push(end..end, ")", EditKind::Suffix);
         }
-        self.visit_expression(inner);
+        self.visit_expression(operand);
     }
 
     fn helper_call(&mut self, call: &CallExpression<'_>) -> bool {
-        let Some((operator, left, right)) = self.helper_operands(call) else {
+        let Some(helper) = self.helper_call_of(call) else {
             return false;
         };
+        let (left, right) = (helper.left, helper.right);
         let Some(comma) = self.comma(left.span().end, right.span().start) else {
             return false;
         };
         let slot = self.context.get(&key(call.span)).copied();
-        let wrap = needs_parentheses(operator.precedence(), false, slot);
+        let precedence = helper.operator.precedence();
+        let wrap = needs_parentheses(precedence, false, slot);
         let (open, close) = if wrap { ("(", ")") } else { ("", "") };
         let kind = |text: &str| {
             if text.is_empty() {
@@ -1875,7 +1900,6 @@ impl Untransformer<'_> {
             }
         };
         self.push(call.span.start..left.span().start, open, kind(open));
-        let precedence = operator.precedence();
         self.operand(
             left,
             Some(Slot::Operand {
@@ -1884,8 +1908,7 @@ impl Untransformer<'_> {
             }),
             true,
         );
-        let token = self.operator_text(comma, operator.token());
-        self.push(comma..comma + 1, token, EditKind::Replace);
+        self.operator(comma, helper.operator.token());
         self.operand(
             right,
             Some(Slot::Operand {
@@ -1894,11 +1917,13 @@ impl Untransformer<'_> {
             }),
             false,
         );
+        // The second views and the result read.
         self.push(right.span().end..call.span.end, close, EditKind::Suffix);
         true
     }
 
-    /// `t = __tsover_add(t, x)` is how `t += x` was rewritten.
+    /// `t = __tsover_add(t, x, ...).__tsover_add(1)` is how `t += x` was
+    /// rewritten.
     fn compound(&mut self, assignment: &AssignmentExpression<'_>) -> bool {
         if assignment.operator != AssignmentOperator::Assign {
             return false;
@@ -1906,28 +1931,30 @@ impl Untransformer<'_> {
         let Expression::CallExpression(call) = &assignment.right else {
             return false;
         };
-        let Some((operator, left, right)) = self.helper_operands(call) else {
+        let Some(helper) = self.helper_call_of(call) else {
             return false;
         };
         let target = assignment.left.span();
         // The expansion starts right after the target; an assignment the
         // user wrote out has their own ` = ` there.
-        if !self.is_scaffold(target.end) {
+        if !helper.is_compound() || !(self.is_fresh(target.end) || self.is_inserted(target.end)) {
             return false;
         }
-        let copy = unannotated(left).span();
+        let (copy, right) = (helper.left.span(), helper.right);
         if self.source[target.start as usize..target.end as usize]
             != self.source[copy.start as usize..copy.end as usize]
         {
+            // Folding up would lose one of them, and keeping both would
+            // evaluate the target twice.
+            self.failed = true;
             return false;
         }
-        let Some(comma) = self.comma(left.span().end, right.span().start) else {
+        let Some(comma) = self.comma(copy.end, right.span().start) else {
             return false;
         };
         self.visit_assignment_target(&assignment.left);
-        self.push(target.end..left.span().end, "", EditKind::Suffix);
-        let token = self.operator_text(comma, &format!("{}=", operator.token()));
-        self.push(comma..comma + 1, token, EditKind::Replace);
+        self.push(target.end..copy.end, "", EditKind::Suffix);
+        self.operator(comma, &format!("{}=", helper.operator.token()));
         self.operand(right, None, false);
         self.push(right.span().end..call.span.end, "", EditKind::Suffix);
         true
@@ -1982,18 +2009,6 @@ impl<'a> Visit<'a> for Untransformer<'_> {
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
         if !self.compound(assignment) {
             walk::walk_assignment_expression(self, assignment);
-        }
-    }
-
-    fn visit_ts_satisfies_expression(&mut self, satisfies: &TSSatisfiesExpression<'a>) {
-        let inner = satisfies.expression.span();
-        if matches!(satisfies.type_annotation, TSType::TSUnknownKeyword(_))
-            && self.is_fresh(inner.end)
-        {
-            self.push(inner.end..satisfies.span.end, "", EditKind::Suffix);
-            self.visit_expression(&satisfies.expression);
-        } else {
-            walk::walk_ts_satisfies_expression(self, satisfies);
         }
     }
 }
@@ -2278,10 +2293,17 @@ mod tests {
         let mut sources = vec![
             "'use tsover';\nconst c = a /* plus */ +\n  // the other one\n  b;".to_string(),
             "'use tsover';\nx = a+b * c-d;\ny = (a + b) * c ** d ** e;".to_string(),
-            "'use tsover';\nm[(a + b).x] -= (c);\nthis.p.v **= 2;\nv+=w;".to_string(),
+            "'use tsover';\nm[(a + b).x] -= (c);\nthis.p.v **= 2;\nv+=w;\nxs[i] += 1;".to_string(),
             "'use tsover';\nx = v * v; y = a.b + (a.b); z = f() * f();".to_string(),
             "'use tsover';\nx = x as T + y; y = -(a + b); z = `${a % b}` + await c;".to_string(),
             "'use tsover';\nconst f = (a: V) => a / 2 + g(a - 1, (b) => b ** 2);".to_string(),
+            "'use tsover';\nx = a + null; y = undefined * b; z = void 0 - c; w = f() + g();".to_string(),
+            "'use tsover';\nconst r = (x += y) + (z -= 1); for (i += 1; i < n; i *= 2) {}".to_string(),
+            // What looks like the rewrite's but is the user's own.
+            "'use tsover';\nx = x + y; const y = x satisfies unknown; z = (a satisfies unknown) + b;"
+                .to_string(),
+            "'use tsover';\nconst w = __tsover_add(a, b); v = a + b;".to_string(),
+            "'use tsover';\nconst __tsover_local = 1; v = a + b; v += w;".to_string(),
         ];
         for directory in ["operators", "editor", "errors", "emit"] {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2294,38 +2316,67 @@ mod tests {
             }
         }
         for source in sources {
-            let output = transform(&source, "file.ts", Mode::Check).unwrap();
+            let output = transform(&source, "file.ts", Mode::Check)
+                .unwrap_or_else(|| panic!("nothing rewritten: {source}"));
             let scaffold = output.map.inserted_ranges();
-            let inverse = untransform(&output.text, "file.ts", &[], Some(&scaffold)).unwrap();
-            // Without knowing what the rewrite inserted, it is taken back too.
+            let inverse = untransform(&output.text, "file.ts", &[], Some(&scaffold))
+                .unwrap_or_else(|| panic!("{source}\n{}", output.text));
+            assert_eq!(inverse.text, source);
+            // Without knowing what the rewrite inserted, the result reads
+            // still tell its calls from the user's.
             assert_eq!(
                 untransform(&output.text, "file.ts", &[], None)
                     .unwrap()
                     .text,
                 source
             );
-            assert_eq!(inverse.text, source);
             // The map points every original character at its virtual twin.
-            let a = source.find("a").unwrap() as u32;
-            let virtual_a = output.map.to_virtual(a);
-            assert_eq!(inverse.map.to_original(virtual_a), a);
+            for rewrite in &output.rewrites {
+                let operand = rewrite.site.right.start;
+                let virtual_operand = output.map.to_virtual(operand);
+                assert_eq!(inverse.map.to_original(virtual_operand), operand);
+            }
+            // Every operator the rewrite made is found where it was.
+            let mut tokens: Vec<u32> = output
+                .rewrites
+                .iter()
+                .map(|rewrite| rewrite.site.token.start)
+                .collect();
+            tokens.sort_unstable();
+            assert_eq!(inverse.operators, tokens, "{source}");
         }
+    }
+
+    /// A helper call of the shape check mode writes.
+    fn call(operator: &str, left: &str, right: &str) -> String {
+        format!("__tsover_{operator}({left}, {right}).__tsover_{operator}()")
     }
 
     #[test]
     fn untransform_tidies_fresh_text() {
         assert_eq!(
             untransformed(
-                "const f = () => __tsover_add(a satisfies unknown, b satisfies unknown);"
+                "const f = () => __tsover_add(a, b, a satisfies unknown, b satisfies unknown).__tsover_add();"
             ),
             "const f = () => a + b;"
         );
         assert_eq!(
             untransformed(
-                "x = __tsover_mul(v, v, v satisfies unknown, v satisfies unknown).__tsover_mul();"
+                "x = __tsover_mul(v,v,v satisfies unknown,v satisfies unknown).__tsover_mul(4);"
             ),
             "x = v * v;"
         );
+        assert_eq!(
+            untransformed(
+                "x = globalThis.__tsover_sub(a, null, a satisfies unknown, __tsover.nul).__tsover_sub();"
+            ),
+            "x = a - null;"
+        );
+    }
+
+    #[test]
+    fn untransform_folds_only_what_was_a_compound_assignment() {
+        // The result read says so.
         assert_eq!(
             untransformed(
                 "p = __tsover_add(p,q,p satisfies unknown,__tsover.skip).__tsover_add(1);"
@@ -2333,53 +2384,122 @@ mod tests {
             "p += q;"
         );
         assert_eq!(
-            untransformed("const y = x satisfies unknown;"),
-            "const y = x;"
+            untransformed("const r = this.p.v = __tsover_pow(this.p.v, 2).__tsover_pow(6);"),
+            "const r = this.p.v **= 2;"
         );
+        // An assignment of an operator expression to what it reads stays one,
+        // even where folding it up would read the same.
+        for (text, expected) in [
+            ("x = __tsover_add(x, y).__tsover_add();", "x = x + y;"),
+            (
+                "arr[i++] = __tsover_add(arr[i++], b, __tsover.skip, b satisfies unknown).__tsover_add();",
+                "arr[i++] = arr[i++] + b;",
+            ),
+            (
+                "const d = get().x = __tsover_add(get().x, b).__tsover_add(4);",
+                "const d = get().x = get().x + b;",
+            ),
+        ] {
+            assert_eq!(untransformed(text), expected);
+        }
+        // Copies of a target that no longer agree cannot be folded up.
+        assert!(untransform(
+            "x = __tsover_add(y, 1).__tsover_add(1);",
+            "file.ts",
+            &[0..39],
+            None
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn untransform_keeps_what_the_rewrite_did_not_write() {
+        // A helper call that is not read like the rewrite reads it.
+        for text in [
+            "x = __tsover_add(a, b);",
+            "x = __tsover_add(a, b).__tsover_sub();",
+            "x = __tsover_add(a, b).__tsover_add(c);",
+            "x = __tsover_add(a, b)?.__tsover_add();",
+        ] {
+            assert_eq!(untransformed(text), text);
+        }
+        // `satisfies unknown` the user wrote, around an operator or not.
+        assert_eq!(
+            untransformed("const y = x satisfies unknown;"),
+            "const y = x satisfies unknown;"
+        );
+        assert_eq!(
+            untransformed(
+                "const z = __tsover_add((a satisfies unknown), b).__tsover_add() satisfies unknown;"
+            ),
+            "const z = (a satisfies unknown) + b satisfies unknown;"
+        );
+        // Outside fresh text, only what the rewrite inserted is taken back.
+        let text = format!("x = {};", call("add", "a", "b"));
+        let inverse = untransform(&text, "file.ts", &[], Some(&[])).unwrap();
+        assert_eq!(inverse.text, text);
+        assert!(inverse.operators.is_empty());
     }
 
     #[test]
     fn untransform_keeps_the_meaning_of_moved_calls() {
-        assert_eq!(untransformed("x * __tsover_add(a, b)"), "x * (a + b)");
-        assert_eq!(
-            untransformed("__tsover_mul(__tsover_add(a, b), c)"),
-            "(a + b) * c"
-        );
-        assert_eq!(
-            untransformed("__tsover_add(__tsover_mul(a, b), c)"),
-            "a * b + c"
-        );
-        assert_eq!(untransformed("__tsover_add(a, b).x"), "(a + b).x");
-        assert_eq!(untransformed("-__tsover_add(a, b)"), "-(a + b)");
-        assert_eq!(
-            untransformed("__tsover_sub(a, __tsover_sub(b, c))"),
-            "a - (b - c)"
-        );
-        assert_eq!(
-            untransformed("__tsover_sub(__tsover_sub(a, b), c)"),
-            "a - b - c"
-        );
-        assert_eq!(
-            untransformed("__tsover_pow(__tsover_pow(a, b), c)"),
-            "(a ** b) ** c"
-        );
-        assert_eq!(
-            untransformed("__tsover_pow(a, __tsover_pow(b, c))"),
-            "a ** b ** c"
-        );
-        assert_eq!(untransformed("__tsover_pow(-a, b)"), "(-a) ** b");
-        assert_eq!(
-            untransformed("__tsover_add(a, c ? d : e)"),
-            "a + (c ? d : e)"
-        );
-        assert_eq!(untransformed("__tsover_add(a, x as T)"), "a + (x as T)");
-        assert_eq!(untransformed("__tsover_add(x as T, a)"), "x as T + a");
-        assert_eq!(untransformed("f(__tsover_add(a, b), c)"), "f(a + b, c)");
+        let add = |a: &str, b: &str| call("add", a, b);
+        let mul = |a: &str, b: &str| call("mul", a, b);
+        let sub = |a: &str, b: &str| call("sub", a, b);
+        let pow = |a: &str, b: &str| call("pow", a, b);
+        let cases = [
+            (format!("x * {}", add("a", "b")), "x * (a + b)"),
+            (mul(&add("a", "b"), "c"), "(a + b) * c"),
+            (add(&mul("a", "b"), "c"), "a * b + c"),
+            (format!("{}.x", add("a", "b")), "(a + b).x"),
+            (format!("-{}", add("a", "b")), "-(a + b)"),
+            (sub("a", &sub("b", "c")), "a - (b - c)"),
+            (sub(&sub("a", "b"), "c"), "a - b - c"),
+            (pow(&pow("a", "b"), "c"), "(a ** b) ** c"),
+            (pow("a", &pow("b", "c")), "a ** b ** c"),
+            (pow("-a", "b"), "(-a) ** b"),
+            (add("a", "c ? d : e"), "a + (c ? d : e)"),
+            (add("c ? d : e", "a"), "(c ? d : e) + a"),
+            (add("a", "(c, d)"), "a + (c, d)"),
+            (add("a", "x as T"), "a + (x as T)"),
+            (add("x as T", "a"), "x as T + a"),
+            (format!("f({}, c)", add("a", "b")), "f(a + b, c)"),
+            (format!("await {}", add("a", "b")), "await (a + b)"),
+            (
+                format!("const v = {} satisfies T;", add("a", "b")),
+                "const v = a + b satisfies T;",
+            ),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(untransformed(&text), expected, "{text}");
+        }
     }
 
     #[test]
     fn untransform_leaves_text_it_cannot_parse() {
         assert!(untransform("__tsover_add(a, ", "file.ts", &[], None).is_none());
+    }
+
+    struct Untransform;
+
+    impl crate::mapping::Inverter for Untransform {
+        fn scaffolding(&self, text: &str) -> usize {
+            scaffolding(text)
+        }
+        fn invert(
+            &self,
+            text: &str,
+            fresh: &[Range<u32>],
+            scaffold: &[Range<u32>],
+        ) -> Option<Inverse> {
+            untransform(text, "file.ts", fresh, Some(scaffold))
+        }
+        fn overloads(&self, text: &str, operators: &[u32]) -> bool {
+            let outside = operators_outside_scopes(text, "file.ts");
+            !outside
+                .iter()
+                .any(|site| operators.contains(&site.token.start))
+        }
     }
 
     fn mapped(source: &str, edit: (&str, &str)) -> Option<String> {
@@ -2395,29 +2515,14 @@ mod tests {
             });
             from += at + edit.0.len();
         }
-        struct Untransform;
-        impl crate::mapping::Inverter for Untransform {
-            fn scaffolding(&self, text: &str) -> usize {
-                scaffolding(text)
-            }
-            fn invert(
-                &self,
-                text: &str,
-                fresh: &[Range<u32>],
-                scaffold: &[Range<u32>],
-            ) -> Option<Inverse> {
-                untransform(text, "file.ts", fresh, Some(scaffold))
-            }
-        }
-        let inverter = Untransform;
-        let edits = map_edits(source, &output.text, &output.map, &edits, &[], &inverter)?;
+        let edits = map_edits(source, &output.text, &output.map, &edits, &[], &Untransform)?;
         let edits: Vec<TextEdit> = edits.into_iter().map(|mapped| mapped.edit).collect();
         apply_edits(source, &edits)
     }
 
     #[test]
     fn server_edits_reach_the_original_text() {
-        // A rename touches the copy of the assignment target too.
+        // A rename touches the copies of the assignment target too.
         assert_eq!(
             mapped("'use tsover';\nposition += velocity;", ("position", "p")).as_deref(),
             Some("'use tsover';\np += velocity;")
@@ -2432,17 +2537,21 @@ mod tests {
             mapped(source, (whole, "newLocal")).as_deref(),
             Some("'use tsover';\nconst c = newLocal;")
         );
-        // New text that holds rewritten code comes back as operators.
+        // New text that holds rewritten code comes back as operators, the
+        // same code twice as well.
         assert_eq!(
             mapped(
                 source,
                 (
                     "const c = ",
-                    "const d = __tsover_mul(a satisfies unknown, 2);\nconst c = "
+                    &format!(
+                        "const d = {};\nconst e = {0};\nconst c = ",
+                        call_text("mul", "a", "2")
+                    ),
                 )
             )
             .as_deref(),
-            Some("'use tsover';\nconst d = a * 2;\nconst c = a + b;")
+            Some("'use tsover';\nconst d = a * 2;\nconst e = a * 2;\nconst c = a + b;")
         );
         // An edit that would leave scaffolding behind is refused as a whole.
         assert_eq!(mapped(source, ("__tsover_add(", "__tsover_sub(a, ")), None);
@@ -2452,6 +2561,30 @@ mod tests {
             mapped(source, ("const c", "const __tsover_c")).as_deref(),
             Some("'use tsover';\nconst __tsover_c = a + b;")
         );
+        // Code moved out of its scope would no longer be overloaded.
+        let scoped = "function f() {\n  'use tsover';\n  return a + b;\n}\nconst z = 0;";
+        assert_eq!(
+            mapped(
+                scoped,
+                (
+                    "const z = 0",
+                    &format!("const z = {}", call_text("add", "a", "b"))
+                )
+            ),
+            None
+        );
+        assert_eq!(
+            mapped(
+                scoped,
+                ("return ", &format!("const y = {};\n  return ", call_text("add", "a", "c")))
+            )
+            .as_deref(),
+            Some("function f() {\n  'use tsover';\n  const y = a + c;\n  return a + b;\n}\nconst z = 0;")
+        );
+    }
+
+    fn call_text(operator: &str, left: &str, right: &str) -> String {
+        call(operator, left, right)
     }
 
     /// The original text after replacing `range` with `text`.

@@ -1508,3 +1508,67 @@ fn names_that_only_start_like_the_helpers_are_the_users() {
         assert!(renamed.contains("__tsover_add"), "{renamed}");
     }
 }
+
+#[test]
+fn moved_code_keeps_what_the_user_wrote() {
+    // Only what the rewrite wrote is turned back: an assignment of an
+    // operator expression to what it reads is no compound assignment, and a
+    // `satisfies unknown` of the user's stays.
+    let expressions = [
+        "arr[i++] = arr[i++] + b",
+        "get().x = get().x + b",
+        "(a = a + b) + b",
+        "a + (b += a)",
+        "(a satisfies unknown) + b",
+        "a + b satisfies unknown",
+        "a + (b ? a : b)",
+    ];
+    for expression in expressions {
+        let text = format!("'use tsover';\nlet arr = [1, 2], i = 0, a = 1, b = 2;\ndeclare function get(): {{ x: number }};\nexport default {expression};\n");
+        let mut pair = Pair::open(
+            &fixture("editor-fixes"),
+            "unsaved-moved.ts",
+            &text,
+            json!({}),
+        );
+        let document = json!({ "textDocument": text_document(&pair.path) });
+        let (report, stock_report) = pair.ask("textDocument/diagnostic", document);
+        let find = |report: &Value| {
+            report["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| {
+                    item["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("isolatedDeclarations")
+                })
+                .cloned()
+                .unwrap_or_else(|| panic!("{report}"))
+        };
+        let (diagnostic, stock_diagnostic) = (find(&report), find(&stock_report));
+        assert_eq!(
+            diagnostic["range"], stock_diagnostic["range"],
+            "{expression}"
+        );
+        let params = json!({
+            "textDocument": text_document(&pair.path),
+            "range": diagnostic["range"],
+            "context": { "diagnostics": [diagnostic], "only": ["quickfix"] },
+        });
+        let (actions, stock) = pair.ask("textDocument/codeAction", params);
+        let extracted = |actions: &Value| {
+            let action = actions
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|action| action["title"] == "Extract default export to variable")
+                .unwrap_or_else(|| panic!("{actions}"));
+            apply(&text, &edits_for(&action["edit"], &pair.path))
+        };
+        let fixed = extracted(&actions);
+        assert_eq!(fixed, extracted(&stock), "{expression}");
+        assert!(fixed.contains(&format!("= {expression};")), "{fixed}");
+    }
+}

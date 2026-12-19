@@ -501,6 +501,8 @@ pub fn diff(from: &str, to: &str) -> Option<TextEdit> {
 pub struct Inverse {
     pub text: String,
     pub map: SpanMap,
+    /// Where the operators that were helper calls are in `text`, in order.
+    pub operators: Vec<u32>,
 }
 
 /// Knows what the virtual text adds to the original one, and how to take it
@@ -524,6 +526,10 @@ pub trait Inverter {
         self.invert(virtual_text, &[], scaffold)
             .is_some_and(|inverse| inverse.text == original)
     }
+    /// Whether the operators at `operators` in an inverted `text` mean what
+    /// the helper calls they were did: they are not outside the scopes that
+    /// overload them, where code moved to another place can end up.
+    fn overloads(&self, text: &str, operators: &[u32]) -> bool;
 }
 
 /// Where `ranges` of a text end up after `edits` (sorted, not overlapping):
@@ -651,7 +657,9 @@ pub fn map_edits(
     }
     let sorted: Vec<&TextEdit> = order.iter().map(|&index| &edits[index]).collect();
     let inverse = inverter.invert(&edited, &fresh, &carry_ranges(&scaffold, &sorted))?;
-    if inverter.scaffolding(&inverse.text) > inverter.scaffolding(original) {
+    if inverter.scaffolding(&inverse.text) > inverter.scaffolding(original)
+        || !inverter.overloads(&inverse.text, &inverse.operators)
+    {
         return None;
     }
 

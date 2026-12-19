@@ -360,6 +360,16 @@ impl Inverter for DocumentInverter<'_> {
                 .is_some_and(|inverse| inverse.text == original)
         })
     }
+
+    fn overloads(&self, text: &str, operators: &[u32]) -> bool {
+        if operators.is_empty() {
+            return true;
+        }
+        let outside = transform::operators_outside_scopes(text, &self.file_name);
+        !outside
+            .iter()
+            .any(|site| operators.binary_search(&site.token.start).is_ok())
+    }
 }
 
 #[derive(Default)]
@@ -4122,7 +4132,7 @@ mod tests {
         let mut state = state_with("file:///p/a.ts", SOURCE);
         let rewritten = over_helper(
             &state,
-            "__tsover_mul(a satisfies unknown , b satisfies unknown)",
+            "__tsover_mul(a , b , a satisfies unknown , b satisfies unknown).__tsover_mul()",
         );
         let routed = from_server(
             &mut state,
@@ -4186,10 +4196,7 @@ mod tests {
         )
         .server;
         let (good, broken) = (
-            over_helper(
-                &state,
-                "__tsover_sub(a satisfies unknown , b satisfies unknown)",
-            ),
+            over_helper(&state, "__tsover_sub(a, b).__tsover_sub()"),
             into_helper(&state),
         );
         let reply = from_server(
