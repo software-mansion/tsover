@@ -2917,8 +2917,17 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
             spell(state, &mut message);
             routed.server.push(message);
             if let (Some(uri), Some(key)) = (uri, key) {
-                state.remove_document(&key);
+                // The text on disk takes over. Where it is not the text the
+                // editor had, what other files report on it changes.
+                let closed = state.remove_document(&key);
                 refresh_shadow(state, &uri, &mut routed.server);
+                let reverted = state
+                    .document(&key)
+                    .zip(closed)
+                    .is_some_and(|(shadow, closed)| shadow.server_text() != closed.server_text());
+                if reverted {
+                    routed.client.extend(state.refresh_requests());
+                }
             }
             return routed;
         }
@@ -3482,11 +3491,15 @@ fn from_server(state: &mut State, mut message: Value) -> Routed {
                 else {
                     return routed;
                 };
-                // Nobody is looking at a document only the proxy opened.
+                // Nobody is looking at a document only the proxy opened. A
+                // report on a version the editor has moved on from was made
+                // for text, and a mapping, that are gone.
+                let version = message.pointer("/params/version").and_then(Value::as_i64);
                 if view.is_scratch(&key)
-                    || view
-                        .document(&key)
-                        .is_some_and(|document| !document.client_open)
+                    || view.document(&key).is_some_and(|document| {
+                        !document.client_open
+                            || version.is_some_and(|version| version < document.version)
+                    })
                 {
                     return routed;
                 }
@@ -5585,6 +5598,29 @@ mod tests {
         );
         let sent = from_client(&mut state, pull(4, Some(&result_id))).server;
         assert_eq!(previous_of(&sent), None);
+    }
+
+    #[test]
+    fn a_report_pushed_for_an_older_version_is_not_mapped_with_the_newer_one() {
+        let uri = "file:///p/a.ts";
+        let mut state = state_with(uri, "'use tsover';\na + b; missing;");
+        from_client(
+            &mut state,
+            change(uri, 2, json!([{ "text": "'use strict';\na + b; fixed;" }])),
+        );
+        let push = |version: i64| {
+            json!({ "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {
+                "uri": uri, "version": version,
+                "diagnostics": [{ "range": range_json(at(1, 7), at(1, 12)), "message": "m" }],
+            } })
+        };
+        let routed = from_server(&mut state, push(1));
+        assert!(routed.client.is_empty(), "{:?}", routed.client);
+        let routed = from_server(&mut state, push(2));
+        assert_eq!(
+            routed.client[0]["params"]["diagnostics"][0]["range"],
+            range_json(at(1, 7), at(1, 12))
+        );
     }
 
     #[test]

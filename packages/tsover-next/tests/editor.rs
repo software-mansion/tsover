@@ -1936,3 +1936,55 @@ fn string_operands_are_neither_renamed_nor_completed() {
         assert!(!tsover.to_string().contains("\"foo\""), "at {character}");
     }
 }
+
+#[test]
+fn closing_a_file_the_disk_disagrees_with_has_the_editor_pull_again() {
+    let workspace = shadow_workspace("refresh-on-close");
+    let (library, user) = (workspace.join("lib.ts"), workspace.join("use.ts"));
+    let refresh = json!({ "refreshSupport": true });
+    let mut editor = Editor::start_with(
+        &workspace,
+        json!({ "workspace": { "inlayHint": refresh, "diagnostics": refresh } }),
+    );
+    editor.open(&user);
+    // How many refresh requests the editor gets in the next while.
+    let refreshes = |editor: &mut Editor| {
+        let mut seen = Vec::new();
+        while let Some(message) = editor.next_from_server(Duration::from_secs(2)) {
+            seen.push(message);
+        }
+        seen.iter()
+            .filter(|message| {
+                message["method"]
+                    .as_str()
+                    .is_some_and(|method| method.ends_with("/refresh"))
+            })
+            .count()
+    };
+
+    // Unsaved, `double` returns a number; closed, the disk has it return a
+    // vector again.
+    open_in_language(
+        &mut editor,
+        &library,
+        &LIBRARY.replace("v + v;", "(v + v).x;"),
+    );
+    assert_eq!(double_returns(&mut editor, &user), "number");
+    refreshes(&mut editor);
+    editor.notify(
+        "textDocument/didClose",
+        json!({ "textDocument": text_document(&library) }),
+    );
+    assert_eq!(refreshes(&mut editor), 2);
+    assert_eq!(double_returns(&mut editor, &user), "Vec2f");
+
+    // Closed as it is on disk, nothing changes for anyone.
+    open_in_language(&mut editor, &library, LIBRARY);
+    double_returns(&mut editor, &user);
+    refreshes(&mut editor);
+    editor.notify(
+        "textDocument/didClose",
+        json!({ "textDocument": text_document(&library) }),
+    );
+    assert_eq!(refreshes(&mut editor), 0);
+}
