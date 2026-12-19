@@ -408,7 +408,8 @@ impl Core {
 
     /// The files the checked snapshot of `snap` has in place of the plain
     /// one's, by path key: the rewrites of `projects`, the helper file they
-    /// reference, and the configs of those that list it as a root.
+    /// reference with its manifest, and the configs of those that list it as
+    /// a root.
     fn checked_files<'a>(
         &self,
         snap: &Snap,
@@ -429,9 +430,14 @@ impl Core {
                 files.insert(key, (name, Some(Arc::from(text))));
             }
         }
+        let state = lock(&self.state);
         let name = self.helpers.name().to_string();
-        let key = Self::key_in(&lock(&self.state), &name);
-        files.insert(key, (name, Some(HelperFile::text())));
+        files.insert(
+            Self::key_in(&state, &name),
+            (name, Some(HelperFile::text())),
+        );
+        let (manifest, text) = self.helpers.manifest();
+        files.insert(Self::key_in(&state, &manifest), (manifest, Some(text)));
         files
     }
 

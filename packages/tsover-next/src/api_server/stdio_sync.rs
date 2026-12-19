@@ -17,6 +17,9 @@ use super::wire::{
     self, Tuple, MSG_CALL, MSG_CALL_ERROR, MSG_CALL_RESPONSE, MSG_ERROR, MSG_REQUEST, MSG_RESPONSE,
 };
 
+/// The answer to a callback that leaves it to the server's own file system.
+const USE_OS: &[u8] = br#"{"kind":"useOS"}"#;
+
 struct Proxy {
     core: Core,
     client_in: RefCell<BufReader<Box<dyn Read + Send>>>,
@@ -76,8 +79,12 @@ impl Proxy {
     }
 
     /// Hands a callback to the client and its answer back to the server,
-    /// serving any requests the client makes meanwhile.
+    /// serving any requests the client makes meanwhile; one about tsover's
+    /// own files is answered here.
     fn relay_call(&self, call: Tuple) -> io::Result<()> {
+        if self.core.is_own_callback(&call.payload) {
+            return self.write_server(MSG_CALL_RESPONSE, &call.method, USE_OS);
+        }
         let answer = self.ask_client(&call.method, &call.payload)?;
         if answer.kind == MSG_CALL_RESPONSE && call.method == "readFile" {
             if let (Ok(path), Ok(response)) = (

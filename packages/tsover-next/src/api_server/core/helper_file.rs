@@ -31,6 +31,8 @@ const UNKNOWN_SIGNATURE: &str = "declare enum __tsover_unknown_signature { at = 
 
 /// Where the checked snapshots have tsover's declarations.
 pub(super) struct HelperFile {
+    /// Its directory.
+    dir: String,
     /// Its path, with forward slashes.
     name: String,
     /// The directive that references it, with the line break after it.
@@ -41,15 +43,25 @@ impl HelperFile {
     /// The file in `dir`, a directory of tsover's that no program has
     /// files in.
     pub(super) fn new(dir: &str) -> Self {
-        let name = format!("{}/{NAME}", dir.trim_end_matches(['/', '\\']));
+        let dir = dir.trim_end_matches(['/', '\\']).to_string();
+        let name = format!("{dir}/{NAME}");
         Self {
             reference: format!("/// <reference path=\"{name}\" />\n"),
             name,
+            dir,
         }
     }
 
     pub(super) fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The package manifest beside the file, where the compiler's search
+    /// for the package the file is in stops: it does not go on into
+    /// directories that are not tsover's, whose callbacks would go to the
+    /// client (see [`Core::is_own_callback`]).
+    pub(super) fn manifest(&self) -> (String, Arc<str>) {
+        (format!("{}/package.json", self.dir), Arc::from("{}"))
     }
 
     /// [`GLOBALS`], then [`UNKNOWN_SIGNATURE`].
@@ -208,6 +220,54 @@ impl Core {
     pub(super) fn is_helper_file(&self, name: &str) -> bool {
         let state = lock(&self.state);
         Self::key_in(&state, name) == Self::key_in(&state, self.helpers.name())
+    }
+
+    /// Whether a request names the helper file (`file`, or among `files`),
+    /// which is not in the client's programs: the plain snapshot answers it,
+    /// as the stock server answers for any file not in the program.
+    pub(super) fn names_helper_file(&self, params: &Value) -> bool {
+        let files = params.get("files").and_then(Value::as_array);
+        let state = lock(&self.state);
+        let helper = Self::key_in(&state, self.helpers.name());
+        params
+            .get("file")
+            .into_iter()
+            .chain(files.into_iter().flatten())
+            .any(|file| Self::document_key(&state, file).as_ref() == Some(&helper))
+    }
+
+    /// Whether a callback of the server's is about tsover's own files: the
+    /// helper file and what the compiler looks for beside it, which only
+    /// checked programs have. Its answer is then the server's own file
+    /// system (`useOS`), as without a callback; the client is not asked.
+    /// `raw` is the JSON of the callback's parameters, or of its message.
+    pub fn is_own_callback(&self, raw: &[u8]) -> bool {
+        // Most callbacks are about other paths, which do not have the
+        // directory's name.
+        let dir = &self.helpers.dir;
+        let marker = dir
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .as_bytes();
+        if marker.is_empty() || !raw.windows(marker.len()).any(|window| window == marker) {
+            return false;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(raw) else {
+            return false;
+        };
+        let params = match value.get("jsonrpc") {
+            Some(_) => value.get("params").unwrap_or(&Value::Null),
+            None => &value,
+        };
+        let Some(path) = params.as_str() else {
+            return false;
+        };
+        let state = lock(&self.state);
+        let dir = Self::key_in(&state, dir);
+        let key = Self::key_in(&state, path);
+        key.strip_prefix(&dir)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     }
 
     /// The handle a request names the binary expression of

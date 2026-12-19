@@ -83,6 +83,11 @@ fn client(mode: &str, scenario: &str, project: &str, options: Value) -> Value {
 /// One of the small cases of `tests/fixtures/api-client/cases.mjs`, in a
 /// scratch directory of its own.
 fn case_with(mode: &str, exe: &Path, name: &str) -> Value {
+    case_in(mode, exe, name, &[])
+}
+
+/// [`case_with`], with environment variables for the client and the server.
+fn case_in(mode: &str, exe: &Path, name: &str, env: &[(&str, &Path)]) -> Value {
     let which = if exe == stock() { "stock" } else { "tsover" };
     let directory = scratch(&format!("api-case-{name}-{mode}-{which}"));
     let script = fixture("api-client").join("cases.mjs");
@@ -92,6 +97,7 @@ fn case_with(mode: &str, exe: &Path, name: &str) -> Value {
         .arg(exe)
         .arg(name)
         .arg(&directory)
+        .envs(env.iter().copied())
         .output()
         .expect("node runs");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -840,6 +846,26 @@ fn helper_names_the_user_writes_are_unknown() {
     assert_eq!(seen["symbols"], json!([null, null, null, null, "after"]));
     assert_eq!(seen["symbolsAt"], json!([null, null, null, "after"]));
     assert_eq!(seen["all"], json!([[7017, 42], [2304, 73], [2304, 104]]));
+}
+
+/// The client's file system callbacks are asked nothing about tsover's own
+/// files, and a request that names the helper file is answered as for any
+/// file not in the program.
+#[test]
+fn the_helper_file_is_out_of_the_clients_reach() {
+    let cache = scratch("api-helper-cache");
+    let env = [("TSOVER_CACHE_DIR", cache.as_path())];
+    for mode in MODES {
+        let tsover = case_in(mode, server(), "helper-path", &env);
+        assert_eq!(
+            tsover,
+            case_in(mode, stock(), "helper-path", &env),
+            "{mode}"
+        );
+        let direct = tsover["direct"].as_array().unwrap();
+        assert!(!direct.is_empty(), "{tsover}");
+        assert!(direct.iter().all(|seen| seen[0].is_null()), "{tsover}");
+    }
 }
 
 /// A project that does not follow references (`noResolve`) still has the

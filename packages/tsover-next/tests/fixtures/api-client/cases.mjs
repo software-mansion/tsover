@@ -128,12 +128,12 @@ const ELEMENT_ACCESS = 213;
 /** A file with one rewritten operator, and a declaration after it. */
 const PLAIN = "'use tsover'; export const sum = Math.PI + 2; export const after = 42;\n";
 
-/** A value as JSON, without the scratch directory in it. */
-function scrub(value) {
+/** A value as JSON, without the scratch directory (or `dir`) in it. */
+function scrub(value, dir = cwd, label = '<dir>') {
   const json = JSON.stringify(value);
-  const forward = cwd.split(path.sep).join('/');
+  const forward = dir.split(path.sep).join('/');
   return JSON.parse(
-    json.split(JSON.stringify(cwd).slice(1, -1)).join('<dir>').split(forward).join('<dir>'),
+    json.split(JSON.stringify(dir).slice(1, -1)).join(label).split(forward).join(label),
   );
 }
 
@@ -1664,6 +1664,44 @@ const cases = {
       );
     }
     return seen;
+  },
+
+  // What the client sees of tsover's own files: every file system callback
+  // it is asked, and the answers to requests that name a helper file in
+  // tsover's cache (TSOVER_CACHE_DIR), as for a file not in the program.
+  async 'helper-path'() {
+    const cache = process.env.TSOVER_CACHE_DIR;
+    const asked = new Set();
+    const methods = 'directoryExists fileExists getAccessibleEntries readFile realpath stat';
+    const record = (method) => (name) => {
+      asked.add(`${method} ${name}`);
+      return serverFS.useOS;
+    };
+    const given = Object.fromEntries(methods.split(' ').map((method) => [method, record(method)]));
+    return run(
+      async (snapshot, { program, checker }) => {
+        await program.getSemanticDiagnostics();
+        await program.emitToString();
+        const direct = [];
+        // Its directories, without the locks taken while one is made.
+        const dirs = fs.readdirSync(cache).filter((dir) => !dir.startsWith('.'));
+        for (const dir of dirs.sort()) {
+          const helper = path.join(cache, dir, 'tsover-helpers.d.ts');
+          direct.push([
+            (await program.getSourceFile(helper))?.text.length ?? null,
+            await attempt(async () => !!(await program.getSourceFileMetadata(helper))),
+            await attempt(
+              async () => (await program.getSemanticDiagnostics([helper, file])).length,
+            ),
+            await attempt(async () =>
+              typeText(checker, await checker.getTypeAtPosition(helper, 0)),
+            ),
+          ]);
+        }
+        return scrub(scrub({ asked: [...asked].sort(), direct }), cache, '<cache>');
+      },
+      { text: PLAIN, api: { fs: callbacks(given) } },
+    );
   },
 
   // Synthetic programs that do not follow references: one an update of a

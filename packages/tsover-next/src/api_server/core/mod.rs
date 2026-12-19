@@ -1318,7 +1318,7 @@ impl Core {
         mut params: Value,
     ) -> Result<Plan, RpcError> {
         let snap = snap.clone();
-        if ABOUT_PROJECTS.contains(&method) {
+        if ABOUT_PROJECTS.contains(&method) || self.names_helper_file(&params) {
             params["snapshot"] = json!(snap.plain);
             return Ok(Plan::Forward {
                 method: method.to_string(),
