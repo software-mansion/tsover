@@ -289,6 +289,8 @@ async function tsoverPackage() {
       ),
       // The webpack and Rspack loader, which the plugin refers to by path.
       'plugin/loader': 'plugin/loader.ts',
+      // The helpers for esbuild's ES module bundles, which it binds by path.
+      'plugin/runtime': 'plugin/runtime.ts',
     },
     outDir: join(dir, 'dist'),
     format: ['esm', 'cjs'],
@@ -297,7 +299,9 @@ async function tsoverPackage() {
     // `import.meta.url` in the CommonJS build.
     shims: true,
     dts: { oxc: true },
-    deps: { neverBundle: dependencies },
+    // tsover-runtime is the project's own (a peer dependency): the bridge
+    // for esbuild imports it rather than carrying a copy.
+    deps: { neverBundle: [...dependencies, 'tsover-runtime'] },
     logLevel: 'warn',
   });
 

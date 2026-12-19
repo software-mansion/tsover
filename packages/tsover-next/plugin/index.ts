@@ -581,26 +581,17 @@ function esbuildAdapter(options: TsOverPluginOptions = {}): EsbuildPlugin {
     setup(build: EsbuildBuild) {
       const { transformInclude, rewrite, close } = core(options);
       const loading = esbuildLoading(build.initialOptions);
-      if (loading.runtime === esbuildRuntime) {
-        // The helpers of a module that `require`s them, as an ES module of
-        // its own, whose import of the runtime esbuild writes as an import.
-        build.onResolve({ filter: /^tsover:runtime$/ }, (args) => ({
-          path: args.resolveDir,
-          namespace: esbuildRuntime,
-        }));
-        build.onLoad({ filter: /.*/, namespace: esbuildRuntime }, (args) => ({
-          contents: `export { ${helperNames.join(', ')} } from ${JSON.stringify(runtime)};\n`,
-          loader: 'js',
-          resolveDir: args.path,
-        }));
-      }
       build.onLoad({ filter: /.*/, namespace: 'file' }, async (args) => {
         if (args.suffix || !transformInclude(args.path)) {
           return undefined;
         }
         const code = await readFile(args.path, 'utf8');
         const warnings: Array<{ text: string }> = [];
-        const result = await rewrite(code, args.path, loading, (text) => warnings.push({ text }));
+        const bridged =
+          loading.runtime === esbuildRuntime
+            ? { ...loading, runtime: bridgeFrom(args.path) }
+            : loading;
+        const result = await rewrite(code, args.path, bridged, (text) => warnings.push({ text }));
         if (!result) {
           // Contents left unset: the next plugin, or esbuild, loads it.
           return warnings.length > 0 ? { warnings } : undefined;
@@ -632,11 +623,24 @@ const esbuildLoaders: Record<string, string> = {
   '.jsx': 'jsx',
 };
 
-/** The helpers the runtime exports. */
-const helperNames = ['add', 'sub', 'mul', 'div', 'pow', 'mod'].map((name) => `__tsover_${name}`);
+/**
+ * Stands for ./runtime.ts, where esbuild's ES module bundles take the
+ * helpers from: see below and {@link bridgeFrom}.
+ */
+const esbuildRuntime = 'tsover/plugin/runtime';
 
-/** Where esbuild's ES module bundles take the helpers from: see below. */
-const esbuildRuntime = 'tsover:runtime';
+/**
+ * How the module `file` imports ./runtime.ts, as built: by a relative path,
+ * which no plugin that takes bare imports for packages (and leaves them
+ * out) claims, so that esbuild bundles it whatever plugins come first.
+ */
+function bridgeFrom(file: string): string {
+  const manifest = createRequire(import.meta.url).resolve('tsover/package.json');
+  const bridge = join(dirname(manifest), 'dist', 'plugin', 'runtime.mjs');
+  const path = relative(dirname(file), bridge).replaceAll('\\', '/');
+  // On another drive there is no relative path.
+  return isAbsolute(path) || path.startsWith('.') ? path : `./${path}`;
+}
 
 /**
  * How esbuild loads the modules it builds with `options`. Bundling, it takes
@@ -671,10 +675,6 @@ interface EsbuildBuild {
     bundle?: boolean;
     platform?: string;
   };
-  onResolve(
-    options: { filter: RegExp },
-    callback: (args: { resolveDir: string }) => { path: string; namespace: string },
-  ): void;
   onLoad(
     options: { filter: RegExp; namespace?: string },
     callback: (args: {

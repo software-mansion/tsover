@@ -287,6 +287,23 @@ const result = { plain: __tsover_add(seven, 2), overloaded: [sum.x, sum.y] };
 ${print}
 `;
 
+/** Two entries that share a CommonJS dependency, for esbuild to split. */
+const splitFiles = {
+  'main.ts': importLibrary('./lib.cts'),
+  'other.ts': importLibrary('./lib.cts'),
+  'lib.cts': library(cjsLibrary),
+};
+
+/** An esbuild plugin that leaves every bare import out of the bundle. */
+function bareExternal() {
+  return {
+    name: 'bare-external',
+    setup(build) {
+      build.onResolve({ filter: /^[^./]/ }, (args) => ({ path: args.path, external: true }));
+    },
+  };
+}
+
 /** Vue's plugins: plugin-vue, and vue-loader for webpack and Rspack. */
 const vuePlugins = {
   vite: async () => [(await load('@vitejs/plugin-vue')).default()],
@@ -315,7 +332,8 @@ const moduleWrites = ['cast', 'non-null', 'paren', 'template-key', 'key', 'assig
 /**
  * Each program: its kinds (a directory in a package of the given module
  * type, its files, its entry, the output `format` if not the package's,
- * esbuild options of its own, and options for tsover's esbuild plugin),
+ * esbuild options of its own, esbuild plugins to run before tsover's, more
+ * entries for esbuild, and options for tsover's esbuild plugin),
  * which bundlers build which kinds (`ssr` after a kind is Vite's SSR build
  * of it), Vite options of its own, plugins of its own, what it prints, where
  * its source map must lead, and the substrings tsover's warnings must have,
@@ -569,6 +587,42 @@ ${print}
         format: 'esm',
         esbuild: { bundle: false },
       },
+      // The runtime left out by `packages`, or by a plugin before tsover's
+      // that leaves out every bare import, in one bundle or split across
+      // two entries; and CommonJS output after such a plugin.
+      packages: {
+        type: 'module',
+        files: { 'main.ts': importLibrary('./lib.cts'), 'lib.cts': library(cjsLibrary) },
+        format: 'esm',
+        esbuild: { packages: 'external' },
+      },
+      'bare-first': {
+        type: 'module',
+        files: { 'main.ts': importLibrary('./lib.cts'), 'lib.cts': library(cjsLibrary) },
+        format: 'esm',
+        before: () => [bareExternal()],
+      },
+      split: {
+        type: 'module',
+        files: splitFiles,
+        format: 'esm',
+        esbuild: { external: ['tsover-runtime'], splitting: true },
+        entries: ['other.ts'],
+      },
+      'bare-first-split': {
+        type: 'module',
+        files: splitFiles,
+        format: 'esm',
+        esbuild: { splitting: true },
+        entries: ['other.ts'],
+        before: () => [bareExternal()],
+      },
+      'bare-first-cjs': {
+        type: 'module',
+        files: { 'main.ts': importLibrary('./lib.cts'), 'lib.cts': library(cjsLibrary) },
+        format: 'cjs',
+        before: () => [bareExternal()],
+      },
     },
     builds: {
       esbuild: [
@@ -580,6 +634,11 @@ ${print}
         'cjs',
         'commonjs-package',
         'unbundled',
+        'packages',
+        'bare-first',
+        'split',
+        'bare-first-split',
+        'bare-first-cjs',
       ],
     },
     expected,
@@ -1218,23 +1277,33 @@ const bundlers = {
     async build(program, kind, _ssr, dir) {
       const esbuild = require('esbuild');
       const cjs = isCommonJs(program, kind);
-      const file = join(dir, cjs ? 'bundle.cjs' : 'bundle.mjs');
+      const own = programs[program].kinds[kind];
+      const extension = cjs ? '.cjs' : '.mjs';
+      // Split, each entry is a file of the output directory, by its name.
+      const file = join(dir, own.esbuild?.splitting ? `main${extension}` : `bundle${extension}`);
+      const output = own.esbuild?.splitting
+        ? { outdir: dir, entryNames: '[name]', outExtension: { '.js': extension } }
+        : { outfile: file };
       // esbuild has no transform step, so no plugin can run before or after
-      // tsover on the same module.
+      // tsover on the same module; one before it may resolve what it imports.
       const result = await esbuild.build({
-        entryPoints: [entry(program, kind)],
+        entryPoints: [
+          entry(program, kind),
+          ...(own.entries ?? []).map((name) => join(kindDir(program, kind), name)),
+        ],
         bundle: true,
         platform: 'node',
         format: cjs ? 'cjs' : 'esm',
         minify: true,
         sourcemap: Boolean(programs[program].sourceMap),
-        outfile: file,
+        ...output,
         logLevel: 'silent',
         plugins: [
-          plugin('esbuild')(programs[program].kinds[kind].tsover),
+          ...(own.before?.() ?? []),
+          plugin('esbuild')(own.tsover),
           ...(programs[program].plugins?.esbuild?.() ?? []),
         ],
-        ...programs[program].kinds[kind].esbuild,
+        ...own.esbuild,
       });
       const warnings = result.warnings
         .filter((warning) => warning.pluginName === 'tsover')
