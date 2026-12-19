@@ -61,15 +61,26 @@ pub fn stock_compiler(upstream: &Upstream) -> PathBuf {
 
 /// Hands the command line to the stock compiler, which then prints and
 /// writes exactly what it would have on its own.
+///
+/// On Unix the process becomes the compiler, so that signals and the end of
+/// the process are the compiler's own: a watcher handed over goes when
+/// tsover is stopped. Elsewhere tsover waits for the compiler.
 pub fn passthrough(upstream: &Upstream, args: &[String]) -> i32 {
     let compiler = stock_compiler(upstream);
-    match Command::new(&compiler).args(args).status() {
-        Ok(status) => status.code().unwrap_or(1),
-        Err(error) => {
-            eprintln!("tsover: cannot run {}: {error}", compiler.display());
-            1
-        }
-    }
+    let mut command = Command::new(&compiler);
+    command.args(args);
+    let _ = io::stdout().flush();
+    #[cfg(unix)]
+    let result: io::Result<i32> = {
+        use std::os::unix::process::CommandExt;
+        Err(command.exec())
+    };
+    #[cfg(not(unix))]
+    let result = command.status().map(|status| status.code().unwrap_or(1));
+    result.unwrap_or_else(|error| {
+        eprintln!("tsover: cannot run {}: {error}", compiler.display());
+        1
+    })
 }
 
 /// Splits off tsover's own flags, with an explicit `true` or `false` after

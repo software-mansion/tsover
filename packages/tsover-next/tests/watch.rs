@@ -352,7 +352,10 @@ fn watch_finds_new_files_included_from_outside_the_project() {
 fn watch_resolves_an_import_of_a_root_file_without_a_config() {
     let directory = project(
         "watch-no-config-import",
-        &[("a.ts", "import { b } from './b.js';\nexport const a = b;\n")],
+        &[(
+            "a.ts",
+            "'use tsover';\nimport { b } from './b.js';\nexport const a = b + 1;\n",
+        )],
     );
     let mut watcher = Watcher::start(
         &[
@@ -371,7 +374,7 @@ fn watch_resolves_an_import_of_a_root_file_without_a_config() {
         &directory,
     );
     let first = settle(&mut watcher);
-    expect_line(&first, "a.ts(1,19): error TS2307");
+    expect_line(&first, "a.ts(2,19): error TS2307");
     save(&directory.join("b.ts"), "export const b = 1;\n");
     let lines = watcher.wait_for("Watching for file changes.");
     assert!(
@@ -487,4 +490,27 @@ fn watching_an_incremental_project_keeps_build_info() {
     expect_line(&lines, "a.ts(3,14): error TS2322");
     let second = fs::read_to_string(&build_info).unwrap();
     assert_ne!(first, second);
+}
+
+/// A program without operator scopes is watched by the stock compiler, which
+/// goes when tsover is stopped.
+#[cfg(unix)]
+#[test]
+fn a_watcher_handed_to_the_stock_compiler_goes_with_tsover() {
+    let directory = project(
+        "watch-plain-handover",
+        &[
+            ("tsconfig.json", &options_with("")),
+            ("a.ts", "export const a: string = 1;\n"),
+        ],
+    );
+    let mut watcher = Watcher::start(&["--watch"], &directory);
+    let first = settle(&mut watcher);
+    expect_line(&first, "a.ts(1,14): error TS2322");
+    let compilers = watcher.compilers();
+    let pid = watcher.child.id();
+    drop(watcher);
+    for pid in compilers.iter().chain([&pid]) {
+        assert!(!common::process_alive(*pid), "{pid} outlived tsover");
+    }
 }
