@@ -177,13 +177,60 @@ export function f(a) {
 
 <p>{f(2)}</p>
 `,
+  // Svelte tells what changed by the assignments it sees: compound
+  // assignments to members of objects, arrays and stores, with keys that
+  // read the same twice and keys that do not, have to update the page.
+  'Counter.svelte': `<script>
+'use tsover';
+import { writable } from 'svelte/store';
+import { base } from './values';
+let data = { stats: { count: base } };
+let list = [1, base + 3];
+let rows = [{ v: 1 }, { v: 2 }];
+let calls = 0;
+const store = writable({ a: { b: 1 } });
+const next = () => calls++;
+function bump() {
+  data.stats.count += 2;
+  list[list.length - 1] += 2;
+  rows[next()].v *= 10;
+  $store.a.b += 1;
+}
+</script>
+
+<button on:click={bump}>{data.stats.count}|{list[1]}|{rows[0].v}|{rows[1].v}|{$store.a.b}</button>
+`,
+  'Deep.svelte': `<script module>
+'use tsover';
+export const shared = $state({ hits: { n: 0 } });
+export function hit() {
+  shared.hits.n += 1;
+}
+</script>
+
+<script>
+'use tsover';
+let { start = 2 } = $props();
+let s = $state({ n: { m: 1 } });
+let total = $state(start);
+function bump() {
+  s.n.m += 1;
+  total *= 3;
+  hit();
+}
+</script>
+
+<button onclick={bump}>{s.n.m}|{total}|{shared.hits.n}</button>
+`,
   'Root.svelte': `<script lang="ts">
 import Runes from './Runes.svelte';
 import Legacy from './Legacy.svelte';
 import Module from './Module.svelte';
+import Counter from './Counter.svelte';
+import Deep from './Deep.svelte';
 </script>
 
-<Runes /><Runes n={7} item={{ a: 1 }} /><Legacy /><Legacy k={3} /><Module />
+<Runes /><Runes n={7} item={{ a: 1 }} /><Legacy /><Legacy k={3} /><Module /><Counter /><Deep />
 `,
   'app.ts': `export { default as Root } from './Root.svelte';
 import { doubled } from './Runes.svelte';
@@ -202,7 +249,12 @@ export async function run() {
   const target = document.createElement('div');
   mount(Root, { target });
   flushSync();
-  return { html: target.innerHTML, exported };
+  const html = target.innerHTML;
+  for (const button of target.querySelectorAll('button')) {
+    button.click();
+  }
+  flushSync();
+  return { html, clicked: target.innerHTML, exported };
 }
 `,
 };

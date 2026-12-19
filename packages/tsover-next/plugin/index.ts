@@ -141,7 +141,7 @@ interface Rewritten {
  */
 type Loading = Pick<
   Request,
-  'moduleKind' | 'bindAs' | 'typeOnlyEsm' | 'lang' | 'block' | 'bound' | 'runtime'
+  'moduleKind' | 'bindAs' | 'typeOnlyEsm' | 'lang' | 'block' | 'bound' | 'runtime' | 'keepTargets'
 >;
 
 /** What every bundler's adapter shares. */
@@ -415,6 +415,9 @@ function components(rewrite: Core['rewrite'], root: string) {
     const unseen = (reason: string) =>
       warn(`[tsover] ${id}: its 'use tsover' scope is not rewritten: ${reason}`);
     let blocks: ScriptBlock[];
+    // Svelte tells what changed by the assignments to each variable, so an
+    // assignment's target has to stay the user's own expression.
+    const keepTargets = file.endsWith('.svelte');
     if (file.endsWith('.vue')) {
       parseVue ??= vueParser(root);
       if (!parseVue) {
@@ -455,6 +458,7 @@ function components(rewrite: Core['rewrite'], root: string) {
         lang: block.lang,
         block: [start, end] as [number, number],
         bound: [...bound],
+        keepTargets,
       };
       const result = await rewrite(sent, id, request, warn);
       if (result) {
