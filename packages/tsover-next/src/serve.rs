@@ -55,7 +55,7 @@ use std::panic::{self, AssertUnwindSafe};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Expression, ExpressionStatement};
-use oxc_ast_visit::Visit;
+use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 use serde_json::{json, Map, Value};
@@ -268,6 +268,8 @@ impl<'a> Visit<'a> for StrayDirective {
                 self.offset = Some(it.span.start);
             }
         }
+        // The expression may hold functions: `xs.forEach((x) => { ... })`.
+        walk::walk_expression_statement(self, it);
     }
 }
 
@@ -770,6 +772,13 @@ mod tests {
         );
         assert!(answer["code"].as_str().unwrap().contains("__tsover_add"));
         assert!(answer["warning"].is_string(), "{answer}");
+        // In a function that is an argument.
+        let answer =
+            request("[7].forEach((n) => {\n  const k = 1;\n  'use tsover';\n  f(n + 2);\n});\n");
+        assert!(
+            answer["warning"].as_str().unwrap().contains("on line 3"),
+            "{answer}"
+        );
         // A string that only mentions it is fine.
         assert_eq!(
             request("const s = 'use tsover';\nx = a + b;\n"),
