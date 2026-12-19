@@ -894,6 +894,9 @@ enum Scratch {
 #[derive(Default)]
 struct State {
     documents: Arc<Documents>,
+    /// The numbers of the semantic tokens answer being routed, read apart
+    /// from it ([`token_answer`]).
+    token_data: Option<Vec<u32>>,
     /// Requests sent to the server, by the id the proxy gave them.
     pending: HashMap<String, Pending>,
     /// The id the server knows each outstanding editor request by, by the
@@ -949,6 +952,9 @@ struct View<'a> {
     /// The new name of a rename: the user's own text wherever the server
     /// writes it, even when it is spelled like one of the helpers.
     new_name: Option<&'a str>,
+    /// The numbers of semantic tokens read apart from the answer they are
+    /// in ([`token_answer`]), whose `data` is then empty.
+    token_data: Option<Vec<u32>>,
 }
 
 impl State {
@@ -966,6 +972,7 @@ impl State {
             },
             encoding: self.encoding,
             new_name: None,
+            token_data: None,
         }
     }
 
@@ -1981,7 +1988,7 @@ fn stamp_result_id(report: &mut Value, key: &str, view: &View, previous: Option<
 
 /// Semantic tokens are a delta-encoded stream of positions. They come in
 /// order, so they are mapped in one pass over the text and the edits.
-fn remap_semantic_tokens(result: &mut Value, document: &Document) {
+fn remap_semantic_tokens(result: &mut Value, document: &Document, read_apart: Option<&[u32]>) {
     let (Some(output), Some(virtual_lines)) = (&document.transformed, &document.virtual_lines)
     else {
         return;
@@ -1989,10 +1996,17 @@ fn remap_semantic_tokens(result: &mut Value, document: &Document) {
     let Some(Value::Array(data)) = result.get_mut("data") else {
         return;
     };
-    let numbers: Vec<u32> = data
-        .iter()
-        .filter_map(|item| item.as_u64().map(|n| n as u32))
-        .collect();
+    let parsed: Vec<u32>;
+    let numbers = match read_apart {
+        Some(numbers) => numbers,
+        None => {
+            parsed = data
+                .iter()
+                .filter_map(|item| item.as_u64().map(|n| n as u32))
+                .collect();
+            &parsed
+        }
+    };
     let mut offsets = virtual_lines.offsets(&output.text);
     let mut ranges = output.map.original_cursor();
     let mut positions = document.lines.positions(&document.text);
@@ -4129,8 +4143,19 @@ fn map_result(
             return None;
         }
         "textDocument/semanticTokens/full" | "textDocument/semanticTokens/range" => {
-            if let Some(document) = document {
-                remap_semantic_tokens(result, document);
+            match document {
+                Some(document) if document.transformed.is_some() => {
+                    remap_semantic_tokens(result, document, view.token_data.as_deref());
+                }
+                // Read apart, they go back as they were.
+                _ => {
+                    if let (Some(data), Some(result)) = (&view.token_data, result.as_object_mut()) {
+                        result.insert(
+                            "data".to_string(),
+                            data.iter().copied().map(Value::from).collect(),
+                        );
+                    }
+                }
             }
             return None;
         }
@@ -4616,7 +4641,9 @@ fn route_server_message(state: &mut State, mut message: Value) -> Routed {
 
     // Mapped with the documents the request was about, which is what the
     // server answered about.
+    let token_data = state.token_data.take();
     let mut view = state.view_of(&pending.documents);
+    view.token_data = token_data;
     if pending.method == "textDocument/rename" {
         view.new_name = pending
             .params
@@ -4789,14 +4816,29 @@ fn spawn_handler(name: &str, body: impl FnOnce() + Send + 'static) -> thread::Jo
 fn forward_server(session: &Session, output: Box<dyn Read + Send>) {
     let mut reader = BufReader::new(output);
     loop {
-        let routed = match rpc::read_frame(&mut reader) {
+        // Read and parsed before the state is locked, which the editor's
+        // messages wait for.
+        let read = rpc::read_body(&mut reader).map(|body| {
+            body.map(|body| match token_answer(&body) {
+                Some(tokens) => Parsed::Tokens(tokens, body),
+                None => Parsed::Message(rpc::parse_body(&body)),
+            })
+        });
+        let mut state = lock(&session.state);
+        let read = read.and_then(|parsed| match parsed {
+            Some(Parsed::Tokens(tokens, body)) => {
+                server_message(&mut state, tokens, &body).map(Some)
+            }
+            Some(Parsed::Message(message)) => message.map(Some),
+            None => Ok(None),
+        });
+        let routed = match read {
             Ok(Some(message)) => {
                 let answer_id = message
                     .get("method")
                     .is_none()
                     .then(|| message.get("id").cloned())
                     .flatten();
-                let mut state = lock(&session.state);
                 match contained(|| from_server(&mut state, message)) {
                     Some(routed) => {
                         session.to_server(routed.server);
@@ -4811,7 +4853,6 @@ fn forward_server(session: &Session, output: Box<dyn Read + Send>) {
             Ok(None) | Err(rpc::ReadError::Io(_)) => return,
             Err(rpc::ReadError::Malformed { reason, id }) => {
                 eprintln!("tsover: skipped a message from the server: {reason}");
-                let mut state = lock(&session.state);
                 id.and_then(|id| unreadable_answer(&mut state, &id, &reason))
                     .into_iter()
                     .collect()
@@ -4819,6 +4860,69 @@ fn forward_server(session: &Session, output: Box<dyn Read + Send>) {
         };
         session.to_client(&routed);
     }
+}
+
+/// The message of the server's whose body is `body`, which has the shape
+/// of semantic tokens, `tokens` ([`token_answer`]): with its numbers read
+/// apart if it answers a request for them.
+fn server_message(state: &mut State, tokens: Tokens, body: &[u8]) -> Result<Value, rpc::ReadError> {
+    let (id, result_id, data) = tokens;
+    let awaited = state
+        .pending
+        .get(&id.to_string())
+        .is_some_and(|pending| pending.method.starts_with("textDocument/semanticTokens/"));
+    if !awaited {
+        return rpc::parse_body(body);
+    }
+    state.token_data = Some(data);
+    let mut result = json!({ "data": [] });
+    if let Some(result_id) = result_id {
+        result["resultId"] = result_id;
+    }
+    Ok(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+/// An answer's id, result id and the numbers of its semantic tokens.
+type Tokens = (Value, Option<Value>, Vec<u32>);
+
+/// A message of the server's as read before routing it.
+enum Parsed {
+    Message(Result<Value, rpc::ReadError>),
+    /// What looks like a semantic tokens answer, and its body.
+    Tokens(Tokens, Vec<u8>),
+}
+
+/// The id, result id and numbers of a large answer that has the shape of
+/// semantic tokens, read without a value for each number: as a JSON value,
+/// each takes the room of many, and a large file's tokens many megabytes,
+/// which the allocator keeps once freed.
+fn token_answer(body: &[u8]) -> Option<Tokens> {
+    use serde_json::value::RawValue;
+    use std::collections::BTreeMap;
+
+    const LARGE: usize = 64 * 1024;
+    if body.len() < LARGE {
+        return None;
+    }
+    let only = |members: &BTreeMap<&str, &RawValue>, names: &[&str]| {
+        members.keys().all(|name| names.contains(name))
+    };
+    let envelope: BTreeMap<&str, &RawValue> = serde_json::from_slice(body).ok()?;
+    if !only(&envelope, &["jsonrpc", "id", "result"]) {
+        return None;
+    }
+    let result: BTreeMap<&str, &RawValue> =
+        serde_json::from_str(envelope.get("result")?.get()).ok()?;
+    if !only(&result, &["data", "resultId"]) {
+        return None;
+    }
+    let data: Vec<u32> = serde_json::from_str(result.get("data")?.get()).ok()?;
+    let id = serde_json::from_str(envelope.get("id")?.get()).ok()?;
+    let result_id = match result.get("resultId") {
+        Some(raw) => Some(serde_json::from_str(raw.get()).ok()?),
+        None => None,
+    };
+    Some((id, result_id, data))
 }
 
 /// Reads the editor's messages until it closes its output.
@@ -5355,7 +5459,7 @@ mod tests {
             0, b_view.character - a_view.character, 1, 2, 0,    // b, read again
             1, 0, 1, 0, 0,                                      // c on the next line
         ] });
-        remap_semantic_tokens(&mut result, document);
+        remap_semantic_tokens(&mut result, document, None);
         assert_eq!(
             result["data"],
             json!([1, 6, 1, 0, 0, 0, 4, 1, 2, 0, 0, 4, 1, 2, 0, 1, 0, 1, 0, 0])
@@ -5501,7 +5605,7 @@ mod tests {
         }
         let mut result = json!({ "data": data });
         let started = Instant::now();
-        remap_semantic_tokens(&mut result, document);
+        remap_semantic_tokens(&mut result, document, None);
         let elapsed = started.elapsed();
         assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
         let mapped = result["data"].as_array().unwrap();
@@ -5521,6 +5625,41 @@ mod tests {
                 json!(0)
             ]
         );
+    }
+
+    #[test]
+    fn semantic_tokens_are_read_without_a_value_for_each_number() {
+        let uri = "file:///p/a.ts";
+        let source = format!(
+            "'use tsover';\nlet a = 1, b = 2;\n{}",
+            "a + b;\n".repeat(8_000)
+        );
+        let mut state = state_with(uri, &source);
+        let request = json!({ "jsonrpc": "2.0", "id": 1, "method": "textDocument/semanticTokens/full", "params": { "textDocument": { "uri": uri } } });
+        let server_id = from_client(&mut state, request).server[0]["id"].clone();
+        // A token at the start of every line, and one four columns on.
+        let mut data = vec![2, 0, 1, 8, 0, 0, 4, 1, 8, 0];
+        for _ in 1..8_000 {
+            data.extend([1, 0, 1, 8, 0, 0, 4, 1, 8, 0]);
+        }
+        let result = json!({ "resultId": "7", "data": data });
+        let body = json!({ "jsonrpc": "2.0", "id": server_id, "result": result }).to_string();
+        let mut expected = result.clone();
+        let document = state.documents[&document_key(uri)].clone();
+        remap_semantic_tokens(&mut expected, &document, None);
+
+        let tokens = token_answer(body.as_bytes()).unwrap();
+        let message = server_message(&mut state, tokens, body.as_bytes()).unwrap();
+        assert_eq!(message["result"]["data"], json!([]));
+        let answer = &from_server(&mut state, message).client[0];
+        assert_eq!(answer["id"], json!(1));
+        assert_eq!(answer["result"], expected);
+        assert!(state.token_data.is_none());
+
+        // Not awaited as tokens, the same body is read whole.
+        let tokens = token_answer(body.as_bytes()).unwrap();
+        let whole = server_message(&mut state, tokens, body.as_bytes()).unwrap();
+        assert_eq!(whole["result"], result);
     }
 
     #[test]

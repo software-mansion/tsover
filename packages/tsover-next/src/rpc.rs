@@ -91,6 +91,12 @@ fn read_header_line(reader: &mut impl BufRead) -> io::Result<Option<String>> {
 
 /// Reads one framed message. `Ok(None)` is a clean end of stream.
 pub fn read_frame(reader: &mut impl BufRead) -> Result<Option<Value>, ReadError> {
+    read_body(reader)?.map(|body| parse_body(&body)).transpose()
+}
+
+/// Reads the body of one message, as [`read_frame`] does, without parsing
+/// it: for a reader that parses some messages its own way.
+pub fn read_body(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>, ReadError> {
     let mut content_length: Option<Result<u64, String>> = None;
     let mut headers = 0usize;
     loop {
@@ -142,7 +148,7 @@ pub fn read_frame(reader: &mut impl BufRead) -> Result<Option<Value>, ReadError>
     if (body.len() as u64) < length {
         return Ok(None);
     }
-    parse_body(&body).map(Some)
+    Ok(Some(body))
 }
 
 /// Parses a message body, refusing nesting deeper than [`MAX_DEPTH`].
