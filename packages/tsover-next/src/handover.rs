@@ -395,7 +395,8 @@ pub fn seen(method: &str, path: &Path) -> String {
             |real| real.to_string_lossy().into_owned(),
         ),
         // A read, or a look at a file's times.
-        _ => fs::metadata(path).map_or_else(|_| "-".to_string(), |metadata| identity(&metadata)),
+        _ => fs::metadata(path)
+            .map_or_else(|_| "-".to_string(), |metadata| identity(path, &metadata)),
     }
 }
 
@@ -422,12 +423,28 @@ fn listing(directory: &Path) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// A file as a read sees it: which file it is, its size and its change time.
-fn identity(metadata: &fs::Metadata) -> String {
-    let nanos = changed_time(metadata)
-        .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map_or(0, |duration| duration.as_nanos());
-    format!("{}.{}.{nanos}", inode(metadata), metadata.len())
+/// A file as a read sees it: which file it is, its size, its modification
+/// time and, on Unix, its change of status, which no one can set back: a
+/// file renamed over another, or edited in place with its time restored,
+/// is a change. The bundled library files go by their modification time
+/// alone ([`upstream::is_bundled_library`]): every overlay links them anew,
+/// which changes their status and nothing a read sees.
+fn identity(path: &Path, metadata: &fs::Metadata) -> String {
+    identity_of(metadata, upstream::is_bundled_library(path))
+}
+
+/// [`identity`], for a bundled library file when `library` says so.
+fn identity_of(metadata: &fs::Metadata, library: bool) -> String {
+    let nanos = |time: Option<SystemTime>| {
+        time.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map_or(0, |duration| duration.as_nanos())
+    };
+    let modified = nanos(metadata.modified().ok());
+    let file = format!("{}.{}.{modified}", inode(metadata), metadata.len());
+    match status_changed(metadata) {
+        Some(status) if !library => format!("{file}.{}", nanos(Some(status))),
+        _ => file,
+    }
 }
 
 /// Which file `metadata` is of, where the system tells.
@@ -442,26 +459,19 @@ pub fn inode(_metadata: &fs::Metadata) -> u64 {
     0
 }
 
+/// When the file's status last changed, where the system tells.
 #[cfg(unix)]
-fn changed_time(metadata: &fs::Metadata) -> Option<SystemTime> {
+fn status_changed(metadata: &fs::Metadata) -> Option<SystemTime> {
     use std::os::unix::fs::MetadataExt;
-    let modified = metadata.modified().ok()?;
-    // Linking a file anew changes its status and nothing a read sees, and
-    // the libraries of every overlay are links to the stock compiler's: a
-    // file with more than one link goes by its modification time alone.
-    if metadata.nlink() > 1 {
-        return Some(modified);
-    }
-    let status = SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::new(
+    SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::new(
         u64::try_from(metadata.ctime()).ok()?,
         u32::try_from(metadata.ctime_nsec()).ok()?,
-    ));
-    Some(status.map_or(modified, |status| status.max(modified)))
+    ))
 }
 
 #[cfg(not(unix))]
-fn changed_time(metadata: &fs::Metadata) -> Option<SystemTime> {
-    metadata.modified().ok()
+fn status_changed(_metadata: &fs::Metadata) -> Option<SystemTime> {
+    None
 }
 
 // --- Front doors --------------------------------------------------------------
@@ -518,14 +528,75 @@ mod tests {
         let file = directory.join("lib.d.ts");
         fs::write(&file, "declare const a: number;\n").unwrap();
         fs::hard_link(&file, directory.join("first")).unwrap();
-        let before = seen("readFile", &file);
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        let read = |library| identity_of(&fs::metadata(&file).unwrap(), library);
+        let (library, source) = (read(true), read(false));
+        until_the_clock_moves(&file);
         fs::hard_link(&file, directory.join("second")).unwrap();
-        assert_eq!(seen("readFile", &file), before);
-        // What a read sees still is one.
+        // A library file linked anew by another overlay is the same.
+        assert_eq!(read(true), library);
+        // Any other file linked anew may have been edited in place.
+        if cfg!(unix) {
+            assert_ne!(read(false), source);
+        }
+        // What a read sees still is a change to either.
         fs::write(&file, "declare const a: string;\n").unwrap();
+        assert_ne!(read(true), library);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// An edit in place that puts back the size and modification time, even
+    /// one in the future, still changes what a read sees, where the system
+    /// keeps a time of the last change of status.
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_with_its_time_put_back_is_a_change() {
+        let directory =
+            std::env::temp_dir().join(format!("tsover-put-back-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("a.ts");
+        fs::write(&file, "export const x = 1;\n").unwrap();
+        let ahead = SystemTime::now() + std::time::Duration::from_secs(7200);
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(ahead)
+            .unwrap();
+        let before = seen("readFile", &file);
+        until_the_clock_moves(&file);
+        fs::write(&file, "export const x = 2;\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(ahead)
+            .unwrap();
         assert_ne!(seen("readFile", &file), before);
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// Waits until a change made now gets a later time than `file` has (of
+    /// status change, where the system keeps one), polling a file beside it.
+    fn until_the_clock_moves(file: &Path) {
+        let time = |path: &Path| {
+            let metadata = fs::metadata(path).unwrap();
+            status_changed(&metadata).or(metadata.modified().ok())
+        };
+        let last = time(file);
+        let probe = file.with_extension("clock");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            fs::write(&probe, "").unwrap();
+            if time(&probe) > last {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the clock never moved"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     #[test]

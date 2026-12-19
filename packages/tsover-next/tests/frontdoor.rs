@@ -863,3 +863,58 @@ fn an_edit_while_waiting_for_another_writer_is_decided_again() {
         }
     }
 }
+
+/// A source edited in place with its size and modification time put back
+/// is decided again: one with a second link, and one whose time is in the
+/// future. The edit turns a plain program into `B`, which tsover rejects.
+#[cfg(unix)]
+#[test]
+fn an_edit_with_its_time_put_back_is_decided_again() {
+    let config = format!(
+        r#"{{ {}, "files": ["a.ts"] }}"#,
+        decided_options(".", r#", "noEmitOnError": true"#)
+    );
+    let padded = format!("{PLAIN_SUM:<width$}", width = B.len());
+    for case in ["linked", "future"] {
+        for args in [
+            &["-p", ".", "--pretty", "false"][..],
+            &["-b", "--pretty", "false"],
+        ] {
+            let name = format!("frontdoor-put-back-{case}{}", args[0]);
+            let directory = project(&name, &[("tsconfig.json", &config), ("a.ts", &padded)]);
+            let source = directory.join("a.ts");
+            match case {
+                "linked" => fs::hard_link(&source, directory.join("source")).unwrap(),
+                _ => {
+                    let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(7200);
+                    fs::File::options()
+                        .write(true)
+                        .open(&source)
+                        .unwrap()
+                        .set_modified(ahead)
+                        .unwrap();
+                }
+            }
+            for _ in 0..2 {
+                expect_code(&tsover(args, &directory), 0);
+            }
+            let modified = fs::metadata(&source).unwrap().modified().unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&source)
+                .and_then(|mut file| std::io::Write::write_all(&mut file, B.as_bytes()))
+                .unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&source)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            for _ in 0..2 {
+                let run = tsover(args, &directory);
+                assert!(run.stdout.contains(B_ERROR), "{name}: {}", run.stdout);
+                assert_ne!(run.code, 0, "{name}");
+            }
+        }
+    }
+}

@@ -874,6 +874,18 @@ pub fn state_dir(name: &str) -> Option<PathBuf> {
         .map(|root| root.join(name))
 }
 
+/// Whether `path` is one of the stock compiler's own files, or a file of an
+/// overlay in a cache directory, which links to them: every overlay made
+/// anywhere links them anew.
+pub fn is_bundled_library(path: &Path) -> bool {
+    static STOCK: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    let stock = STOCK.get_or_init(|| Some(find_stock_compiler().ok()?.parent()?.to_path_buf()));
+    stock
+        .iter()
+        .chain(&cache_roots())
+        .any(|root| path.starts_with(root))
+}
+
 /// The lib directory of the compiler an overlay was made from, as its marker
 /// records it. API clients know that directory, not the overlay.
 pub fn stock_lib_dir(overlay: &Path) -> Option<PathBuf> {
