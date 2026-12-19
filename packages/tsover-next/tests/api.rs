@@ -1074,3 +1074,30 @@ fn written_helpers_name_nothing() {
 fn operands_have_the_stock_contextual_type() {
     same_as_stock("operand-context", &MODES);
 }
+
+/// Every node-, symbol-, type-, signature- and position-taking query about
+/// every node and position of programs with operators (see
+/// `tests/fixtures/api-client/sweep.mjs`) answers as the stock server does,
+/// types of overloaded operators aside, and no answer names a helper, a
+/// position past the user's text or anything twice.
+#[test]
+fn the_rewrite_is_invisible_to_every_query() {
+    for mode in MODES {
+        let directory = scratch(&format!("api-sweep-{mode}"));
+        let output = Command::new("node")
+            .arg(fixture("api-client").join("sweep.mjs"))
+            .arg(mode)
+            .arg(stock())
+            .arg(server())
+            .arg(&directory)
+            .output()
+            .expect("node runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "sweep ({mode}) failed:\n{stderr}");
+        let report: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("sweep ({mode}) printed no JSON ({error}):\n{stderr}"));
+        assert_eq!(report["differences"], json!([]), "{mode}");
+        assert_eq!(report["problems"], json!([]), "{mode}");
+        assert!(report["expected"].as_u64().unwrap() > 0, "{mode}: {report}");
+    }
+}
