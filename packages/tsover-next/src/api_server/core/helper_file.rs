@@ -227,12 +227,19 @@ impl Core {
     /// as the stock server answers for any file not in the program.
     pub(super) fn names_helper_file(&self, params: &Value) -> bool {
         let files = params.get("files").and_then(Value::as_array);
-        let state = lock(&self.state);
-        let helper = Self::key_in(&state, self.helpers.name());
-        params
+        let named: Vec<&Value> = params
             .get("file")
             .into_iter()
             .chain(files.into_iter().flatten())
+            .filter(|file| self.mentions_helper_file(file))
+            .collect();
+        if named.is_empty() {
+            return false;
+        }
+        let state = lock(&self.state);
+        let helper = Self::key_in(&state, self.helpers.name());
+        named
+            .into_iter()
             .any(|file| Self::document_key(&state, file).as_ref() == Some(&helper))
     }
 
