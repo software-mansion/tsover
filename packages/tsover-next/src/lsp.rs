@@ -506,6 +506,8 @@ struct State {
     partial: HashMap<String, (String, Option<String>, Arc<Documents>)>,
     /// Set once the workspace should be scanned for files to shadow.
     scan_requested: bool,
+    /// Folders the editor added to the workspace, still to be scanned.
+    added_roots: Vec<PathBuf>,
     /// `workspace/*/refresh` requests the editor supports.
     refreshable: Vec<&'static str>,
     /// The editor's messages are held back until the shadow scan is done.
@@ -2614,6 +2616,29 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
             routed.server.push(message);
             return routed;
         }
+        "workspace/didChangeWorkspaceFolders" => {
+            let folders = |field: &str| {
+                message
+                    .pointer(&format!("/params/event/{field}"))
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|folder| folder.get("uri").and_then(Value::as_str))
+                    .filter_map(uri_to_path)
+                    .map(PathBuf::from)
+                    .collect::<Vec<_>>()
+            };
+            let (added, removed) = (folders("added"), folders("removed"));
+            state.roots.retain(|root| !removed.contains(root));
+            for root in added {
+                if !state.roots.contains(&root) {
+                    state.roots.push(root.clone());
+                    state.added_roots.push(root);
+                }
+            }
+            routed.server.push(message);
+            return routed;
+        }
         "textDocument/didOpen" => {
             let (Some(uri), Some(key)) = (uri.clone(), key.clone()) else {
                 routed.server.push(message);
@@ -3592,22 +3617,34 @@ fn handle_client_message(session: &Arc<Session>, message: Value) {
             .into_iter()
             .collect(),
     };
-    let scan = std::mem::take(&mut state.scan_requested);
+    let scan_all = std::mem::take(&mut state.scan_requested);
+    let added = std::mem::take(&mut state.added_roots);
     drop(state);
     session.to_client(&client);
-    if scan {
+    if scan_all {
         scan_and_watch(session);
+    }
+    if !added.is_empty() {
+        scan(session, added, true, false);
     }
 }
 
 /// Opens shadows for the workspace, then keeps an eye on the files on disk.
-/// The editor's next messages wait for the scan for a while, so its first
-/// answers already know about the shadows.
 fn scan_and_watch(session: &Arc<Session>) {
-    let (roots, encoding) = {
+    let roots = lock(&session.state).roots.clone();
+    scan(session, roots, false, true);
+}
+
+/// Opens shadows for the files under `roots`. The editor's next messages
+/// wait for the scan for a while, so its next answers already know about the
+/// shadows; answers it may hold from before, `stale`, or that it was given
+/// while it stopped waiting, are pulled again. With `watch`, the files on
+/// disk are watched from then on.
+fn scan(session: &Arc<Session>, roots: Vec<PathBuf>, stale: bool, watch: bool) {
+    let encoding = {
         let mut state = lock(&session.state);
         state.scan_waiting = true;
-        (state.roots.clone(), state.encoding)
+        state.encoding
     };
     let (done, finished) = mpsc::channel();
     let scanner = Arc::clone(session);
@@ -3618,14 +3655,15 @@ fn scan_and_watch(session: &Arc<Session>) {
         let any = !opened.is_empty();
         scanner.to_server(opened);
         let mut refresh = Vec::new();
-        if !state.scan_waiting && any {
-            // Answers given before the shadows existed are stale.
+        if any && (stale || !state.scan_waiting) {
             refresh = state.refresh_requests();
         }
         drop(state);
         scanner.to_client(&refresh);
         let _ = done.send(());
-        watch_workspace(&scanner, &roots, files);
+        if watch {
+            watch_workspace(&scanner, files);
+        }
     });
     let _ = finished.recv_timeout(SCAN_WAIT);
     lock(&session.state).scan_waiting = false;
@@ -3634,7 +3672,7 @@ fn scan_and_watch(session: &Arc<Session>) {
 /// Looks for changes on disk nobody reported: a file that gains or loses an
 /// operator scope, or a shadow that changed. Editors that watch files report
 /// them, but not all do, and not for every file.
-fn watch_workspace(session: &Session, roots: &[PathBuf], mut known: HashMap<PathBuf, Stamp>) {
+fn watch_workspace(session: &Session, mut known: HashMap<PathBuf, Stamp>) {
     let mut interval = POLL_INTERVAL;
     loop {
         let wake = Instant::now() + interval;
@@ -3645,7 +3683,9 @@ fn watch_workspace(session: &Session, roots: &[PathBuf], mut known: HashMap<Path
             thread::sleep(Duration::from_millis(100));
         }
         let started = Instant::now();
-        let now = walk_workspace(roots);
+        // The editor may have added or removed folders since.
+        let roots = lock(&session.state).roots.clone();
+        let now = walk_workspace(&roots);
         interval = POLL_INTERVAL.max(started.elapsed() * 20);
         let mut changed: Vec<&PathBuf> = now
             .iter()

@@ -756,6 +756,37 @@ fn a_change_on_disk_noticed_by_a_request_has_the_editor_pull_again() {
     }
 }
 
+#[test]
+fn folders_added_to_the_workspace_are_shadowed() {
+    let (first, added) = (
+        common::scratch("folders-first"),
+        common::scratch("folders-added"),
+    );
+    std::fs::write(
+        first.join("tsconfig.json"),
+        r#"{ "extends": "../../../tests/fixtures/tsconfig.base.json", "include": ["*.ts"] }"#,
+    )
+    .unwrap();
+    let user = first.join("use.ts");
+    std::fs::write(&user, USE.replace("'./lib'", "'../folders-added/lib'")).unwrap();
+    std::fs::write(added.join("lib.ts"), LIBRARY).unwrap();
+    let refresh = json!({ "refreshSupport": true });
+    let mut editor = Editor::start_with(
+        &first,
+        json!({ "workspace": { "inlayHint": refresh, "diagnostics": refresh } }),
+    );
+    editor.open(&user);
+    editor.notify(
+        "workspace/didChangeWorkspaceFolders",
+        json!({ "event": { "added": [{ "uri": uri(&added), "name": "added" }], "removed": [] } }),
+    );
+    assert_eq!(double_returns(&mut editor, &user), "Vec2f");
+    // `double` returns a `Vec2f`, not the `number` it is assigned to.
+    let diagnostics = editor.diagnostics(&user);
+    let codes: Vec<&Value> = diagnostics.iter().map(|item| &item["code"]).collect();
+    assert_eq!(codes, [&json!(2322)], "{diagnostics:?}");
+}
+
 // --- The protocol itself --------------------------------------------------------
 
 #[test]
