@@ -610,11 +610,14 @@ const id = process.cwd() + '/src/main.ts';
 const results = {};
 for (const framework of ['webpack', 'rspack']) {
   const plugin = unpluginFactory({}, { framework });
-  // The plugin adds its own rule, not unplugin's transform loader.
+  // The plugin adds its own rules, not unplugin's transform loader: one
+  // for modules and Vue components, and one after vue-loader, which takes
+  // a component's blocks and nothing else.
   const rules = [];
   plugin[framework]({ options: { module: { rules } } });
-  const [rule] = rules;
+  const [rule, after] = rules;
   const [use] = rule.use({ resource: id, resourceQuery: '' });
+  const block = { resource: process.cwd() + '/src/W.vue', resourceQuery: '?vue&type=script&lang.ts' };
   const loader = require(use.loader);
   const run = (code, map, meta) =>
     new Promise((resolve, reject) => {
@@ -664,7 +667,8 @@ for (const framework of ['webpack', 'rspack']) {
     composed,
     untouched: untouched.map === earlier && untouched.meta === meta,
     meta: rewritten.meta,
-    rules: rules.length,
+    rules: rules.map((added) => added.enforce),
+    after: [after.use({ resource: id, resourceQuery: '' }).length, after.use(block).length],
   };
 }
 console.log(JSON.stringify(results));
@@ -673,7 +677,8 @@ console.log(JSON.stringify(results));
     );
     for framework in ["webpack", "rspack"] {
         let result = &report[framework];
-        assert_eq!(result["rules"], 1);
+        assert_eq!(result["rules"], serde_json::json!(["pre", "post"]));
+        assert_eq!(result["after"], serde_json::json!([0, 1]));
         assert_eq!(result["alone"], serde_json::json!(["main.ts", 1, 14]));
         assert_eq!(
             result["composed"],
@@ -875,9 +880,8 @@ fn link_dev_dependencies(dir: &Path, dependencies: &[&str]) {
     }
 }
 
-/// Vue script blocks that plugin-vue compiles into the component, as the
-/// dev server does with TypeScript and every build with JavaScript, are
-/// rewritten in the component's source, and so are Svelte scripts; a
+/// Vue script blocks are rewritten in the component's source, in a build
+/// and under the dev server, and so are Svelte scripts; a
 /// `'use tsover'` scope in Astro's frontmatter, which tsover never sees,
 /// gets a warning instead of being left alone silently.
 #[test]
@@ -910,9 +914,8 @@ fn vite_rewrites_component_scripts_or_warns_of_them() {
 import { SourceMap } from 'node:module';
 const { default: vite } = await import('tsover/plugin/vite');
 const cwd = process.cwd();
-const transformed = async (id, code, command = 'build') => {
+const transformed = async (id, code) => {
   const plugin = vite();
-  plugin.configResolved?.({ command });
   if (!plugin.transformInclude(id)) return 'excluded';
   const warnings = [];
   const result = await plugin.transform.call({ warn: (message) => warnings.push(message) }, code, id);
@@ -924,8 +927,7 @@ const results = {
   svelte: await transformed(cwd + '/src/C.svelte', "<script lang=\"ts\">\n'use tsover';\nlet n = a + b;\n</script>"),
   astro: await transformed(cwd + '/src/A.astro', "---\n'use tsover';\nconst n = a + b;\n---\n<p>{n}</p>"),
   astroScript: await transformed(cwd + '/src/A.astro', "---\nconst n = 1;\n---\n<script>\n'use tsover';\nx = a + b;\n</script>"),
-  vueBuild: await transformed(cwd + '/src/Widget.vue', vue),
-  vueServe: await transformed(cwd + '/src/Widget.vue', vue, 'serve'),
+  vue: await transformed(cwd + '/src/Widget.vue', vue),
   vueWithoutLang: await transformed(cwd + '/src/Widget.vue', vue.replace(' lang="ts"', '').replace(/<\{.*\}>/, '').replace(': Vec =', ' =')),
   none: await transformed(cwd + '/src/C.svelte', '<script>let n = a + b;</script>'),
   excluded: await transformed(cwd + '/node_modules/x/C.svelte', "<script>'use tsover';</script>"),
@@ -933,7 +935,6 @@ const results = {
 // plugin-vue compares the component as it compiled it with the file it
 // reads after an edit, to tell what changed: both are the rewrite.
 const hot = vite();
-hot.configResolved({ command: 'serve' });
 const context = { file: cwd + '/src/Widget.vue', read: async () => vue };
 await hot.handleHotUpdate(context);
 results.hotRead = (await context.read()).includes('__tsover_add(');
@@ -996,11 +997,10 @@ process.exit(0);
         );
     };
     warning("astro", "frontmatter");
-    // A build makes a module of the TypeScript block, rewritten as that.
-    for quiet in ["astroScript", "vueBuild", "none"] {
+    for quiet in ["astroScript", "none"] {
         assert_eq!(report[quiet], serde_json::json!([]), "{quiet}");
     }
-    for rewritten in ["svelte", "vueServe", "vueWithoutLang"] {
+    for rewritten in ["svelte", "vue", "vueWithoutLang"] {
         assert_eq!(report[rewritten], "rewritten", "{rewritten}: {report}");
     }
     assert_eq!(report["excluded"], "excluded");
@@ -1025,7 +1025,9 @@ process.exit(0);
 
 /// The programs in `tests/fixtures/bundlers/matrix.mjs`, built by every
 /// bundler tsover has a plugin for, as ES modules and as CommonJS where the
-/// bundler takes CommonJS, with production settings, and run under Node.
+/// bundler takes CommonJS, with production settings, and run under Node;
+/// then Vue and Svelte components compiled with and without tsover, which
+/// must come out the same (`differential.mjs`).
 /// The bundlers are this package's dev dependencies, so nothing is
 /// downloaded. Rollup, and Vite's build with it, take CommonJS only through
 /// `@rollup/plugin-commonjs`, so they build ES modules alone.
@@ -1046,10 +1048,16 @@ fn bundled_output_runs_under_every_bundler() {
             "vue-loader",
             "svelte",
             "@sveltejs/vite-plugin-svelte",
+            "happy-dom",
         ],
     );
-    let script =
-        fs::read_to_string(Path::new(ROOT).join("tests/fixtures/bundlers/matrix.mjs")).unwrap();
+    let fixtures = Path::new(ROOT).join("tests/fixtures/bundlers");
+    fs::copy(
+        fixtures.join("differential.mjs"),
+        dir.join("differential.mjs"),
+    )
+    .unwrap();
+    let script = fs::read_to_string(fixtures.join("matrix.mjs")).unwrap();
     let report = node_json(&dir, "matrix.mjs", &script, &[]);
     let cases = report.as_array().unwrap();
     let failed: Vec<String> = cases
@@ -1113,17 +1121,45 @@ fn bundled_output_runs_under_every_bundler() {
             "exports: webpack assign",
             "exports: webpack ambient",
             "exports: webpack empty-import",
+            "exports: webpack cast",
+            "exports: webpack non-null",
+            "exports: webpack paren",
+            "exports: webpack template-key",
+            "exports: webpack key",
+            "exports: webpack assign-module",
             "exports: rspack computed",
             "exports: rspack assign",
             "exports: rspack ambient",
             "exports: rspack empty-import",
+            "exports: rspack cast",
+            "exports: rspack non-null",
+            "exports: rspack paren",
+            "exports: rspack template-key",
+            "exports: rspack key",
+            "exports: rspack assign-module",
             "guard: vite esm ssr",
+            "guard: vite paren ssr",
+            "guard: vite exports ssr",
+            "guard: vite umd ssr",
+            "guard: vite try ssr",
             "guard: rollup esm",
+            "guard: rollup paren",
+            "guard: rollup exports",
+            "guard: rollup umd",
+            "guard: rollup try",
             "guard: webpack esm",
+            "guard: webpack paren",
+            "guard: webpack exports",
+            "guard: webpack umd",
+            "guard: webpack try",
             "esm-output: esbuild plain",
             "esm-output: esbuild classic-jsx",
             "esm-output: esbuild automatic-jsx",
             "esm-output: esbuild await-using",
+            "esm-output: esbuild cts",
+            "esm-output: esbuild cjs",
+            "esm-output: esbuild commonjs-package",
+            "esm-output: esbuild unbundled",
             "legacy: vite esm",
             "legacy: rollup esm",
             "legacy: rolldown esm",
@@ -1166,8 +1202,59 @@ fn bundled_output_runs_under_every_bundler() {
             "vue: rspack ts",
             "vue: rspack ts-await",
             "vue: rspack js",
+            "vue-macros: vite destructure-default ssr",
+            "vue-macros: vite with-defaults ssr",
+            "vue-macros: vite runtime-default ssr",
+            "vue-macros: vite model ssr",
+            "vue-macros: vite strict-await ssr",
+            "vue-macros: vite strict-await-semicolons ssr",
+            "vue-macros: vite js-strict-await ssr",
+            "vue-macros: webpack destructure-default",
+            "vue-macros: webpack with-defaults",
+            "vue-macros: webpack runtime-default",
+            "vue-macros: webpack model",
+            "vue-macros: webpack strict-await",
+            "vue-macros: webpack strict-await-semicolons",
+            "vue-macros: webpack js-strict-await",
+            "vue-macros: rspack destructure-default",
+            "vue-macros: rspack with-defaults",
+            "vue-macros: rspack runtime-default",
+            "vue-macros: rspack model",
+            "vue-macros: rspack strict-await",
+            "vue-macros: rspack strict-await-semicolons",
+            "vue-macros: rspack js-strict-await",
+            "vue-map: vite ts ssr",
+            "vue-map: vite js ssr",
+            "vue-map: webpack ts",
+            "vue-map: webpack js",
+            "vue-map: rspack ts",
+            "vue-map: rspack js",
+            "vue-map-twice: webpack js",
+            "vue-map-twice: rspack js",
+            "helper-name: vite vue-comment ssr",
+            "helper-name: vite vue-string ssr",
+            "helper-name: vite vue-ts-comment ssr",
+            "helper-name: vite svelte-comment ssr",
+            "helper-name: vite svelte-string ssr",
+            "helper-name: webpack vue-comment",
+            "helper-name: webpack vue-string",
+            "helper-name: webpack vue-ts-comment",
+            "helper-name: rspack vue-comment",
+            "helper-name: rspack vue-string",
+            "helper-name: rspack vue-ts-comment",
             "svelte: vite ts ssr",
             "svelte: vite js ssr",
+            "svelte: vite generic ssr",
+            "svelte: vite generic-arrow ssr",
+            "differential: vue vite ssr build",
+            "differential: vue vite client build",
+            "differential: vue vite ssr dev",
+            "differential: vue vite client dev",
+            "differential: vue webpack ssr build",
+            "differential: svelte vite ssr build",
+            "differential: svelte vite client build",
+            "differential: svelte vite ssr dev",
+            "differential: svelte vite client dev",
         ]
     );
 }

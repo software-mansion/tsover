@@ -156,6 +156,7 @@ impl Core {
             _ if POSITION_QUERIES.iter().any(|(name, _)| *name == method) => {
                 self.positions(up, method, params, snap)
             }
+            "getCompletionsAtPosition" => self.completions_with_symbols(up, params, snap),
             "emit" | "emitToString" => self.emit(up, method, params, snap),
             "getJavaScriptEmit" => {
                 let mut redirected = params;
@@ -172,6 +173,58 @@ impl Core {
             }
             _ => up.call(method, &params),
         }
+    }
+
+    /// Completions with symbols in a rewritten operator expression (see
+    /// [`PairedFile::completes_from_user_text`]): the entries of the plain
+    /// snapshot, whose symbols the client could not use with the checked
+    /// one, each with the symbol of its name in scope there. That is the
+    /// symbol the stock server gives a name in scope; an entry the scope
+    /// does not name, such as an import, keeps the plain snapshot's.
+    fn completions_with_symbols(
+        &self,
+        up: &dyn Upstream,
+        params: Value,
+        snap: &Arc<Snap>,
+    ) -> Result<Payload, RpcError> {
+        let project = params.get("project").cloned();
+        let file = self.paired_file(snap, project.as_ref(), params.get("file"));
+        let position = params.get("position").and_then(Value::as_u64);
+        let (Some(file), Some(position)) = (file, position) else {
+            return up.call("getCompletionsAtPosition", &params);
+        };
+        let mut plain = params.clone();
+        plain["snapshot"] = json!(snap.plain);
+        let mut completions = json_result(up.call("getCompletionsAtPosition", &plain)?);
+        let mut scope = json!({
+            "snapshot": snap.id,
+            "project": project,
+            "file": params.get("file"),
+            "position": file.virtual_position(position as u32),
+            "meaning": helpers::ANY_MEANING,
+        });
+        Self::to_checked(snap, &mut scope);
+        let fix = Fix::Walk(snap.clone(), project);
+        let found = json_result(up.call("getSymbolsInScope", &scope)?);
+        let found = self.finish(up, "getSymbolsInScope", &scope, &fix, found)?;
+        let by_name: HashMap<&str, &Value> = found
+            .as_array()
+            .into_iter()
+            .flatten()
+            .rev()
+            .filter_map(|symbol| Some((symbol.get("name")?.as_str()?, symbol)))
+            .collect();
+        let entries = completions.get_mut("entries").and_then(Value::as_array_mut);
+        for entry in entries.into_iter().flatten() {
+            let imported = entry.get("source").is_some() || entry.get("data").is_some();
+            let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
+            if let (false, Some(symbol)) = (imported, by_name.get(name)) {
+                if entry.get("symbol").is_some() {
+                    entry["symbol"] = (*symbol).clone();
+                }
+            }
+        }
+        Ok(Payload::Json(completions))
     }
 
     /// A position query about a rewritten file with positions in an

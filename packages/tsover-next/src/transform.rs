@@ -11,12 +11,12 @@ use std::ops::Range;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget,
-    AwaitExpression, BinaryExpression, BindingPattern, CallExpression, ChainElement, Directive,
-    Expression, ExpressionStatement, ForStatement, ForStatementInit, FormalParameter, Function,
-    IdentifierReference, LogicalExpression, MemberExpression, Program, SequenceExpression,
-    Statement, TSEnumDeclaration, TSEnumMember, TSEnumMemberName, TSType, UnaryExpression,
-    UpdateExpression, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
-    YieldExpression,
+    AwaitExpression, BinaryExpression, BindingIdentifier, BindingPattern, CallExpression,
+    ChainElement, Directive, Expression, ExpressionStatement, ForStatement, ForStatementInit,
+    FormalParameter, Function, IdentifierReference, LogicalExpression, MemberExpression, Program,
+    SequenceExpression, Statement, TSEnumDeclaration, TSEnumMember, TSEnumMemberName, TSType,
+    UnaryExpression, UpdateExpression, VariableDeclaration, VariableDeclarationKind,
+    VariableDeclarator, YieldExpression,
 };
 use oxc_ast::AstKind;
 use oxc_ast_visit::{walk, Visit};
@@ -468,6 +468,15 @@ fn collect(
         .as_ref()
         .map(|scoping| EnumConstants::of(&parsed.program, scoping))
         .unwrap_or_default();
+    // Without scopes a constant is known by its name alone, which only
+    // holds for a name the file binds once.
+    let rebound = if scoping.is_none() {
+        let mut bindings = Bindings::default();
+        bindings.visit_program(&parsed.program);
+        bindings.rebound()
+    } else {
+        HashSet::new()
+    };
     let mut collector = Collector {
         source,
         mode,
@@ -509,6 +518,7 @@ fn collect(
         statements: HashSet::new(),
         syntactic: HashMap::new(),
         constants: HashSet::new(),
+        rebound,
         constant_symbols: HashSet::new(),
         enum_constants,
         enums: HashSet::new(),
@@ -522,6 +532,27 @@ fn collect(
     };
     collector.visit_program(&parsed.program);
     Some(collector.collected)
+}
+
+/// How often each name is bound in a file.
+#[derive(Default)]
+struct Bindings<'a>(HashMap<&'a str, u32>);
+
+impl Bindings<'_> {
+    /// The names bound more than once.
+    fn rebound(self) -> HashSet<String> {
+        self.0
+            .into_iter()
+            .filter(|&(_, count)| count > 1)
+            .map(|(name, _)| name.to_string())
+            .collect()
+    }
+}
+
+impl<'a> Visit<'a> for Bindings<'a> {
+    fn visit_binding_identifier(&mut self, identifier: &BindingIdentifier<'a>) {
+        *self.0.entry(identifier.name.as_str()).or_default() += 1;
+    }
 }
 
 /// The constants enum members refer to, directly or through the
@@ -632,6 +663,9 @@ struct Collector<'s> {
     /// Names of constants initialized with literals only, where names are
     /// not resolved, and their symbols where they are (check mode).
     constants: HashSet<&'s str>,
+    /// Names the file binds more than once, where names are not resolved:
+    /// none of them is known to be a constant wherever it is read.
+    rebound: HashSet<String>,
     constant_symbols: HashSet<SymbolId>,
     /// Constants enum members refer to, directly or through other
     /// constants (check mode).
@@ -2393,7 +2427,10 @@ impl<'a> Visit<'a> for Collector<'a> {
                     if is_literal_only(init, &constant) {
                         match id.symbol_id.get().filter(|_| self.scoping.is_some()) {
                             Some(symbol) => self.constant_symbols.insert(symbol),
-                            None => self.constants.insert(id.name.as_str()),
+                            None => {
+                                !self.rebound.contains(id.name.as_str())
+                                    && self.constants.insert(id.name.as_str())
+                            }
                         };
                     }
                 }
@@ -4380,6 +4417,22 @@ t = t * 2;
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn a_name_bound_twice_is_no_constant_at_run_time() {
+        // Names are not resolved at run time: the parameter is no constant
+        // because an unrelated constant is spelled like it.
+        let rewritten = runtime(
+            "'use tsover';\nconst x = 7;\nfunction score(x: Vec) {\n  enum Scores { total = x + x }\n  return Scores.total;\n}",
+        );
+        assert!(
+            rewritten.contains("total = __tsover_add(x , x)"),
+            "{rewritten}"
+        );
+        // Bound once, it is one, and the member stays constant.
+        let rewritten = runtime("'use tsover';\nconst y = 2;\nenum E { a = y + y }");
+        assert!(!rewritten.contains("__tsover_add"), "{rewritten}");
     }
 
     fn untransformed(virtual_text: &str) -> String {

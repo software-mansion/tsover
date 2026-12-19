@@ -802,6 +802,115 @@ fn the_client_sees_the_stock_lib_es5() {
 }
 
 #[test]
+fn the_stock_lib_es5_listed_as_a_root_is_one_file() {
+    let seen = same_as_stock("lib-root", &MODES);
+    // One file, and a valid project emits; its operators stay overloaded
+    // with no other library.
+    assert_eq!(seen["beside"], json!([1, false, 1, [], [], "number"]));
+    assert_eq!(seen["alone"], json!([1, false, 1, [], [], "number"]));
+}
+
+#[test]
+fn a_lib_es5_the_client_supplies_leaves_the_helpers_in_place() {
+    assert_eq!(
+        same_as_stock("client-lib", &MODES),
+        json!([1, "number", [], []])
+    );
+}
+
+#[test]
+fn libraries_are_what_the_read_callback_answers() {
+    let seen = same_as_stock("lib-callback", &MODES);
+    for label in ["crlf", "appended", "shorter"] {
+        assert_eq!(seen[label][0], json!(true), "{label}");
+    }
+    assert_eq!(seen["appended"][3], json!("FromTheHost"));
+}
+
+#[test]
+fn names_only_newer_libraries_declare_stay_unknown() {
+    let seen = same_as_stock("es5-names", &MODES);
+    assert_eq!(seen[1][0][0][0], json!(2304));
+}
+
+#[test]
+fn helper_names_the_user_writes_are_unknown() {
+    let seen = same_as_stock("written-helpers", &MODES);
+    assert_eq!(seen["types"], json!(["any", "any", "any", "any", "42"]));
+    // A slot for each item asked about.
+    assert_eq!(seen["symbols"], json!([null, null, null, null, "after"]));
+    assert_eq!(seen["symbolsAt"], json!([null, null, null, "after"]));
+    assert_eq!(seen["all"], json!([[7017, 42], [2304, 73], [2304, 104]]));
+}
+
+#[test]
+fn global_members_named_like_helpers_are_not_listed() {
+    let seen = same_as_stock("global-members", &MODES);
+    assert_eq!(seen, json!([[[], []], [[], []]]));
+}
+
+#[test]
+fn builds_without_operator_scopes_get_the_stock_orchestrator() {
+    for mode in MODES {
+        let stock = case_with(mode, stock(), "build-orchestrator");
+        assert_eq!(
+            stock,
+            json!({ "plain": "created", "scoped": "created" }),
+            "{mode}"
+        );
+        let tsover = case(mode, "build-orchestrator");
+        assert_eq!(tsover["plain"], stock["plain"], "{mode}");
+        // A referenced project with a scope is named, with what to do.
+        let error = tsover["scoped"]["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("scoped/lib/tsconfig.json"),
+            "{mode}: {error}"
+        );
+        assert!(error.contains("tsc --build"), "{mode}: {error}");
+    }
+}
+
+#[test]
+fn plain_assignments_of_operators_answer_like_the_stock_server() {
+    for mode in MODES {
+        let stock = case_with(mode, stock(), "assignment-statements");
+        let tsover = case(mode, "assignment-statements");
+        for label in ["numbers", "used", "js"] {
+            assert_eq!(tsover[label], stock[label], "{label} ({mode})");
+        }
+        // The variable of a narrowed assignment has its base type, as in a
+        // compound assignment. (Its value's contextual type: see below.)
+        for at in [0, 1, 2, 4] {
+            assert_eq!(
+                tsover["narrowed"][at], stock["narrowed"][at],
+                "{at} ({mode})"
+            );
+        }
+        // The overloaded operator answers as a call the user wrote would.
+        assert_eq!(tsover["vectors"], stock["vectorsControl"], "{mode}");
+    }
+}
+
+#[test]
+fn the_value_of_a_narrowed_assignment_has_the_base_type_as_its_context() {
+    for mode in MODES {
+        let stock = case_with(mode, stock(), "assignment-statements");
+        let tsover = case(mode, "assignment-statements");
+        assert_eq!(tsover["narrowed"], stock["narrowed"], "{mode}");
+    }
+}
+
+#[test]
+fn operators_inside_compound_targets_keep_their_overloads() {
+    for mode in MODES {
+        let stock = case_with(mode, stock(), "compound-targets");
+        let tsover = case(mode, "compound-targets");
+        assert_eq!(tsover["operator"], stock["control"], "{mode}");
+        assert_eq!(tsover["control"], stock["control"], "{mode}");
+    }
+}
+
+#[test]
 fn shutdown_with_a_callback_in_flight_ends_the_server() {
     let seen = same_as_stock("eof-callback", &["async"]);
     assert_eq!(seen["callback"], json!("readFile"));
@@ -998,6 +1107,16 @@ fn prepared_snapshots_complete_with_symbols() {
     assert_eq!(seen, json!([[["a", "a"]], [["a", null]]]));
 }
 
+/// Inside an operator expression, asking for symbols keeps the names in
+/// scope, and each symbol leads to its declaration in the client's tree.
+#[test]
+fn completions_with_symbols_inside_operators_keep_the_scope() {
+    let seen = same_as_stock("symbol-completions", &MODES);
+    assert_eq!(seen[1][2], json!("x"));
+    assert_eq!(seen[1][4], json!("x = 1"));
+    assert_eq!(seen[0][0], seen[1][0]);
+}
+
 /// Every position of operator expressions, their operands' ends, the
 /// operator, parentheses, space and comments, answers what the stock checker
 /// finds there, never the helper the rewrite reads the result from.
@@ -1061,6 +1180,19 @@ fn operator_expressions_have_no_helper_signature() {
     assert_eq!(seen[0], json!(["(): any", null, 0, "any"]));
 }
 
+/// The same where the file has no binary expression of the unknown
+/// signature: none at all, or only the assignments the rewrite makes of a
+/// plain assignment; and every other binary expression has it too.
+#[test]
+fn lone_operator_expressions_have_the_unknown_signature() {
+    let seen = same_as_stock("lone-operator-signature", &MODES);
+    for file in seen.as_array().unwrap() {
+        assert_eq!(file[0], json!([true, "(): any", null, 0, "any"]));
+        let unknown = file[3].as_array().unwrap();
+        assert!(unknown.iter().all(|is| *is == json!(true)), "{file}");
+    }
+}
+
 /// `globalThis.__tsover_add` names nothing, as without tsover.
 #[test]
 fn written_helpers_name_nothing() {
@@ -1096,8 +1228,36 @@ fn the_rewrite_is_invisible_to_every_query() {
         assert!(output.status.success(), "sweep ({mode}) failed:\n{stderr}");
         let report: Value = serde_json::from_slice(&output.stdout)
             .unwrap_or_else(|error| panic!("sweep ({mode}) printed no JSON ({error}):\n{stderr}"));
+        if let Some(died) = report.get("died") {
+            panic!("sweep ({mode}): {}", death(died, &stderr));
+        }
         assert_eq!(report["differences"], json!([]), "{mode}");
         assert_eq!(report["problems"], json!([]), "{mode}");
         assert!(report["expected"].as_u64().unwrap() > 0, "{mode}: {report}");
     }
+}
+
+/// What the sweep says when a server died: which, where, and that nothing
+/// was compared, so a dying stock server reads as no difference of tsover's.
+fn death(died: &Value, stderr: &str) -> String {
+    let server = died["server"].as_str().unwrap_or("a server");
+    let blame = if server == "the stock server" {
+        "The stock server failed on its own; this is no difference tsover makes."
+    } else {
+        "tsover failed."
+    };
+    let last: Vec<&str> = died["last"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    format!(
+        "{server} died ({}) on program '{}' after {} requests, so the sweep compared nothing. \
+         {blame}\nThe last requests:\n  {}\n{stderr}",
+        died["detail"].as_str().unwrap_or(""),
+        died["program"].as_str().unwrap_or(""),
+        died["after"],
+        last.join("\n  "),
+    )
 }

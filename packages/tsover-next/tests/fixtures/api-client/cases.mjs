@@ -36,7 +36,9 @@ function key(name) {
 const same = (a, b) => key(a) === key(b);
 const base = (name) => name.split(/[\\/]/).pop();
 const names = (result) => [...result.outputFiles.keys()].map(base).sort();
-const layer = (files, more = {}) => ({ fileSystem: { kind: 'layer', files, ...more } });
+const layer = (files, more = {}) => ({
+  fileSystem: { kind: 'layer', files, ...more },
+});
 
 function callbacks(given) {
   const all =
@@ -117,6 +119,11 @@ async function sum(project) {
 }
 
 const BINARY = 227;
+const EQUALS = 63;
+const EXPRESSION_STATEMENT = 245;
+const PARENTHESIZED = 218;
+const PROPERTY_ACCESS = 212;
+const ELEMENT_ACCESS = 213;
 
 /** A file with one rewritten operator, and a declaration after it. */
 const PLAIN = "'use tsover'; export const sum = Math.PI + 2; export const after = 42;\n";
@@ -153,12 +160,44 @@ function watch(api, see) {
 
 const isHelper = (symbolName) => symbolName.includes('tsover');
 
+/** The names of symbols, null for none. */
+const symbolNames = (found) => found.map((symbol) => symbol?.name ?? null);
+
+/** A file whose one operator is rewritten, with nothing to import. */
+const ROOTED = "'use tsover'; let a = 1; let x = 0; x = a + 1;\n";
+
+/** The stock lib.es5.d.ts, as the server names it. */
+async function stockEs5() {
+  return run(async (snapshot, { program }) =>
+    (await program.getSourceFileNames()).find((name) => name.endsWith('lib.es5.d.ts')),
+  );
+}
+
+/** A layer with `a.ts` (holding `text`) and a config listing `roots`. */
+function rootsLayer(roots, options, text) {
+  return layer({
+    [config]: JSON.stringify({
+      compilerOptions: {
+        target: 'ES2022',
+        types: [],
+        strict: true,
+        ...options,
+      },
+      files: roots,
+    }),
+    [file]: text,
+  });
+}
+
 const cases = {
   // Resending a file's text unchanged keeps its rewrite.
   async repeat() {
     return run(async (snapshot, project) => {
       const before = await sum(project);
-      const changed = await snapshot.update({ ...layer({ [file]: SRC }), ensurePrograms: true });
+      const changed = await snapshot.update({
+        ...layer({ [file]: SRC }),
+        ensurePrograms: true,
+      });
       const after = changed.getProjects()[0];
       const sourceFile = await after.program.getSourceFile(file);
       const node = nodes(sourceFile, BINARY)[0];
@@ -302,7 +341,11 @@ const cases = {
       },
       {
         disk: true,
-        api: { fs: callbacks({ readFile: (name) => (same(name, file) ? read : serverFS.useOS) }) },
+        api: {
+          fs: callbacks({
+            readFile: (name) => (same(name, file) ? read : serverFS.useOS),
+          }),
+        },
       },
     );
   },
@@ -401,7 +444,9 @@ const cases = {
       },
       {
         text: "'use tsover'; export const x = Math.PI + 2; export interface I { prop: number }",
-        more: { [other]: "import type { I } from './a'; const i: I = { prop: 's' };" },
+        more: {
+          [other]: "import type { I } from './a'; const i: I = { prop: 's' };",
+        },
       },
     );
   },
@@ -561,7 +606,10 @@ const cases = {
     for (const method of ['initialize', 'getDefaultFormatCodeSettings', 'createSnapshot']) {
       const request =
         method === 'createSnapshot'
-          ? { openProjects: [config], fileSystem: { kind: 'layer', files: { [file]: EDIT } } }
+          ? {
+              openProjects: [config],
+              fileSystem: { kind: 'layer', files: { [file]: EDIT } },
+            }
           : {};
       const last = rpc();
       last.end(frame({ jsonrpc: '2.0', id: 7, method, params: request }));
@@ -600,7 +648,11 @@ const cases = {
           sourceMap: true,
           inlineSources: true,
         },
-        api: { fs: callbacks({ writeFile: (name, text) => void (writes[name] = text) }) },
+        api: {
+          fs: callbacks({
+            writeFile: (name, text) => void (writes[name] = text),
+          }),
+        },
       },
     );
   },
@@ -614,7 +666,10 @@ const cases = {
           openProjects: [config, second],
           ...layer({
             ...files,
-            [second]: JSON.stringify({ extends: './tsconfig.json', compilerOptions: options }),
+            [second]: JSON.stringify({
+              extends: './tsconfig.json',
+              compilerOptions: options,
+            }),
           }),
         });
         const seen = [];
@@ -970,9 +1025,9 @@ const cases = {
     });
   },
 
-  // The stock lib.es5.d.ts as the client sees it, whatever tsover appends
-  // to it: its name, text and tree, nothing past its end, and the stock
-  // path only where the protocol carries paths.
+  // The stock lib.es5.d.ts as the client sees it: its name, text and tree,
+  // nothing past its end, and its path only where the protocol carries
+  // paths.
   async 'stock-lib'() {
     const es5 = await run(async (snapshot, project) =>
       (await project.program.getSourceFileNames()).find((n) => n.endsWith('lib.es5.d.ts')),
@@ -980,7 +1035,9 @@ const cases = {
     const onDisk = fs.readFileSync(es5, 'utf8');
     const text = `'use tsover'; const x = 1; const z = x + null;\nexport const where = ${JSON.stringify(es5)};\n`;
     const read = [];
-    const fs_ = callbacks({ readFile: (name) => (read.push(name), serverFS.useOS) });
+    const fs_ = callbacks({
+      readFile: (name) => (read.push(name), serverFS.useOS),
+    });
     const seen = await run(
       async (snapshot, project) => {
         const { program, checker } = project;
@@ -1051,6 +1108,127 @@ const cases = {
     return seen;
   },
 
+  // The stock lib.es5.d.ts listed as a root: next to the default libraries,
+  // where it is one file and a valid project emits, and alone, where it is
+  // the only library and its operators are still overloaded.
+  async 'lib-root'() {
+    const es5 = await stockEs5();
+    const seen = {};
+    for (const [label, options, roots] of [
+      ['beside', { noEmitOnError: true }, ['a.ts', es5]],
+      ['alone', { noLib: true }, ['a.ts', es5]],
+    ]) {
+      seen[label] = await run(
+        async (snapshot, { program, checker }) => {
+          const user = await program.getSourceFile(file);
+          const emitted = await program.emitToString();
+          return [
+            (await program.getSourceFileNames()).filter((name) => same(name, es5)).length,
+            emitted.emitSkipped,
+            emitted.outputFiles.size,
+            emitted.diagnostics.map((d) => d.code),
+            (await program.getSemanticDiagnostics()).map((d) => [d.code, d.pos]),
+            await typeText(checker, await checker.getTypeAtLocation(nodes(user, BINARY).at(-1))),
+          ];
+        },
+        { text: ROOTED, extra: rootsLayer(roots, options, ROOTED) },
+      );
+    }
+    return seen;
+  },
+
+  // The stock lib.es5.d.ts as a file of a full file system the client
+  // supplies, with no library directory behind it.
+  async 'client-lib'() {
+    const es5 = await stockEs5();
+    return run(
+      async (snapshot, { program, checker }) => {
+        const user = await program.getSourceFile(file);
+        return [
+          (await program.getSourceFileNames()).filter((name) => same(name, es5)).length,
+          await typeText(checker, await checker.getTypeAtLocation(nodes(user, BINARY).at(-1))),
+          (await program.getGlobalDiagnostics()).map((d) => d.code),
+          (await program.getSemanticDiagnostics()).map((d) => [d.code, d.pos]),
+        ];
+      },
+      {
+        text: ROOTED,
+        extra: {
+          fileSystem: {
+            kind: 'full',
+            files: {
+              [config]: JSON.stringify({
+                compilerOptions: {
+                  lib: ['es5'],
+                  types: [],
+                  strict: true,
+                  skipLibCheck: true,
+                },
+                files: ['a.ts'],
+              }),
+              [file]: ROOTED,
+              [es5]: fs.readFileSync(es5, 'utf8'),
+            },
+          },
+        },
+      },
+    );
+  },
+
+  // lib.es5.d.ts as the client's `readFile` callback answers it, in other
+  // text than on disk: its tree is that text.
+  async 'lib-callback'() {
+    const es5 = await stockEs5();
+    const onDisk = fs.readFileSync(es5, 'utf8');
+    const seen = {};
+    for (const [label, text] of [
+      ['crlf', onDisk.replace(/\n/g, '\r\n')],
+      ['appended', `${onDisk}\ninterface FromTheHost { a: number }\n`],
+      ['shorter', onDisk.replace(/\/\*[^]*?\*\//g, '')],
+    ]) {
+      const readFile = (name) => (same(name, es5) ? text : serverFS.useOS);
+      seen[label] = await run(
+        async (snapshot, { program }) => {
+          const tree = await program.getSourceFile(es5);
+          return [
+            tree.text === text,
+            tree.end,
+            tree.statements.length,
+            tree.statements.at(-1)?.name?.text,
+            (await program.getSemanticDiagnostics()).map((d) => d.code),
+          ];
+        },
+        { text: ROOTED, api: { fs: callbacks({ readFile }) } },
+      );
+    }
+    return seen;
+  },
+
+  // A name only a newer library declares, in a program whose library is
+  // ES5: unknown, with or without an operator scope in the file. (In a
+  // rewritten file its type is `any` rather than the unresolved type the
+  // stock checker prints as `/*unresolved*/ any`: both have the flags of
+  // `any`.)
+  async 'es5-names'() {
+    const seen = [];
+    for (const scope of ['', "'use tsover'; export const s = Math.PI + 2;\n"]) {
+      const text = `${scope}export type T = SymbolConstructor;\nexport const after = 42;\n`;
+      seen.push(
+        await run(
+          async (snapshot, { program, checker }) => [
+            (await program.getSemanticDiagnostics()).map((d) => [d.code, d.pos]),
+            (await checker.getTypeAtPosition(file, text.indexOf('SymbolConstructor'))).flags,
+            (await checker.getSymbolsInScope({ document: file, position: text.length }, 0xffffffff))
+              .map((symbol) => symbol.name)
+              .filter((name) => name === 'SymbolConstructor'),
+          ],
+          { text, options: { lib: ['es5'] } },
+        ),
+      );
+    }
+    return seen;
+  },
+
   // Frames, ids and keys the client libraries never send, on the async protocol.
   async frames() {
     fs.writeFileSync(config, JSON.stringify({ files: ['a.ts'] }));
@@ -1069,10 +1247,17 @@ const cases = {
     }
     // A key spelled with an escape still routes the request.
     const server = rpc();
-    const opened = await server.send(1, 'createSnapshot', { openProjects: [config] });
+    const opened = await server.send(1, 'createSnapshot', {
+      openProjects: [config],
+    });
     const { snapshot, projects } = opened.result;
     const params = { snapshot, project: projects[0].handle, file };
-    const body = JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'getSourceFile', params });
+    const body = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'getSourceFile',
+      params,
+    });
     server.raw(frame(body.replace('"method"', '"m\\u0065thod"')));
     const [tree] = await server.take(1);
     result.escaped = Buffer.from(tree?.result?.data ?? '', 'base64').includes('__tsover_add');
@@ -1113,7 +1298,10 @@ const cases = {
     seen.alternating = await run(
       async (snapshot, project, api, files) => {
         const settings = { ...JSON.parse(files[config]) };
-        settings.compilerOptions = { ...settings.compilerOptions, strict: false };
+        settings.compilerOptions = {
+          ...settings.compilerOptions,
+          strict: false,
+        };
         let current = await snapshot.update({
           ...layer({ [second]: JSON.stringify(settings) }),
           openProjects: [second],
@@ -1146,7 +1334,9 @@ const cases = {
         const seen = [];
         for (const includeSymbol of [true, false]) {
           const completions = await attempt(() =>
-            languageService.getCompletionsAtPosition(file, text.length, { includeSymbol }),
+            languageService.getCompletionsAtPosition(file, text.length, {
+              includeSymbol,
+            }),
           );
           seen.push(
             completions?.error ??
@@ -1158,6 +1348,36 @@ const cases = {
         return seen;
       },
       { text, extra: { prepareAutoImports: file } },
+    );
+  },
+
+  // Completions inside an operator expression, with and without symbols:
+  // how many, and what the client can do with the symbol of a local (its
+  // type, and its declaration in the client's tree).
+  async 'symbol-completions'() {
+    const text = "'use tsover'; export let x = 1; const a = ({ p: x }).p + x;\n";
+    return run(
+      async (snapshot, project) => {
+        const { languageService, checker } = project;
+        const seen = [];
+        for (const includeSymbol of [false, true]) {
+          const { entries } = await languageService.getCompletionsAtPosition(
+            file,
+            text.indexOf('p: x'),
+            { includeSymbol },
+          );
+          const x = entries.find((entry) => entry.name === 'x');
+          seen.push([
+            entries.length,
+            x?.kind,
+            x?.symbol?.name ?? null,
+            x?.symbol ? await typeText(checker, await checker.getTypeOfSymbol(x.symbol)) : null,
+            x?.symbol ? (await x.symbol.declarations[0].resolve(project)).getText() : null,
+          ]);
+        }
+        return seen;
+      },
+      { text, options: { lib: ['es5'] }, extra: { prepareAutoImports: file } },
     );
   },
 
@@ -1317,6 +1537,52 @@ const cases = {
     );
   },
 
+  // The signature of an operator expression where the file has no binary
+  // expression of the checker's unknown signature: none at all, or only the
+  // assignments the rewrite makes of a plain assignment, as a statement and
+  // where its value is used. The stock checker answers the unknown
+  // signature for any binary expression: the operator's (described), and
+  // every other one's (whether it is the unknown signature).
+  async 'lone-operator-signature'() {
+    const seen = [];
+    for (const text of [
+      "'use tsover';\nlet y = 1;\nexport const z = y + 2;\n",
+      "'use tsover';\nlet x = 0;\nlet a = 1;\nx = a + 1;\n",
+      "'use tsover';\nlet x = 0;\nlet a = 1;\nexport const used = (x = a - 1);\n",
+    ]) {
+      seen.push(
+        await run(
+          async (snapshot, { program, checker }) => {
+            const sourceFile = await program.getSourceFile(file);
+            const binary = nodes(sourceFile, BINARY).at(-1);
+            const describe = async (signature) =>
+              signature && [
+                await checker.isUnknownSignature(signature),
+                await checker.signatureToString(signature),
+                signature.declaration ?? null,
+                signature.parameters.length,
+                await typeText(checker, await checker.getReturnTypeOfSignature(signature)),
+              ];
+            const unknown = [];
+            for (const node of nodes(sourceFile, BINARY)) {
+              unknown.push(
+                await checker.isUnknownSignature(await checker.getResolvedSignature(node)),
+              );
+            }
+            return [
+              await describe(await checker.getResolvedSignature(binary)),
+              await describe(await checker.getSignatureFromDeclaration(binary)),
+              await typeText(checker, await checker.getContextualTypeForArgumentAtIndex(binary, 0)),
+              unknown,
+            ];
+          },
+          { text },
+        ),
+      );
+    }
+    return seen;
+  },
+
   // A helper the user names through `globalThis`, which has none.
   async 'written-helper'() {
     const text =
@@ -1333,6 +1599,210 @@ const cases = {
       },
       { text },
     );
+  },
+
+  // Helpers the user names, which the stock checker does not know, in a
+  // rewritten file: no symbol, `any`, and its diagnostics. Answers about
+  // several items keep a slot for each.
+  async 'written-helpers'() {
+    const text =
+      "'use tsover';\nexport const h = globalThis.__tsover_add;\nexport const k = __tsover_add;\n" +
+      'export const n = __tsover.any;\nexport const s = Math.PI + 2;\nexport const after = 42;\n';
+    return run(
+      async (snapshot, { program, checker }) => {
+        const sourceFile = await program.getSourceFile(file);
+        const named = (name) =>
+          nodes(sourceFile).filter(
+            (node) => sourceFile.text.slice(node.pos, node.end).trim() === name,
+          );
+        const asked = [
+          named('globalThis.__tsover_add')[0],
+          named('__tsover_add')[0],
+          named('__tsover_add')[1],
+          named('__tsover.any')[0],
+          named('after')[0],
+        ];
+        const positions = [
+          text.indexOf('__tsover_add'),
+          text.indexOf('__tsover_add', text.indexOf('k =')),
+          text.indexOf('__tsover.any'),
+          text.indexOf('after'),
+        ];
+        const types = async (found) => Promise.all(found.map((type) => typeText(checker, type)));
+        return {
+          one: [
+            await typeText(checker, await checker.getTypeAtLocation(asked[0])),
+            await typeText(checker, await checker.getTypeAtPosition(file, positions[0])),
+          ],
+          types: await types(await checker.getTypeAtLocation(asked)),
+          atPositions: await types(await checker.getTypeAtPosition(file, positions)),
+          symbols: symbolNames(await checker.getSymbolAtLocation(asked)),
+          symbolsAt: symbolNames(await checker.getSymbolAtPosition(file, positions)),
+          diagnostics: (await program.getSemanticDiagnostics(file)).map((d) => [
+            d.code,
+            d.pos,
+            d.end,
+          ]),
+          all: (await program.getSemanticDiagnostics()).map((d) => [d.code, d.pos]),
+        };
+      },
+      { text },
+    );
+  },
+
+  // `globalThis.` member completions where a local is named like a helper,
+  // with and without a scope in the file.
+  async 'global-members'() {
+    const seen = [];
+    for (const scope of ['', "'use tsover'; export const s = Math.PI + 2;\n"]) {
+      const text = `${scope}export const __tsover_add = 1;\nexport const g = globalThis.`;
+      seen.push(
+        await run(
+          async (snapshot, { languageService }) => {
+            const helpers = [];
+            for (const includeSymbol of [false, true]) {
+              const completions = await languageService.getCompletionsAtPosition(
+                file,
+                text.length,
+                { includeSymbol },
+              );
+              helpers.push(completions.entries.map((e) => e.name).filter(isHelper));
+            }
+            return helpers;
+          },
+          { text, extra: { prepareAutoImports: file } },
+        ),
+      );
+    }
+    return seen;
+  },
+
+  // A build orchestrator for an app that references a library: created
+  // when no project has an operator scope, refused with what to do instead
+  // when the library has one.
+  async 'build-orchestrator'() {
+    const seen = {};
+    for (const [label, library] of [
+      ['plain', 'export const v = 1 + 2;\n'],
+      ['scoped', "'use tsover'; export const v = Math.PI + 2;\n"],
+    ]) {
+      const root = path.join(cwd, label);
+      for (const [name, text] of [
+        ['lib/tsconfig.json', '{ "compilerOptions": { "composite": true }, "files": ["v.ts"] }'],
+        ['lib/v.ts', library],
+        ['app/tsconfig.json', '{ "files": ["w.ts"], "references": [{ "path": "../lib" }] }'],
+        ['app/w.ts', 'export const w = 1;\n'],
+      ]) {
+        fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+        fs.writeFileSync(path.join(root, name), text);
+      }
+      const api = new API({ tsserverPath: exe, cwd: root });
+      try {
+        seen[label] = await attempt(async () => {
+          const orchestrator = await api.createBuildOrchestrator([path.join(root, 'app')], {
+            cwd: root,
+            dry: true,
+          });
+          await orchestrator.dispose();
+          return 'created';
+        });
+      } finally {
+        await api.close();
+      }
+    }
+    return seen;
+  },
+
+  // Plain assignments of operator expressions, as statements and as values:
+  // the assignment, its target and its value, by node and by position, and
+  // the value's contextual type.
+  async 'assignment-statements'() {
+    const sources = {
+      numbers: "'use tsover'; let a = 1; let x = 0; x = a + 1;\n",
+      used: "'use tsover'; let a = 1; let x = 0; export const value = (x = a + 1);\n",
+      narrowed:
+        "'use tsover'; let y = 1 as 1 | 2 | 3; if (y === 2) y = y + 1; export const after = y;\n",
+      vectors: `${V}export function f(a: V) { 'use tsover'; let x = a; x = a + a; return x; }\n`,
+      // What the stock checker answers for the overloaded operator.
+      vectorsControl: `${V}declare function add(a: V, b: V): V;\nexport function f(a: V) { let x = a; x = add(a, a); return x; }\n`,
+    };
+    const seen = {};
+    const describe = async ({ program, checker }, name, text) => {
+      const sourceFile = await program.getSourceFile(name);
+      const assignments = nodes(sourceFile, BINARY).filter(
+        (node) => node.operatorToken.kind === EQUALS,
+      );
+      const asked = assignments.flatMap((node) => [
+        node,
+        node.left,
+        node.operatorToken,
+        node.right,
+      ]);
+      const statement = nodes(sourceFile, EXPRESSION_STATEMENT).at(-1);
+      const types = async (found) => Promise.all(found.map((type) => typeText(checker, type)));
+      const at = assignments[0];
+      return [
+        await types(await checker.getTypeAtLocation(asked)),
+        await typeText(checker, await checker.getTypeAtLocation(statement.expression)),
+        await types(
+          await checker.getTypeAtPosition(name, [
+            text.indexOf(' = ', at.pos) - 1,
+            text.indexOf(' = ', at.pos) + 1,
+          ]),
+        ),
+        await typeText(checker, await checker.getContextualType(at.right)),
+        (await program.getSemanticDiagnostics(name)).map((d) => [d.code, d.pos]),
+      ];
+    };
+    for (const [label, text] of Object.entries(sources)) {
+      seen[label] = await run((snapshot, project) => describe(project, file, text), { text });
+    }
+    // The same in a checked JavaScript file.
+    const script = path.join(cwd, 'b.js');
+    const js = "'use tsover'; let a = 1; let x = 0; x = a + 1; export const value = (x = a + 2);\n";
+    seen.js = await run((snapshot, project) => describe(project, script, js), {
+      text: PLAIN,
+      options: { allowJs: true, checkJs: true },
+      more: { [script]: js },
+    });
+    return seen;
+  },
+
+  // An operator expression inside the target of a compound assignment, and
+  // the target itself, by node and by position; `control` is what the stock
+  // checker answers for the overloaded operator written as a call.
+  async 'compound-targets'() {
+    const declarations = `${V.replace('V {', 'V { index: number;')}declare const a: V;\ndeclare const list: number[];\ndeclare function add(a: V, b: V): V;\n`;
+    const seen = {};
+    for (const [label, body] of [
+      ['operator', "export function f() { 'use tsover'; list[(a + a).index] += 1; }\n"],
+      ['control', 'export function f() { list[(add(a, a)).index] += 1; }\n'],
+    ]) {
+      const text = declarations + body;
+      seen[label] = await run(
+        async (snapshot, { program, checker }) => {
+          const sourceFile = await program.getSourceFile(file);
+          const inList = nodes(sourceFile).filter((node) => node.end > text.indexOf('list['));
+          const inner = inList.find((node) => node.kind === PARENTHESIZED).expression;
+          const access = inList.find((node) => node.kind === PROPERTY_ACCESS);
+          const target = inList.find((node) => node.kind === ELEMENT_ACCESS);
+          const index = text.indexOf('index]');
+          return [
+            await Promise.all(
+              (await checker.getTypeAtLocation([inner, access, target])).map((t) =>
+                typeText(checker, t),
+              ),
+            ),
+            await typeText(checker, await checker.getTypeAtPosition(file, index)),
+            (await checker.getSymbolAtPosition(file, index))?.name ?? null,
+            await typeText(checker, await checker.getTypeAtPosition(file, text.indexOf('list['))),
+            (await program.getSemanticDiagnostics(file)).map((d) => d.code),
+          ];
+        },
+        { text },
+      );
+    }
+    return seen;
   },
 
   // Contextual types in and around operator expressions.

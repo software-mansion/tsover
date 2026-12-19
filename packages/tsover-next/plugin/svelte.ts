@@ -18,19 +18,30 @@ export interface ScriptBlock {
 }
 
 /**
+ * A `<script>` element, whose attribute values may hold a `>`
+ * (`generics="T extends Record<string, unknown>"`), or a comment, in which
+ * a `<script>` is text.
+ */
+const element = /<!--[\s\S]*?-->|<script\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/script\s*>/g;
+
+/**
  * The `<script>` blocks of a Svelte component (its instance script and its
  * module script) that have a `'use tsover'`, in order. A script loaded with
  * `src` is a module of its own.
  */
 export function svelteScripts(code: string): ScriptBlock[] {
   const blocks: ScriptBlock[] = [];
-  for (const found of code.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)) {
-    const [element, attributes = '', body = ''] = found;
-    if (!body.includes('use tsover') || /\bsrc=/.test(attributes)) {
+  for (const found of code.matchAll(element)) {
+    const [whole, attributes, body] = found;
+    if (attributes === undefined || body === undefined) {
       continue;
     }
-    const start = found.index + element.length - '</script>'.length - body.length;
-    const typescript = /\blang=["']?(ts|typescript)\b/.test(attributes);
+    if (!body.includes('use tsover') || /\ssrc\s*=/.test(` ${attributes}`)) {
+      continue;
+    }
+    const start =
+      found.index + whole.length - whole.slice(whole.lastIndexOf('</')).length - body.length;
+    const typescript = /(?:^|\s)lang\s*=\s*["']?(ts|typescript)\b/.test(attributes);
     blocks.push({ start, end: start + body.length, lang: typescript ? 'ts' : 'js' });
   }
   return blocks;

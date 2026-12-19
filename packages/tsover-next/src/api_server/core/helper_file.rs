@@ -1,0 +1,316 @@
+//! tsover's declarations ([`GLOBALS`]: the helpers the rewritten files call,
+//! the `__tsover` namespace, ...) in a file of their own, which only the
+//! checked snapshots have. Their file system layer holds it, and every
+//! rewritten file references it (`/// <reference path>`), so it is part of
+//! exactly the programs tsover rewrites files of. The libraries, and the plain
+//! snapshots, are the stock server's, byte for byte.
+//!
+//! The stock server cannot be given a root file the client does not list,
+//! so the reference is what brings the file in: a directive tsover writes
+//! into the rewrite in front of the user's text, after a `#!` line, where the
+//! compiler reads directives. Nothing of the file reaches the client: answers
+//! lose its name, the handles of its nodes and its diagnostics, and the
+//! symbols only it declares (see [`super::helpers`]).
+
+use super::*;
+use crate::upstream::GLOBALS;
+use std::sync::OnceLock;
+
+/// The name of the file in its directory.
+const NAME: &str = "tsover-helpers.d.ts";
+
+/// A binary expression, where the checker answers its unknown signature:
+/// what the stock checker answers for an operator expression, whose rewrite
+/// is a call. The binary expressions of a rewritten file may not answer it
+/// (the value of an assignment the rewrite makes, `x += __tsover.any`,
+/// has a signature of its own), so tsover asks here.
+const UNKNOWN_SIGNATURE: &str = "declare enum __tsover_unknown_signature { at = 0 | 0 }\n";
+
+/// Where the checked snapshots have tsover's declarations.
+pub(super) struct HelperFile {
+    /// Its path, with forward slashes.
+    name: String,
+    /// The directive that references it, with the line break after it.
+    reference: String,
+}
+
+impl HelperFile {
+    /// The file in `dir`, a directory of tsover's that no program has
+    /// files in.
+    pub(super) fn new(dir: &str) -> Self {
+        let name = format!("{}/{NAME}", dir.trim_end_matches(['/', '\\']));
+        Self {
+            reference: format!("/// <reference path=\"{name}\" />\n"),
+            name,
+        }
+    }
+
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// [`GLOBALS`], then [`UNKNOWN_SIGNATURE`].
+    pub(super) fn text() -> Arc<str> {
+        static TEXT: OnceLock<Arc<str>> = OnceLock::new();
+        TEXT.get_or_init(|| Arc::from(format!("{GLOBALS}\n{UNKNOWN_SIGNATURE}")))
+            .clone()
+    }
+
+    /// `transformed`, the rewrite of `original`, with the reference to the
+    /// file in front of the user's text.
+    pub(super) fn referenced_by(&self, original: &str, transformed: Transformed) -> Transformed {
+        insert(transformed, directives_start(original), &self.reference)
+    }
+}
+
+/// Where a file's leading comments start: after a `#!` line, which only the
+/// very start of a file may hold.
+fn directives_start(text: &str) -> u32 {
+    if !text.starts_with("#!") {
+        return 0;
+    }
+    let Some(end) = text.find(['\n', '\r', '\u{2028}', '\u{2029}']) else {
+        return text.len() as u32;
+    };
+    let rest = &text[end..];
+    let line_break = if rest.starts_with("\r\n") {
+        2
+    } else {
+        rest.chars().next().map_or(0, char::len_utf8)
+    };
+    (end + line_break) as u32
+}
+
+/// `transformed` with `text` inserted at the original offset `at`, ahead of
+/// any rewrite that starts there. (`crate::bind` inserts its statements the
+/// same way.)
+fn insert(transformed: Transformed, at: u32, text: &str) -> Transformed {
+    let virtual_at = transformed.map.to_virtual_boundary(at);
+    let len = text.len() as u32;
+    let mut virtual_text = transformed.text;
+    virtual_text.insert_str(virtual_at as usize, text);
+    let shift = |range: std::ops::Range<u32>| {
+        if range.start >= virtual_at {
+            range.start + len..range.end + len
+        } else {
+            range
+        }
+    };
+    let rewrites = transformed
+        .rewrites
+        .into_iter()
+        .map(|rewrite| Rewrite {
+            helper: shift(rewrite.helper),
+            callee: shift(rewrite.callee),
+            read: rewrite.read.map(shift),
+            check: rewrite.check.map(shift),
+            right_report: rewrite.right_report.map(shift),
+            views: rewrite.views.map(|view| view.map(shift)),
+            target: rewrite.target.map(|target| crate::mapping::Copied {
+                copy: shift(target.copy),
+                ..target
+            }),
+            end: if rewrite.end >= virtual_at {
+                rewrite.end + len
+            } else {
+                rewrite.end
+            },
+            ..rewrite
+        })
+        .collect();
+    Transformed {
+        text: virtual_text,
+        map: transformed.map.with_insertion(at, virtual_at, len),
+        rewrites,
+    }
+}
+
+/// Methods whose answer is a list of file names.
+const LISTS_FILES: &[&str] = &["getSourceFileNames"];
+
+impl Core {
+    /// Whether a file name is the helper file's.
+    pub(super) fn is_helper_file(&self, name: &str) -> bool {
+        let state = lock(&self.state);
+        Self::key_in(&state, name) == Self::key_in(&state, self.helpers.name())
+    }
+
+    /// The handle a request names the binary expression of
+    /// [`UNKNOWN_SIGNATURE`] by in the checked program of `project` in
+    /// `snap`.
+    pub(super) fn unknown_signature_stand_in(
+        &self,
+        up: &dyn Upstream,
+        snap: &Snap,
+        project: Option<&Value>,
+    ) -> Result<String, RpcError> {
+        let key = project.map(handle_key).unwrap_or_default();
+        if let Some(known) = lock(&snap.stand_ins).get(&key) {
+            return Ok(known.clone());
+        }
+        let name = self.helpers.name();
+        let mut request = json!({ "snapshot": snap.id, "project": project, "file": name });
+        Self::to_checked(snap, &mut request);
+        let bytes = source_bytes(&up.call("getSourceFile", &request)?)?
+            .ok_or_else(|| RpcError::new(format!("tsover: the server has no tree for {name}")))?;
+        let tree = encoded::decode(&bytes)
+            .map_err(|error| RpcError::new(format!("tsover: {name}: {error}")))?;
+        let index = tree
+            .nodes
+            .iter()
+            .position(|node| node.kind == encoded::KIND_BINARY_EXPRESSION)
+            .ok_or_else(|| RpcError::new(format!("tsover: {name} has no binary expression")))?;
+        let handle = format!("{index}.#{}", tree.node_id);
+        lock(&snap.stand_ins).insert(key, handle.clone());
+        Ok(handle)
+    }
+
+    /// Drops what an answer to `method` says about the helper file: its name
+    /// in a list of files, handles of its nodes, and diagnostics in it.
+    pub(super) fn hide_helper_file(&self, method: &str, value: &mut Value) {
+        if LISTS_FILES.contains(&method) {
+            if let Value::Array(names) = value {
+                names.retain(|name| !name.as_str().is_some_and(|name| self.is_helper_file(name)));
+            }
+            return;
+        }
+        if !self.mentions_helper_file(value) {
+            return;
+        }
+        let keys = HandleKeys::response(method);
+        edit_handles(value, keys, &mut |text| {
+            let path = parse_handle(text)?.path?;
+            self.is_helper_file(path).then_some(None)
+        });
+        self.drop_helper_diagnostics(value);
+    }
+
+    /// Whether the JSON of an answer may name the helper file: its name
+    /// without the directory, which every spelling of its path ends in.
+    fn mentions_helper_file(&self, value: &Value) -> bool {
+        match value {
+            Value::String(text) => text.contains(NAME),
+            Value::Array(items) => items.iter().any(|item| self.mentions_helper_file(item)),
+            Value::Object(object) => object.values().any(|item| self.mentions_helper_file(item)),
+            _ => false,
+        }
+    }
+
+    /// Diagnostics in the helper file, or about a declaration of the user's
+    /// that conflicts with one of the helper file (related information in
+    /// it), wherever lists of them are.
+    fn drop_helper_diagnostics(&self, value: &mut Value) {
+        match value {
+            Value::Array(items) => {
+                items.retain(|item| {
+                    let in_helpers = |item: &Value| {
+                        item.get("fileName")
+                            .and_then(Value::as_str)
+                            .is_some_and(|name| self.is_helper_file(name))
+                    };
+                    let related = item.get("relatedInformation").and_then(Value::as_array);
+                    !in_helpers(item) && !related.into_iter().flatten().any(in_helpers)
+                });
+                items
+                    .iter_mut()
+                    .for_each(|item| self.drop_helper_diagnostics(item));
+            }
+            Value::Object(object) => object
+                .values_mut()
+                .for_each(|item| self.drop_helper_diagnostics(item)),
+            _ => {}
+        }
+    }
+}
+
+/// Rewrites the handles under handle keys: `edit` answers `None` to leave a
+/// handle, `Some(Some(new))` to replace it, and `Some(None)` to drop it (a
+/// single handle becomes null, one in a list leaves it).
+fn edit_handles(
+    value: &mut Value,
+    keys: HandleKeys,
+    edit: &mut impl FnMut(&str) -> Option<Option<String>>,
+) {
+    fn handles(value: &mut Value, edit: &mut impl FnMut(&str) -> Option<Option<String>>) {
+        match value {
+            Value::String(text) => match edit(text) {
+                Some(Some(mapped)) => *text = mapped,
+                Some(None) => *value = Value::Null,
+                None => {}
+            },
+            Value::Array(items) => items.retain_mut(|item| {
+                let Value::String(text) = item else {
+                    return true;
+                };
+                match edit(text) {
+                    Some(Some(mapped)) => {
+                        *text = mapped;
+                        true
+                    }
+                    Some(None) => false,
+                    None => true,
+                }
+            }),
+            _ => {}
+        }
+    }
+    fn walk(
+        value: &mut Value,
+        keys: HandleKeys,
+        edit: &mut impl FnMut(&str) -> Option<Option<String>>,
+    ) {
+        match value {
+            Value::Array(items) => items.iter_mut().for_each(|item| walk(item, keys, edit)),
+            Value::Object(object) => {
+                for (key, item) in object.iter_mut() {
+                    if keys.contains(key) {
+                        handles(item, edit);
+                    }
+                    walk(item, keys, edit);
+                }
+            }
+            _ => {}
+        }
+    }
+    if keys.whole {
+        handles(value, edit);
+    }
+    walk(value, keys, edit);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directives_go_after_a_hashbang_line() {
+        assert_eq!(directives_start("'use tsover';"), 0);
+        assert_eq!(directives_start("#!/usr/bin/env node\nx"), 20);
+        assert_eq!(directives_start("#!node\r\nx"), 8);
+        assert_eq!(directives_start("#!node\u{2028}x"), 9);
+        assert_eq!(directives_start("#!node"), 6);
+    }
+
+    #[test]
+    fn the_reference_shifts_the_rewrite() {
+        let text = "#!node\n'use tsover'; const x = 1; const y = x + 2;\n";
+        let transformed = transform::transform(text, "a.ts", Mode::Check).unwrap();
+        let helpers = HelperFile::new("/t/");
+        let referenced = helpers.referenced_by(text, transformed.clone());
+        let len = helpers.reference.len() as u32;
+        assert_eq!(
+            referenced.text,
+            format!("#!node\n{}{}", helpers.reference, &transformed.text[7..])
+        );
+        assert_eq!(
+            referenced.rewrites[0].helper.start,
+            transformed.rewrites[0].helper.start + len
+        );
+        let plus = text.find('+').unwrap() as u32;
+        assert_eq!(
+            referenced.map.to_virtual(plus),
+            transformed.map.to_virtual(plus) + len
+        );
+        assert_eq!(referenced.map.to_original(3), 3);
+    }
+}

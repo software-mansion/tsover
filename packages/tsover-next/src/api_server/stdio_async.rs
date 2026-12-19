@@ -39,13 +39,9 @@ struct Shared {
     client_calls: Pending,
     /// Client IDs replaced on the way to the server, by the raw replacement.
     renamed: Mutex<HashMap<String, Value>>,
-    /// The methods of client requests forwarded to the server, by the raw ID
-    /// the server answers with: what its answer is to the client depends on
-    /// the method.
-    methods: Mutex<HashMap<String, String>>,
-    /// Methods and params of the `readFile` and `realpath` callbacks in
-    /// flight, by the server's request ID.
-    reads: Mutex<HashMap<String, (String, Value)>>,
+    /// The paths of the `readFile` callbacks in flight, by the server's
+    /// request ID.
+    reads: Mutex<HashMap<String, Value>>,
     /// The server's callbacks forwarded to the client and not answered yet,
     /// by raw ID. Its lock also orders forwarding against the client going
     /// away, after which the server's calls are refused.
@@ -103,12 +99,6 @@ impl Shared {
         wire::write_frame(&mut *lock(&self.client_out), body)
     }
 
-    /// Sends an answer to a request of `method` to the client, as the client
-    /// sees it.
-    fn answer_client(&self, method: &str, body: &[u8]) -> io::Result<()> {
-        self.to_client(&self.core.client_frame(method, body))
-    }
-
     fn to_server(&self, body: &[u8]) -> io::Result<()> {
         match &mut *lock(&self.server_in) {
             Some(server_in) => wire::write_frame(server_in, body),
@@ -119,7 +109,7 @@ impl Shared {
         }
     }
 
-    fn respond(&self, method: &str, id: &Value, result: Result<Payload, RpcError>) {
+    fn respond(&self, id: &Value, result: Result<Payload, RpcError>) {
         let message = match result {
             Ok(payload) => json!({ "jsonrpc": "2.0", "id": id, "result": payload.into_json() }),
             Err(error) => json!({
@@ -129,7 +119,7 @@ impl Shared {
             }),
         };
         let body = serde_json::to_vec(&message).expect("JSON values serialize");
-        let _ = self.answer_client(method, &body);
+        let _ = self.to_client(&body);
     }
 
     /// Sends a request with an ID of tsover's own and waits for its answer.
@@ -251,19 +241,16 @@ fn pump_server(shared: &Shared, mut server_out: impl BufRead) -> io::Result<()> 
                     let _ = sender.send(outcome(&body));
                     continue;
                 }
-                let original = lock(&shared.renamed).remove(id);
-                let method = lock(&shared.methods).remove(id).unwrap_or_default();
-                match original {
+                match lock(&shared.renamed).remove(id) {
                     Some(original) => {
                         let mut message: Value =
                             serde_json::from_slice(&body).unwrap_or(Value::Null);
                         message["id"] = original;
-                        shared.answer_client(
-                            &method,
+                        shared.to_client(
                             &serde_json::to_vec(&message).expect("JSON values serialize"),
                         )?;
                     }
-                    None => shared.answer_client(&method, &body)?,
+                    None => shared.to_client(&body)?,
                 }
             }
             Some(id) if envelope.has_method => {
@@ -273,26 +260,21 @@ fn pump_server(shared: &Shared, mut server_out: impl BufRead) -> io::Result<()> 
                     shared.refuse_callback(id);
                     continue;
                 }
-                // A callback. Remember what a readFile or realpath asks for,
-                // to learn the contents the client supplies and to answer the
-                // server as it asked.
-                let reads = |name: &[u8]| body.windows(name.len()).any(|window| window == name);
-                if reads(b"\"readFile\"") || reads(b"\"realpath\"") {
+                // A callback. Remember what a readFile asks for, to learn the
+                // contents the client supplies.
+                let name = b"\"readFile\"";
+                if body.windows(name.len()).any(|window| window == name) {
                     if let Ok(message) = serde_json::from_slice::<Value>(&body) {
-                        let method = message.get("method").and_then(Value::as_str);
-                        if let Some(method @ ("readFile" | "realpath")) = method {
+                        if message.get("method").and_then(Value::as_str) == Some("readFile") {
                             let path = message.get("params").cloned().unwrap_or(Value::Null);
-                            lock(&shared.reads).insert(id.clone(), (method.to_string(), path));
+                            lock(&shared.reads).insert(id.clone(), path);
                         }
                     }
                 }
                 callbacks.insert(id.clone());
-                shared.to_client(&shared.core.callback_frame(&body))?;
+                shared.to_client(&body)?;
             }
-            Some(id) => {
-                let method = lock(&shared.methods).remove(id).unwrap_or_default();
-                shared.answer_client(&method, &body)?
-            }
+            Some(_) => shared.to_client(&body)?,
             None => shared.to_client(&body)?,
         }
     }
@@ -362,13 +344,9 @@ fn serve(shared: &Arc<Shared>, workers: &Workers, id: &str, body: Vec<u8>) -> io
             );
             let original = std::mem::replace(&mut message["id"], json!(alias));
             lock(&shared.renamed).insert(format!("\"{alias}\""), original);
-            lock(&shared.methods).insert(format!("\"{alias}\""), method);
             shared.to_server(&serde_json::to_vec(&message).expect("JSON values serialize"))
         }
-        Route::Pass => {
-            lock(&shared.methods).insert(id.to_string(), method);
-            shared.to_server(&body)
-        }
+        Route::Pass => shared.to_server(&body),
         Route::Handle => {
             let shared = shared.clone();
             let id = match message.get("id").cloned().unwrap_or(Value::Null) {
@@ -379,7 +357,7 @@ fn serve(shared: &Arc<Shared>, workers: &Workers, id: &str, body: Vec<u8>) -> io
             shared.start_request();
             workers.run(Box::new(move || {
                 let result = shared.core.handle(&*shared, &method, params);
-                shared.respond(&method, &id, result);
+                shared.respond(&id, result);
                 shared.finished();
             }));
             Ok(())
@@ -397,19 +375,14 @@ fn pump_client(shared: &Arc<Shared>, client_in: Box<dyn Read + Send>) -> io::Res
         };
         match (&envelope.id, envelope.has_method) {
             // A request with a null ID is not answered, by the server either.
-            (Some(id), true) if id == "null" => {
-                shared.to_server(&shared.core.server_frame(&body))?
-            }
+            (Some(id), true) if id == "null" => shared.to_server(&body)?,
             (Some(id), true) if !is_valid_id(id) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("invalid request ID {id}: it must be an integer or a string"),
                 ))
             }
-            (Some(id), true) => {
-                let body = shared.core.server_frame(&body).into_owned();
-                serve(shared, &workers, id, body)?
-            }
+            (Some(id), true) => serve(shared, &workers, id, body)?,
             // The client's answer to a callback.
             (Some(id), false) => {
                 if let Some(sender) = lock(&shared.client_calls).remove(id) {
@@ -418,27 +391,14 @@ fn pump_client(shared: &Arc<Shared>, client_in: Box<dyn Read + Send>) -> io::Res
                 }
                 lock(&shared.callbacks).remove(id);
                 let read = lock(&shared.reads).remove(id);
-                let Some((method, path)) = read else {
-                    shared.to_server(&body)?;
-                    continue;
-                };
-                let Ok(mut message) = serde_json::from_slice::<Value>(&body) else {
-                    shared.to_server(&body)?;
-                    continue;
-                };
-                let Some(result) = message.get_mut("result") else {
-                    shared.to_server(&body)?;
-                    continue;
-                };
-                let changed = shared.core.callback_answer(&method, &path, result);
-                if method == "readFile" {
-                    shared.core.observe_read_file(&path, result);
+                if let Some(path) = read {
+                    if let Ok(message) = serde_json::from_slice::<Value>(&body) {
+                        if let Some(result) = message.get("result") {
+                            shared.core.observe_read_file(&path, result);
+                        }
+                    }
                 }
-                match changed {
-                    true => shared
-                        .to_server(&serde_json::to_vec(&message).expect("JSON values serialize"))?,
-                    false => shared.to_server(&body)?,
-                }
+                shared.to_server(&body)?
             }
             _ => shared.to_server(&body)?,
         }
@@ -461,7 +421,6 @@ pub fn run(
         pending: Mutex::new(HashMap::new()),
         client_calls: Mutex::new(HashMap::new()),
         renamed: Mutex::new(HashMap::new()),
-        methods: Mutex::new(HashMap::new()),
         reads: Mutex::new(HashMap::new()),
         callbacks: Mutex::new(HashSet::new()),
         closed: AtomicBool::new(false),

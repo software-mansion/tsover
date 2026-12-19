@@ -16,9 +16,9 @@ import {
   type Request,
   type SourceMap,
 } from './client.ts';
-import { compose } from './compose.ts';
+import { beneath, compose, soleContent } from './compose.ts';
 import { type ScriptBlock, svelteScripts } from './svelte.ts';
-import { sourceScripts, type VueCompiler, type VueParse, vueParser } from './vue.ts';
+import { sourceScripts, type VueParse, vueParser } from './vue.ts';
 import type { LoaderOptions } from './loader.ts';
 import type {
   EsbuildPlugin,
@@ -125,17 +125,24 @@ function queryLang(id: string): string | undefined {
   return undefined;
 }
 
-/** A rewritten module and its source map back to the code it was given. */
+/**
+ * A rewritten module, its source map back to the code it was given, and
+ * the helpers it calls.
+ */
 interface Rewritten {
   code: string;
   map: SourceMap;
+  helpers: string[];
 }
 
 /**
  * How a bundler loads a module, in the transform server's terms, and, for a
  * component, which part of it is a script in which language.
  */
-type Loading = Pick<Request, 'moduleKind' | 'typeOnlyEsm' | 'lang' | 'block' | 'bound'>;
+type Loading = Pick<
+  Request,
+  'moduleKind' | 'bindAs' | 'typeOnlyEsm' | 'lang' | 'block' | 'bound' | 'runtime'
+>;
 
 /** What every bundler's adapter shares. */
 interface Core {
@@ -214,7 +221,7 @@ function core(options: TsOverPluginOptions): Core {
     if (answer.code === undefined || answer.map === undefined) {
       return null;
     }
-    return { code: answer.code, map: answer.map };
+    return { code: answer.code, map: answer.map, helpers: answer.helpers ?? [] };
   };
 
   return { transformInclude, excluded, rewrite, close: () => client.close(), root };
@@ -270,34 +277,81 @@ const factory: UnpluginFactory<TsOverPluginOptions | undefined> = (
     const loaderOptions: LoaderOptions = {
       async transform(code, id, map, moduleType, warn) {
         const result = isComponent(fileOf(id))
-          ? await component(code, id, warn)
+          ? await component.rewrite(code, id, warn)
           : await rewrite(code, id, { moduleKind: webpackModuleKind(moduleType) }, warn);
         return result && { code: result.code, map: compose(result.map, map) };
       },
     };
+    // vue-loader compiles a block from the rewritten component and maps it
+    // there, whatever map the component came with; this takes the block's
+    // map, after every other loader, back to the component as written.
+    // vue-loader's pitcher puts this loader in a block's request more than
+    // once, so it only takes a map that still describes the rewrite.
+    const afterOptions: LoaderOptions = {
+      async transform(code, id, map) {
+        const described = soleContent(map);
+        const made = described === undefined ? null : component.madeOf(fileOf(id), described);
+        return made ? { code, map: beneath(map, made.map) } : null;
+      },
+    };
     plugin[meta.framework] = ((compiler: WebpackCompiler) => {
-      compiler.options.module.rules.unshift({
-        enforce: 'pre',
-        use(data: { resource?: string | null; resourceQuery?: string }) {
-          const id = data.resource ? data.resource + (data.resourceQuery ?? '') : undefined;
-          const included =
-            id !== undefined && (isComponent(fileOf(id)) ? !excluded(id) : transformInclude(id));
-          return included ? [{ loader, ident, options: loaderOptions }] : [];
+      compiler.options.module.rules.unshift(
+        {
+          enforce: 'pre',
+          use(data: RuleData) {
+            const module = ruleId(data);
+            const included =
+              module !== undefined &&
+              (isComponent(fileOf(module)) ? !excluded(module) : transformInclude(module));
+            return included ? [{ loader, ident, options: loaderOptions }] : [];
+          },
         },
-      });
+        {
+          enforce: 'post',
+          use(data: RuleData) {
+            const module = ruleId(data);
+            const block =
+              module !== undefined && module.includes('?vue') && isComponent(fileOf(module));
+            return block ? [{ loader, ident: `${ident}-after`, options: afterOptions }] : [];
+          },
+        },
+      );
     }) as never;
   } else {
     // Rollup, and Vite and Rolldown after it, load every module as an ES
     // module unless its own syntax says otherwise, and Rolldown's TypeScript
     // transform keeps one with only type-only imports an ES module.
     const loading: Loading = { moduleKind: 'esm', typeOnlyEsm: true };
-    let serving = false;
-    const component = components(rewrite, root);
+    const rewriteComponent = components(rewrite, root);
+    // The last rewrite of each component, by file.
+    const made = new Map<string, Rewritten | null>();
+    const component = async (code: string, id: string, warn: (message: string) => void) => {
+      const result = await rewriteComponent(code, id, warn);
+      made.set(fileOf(id), result);
+      return result;
+    };
     const report = onceEach();
-    const compiler = (): VueCompiler => (serving ? 'vite serve' : 'vite build');
+    let vueLoad: VueLoad | undefined;
     plugin.vite = {
       configResolved(config) {
-        serving = config.command === 'serve';
+        const vue = config.plugins.find((candidate) => candidate.name === 'vite:vue');
+        vueLoad = typeof vue?.load === 'function' ? vue.load : vue?.load?.handler;
+      },
+      // plugin-vue loads a block of a component (its script, compiled, in a
+      // build) from the component as it compiled it, which is the rewrite,
+      // and maps it there; this takes the block's map back to the component
+      // as written.
+      async load(id, loadOptions) {
+        const block = vueLoad && /[?&]vue&type=(?:script|template)\b/.test(id);
+        const rewritten = block ? made.get(fileOf(id)) : undefined;
+        if (!rewritten) {
+          return null;
+        }
+        const loaded = await vueLoad!(id, loadOptions);
+        if (!loaded || typeof loaded !== 'object' || !loaded.map) {
+          return loaded;
+        }
+        return { code: loaded.code, map: beneath(loaded.map, rewritten.map) };
       },
       // plugin-vue tells what an edit changed by comparing the component as
       // it compiled it, which is the rewrite, with the file as it reads it.
@@ -308,7 +362,7 @@ const factory: UnpluginFactory<TsOverPluginOptions | undefined> = (
         const read = context.read;
         context.read = async () => {
           const code = await read();
-          return (await component(code, context.file, compiler(), () => {}))?.code ?? code;
+          return (await component(code, context.file, () => {}))?.code ?? code;
         };
       },
     };
@@ -317,9 +371,11 @@ const factory: UnpluginFactory<TsOverPluginOptions | undefined> = (
       const warnings: string[] = [];
       const warn = (message: string) => warnings.push(message);
       const result = isComponent(id)
-        ? await component(code, id, compiler(), warn)
+        ? await component(code, id, warn)
         : await rewrite(code, id, loading, warn);
-      report(id, warnings, (message) => this.warn(message));
+      // A Vue component's own pass has warned of its scripts' directives.
+      const block = /\.vue\?vue&type=script\b/.test(id);
+      report(id, block ? [] : warnings, (message) => this.warn(message));
       return result;
     };
   }
@@ -350,7 +406,6 @@ function components(rewrite: Core['rewrite'], root: string) {
   return async (
     code: string,
     id: string,
-    compiler: VueCompiler,
     warn: (message: string) => void,
   ): Promise<Rewritten | null> => {
     if (!code.includes('use tsover')) {
@@ -366,7 +421,7 @@ function components(rewrite: Core['rewrite'], root: string) {
         unseen('vue/compiler-sfc, which reads Vue components, is not installed.');
         return null;
       }
-      blocks = sourceScripts(parseVue(code, { filename: file }).descriptor, compiler);
+      blocks = sourceScripts(parseVue(code, { filename: file }).descriptor);
     } else if (file.endsWith('.svelte')) {
       blocks = svelteScripts(code);
     } else {
@@ -383,6 +438,8 @@ function components(rewrite: Core['rewrite'], root: string) {
     let map: SourceMap | undefined;
     // Where the blocks after a rewritten one have moved to.
     let shift = 0;
+    // What the scripts rewritten so far bind, in the module they all go to.
+    const bound = new Set<string>();
     for (const block of blocks) {
       const start = block.start + shift;
       const end = block.end + shift;
@@ -393,23 +450,22 @@ function components(rewrite: Core['rewrite'], root: string) {
         );
         sent = blank(current, block.misplaced[0] + shift, block.misplaced[1] + shift);
       }
-      // An earlier script's imports are in the same module.
-      const bound = [...new Set(current.match(/\b__tsover_(?:add|sub|mul|div|pow|mod)\b/g))];
       const request = {
         ...loading,
         lang: block.lang,
         block: [start, end] as [number, number],
-        bound,
+        bound: [...bound],
       };
       const result = await rewrite(sent, id, request, warn);
       if (result) {
+        result.helpers.forEach((helper) => bound.add(helper));
         result.map.sourcesContent = [current];
         map = map ? (compose(result.map, map) as SourceMap) : result.map;
         shift += result.code.length - sent.length;
         current = result.code;
       }
     }
-    return map ? { code: current, map } : null;
+    return map ? { code: current, map, helpers: [...bound] } : null;
   };
 }
 
@@ -422,17 +478,43 @@ function components(rewrite: Core['rewrite'], root: string) {
  */
 function vueLoaderComponents(component: ReturnType<typeof components>) {
   const made = new Map<string, { code: string; result: Promise<Rewritten | null> }>();
-  return (code: string, id: string, warn: (message: string) => void) => {
-    const file = fileOf(id);
-    let last = made.get(file);
-    if (last?.code !== code) {
-      const main = file === id;
-      last = { code, result: component(code, file, 'vue-loader', main ? warn : () => {}) };
-      made.set(file, last);
+  // The last few rewrites of each component. vue-loader says which one a
+  // block's map describes by the code in it, whichever request of the
+  // component came last.
+  const kept = new Map<string, Rewritten[]>();
+  const keep = (file: string, rewritten: Rewritten | null) => {
+    if (!rewritten) {
+      return;
     }
-    return last.result;
+    const rewrites = (kept.get(file) ?? []).filter((other) => other.code !== rewritten.code);
+    kept.set(file, [...rewrites, rewritten].slice(-keptRewrites));
+  };
+  return {
+    rewrite(code: string, id: string, warn: (message: string) => void) {
+      const file = fileOf(id);
+      let last = made.get(file);
+      if (last?.code !== code) {
+        const main = file === id;
+        const result = component(code, file, main ? warn : () => {});
+        // Before the loader that asked goes on, so before a later one asks
+        // what was made.
+        result.then(
+          (rewritten) => keep(file, rewritten),
+          () => {},
+        );
+        last = { code, result };
+        made.set(file, last);
+      }
+      return last.result;
+    },
+    /** The rewrite of the component `file` that made `code`, if one did. */
+    madeOf: (file: string, code: string): Rewritten | null =>
+      kept.get(file)?.find((rewritten) => rewritten.code === code) ?? null,
   };
 }
+
+/** How many rewrites of a component are kept for the maps of its blocks. */
+const keptRewrites = 4;
 
 /** `text` with spaces from `start` to `end`. */
 function blank(text: string, start: number, end: number): string {
@@ -474,15 +556,26 @@ function esbuildAdapter(options: TsOverPluginOptions = {}): EsbuildPlugin {
     name: 'tsover',
     setup(build: EsbuildBuild) {
       const { transformInclude, rewrite, close } = core(options);
+      const loading = esbuildLoading(build.initialOptions);
+      if (loading.runtime === esbuildRuntime) {
+        // The helpers of a module that `require`s them, as an ES module of
+        // its own, whose import of the runtime esbuild writes as an import.
+        build.onResolve({ filter: /^tsover:runtime$/ }, (args) => ({
+          path: args.resolveDir,
+          namespace: esbuildRuntime,
+        }));
+        build.onLoad({ filter: /.*/, namespace: esbuildRuntime }, (args) => ({
+          contents: `export { ${helperNames.join(', ')} } from ${JSON.stringify(runtime)};\n`,
+          loader: 'js',
+          resolveDir: args.path,
+        }));
+      }
       build.onLoad({ filter: /.*/, namespace: 'file' }, async (args) => {
         if (args.suffix || !transformInclude(args.path)) {
           return undefined;
         }
         const code = await readFile(args.path, 'utf8');
         const warnings: Array<{ text: string }> = [];
-        // esbuild takes both module kinds, but a `require` of a module it
-        // leaves out of an ES module bundle throws.
-        const loading = { moduleKind: esbuildModuleKind(build.initialOptions.format) };
         const result = await rewrite(code, args.path, loading, (text) => warnings.push({ text }));
         if (!result) {
           // Contents left unset: the next plugin, or esbuild, loads it.
@@ -515,10 +608,30 @@ const esbuildLoaders: Record<string, string> = {
   '.jsx': 'jsx',
 };
 
+/** The helpers the runtime exports. */
+const helperNames = ['add', 'sub', 'mul', 'div', 'pow', 'mod'].map((name) => `__tsover_${name}`);
+
+/** Where esbuild's ES module bundles take the helpers from: see below. */
+const esbuildRuntime = 'tsover:runtime';
+
 /**
- * The module kind of what esbuild writes, which is what a module that does
- * not say how it loads others is best bound as.
+ * How esbuild loads the modules it builds with `options`. Bundling, it takes
+ * each module as its syntax says, which the server judges the same way, so
+ * it is told nothing; but in an ES module bundle a `require` of a module
+ * left out of it (`external`) throws, so the helpers come from a module of
+ * the plugin's that imports them. Not bundling, it writes each module out
+ * as it is, in its output `format` if one is given.
  */
+function esbuildLoading(options: EsbuildBuild['initialOptions']): Loading {
+  if (options.bundle !== true) {
+    return { bindAs: esbuildModuleKind(options.format) };
+  }
+  const platform = options.platform ?? 'browser';
+  const format = options.format ?? { node: 'cjs', neutral: 'esm' }[platform] ?? 'iife';
+  return format === 'esm' ? { runtime: esbuildRuntime } : {};
+}
+
+/** The module kind of esbuild's output `format`. */
 function esbuildModuleKind(format: string | undefined): ModuleKind | undefined {
   if (format === 'esm') {
     return 'esm';
@@ -528,10 +641,22 @@ function esbuildModuleKind(format: string | undefined): ModuleKind | undefined {
 
 /** The part of esbuild's plugin build object the plugin uses. */
 interface EsbuildBuild {
-  initialOptions: { loader?: Record<string, string>; format?: string };
+  initialOptions: {
+    loader?: Record<string, string>;
+    format?: string;
+    bundle?: boolean;
+    platform?: string;
+  };
+  onResolve(
+    options: { filter: RegExp },
+    callback: (args: { resolveDir: string }) => { path: string; namespace: string },
+  ): void;
   onLoad(
     options: { filter: RegExp; namespace?: string },
-    callback: (args: { path: string; suffix?: string }) => Promise<object | undefined>,
+    callback: (args: {
+      path: string;
+      suffix?: string;
+    }) => Promise<object | undefined> | object | undefined,
   ): void;
   onEnd(callback: () => void): void;
 }
@@ -547,6 +672,21 @@ function webpackModuleKind(type: string | undefined): ModuleKind | undefined {
     return 'esm';
   }
   return type === 'javascript/dynamic' ? 'commonjs' : undefined;
+}
+
+/** plugin-vue's `load` hook. */
+type VueLoad = (id: string, options?: { ssr?: boolean }) => Promise<VueLoaded> | VueLoaded;
+type VueLoaded = string | { code: string; map?: unknown } | null | undefined;
+
+/** What webpack and Rspack tell a rule's `use` about a module. */
+interface RuleData {
+  resource?: string | null;
+  resourceQuery?: string;
+}
+
+/** The module id a rule is asked about. */
+function ruleId(data: RuleData): string | undefined {
+  return data.resource ? data.resource + (data.resourceQuery ?? '') : undefined;
 }
 
 /** The part of a webpack or Rspack compiler the loader is added to. */

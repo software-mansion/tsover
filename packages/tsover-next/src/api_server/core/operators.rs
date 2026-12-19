@@ -116,19 +116,37 @@ impl FilePair {
     pub(super) fn counterpart(&self, index: u32, role: Role) -> Option<u32> {
         match role {
             Role::Read => {
-                if let Some(read) = self.read_copy(index) {
+                if let Some(read) = self.read_copy(index).or_else(|| self.target_copy(index)) {
                     return Some(read);
                 }
             }
-            Role::Signature if self.rewrite_of(index).is_some() => {
-                return self.unknown_signature_site();
-            }
+            Role::Signature if self.has_unknown_signature(index) => return None,
             Role::Scope => return self.enclosing_counterpart(index),
             _ => {}
         }
         self.pairing
             .rewritten_of(index)
             .or_else(|| self.token_stand_in(index))
+    }
+
+    /// Whether the user's node at `index` is a binary expression the
+    /// rewrite made something else of: an operator expression, now a call,
+    /// or an assignment whose value it reads through one. The stock checker
+    /// answers the unknown signature for a binary expression, which no node
+    /// of the rewrite is sure to answer (see
+    /// `Core::unknown_signature_stand_in`).
+    pub(super) fn has_unknown_signature(&self, index: u32) -> bool {
+        let is_binary = |tree: &Decoded, index: u32| {
+            tree.nodes
+                .get(index as usize)
+                .is_some_and(|node| node.kind == KIND_BINARY_EXPRESSION)
+        };
+        is_binary(&self.user.tree, index)
+            && (self.rewrite_of(index).is_some()
+                || !self
+                    .pairing
+                    .rewritten_of(index)
+                    .is_some_and(|rewritten| is_binary(&self.rewritten, rewritten)))
     }
 
     /// The node that answers for an operator token the rewrite dropped: the
@@ -165,50 +183,79 @@ impl FilePair {
         }
     }
 
-    /// The copy of a node in the target of a compound assignment that the
-    /// rewrite reads the target from. The copy is the target's text
-    /// verbatim, and synthesized as far as the span map goes, so it is found
-    /// by its offset in it.
+    /// The copy of the target of a compound assignment that the rewrite
+    /// reads it from, for the target itself. Only the target is in write
+    /// position where the user wrote it; the nodes inside it are read there
+    /// as anywhere, and operator expressions among them are rewritten only
+    /// there in some copies. The copy may differ in length from the user's
+    /// text (a JSDoc cast in front, operators inside as rewritten), so it is
+    /// the outermost node of the target's kind that ends where it does.
     fn read_copy(&self, index: u32) -> Option<u32> {
         let (start, end) = *self.pairing.a_spans.get(index as usize)?;
-        let kind = self.user.tree.nodes[index as usize].kind;
+        let rewrite = self
+            .user
+            .file
+            .transformed
+            .rewrites
+            .iter()
+            .find(|rewrite| rewrite.site.compound && rewrite.site.left == (start..end))?;
+        self.outermost_within(
+            rewrite.read.as_ref()?,
+            self.user.tree.nodes[index as usize].kind,
+        )
+    }
+
+    /// The copy of the variable a plain assignment of an operator expression
+    /// writes once more after it (`x = <call>, x = ...`), for the variable:
+    /// that write is the compound-like one the stock checker sees, which
+    /// reads the variable's base type.
+    fn target_copy(&self, index: u32) -> Option<u32> {
+        let (start, end) = *self.pairing.a_spans.get(index as usize)?;
         let rewrite = self.user.file.transformed.rewrites.iter().find(|rewrite| {
-            rewrite.site.compound
-                && rewrite.site.left.start <= start
-                && end <= rewrite.site.left.end
+            rewrite.assigned
+                && rewrite
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.original == (start..end))
         })?;
-        let read = rewrite.read.as_ref()?;
-        let left = &rewrite.site.left;
-        if read.len() != left.len() {
-            return None;
-        }
-        let span = (
-            start - left.start + read.start,
-            end - left.start + read.start,
-        );
+        let copy = &rewrite.target.as_ref()?.copy;
+        self.outermost_within(copy, self.user.tree.nodes[index as usize].kind)
+    }
+
+    /// The outermost node of the rewritten tree of a kind that ends where
+    /// `range` does and starts in it.
+    fn outermost_within(&self, range: &std::ops::Range<u32>, kind: u32) -> Option<u32> {
         let found = self
             .pairing
             .b_spans
             .iter()
             .enumerate()
-            .find(|(at, b_span)| **b_span == span && self.rewritten.nodes[*at].kind == kind)?;
+            .filter(|(at, (start, end))| {
+                *end == range.end && range.start <= *start && self.rewritten.nodes[*at].kind == kind
+            })
+            .min_by_key(|(_, (start, _))| *start)?;
         Some(found.0 as u32)
     }
 
-    /// A node of the rewritten tree the checker answers about as it does
-    /// about an operator expression when asked for its signature (the
-    /// unknown signature): another binary expression, which is no call (an
-    /// `instanceof` is one). None when the rewrite has none: no other node
-    /// answers so, and the checker fails on the end-of-file token.
-    fn unknown_signature_site(&self) -> Option<u32> {
-        let tree = &self.rewritten;
-        (1..tree.nodes.len() as u32).find(|index| {
-            tree.nodes[*index as usize].kind == KIND_BINARY_EXPRESSION
-                && !tree
-                    .children(*index)
-                    .iter()
-                    .any(|child| tree.nodes[*child as usize].kind == KIND_INSTANCEOF_KEYWORD)
-        })
+    /// The value of the write [`Self::target_copy`] finds, if it is a plain
+    /// assignment, for the operator expression a plain assignment assigns:
+    /// there, the checker gives it the contextual type the stock checker
+    /// gives the user's.
+    pub(super) fn assigned_value_copy(&self, index: u32) -> Option<u32> {
+        let rewrite = self.rewrite_of(index).filter(|rewrite| rewrite.assigned)?;
+        let target = &rewrite.target.as_ref()?.original;
+        let user_target = (1..self.user.tree.nodes.len() as u32)
+            .find(|at| self.pairing.a_spans[*at as usize] == (target.start, target.end))?;
+        let copy = self.target_copy(user_target)?;
+        let write = self.rewritten.parent_of(copy)?;
+        match self.rewritten.children(write)[..] {
+            [_, operator, value]
+                if self.rewritten.nodes[operator as usize].kind == KIND_EQUALS_TOKEN =>
+            {
+                Some(value)
+            }
+            _ => None,
+        }
     }
 
     /// The contextual return type of a function (`getContextualReturnType`):
@@ -339,7 +386,7 @@ impl Core {
     pub(super) fn operator_answer(
         &self,
         up: &dyn Upstream,
-        snap: &Snap,
+        snap: &Arc<Snap>,
         project: Option<&Value>,
         method: &str,
         params: &Value,
@@ -368,6 +415,15 @@ impl Core {
             Ok(Some(json_result(self.handle(up, method, request)?)))
         };
         match method {
+            "getContextualType" if pair.assigned_value_copy(handle.index).is_some() => {
+                let copy = pair.assigned_value_copy(handle.index).unwrap_or_default();
+                let mut request = params.clone();
+                request["location"] = json!(format!("{copy}.#{}", pair.rewritten.node_id));
+                Self::to_checked(snap, &mut request);
+                let value = json_result(up.call(method, &request)?);
+                let fix = Fix::Walk(snap.clone(), project.cloned());
+                Ok(Some(self.finish(up, method, &request, &fix, value)?))
+            }
             "getContextualType" => match pair.contextual(handle.index) {
                 Contextual::Same => Ok(None),
                 Contextual::Nothing => Ok(Some(Value::Null)),
