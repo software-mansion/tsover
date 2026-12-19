@@ -534,6 +534,20 @@ async function sweepFound(session) {
 }
 
 /** Raw answers of the server that name a helper the user did not write. */
+/**
+ * Where the sweep is, for the message when a server stops answering: a
+ * request that is never answered leaves the process to end on its own.
+ */
+const progress = { server: '', program: '', sent: 0, last: [], done: false };
+process.on('exit', (code) => {
+  if (progress.done) return;
+  const which = progress.server === stockExe ? 'the stock server' : 'tsover';
+  console.error(
+    `sweep stopped (exit ${code}) with ${which} on program '${progress.program}' after ` +
+      `${progress.sent} requests; the last ones:\n  ${progress.last.join('\n  ')}`,
+  );
+});
+
 function watch(api, leaks, text) {
   const written = new Set(text.match(/__tsover[\w$]*/g) ?? []);
   const client = api.client;
@@ -546,6 +560,9 @@ function watch(api, leaks, text) {
     }
   };
   client.apiRequest = (method, params) => {
+    progress.sent += 1;
+    progress.last.push(`${method} ${(JSON.stringify(params) ?? '').slice(0, 300)}`);
+    if (progress.last.length > 6) progress.last.shift();
     const result = request(method, params);
     if (result instanceof Promise) return result.then((value) => (see(method, value), value));
     see(method, result);
@@ -584,6 +601,7 @@ async function sweep(exe, program) {
       files: [program.file],
     }),
   );
+  Object.assign(progress, { server: exe, program: program.name, sent: 0, last: [] });
   const api = new API({ tsserverPath: exe, cwd: dir });
   const leaks = [];
   watch(api, leaks, program.text);
@@ -666,4 +684,5 @@ for (const program of PROGRAMS) {
     if (!before.has(JSON.stringify(problem))) report.problems.push([program.name, ...problem]);
   }
 }
+progress.done = true;
 console.log(JSON.stringify(report));
