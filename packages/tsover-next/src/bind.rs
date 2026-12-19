@@ -240,6 +240,18 @@ fn insert(transformed: Transformed, at: u32, text: &str) -> Transformed {
             helper: shift(rewrite.helper),
             callee: shift(rewrite.callee),
             read: rewrite.read.map(shift),
+            check: rewrite.check.map(shift),
+            right_report: rewrite.right_report.map(shift),
+            views: rewrite.views.map(|view| view.map(shift)),
+            target: rewrite.target.map(|target| crate::mapping::Copied {
+                copy: shift(target.copy),
+                ..target
+            }),
+            end: if rewrite.end >= virtual_at {
+                rewrite.end + len
+            } else {
+                rewrite.end
+            },
             ..rewrite
         })
         .collect();
@@ -1139,6 +1151,13 @@ mod tests {
         assert_eq!(
             &result.text[callee.start as usize..callee.end as usize],
             "__tsover_add"
+        );
+        // The call ends where it did before the binding went in front of it.
+        let end = result.rewrites[0].end as usize;
+        assert!(
+            result.text[..end].ends_with("y)"),
+            "{}",
+            &result.text[..end]
         );
         // The binding maps to where it was inserted, the code after it to itself.
         assert_eq!(result.map.to_original(14), 13);
