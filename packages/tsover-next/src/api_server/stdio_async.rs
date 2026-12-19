@@ -253,6 +253,13 @@ fn pump_server(shared: &Shared, mut server_out: impl BufRead) -> io::Result<()> 
                     None => shared.to_client(&body)?,
                 }
             }
+            // A callback about tsover's own files, which the client is not
+            // asked about.
+            Some(id) if envelope.has_method && shared.core.is_own_callback(&body) => {
+                let id: Value = serde_json::from_str(id).unwrap_or(Value::Null);
+                let answer = json!({ "jsonrpc": "2.0", "id": id, "result": { "kind": "useOS" } });
+                shared.to_server(&serde_json::to_vec(&answer).expect("JSON values serialize"))?;
+            }
             Some(id) if envelope.has_method => {
                 let mut callbacks = lock(&shared.callbacks);
                 if shared.client_closed.load(Ordering::Acquire) {

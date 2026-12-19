@@ -83,6 +83,11 @@ fn client(mode: &str, scenario: &str, project: &str, options: Value) -> Value {
 /// One of the small cases of `tests/fixtures/api-client/cases.mjs`, in a
 /// scratch directory of its own.
 fn case_with(mode: &str, exe: &Path, name: &str) -> Value {
+    case_in(mode, exe, name, &[])
+}
+
+/// [`case_with`], with environment variables for the client and the server.
+fn case_in(mode: &str, exe: &Path, name: &str, env: &[(&str, &Path)]) -> Value {
     let which = if exe == stock() { "stock" } else { "tsover" };
     let directory = scratch(&format!("api-case-{name}-{mode}-{which}"));
     let script = fixture("api-client").join("cases.mjs");
@@ -92,6 +97,7 @@ fn case_with(mode: &str, exe: &Path, name: &str) -> Value {
         .arg(exe)
         .arg(name)
         .arg(&directory)
+        .envs(env.iter().copied())
         .output()
         .expect("node runs");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -842,6 +848,87 @@ fn helper_names_the_user_writes_are_unknown() {
     assert_eq!(seen["all"], json!([[7017, 42], [2304, 73], [2304, 104]]));
 }
 
+/// The client's file system callbacks are asked nothing about tsover's own
+/// files, and a request that names the helper file is answered as for any
+/// file not in the program.
+#[test]
+fn the_helper_file_is_out_of_the_clients_reach() {
+    let cache = scratch("api-helper-cache");
+    let env = [("TSOVER_CACHE_DIR", cache.as_path())];
+    for mode in MODES {
+        let tsover = case_in(mode, server(), "helper-path", &env);
+        assert_eq!(
+            tsover,
+            case_in(mode, stock(), "helper-path", &env),
+            "{mode}"
+        );
+        let direct = tsover["direct"].as_array().unwrap();
+        assert!(!direct.is_empty(), "{tsover}");
+        assert!(direct.iter().all(|seen| seen[0].is_null()), "{tsover}");
+    }
+}
+
+/// A project that does not follow references (`noResolve`) still has the
+/// helpers, and its config and roots are the user's.
+#[test]
+fn projects_that_do_not_resolve_references_keep_the_operators() {
+    let seen = same_as_stock("no-resolve", &MODES);
+    let gated = &seen["gated"];
+    assert_eq!(gated["type"], json!("number"));
+    assert_eq!(gated["semantic"], json!([]));
+    assert_eq!(gated["emit"][0], json!(false));
+    assert_eq!(gated["roots"], json!(["a.ts", "b.ts"]));
+    assert_eq!(
+        seen["options"]["program"],
+        json!([[5069, "tsconfig.json", 162]])
+    );
+}
+
+/// Synthetic programs that do not follow references have the helpers while
+/// they have rewrites, and only then.
+#[test]
+fn synthetic_programs_that_do_not_resolve_references_keep_the_operators() {
+    let seen = same_as_stock("no-resolve-programs", &MODES);
+    assert_eq!(seen[0], json!(["number", [[7017, 77]]]));
+    assert_eq!(seen[1], json!(["number", [[7017, 63]]]));
+}
+
+/// A global of the user's named like a helper is typed as the helper, which
+/// cannot be helped while the helpers are globals; the conflict is reported
+/// at the user's declaration (stock has none), without the helper file.
+#[test]
+fn globals_named_like_helpers_are_reported() {
+    for mode in MODES {
+        let stock = case_with(mode, stock(), "helper-collisions");
+        let tsover = case(mode, "helper-collisions");
+        for (label, at) in [("module", [92, 104]), ("script", [18, 30])] {
+            assert_eq!(stock[label]["semantic"], json!([]), "{mode}");
+            assert_eq!(
+                tsover[label],
+                json!({
+                    "semantic": [[2403, at[0], at[1], 0]],
+                    "emit": [true, [2403]],
+                    "helperFile": false,
+                }),
+                "{mode}"
+            );
+        }
+    }
+}
+
+/// Helper names written in any file of a project with rewrites are unknown
+/// as without tsover, diagnostics stay inside the files asked about, and
+/// noEmitOnError holds back emit for them.
+#[test]
+fn helper_names_written_beside_a_rewrite_are_unknown() {
+    let seen = same_as_stock("written-siblings", &MODES);
+    assert_eq!(seen["clean"], json!([]));
+    assert_eq!(seen["listed"], json!([]));
+    assert_eq!(seen["sibling"].as_array().unwrap().len(), 2, "{seen}");
+    assert_eq!(seen["types"], json!(["SymbolConstructor", "any"]));
+    assert_eq!(seen["emit"][0], json!(true));
+}
+
 #[test]
 fn global_members_named_like_helpers_are_not_listed() {
     let seen = same_as_stock("global-members", &MODES);
@@ -866,6 +953,29 @@ fn builds_without_operator_scopes_get_the_stock_orchestrator() {
             "{mode}: {error}"
         );
         assert!(error.contains("tsc --build"), "{mode}: {error}");
+    }
+}
+
+/// Whether a build needs tsover is decided on the files the client's
+/// `readFile` callback supplies, as the build reads them.
+#[test]
+fn builds_are_decided_on_the_clients_files() {
+    for mode in MODES {
+        let stock = case_with(mode, stock(), "build-callback");
+        assert_eq!(
+            stock,
+            json!({ "scoped": "created", "plain": "created", "runtime": "created" }),
+            "{mode}"
+        );
+        let tsover = case(mode, "build-callback");
+        assert_eq!(tsover["plain"], json!("created"), "{mode}");
+        for label in ["scoped", "runtime"] {
+            let error = tsover[label]["error"].as_str().unwrap_or_default();
+            assert!(
+                error.contains(&format!("{label}/lib/tsconfig.json")),
+                "{mode}: {tsover}"
+            );
+        }
     }
 }
 

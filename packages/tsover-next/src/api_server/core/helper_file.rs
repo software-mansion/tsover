@@ -8,9 +8,12 @@
 //! The stock server cannot be given a root file the client does not list,
 //! so the reference is what brings the file in: a directive tsover writes
 //! into the rewrite in front of the user's text, after a `#!` line, where the
-//! compiler reads directives. Nothing of the file reaches the client: answers
-//! lose its name, the handles of its nodes and its diagnostics, and the
-//! symbols only it declares (see [`super::helpers`]).
+//! compiler reads directives. A project that does not follow references
+//! (`noResolve`) lists the file among its roots instead: the checked layer
+//! has its config with the roots appended (see [`HelperFile::config_listing`]).
+//! Nothing of the file reaches the client: answers lose its name, the handles
+//! of its nodes and its diagnostics, and the symbols only it declares (see
+//! [`super::helpers`]).
 
 use super::*;
 use crate::upstream::GLOBALS;
@@ -28,6 +31,8 @@ const UNKNOWN_SIGNATURE: &str = "declare enum __tsover_unknown_signature { at = 
 
 /// Where the checked snapshots have tsover's declarations.
 pub(super) struct HelperFile {
+    /// Its directory.
+    dir: String,
     /// Its path, with forward slashes.
     name: String,
     /// The directive that references it, with the line break after it.
@@ -38,10 +43,12 @@ impl HelperFile {
     /// The file in `dir`, a directory of tsover's that no program has
     /// files in.
     pub(super) fn new(dir: &str) -> Self {
-        let name = format!("{}/{NAME}", dir.trim_end_matches(['/', '\\']));
+        let dir = dir.trim_end_matches(['/', '\\']).to_string();
+        let name = format!("{dir}/{NAME}");
         Self {
             reference: format!("/// <reference path=\"{name}\" />\n"),
             name,
+            dir,
         }
     }
 
@@ -49,11 +56,41 @@ impl HelperFile {
         &self.name
     }
 
+    /// The package manifest beside the file, where the compiler's search
+    /// for the package the file is in stops: it does not go on into
+    /// directories that are not tsover's, whose callbacks would go to the
+    /// client (see [`Core::is_own_callback`]).
+    pub(super) fn manifest(&self) -> (String, Arc<str>) {
+        (format!("{}/package.json", self.dir), Arc::from("{}"))
+    }
+
     /// [`GLOBALS`], then [`UNKNOWN_SIGNATURE`].
     pub(super) fn text() -> Arc<str> {
         static TEXT: OnceLock<Arc<str>> = OnceLock::new();
         TEXT.get_or_init(|| Arc::from(format!("{GLOBALS}\n{UNKNOWN_SIGNATURE}")))
             .clone()
+    }
+
+    /// A config's text with its root files set to `roots` and the helper
+    /// file: `files` and an empty `include` appended to its root object,
+    /// where they replace the config's own (the last of two keys wins), so
+    /// that everything else keeps its position. `None` when the text has no
+    /// root object.
+    pub(super) fn config_listing(&self, text: &str, roots: &[String]) -> Option<String> {
+        let (close, needs_comma) = root_object_end(text)?;
+        let files: Vec<&str> = roots
+            .iter()
+            .map(String::as_str)
+            .chain([self.name.as_str()])
+            .collect();
+        let comma = if needs_comma { ", " } else { " " };
+        let members = json!({ "files": files }).to_string();
+        let members = &members[1..members.len() - 1];
+        Some(format!(
+            "{}{comma}{members}, \"include\": [] {}",
+            &text[..close],
+            &text[close..]
+        ))
     }
 
     /// `transformed`, the rewrite of `original`, with the reference to the
@@ -79,6 +116,56 @@ fn directives_start(text: &str) -> u32 {
         rest.chars().next().map_or(0, char::len_utf8)
     };
     (end + line_break) as u32
+}
+
+/// Where the root object of a JSON text with comments ends (the offset of
+/// its `}`), and whether a member added there needs a comma in front: not
+/// after `{` or after a trailing comma.
+fn root_object_end(text: &str) -> Option<(usize, bool)> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    // The last byte outside strings and comments that is not white space.
+    let mut last = 0u8;
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => {
+                at += 1;
+                while at < bytes.len() && bytes[at] != b'"' {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+                last = b'"';
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'/') => {
+                while at < bytes.len() && bytes[at] != b'\n' {
+                    at += 1;
+                }
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                at = text[at + 2..]
+                    .find("*/")
+                    .map_or(bytes.len(), |end| at + 2 + end + 1);
+            }
+            b'{' | b'[' => {
+                if depth == 0 && bytes[at] == b'[' {
+                    return None;
+                }
+                depth += 1;
+                last = bytes[at];
+            }
+            b'}' | b']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some((at, !matches!(last, b'{' | b',')));
+                }
+                last = bytes[at];
+            }
+            byte if byte.is_ascii_whitespace() => {}
+            byte => last = byte,
+        }
+        at += 1;
+    }
+    None
 }
 
 /// `transformed` with `text` inserted at the original offset `at`, ahead of
@@ -135,6 +222,61 @@ impl Core {
         Self::key_in(&state, name) == Self::key_in(&state, self.helpers.name())
     }
 
+    /// Whether a request names the helper file (`file`, or among `files`),
+    /// which is not in the client's programs: the plain snapshot answers it,
+    /// as the stock server answers for any file not in the program.
+    pub(super) fn names_helper_file(&self, params: &Value) -> bool {
+        let files = params.get("files").and_then(Value::as_array);
+        let named: Vec<&Value> = params
+            .get("file")
+            .into_iter()
+            .chain(files.into_iter().flatten())
+            .filter(|file| self.mentions_helper_file(file))
+            .collect();
+        if named.is_empty() {
+            return false;
+        }
+        let state = lock(&self.state);
+        let helper = Self::key_in(&state, self.helpers.name());
+        named
+            .into_iter()
+            .any(|file| Self::document_key(&state, file).as_ref() == Some(&helper))
+    }
+
+    /// Whether a callback of the server's is about tsover's own files: the
+    /// helper file and what the compiler looks for beside it, which only
+    /// checked programs have. Its answer is then the server's own file
+    /// system (`useOS`), as without a callback; the client is not asked.
+    /// `raw` is the JSON of the callback's parameters, or of its message.
+    pub fn is_own_callback(&self, raw: &[u8]) -> bool {
+        // Most callbacks are about other paths, which do not have the
+        // directory's name.
+        let dir = &self.helpers.dir;
+        let marker = dir
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .as_bytes();
+        if marker.is_empty() || !raw.windows(marker.len()).any(|window| window == marker) {
+            return false;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(raw) else {
+            return false;
+        };
+        let params = match value.get("jsonrpc") {
+            Some(_) => value.get("params").unwrap_or(&Value::Null),
+            None => &value,
+        };
+        let Some(path) = params.as_str() else {
+            return false;
+        };
+        let state = lock(&self.state);
+        let dir = Self::key_in(&state, dir);
+        let key = Self::key_in(&state, path);
+        key.strip_prefix(&dir)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    }
+
     /// The handle a request names the binary expression of
     /// [`UNKNOWN_SIGNATURE`] by in the checked program of `project` in
     /// `snap`.
@@ -151,15 +293,18 @@ impl Core {
         let name = self.helpers.name();
         let mut request = json!({ "snapshot": snap.id, "project": project, "file": name });
         Self::to_checked(snap, &mut request);
+        // The errors do not name the file, which the client cannot open.
         let bytes = source_bytes(&up.call("getSourceFile", &request)?)?
-            .ok_or_else(|| RpcError::new(format!("tsover: the server has no tree for {name}")))?;
+            .ok_or_else(|| RpcError::new("tsover: the program has no helper declarations"))?;
         let tree = encoded::decode(&bytes)
-            .map_err(|error| RpcError::new(format!("tsover: {name}: {error}")))?;
+            .map_err(|error| RpcError::new(format!("tsover: the helper declarations: {error}")))?;
         let index = tree
             .nodes
             .iter()
             .position(|node| node.kind == encoded::KIND_BINARY_EXPRESSION)
-            .ok_or_else(|| RpcError::new(format!("tsover: {name} has no binary expression")))?;
+            .ok_or_else(|| {
+                RpcError::new("tsover: the helper declarations have no binary expression")
+            })?;
         let handle = format!("{index}.#{}", tree.node_id);
         lock(&snap.stand_ins).insert(key, handle.clone());
         Ok(handle)
@@ -196,24 +341,29 @@ impl Core {
         }
     }
 
-    /// Diagnostics in the helper file, or about a declaration of the user's
-    /// that conflicts with one of the helper file (related information in
-    /// it), wherever lists of them are.
+    /// Diagnostics in the helper file, and what others say about it (their
+    /// related information in it), wherever lists of them are. A
+    /// declaration of the user's that conflicts with one of the helper file
+    /// keeps its diagnostic: the program types the name as the helper file
+    /// does, which the user must learn of.
     fn drop_helper_diagnostics(&self, value: &mut Value) {
+        let in_helpers = |item: &Value| {
+            item.get("fileName")
+                .and_then(Value::as_str)
+                .is_some_and(|name| self.is_helper_file(name))
+        };
         match value {
             Value::Array(items) => {
-                items.retain(|item| {
-                    let in_helpers = |item: &Value| {
-                        item.get("fileName")
-                            .and_then(Value::as_str)
-                            .is_some_and(|name| self.is_helper_file(name))
-                    };
-                    let related = item.get("relatedInformation").and_then(Value::as_array);
-                    !in_helpers(item) && !related.into_iter().flatten().any(in_helpers)
-                });
-                items
-                    .iter_mut()
-                    .for_each(|item| self.drop_helper_diagnostics(item));
+                items.retain(|item| !in_helpers(item));
+                for item in items.iter_mut() {
+                    if let Some(related) = item
+                        .get_mut("relatedInformation")
+                        .and_then(Value::as_array_mut)
+                    {
+                        related.retain(|item| !in_helpers(item));
+                    }
+                    self.drop_helper_diagnostics(item);
+                }
             }
             Value::Object(object) => object
                 .values_mut()
@@ -289,6 +439,30 @@ mod tests {
         assert_eq!(directives_start("#!node\r\nx"), 8);
         assert_eq!(directives_start("#!node\u{2028}x"), 9);
         assert_eq!(directives_start("#!node"), 6);
+    }
+
+    #[test]
+    fn configs_list_the_roots_where_they_end() {
+        let helpers = HelperFile::new("/t");
+        let roots = ["/p/a.ts".to_string()];
+        let listed = |text: &str| helpers.config_listing(text, &roots);
+        let members = r#""files":["/p/a.ts","/t/tsover-helpers.d.ts"], "include": [] "#;
+        assert_eq!(listed("{}").unwrap(), format!("{{ {members}}}"));
+        assert_eq!(
+            listed("{ \"a\": { \"b\": \"}\" } }\n").unwrap(),
+            format!("{{ \"a\": {{ \"b\": \"}}\" }} , {members}}}\n")
+        );
+        // A trailing comma, and braces in comments and escaped quotes.
+        assert_eq!(
+            listed("{ \"a\": [1], /* } */ }// }").unwrap(),
+            format!("{{ \"a\": [1], /* }} */  {members}}}// }}")
+        );
+        assert_eq!(
+            listed("{ \"a\\\"}\": 1 // }\n}").unwrap(),
+            format!("{{ \"a\\\"}}\": 1 // }}\n, {members}}}")
+        );
+        assert_eq!(listed("[]"), None);
+        assert_eq!(listed("{ \"a\": 1"), None);
     }
 
     #[test]

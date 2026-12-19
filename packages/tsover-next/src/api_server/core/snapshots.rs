@@ -10,6 +10,11 @@ pub(super) struct NewSnap {
     pub host: HostTexts,
     /// The file the client asked to prepare auto-imports for.
     pub prepare: Option<Value>,
+    /// See [`Snap::programs`].
+    pub programs: Arc<HashMap<String, Value>>,
+    /// The IDs of the synthetic programs the request created, in the order
+    /// of its `createPrograms`.
+    pub created: Vec<Value>,
 }
 
 /// What a snapshot's programs hold, as [`Core::find_rewrites`] finds it.
@@ -30,18 +35,44 @@ pub(super) struct Base<'a> {
 }
 
 impl Core {
+    /// The root files of a project description, if its options set
+    /// `noResolve`.
+    fn unresolved_roots(project: &Value) -> Option<Vec<String>> {
+        let command_line = project.get("parsedCommandLine")?;
+        if command_line.pointer("/options/noResolve") != Some(&Value::Bool(true)) {
+            return None;
+        }
+        let names = command_line.get("fileNames")?.as_array()?;
+        Some(
+            names
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+        )
+    }
+
     pub(super) fn parse_projects(value: Option<&Value>) -> Vec<ProjectInfo> {
         value
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .map(|project| ProjectInfo {
+                config: project
+                    .get("configFileName")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                unresolved_roots: Self::unresolved_roots(project),
                 id: project.get("id").cloned().unwrap_or(Value::Null),
                 handle: project.get("handle").cloned().unwrap_or(Value::Null),
                 dirty: project
                     .get("dirty")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                options: project
+                    .pointer("/parsedCommandLine/options")
+                    .cloned()
+                    .unwrap_or(Value::Null),
             })
             .collect()
     }
@@ -85,6 +116,8 @@ impl Core {
             fs,
             host: HostTexts::default(),
             prepare: params.get("prepareAutoImports").cloned(),
+            programs: Self::programs_after(&Arc::default(), Some(&params), &response),
+            created: Self::created_programs(&response),
         };
         self.pair(up, &mut response, new, None)?;
         Ok(Payload::Json(response))
@@ -111,6 +144,8 @@ impl Core {
             fs,
             host,
             prepare: client_changes.get("prepareAutoImports").cloned(),
+            programs: Self::programs_after(&base.programs, Some(&client_changes), &response),
+            created: Self::created_programs(&response),
         };
         let base = Base {
             snap: &base,
@@ -141,11 +176,18 @@ impl Core {
                 HostTexts::default(),
             ),
         };
+        let programs = base.as_ref().map(|base| base.programs.clone());
         let new = NewSnap {
             projects,
             fs: ClientFs::default(),
             host,
             prepare: None,
+            programs: Self::programs_after(
+                &programs.unwrap_or_default(),
+                params.get("changes"),
+                &response,
+            ),
+            created: Self::created_programs(&response),
         };
         // The language server's changes are its own, so the checked
         // snapshot is made from the plain one.
@@ -190,6 +232,9 @@ impl Core {
             pins: HashMap::new(),
             used: Mutex::new(Vec::new()),
             stand_ins: Mutex::new(HashMap::new()),
+            written: Mutex::new(written::Written::default()),
+            programs: new.programs,
+            listed: HashSet::new(),
         };
         let previous = base.as_ref().map(|base| &**base.snap);
         let found = self
@@ -215,7 +260,7 @@ impl Core {
         if snap.is_paired() {
             let derived = match derive_from {
                 Some((base, changes)) if base.is_paired() => {
-                    self.derive_from_checked(up, &mut snap, base, changes)
+                    self.derive_from_checked(up, &mut snap, base, changes, &new.created)
                 }
                 _ => self.derive_from_plain(up, &mut snap, new.prepare),
             };
@@ -352,7 +397,12 @@ impl Core {
     /// Today it only depends on the file's own text: files without an
     /// operator scope stay as they are, and the rest are rewritten in
     /// [`Mode::Check`], referencing the helper file.
-    fn transform_of(&self, program: &[&str], name: &str, text: &str) -> Option<Transformed> {
+    pub(super) fn transform_of(
+        &self,
+        program: &[&str],
+        name: &str,
+        text: &str,
+    ) -> Option<Transformed> {
         let _ = program;
         if !self.is_user_source(name) || !transform::may_contain_scope(text) {
             return None;
@@ -362,8 +412,9 @@ impl Core {
     }
 
     /// The files the checked snapshot of `snap` has in place of the plain
-    /// one's, by path key: the rewrites of `projects`, and the helper file
-    /// they reference.
+    /// one's, by path key: the rewrites of `projects`, the helper file they
+    /// reference with its manifest, and the configs of those that list it as
+    /// a root.
     fn checked_files<'a>(
         &self,
         snap: &Snap,
@@ -371,22 +422,194 @@ impl Core {
     ) -> HashMap<String, (String, Option<Arc<str>>)> {
         let mut files = HashMap::new();
         for project in projects {
-            for (key, file) in snap
-                .files
-                .get(&handle_key(&project.handle))
-                .into_iter()
-                .flatten()
-            {
+            let Some(rewritten) = snap.files.get(&handle_key(&project.handle)) else {
+                continue;
+            };
+            for (key, file) in rewritten {
                 files.insert(
                     key.clone(),
                     (file.file_name.clone(), Some(file.layer_text())),
                 );
             }
+            if let Some((key, name, text)) = self.config_listing(snap, project) {
+                files.insert(key, (name, Some(Arc::from(text))));
+            }
         }
+        let state = lock(&self.state);
         let name = self.helpers.name().to_string();
-        let key = Self::key_in(&lock(&self.state), &name);
-        files.insert(key, (name, Some(HelperFile::text())));
+        files.insert(
+            Self::key_in(&state, &name),
+            (name, Some(HelperFile::text())),
+        );
+        let (manifest, text) = self.helpers.manifest();
+        files.insert(Self::key_in(&state, &manifest), (manifest, Some(text)));
         files
+    }
+
+    /// The client's entries of the synthetic programs of a snapshot that
+    /// `changes` (a request's) made from one with `base`'s, given the
+    /// server's answer.
+    fn programs_after(
+        base: &Arc<HashMap<String, Value>>,
+        changes: Option<&Value>,
+        response: &Value,
+    ) -> Arc<HashMap<String, Value>> {
+        let list = |key: &str| {
+            changes
+                .and_then(|changes| changes.get(key))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        };
+        let touched = ["createPrograms", "reconfigurePrograms", "removePrograms"]
+            .iter()
+            .any(|key| list(key).next().is_some());
+        if !touched {
+            return base.clone();
+        }
+        let mut programs = (**base).clone();
+        for id in list("removePrograms").filter_map(Value::as_str) {
+            programs.remove(id);
+        }
+        for (id, entry) in Self::created_programs(response)
+            .iter()
+            .zip(list("createPrograms"))
+        {
+            if let Some(id) = id.as_str() {
+                programs.insert(id.to_string(), entry.clone());
+            }
+        }
+        for entry in list("reconfigurePrograms") {
+            if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                programs.insert(id.to_string(), entry.clone());
+            }
+        }
+        Arc::new(programs)
+    }
+
+    /// The IDs of the synthetic programs a snapshot request created.
+    fn created_programs(response: &Value) -> Vec<Value> {
+        response
+            .pointer("/operation/createdPrograms")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Lists the helper file among the roots of the synthetic programs of
+    /// `snap` that do not follow references (`noResolve`) and have rewrites,
+    /// and takes it out of those that no longer do: in `changes`, the update
+    /// that makes the checked snapshot from one whose programs in `listed`
+    /// list it, and that creates the programs `created`. A program the
+    /// update creates or reconfigures gets it in the client's entry, another
+    /// one in an entry of `reconfigurePrograms` of its own.
+    fn list_helper_in_programs(
+        &self,
+        snap: &mut Snap,
+        changes: &mut Value,
+        listed: &HashSet<String>,
+        created: &[Value],
+    ) {
+        let needing: HashSet<String> = snap
+            .projects
+            .iter()
+            .filter(|project| project.config.is_none() && project.unresolved_roots.is_some())
+            .filter(|project| snap.files.contains_key(&handle_key(&project.handle)))
+            .filter_map(|project| project.id.as_str().map(str::to_string))
+            .collect();
+        if needing.is_empty() && listed.is_empty() {
+            return;
+        }
+        let helper = json!(self.helpers.name());
+        // Whether the entry of program `id` now lists the helper file.
+        let list = |id: &str, entry: &mut Value| {
+            let roots = entry.get_mut("rootFiles").and_then(Value::as_array_mut);
+            match roots {
+                Some(roots) if needing.contains(id) => {
+                    roots.push(helper.clone());
+                    true
+                }
+                _ => false,
+            }
+        };
+        let mut now = HashSet::new();
+        // Programs the update creates or reconfigures itself.
+        let mut handled = HashSet::new();
+        if let Some(entries) = changes
+            .get_mut("createPrograms")
+            .and_then(Value::as_array_mut)
+        {
+            for (entry, id) in entries.iter_mut().zip(created) {
+                if let Some(id) = id.as_str() {
+                    if list(id, entry) {
+                        now.insert(id.to_string());
+                    }
+                    handled.insert(id.to_string());
+                }
+            }
+        }
+        if let Some(entries) = changes
+            .get_mut("reconfigurePrograms")
+            .and_then(Value::as_array_mut)
+        {
+            for entry in entries.iter_mut() {
+                if let Some(id) = entry.get("id").and_then(Value::as_str).map(str::to_string) {
+                    if list(&id, entry) {
+                        now.insert(id.clone());
+                    }
+                    handled.insert(id);
+                }
+            }
+        }
+        // The others, if whether they list it changes.
+        let mut more = Vec::new();
+        for id in needing.union(listed) {
+            let exists = snap
+                .projects
+                .iter()
+                .any(|project| project.id.as_str() == Some(id.as_str()));
+            if handled.contains(id) || !exists {
+                continue;
+            }
+            if needing.contains(id) && listed.contains(id) {
+                now.insert(id.clone());
+                continue;
+            }
+            let Some(entry) = snap.programs.get(id) else {
+                continue;
+            };
+            let mut entry = entry.clone();
+            entry["id"] = json!(id);
+            if list(id, &mut entry) {
+                now.insert(id.clone());
+            }
+            more.push(entry);
+        }
+        if !more.is_empty() {
+            match changes
+                .get_mut("reconfigurePrograms")
+                .and_then(Value::as_array_mut)
+            {
+                Some(entries) => entries.extend(more),
+                None => changes["reconfigurePrograms"] = Value::Array(more),
+            }
+        }
+        snap.listed = now;
+    }
+
+    /// The config of a project that does not follow references, with the
+    /// helper file among its roots: its path key, name and text.
+    fn config_listing(
+        &self,
+        snap: &Snap,
+        project: &ProjectInfo,
+    ) -> Option<(String, String, String)> {
+        let roots = project.unresolved_roots.as_ref()?;
+        let name = project.config.as_ref()?;
+        let key = Self::key_in(&lock(&self.state), name);
+        let text = self.text_of(&snap.fs, &snap.host, &key, name)?;
+        let listed = self.helpers.config_listing(&text, roots)?;
+        Some((key, name.clone(), listed))
     }
 
     pub(super) fn clean_project_ids(snap: &Snap) -> Vec<Value> {
@@ -413,6 +636,7 @@ impl Core {
             snap.pins.insert(key, (name, text));
         }
         let mut changes = json!({ "fileSystem": { "kind": "layer", "files": layer } });
+        self.list_helper_in_programs(snap, &mut changes, &HashSet::new(), &[]);
         let ensure = Self::clean_project_ids(snap);
         if !ensure.is_empty() {
             changes["ensurePrograms"] = Value::Array(ensure);
@@ -436,7 +660,9 @@ impl Core {
         snap: &mut Snap,
         base: &Snap,
         mut changes: Value,
+        created: &[Value],
     ) -> Result<u64, RpcError> {
+        self.list_helper_in_programs(snap, &mut changes, &base.listed, created);
         let mut base_pins = base.pins.clone();
         let request = changes
             .get_mut("fileSystem")

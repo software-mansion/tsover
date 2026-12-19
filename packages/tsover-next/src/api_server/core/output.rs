@@ -338,15 +338,50 @@ impl Core {
         Ok(())
     }
 
+    /// `noEmitOnError` as the stock checker decides it: the diagnostics
+    /// tsover adds on names of the helper file the user wrote (see
+    /// [`super::written`]) hold the emit back as the checker's own do, and
+    /// are the emit's diagnostics then.
+    fn hold_back_for_written_helpers(
+        &self,
+        up: &dyn Upstream,
+        snap: &Snap,
+        project: Option<&Value>,
+        output: &mut Value,
+    ) -> Result<(), RpcError> {
+        let Some(project) = project else {
+            return Ok(());
+        };
+        let skipped = output.get("emitSkipped").and_then(Value::as_bool) == Some(true);
+        let gated = snap
+            .project(project)
+            .is_some_and(|info| info.option("noEmitOnError"));
+        if skipped || !gated {
+            return Ok(());
+        }
+        let added = self.written_helper_diagnostics(up, snap, project, None)?;
+        if added.is_empty() {
+            return Ok(());
+        }
+        output["emitSkipped"] = json!(true);
+        output["outputFiles"] = json!([]);
+        match output.get_mut("diagnostics").and_then(Value::as_array_mut) {
+            Some(diagnostics) => diagnostics.extend(added),
+            None => output["diagnostics"] = json!(added),
+        }
+        Ok(())
+    }
+
     /// Emit as the checked program decides it: whether `noEmitOnError`
     /// holds it back, and which files it writes, are the compiler's answer
-    /// for the program the user meant. JavaScript of rewritten files comes
-    /// from the plain program, and declaration maps point into the user's
-    /// text, also when the compiler skipped some outputs (`emitSkipped`
-    /// with the rest still returned). `emit` then writes what `emitToString`
-    /// returns, through the writer the client configured; like the stock
-    /// server, a file it cannot write is reported (TS5033) and the others
-    /// are still written.
+    /// for the program the user meant, with the diagnostics tsover adds
+    /// (see [`Self::hold_back_for_written_helpers`]). JavaScript of
+    /// rewritten files comes from the plain program, and declaration maps
+    /// point into the user's text, also when the compiler skipped some
+    /// outputs (`emitSkipped` with the rest still returned). `emit` then
+    /// writes what `emitToString` returns, through the writer the client
+    /// configured; like the stock server, a file it cannot write is reported
+    /// (TS5033) and the others are still written.
     pub(super) fn emit(
         &self,
         up: &dyn Upstream,
@@ -359,6 +394,7 @@ impl Core {
         Self::to_checked(snap, &mut checked);
         let mut output = json_result(up.call("emitToString", &checked)?);
         self.fix_emit_diagnostics(up, snap, project.as_ref(), &mut output)?;
+        self.hold_back_for_written_helpers(up, snap, project.as_ref(), &mut output)?;
         let skipped = output
             .get("emitSkipped")
             .and_then(Value::as_bool)

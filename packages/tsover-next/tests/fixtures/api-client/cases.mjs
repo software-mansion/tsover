@@ -128,12 +128,12 @@ const ELEMENT_ACCESS = 213;
 /** A file with one rewritten operator, and a declaration after it. */
 const PLAIN = "'use tsover'; export const sum = Math.PI + 2; export const after = 42;\n";
 
-/** A value as JSON, without the scratch directory in it. */
-function scrub(value) {
+/** A value as JSON, without the scratch directory (or `dir`) in it. */
+function scrub(value, dir = cwd, label = '<dir>') {
   const json = JSON.stringify(value);
-  const forward = cwd.split(path.sep).join('/');
+  const forward = dir.split(path.sep).join('/');
   return JSON.parse(
-    json.split(JSON.stringify(cwd).slice(1, -1)).join('<dir>').split(forward).join('<dir>'),
+    json.split(JSON.stringify(dir).slice(1, -1)).join(label).split(forward).join(label),
   );
 }
 
@@ -1601,6 +1601,225 @@ const cases = {
     );
   },
 
+  // A project that does not follow references (`noResolve`), so the
+  // rewritten file's reference to the helper file brings nothing in: the
+  // operator, diagnostics and emit, and what the client sees of the config
+  // and the project, also with an option error the program reports in the
+  // config.
+  async 'no-resolve'() {
+    const text = "'use tsover'; export const sum = Math.PI + 1;\n";
+    const ours = (name) => key(name).startsWith(key(cwd));
+    const located = (found) => found.map((d) => [d.code, d.fileName && base(d.fileName), d.pos]);
+    /** The type of the operator and the semantic diagnostics of a project. */
+    const operator = async ({ program, checker }) => {
+      const binary = nodes(await program.getSourceFile(file), BINARY)[0];
+      return [
+        await typeText(checker, await checker.getTypeAtLocation(binary)),
+        located(await program.getSemanticDiagnostics()),
+      ];
+    };
+    const seen = {};
+    for (const [label, options] of [
+      ['gated', { ...GATE, noResolve: true }],
+      ['options', { noResolve: true, mapRoot: 'maps' }],
+    ]) {
+      seen[label] = await run(
+        async (snapshot, { program, checker }, api, files) => {
+          const sourceFile = await program.getSourceFile(file);
+          const binary = nodes(sourceFile, BINARY)[0];
+          const emitted = await program.emitToString();
+          const project = await snapshot.getDefaultProjectForFile(file);
+          // An edit, then a config that follows references.
+          const edited = await snapshot.update({
+            ...layer({ [file]: text.replace('1;', '2;') }),
+            ensurePrograms: true,
+          });
+          const resolved = JSON.parse(files[config]);
+          resolved.compilerOptions.noResolve = false;
+          const resolving = await edited.update({
+            ...layer({ [config]: JSON.stringify(resolved) }),
+            ensurePrograms: true,
+          });
+          return {
+            type: await typeText(checker, await checker.getTypeAtLocation(binary)),
+            signature: await attempt(async () =>
+              checker.signatureToString(await checker.getResolvedSignature(binary)),
+            ),
+            semantic: located(await program.getSemanticDiagnostics()),
+            program: located(await program.getProgramDiagnostics()),
+            global: located(await program.getGlobalDiagnostics()),
+            config: located(await program.getConfigFileParsingDiagnostics()),
+            configFiles: (await program.getConfigFileNames()).map(base),
+            configText: (await program.getConfigSourceFile(config))?.text,
+            roots: project?.parsedCommandLine.fileNames.map(base),
+            names: (await program.getSourceFileNames()).filter(ours).map(base),
+            emit: [emitted.emitSkipped, names(emitted), emitted.diagnostics.map((d) => d.code)],
+            updates: [
+              await operator(edited.getProjects()[0]),
+              await operator(resolving.getProjects()[0]),
+            ],
+          };
+        },
+        { text, more: { [other]: 'export const b = 1 + 2;\n' }, options },
+      );
+    }
+    return seen;
+  },
+
+  // What the client sees of tsover's own files: every file system callback
+  // it is asked, and the answers to requests that name a helper file in
+  // tsover's cache (TSOVER_CACHE_DIR), as for a file not in the program.
+  async 'helper-path'() {
+    const cache = process.env.TSOVER_CACHE_DIR;
+    const asked = new Set();
+    const methods = 'directoryExists fileExists getAccessibleEntries readFile realpath stat';
+    const record = (method) => (name) => {
+      asked.add(`${method} ${name}`);
+      return serverFS.useOS;
+    };
+    const given = Object.fromEntries(methods.split(' ').map((method) => [method, record(method)]));
+    return run(
+      async (snapshot, { program, checker }) => {
+        await program.getSemanticDiagnostics();
+        await program.emitToString();
+        const direct = [];
+        // Its directories, without the locks taken while one is made.
+        const dirs = fs.readdirSync(cache).filter((dir) => !dir.startsWith('.'));
+        for (const dir of dirs.toSorted()) {
+          const helper = path.join(cache, dir, 'tsover-helpers.d.ts');
+          direct.push([
+            (await program.getSourceFile(helper))?.text.length ?? null,
+            await attempt(async () => !!(await program.getSourceFileMetadata(helper))),
+            await attempt(
+              async () => (await program.getSemanticDiagnostics([helper, file])).length,
+            ),
+            await attempt(async () =>
+              typeText(checker, await checker.getTypeAtPosition(helper, 0)),
+            ),
+          ]);
+        }
+        return scrub(scrub({ asked: [...asked].toSorted(), direct }), cache, '<cache>');
+      },
+      { text: PLAIN, api: { fs: callbacks(given) } },
+    );
+  },
+
+  // Synthetic programs that do not follow references: one an update of a
+  // snapshot with rewrites creates, the same once its file has no scope and
+  // once it has one again, and one the client creates on its own.
+  async 'no-resolve-programs'() {
+    const scoped = "'use tsover'; export const sum = Math.PI + 1;\n";
+    const unscoped = scoped.replace("'use tsover'; ", '');
+    const leak = 'export const leak = globalThis.__tsover_add;\n';
+    const created = [
+      { rootFiles: [other], compilerOptions: { noResolve: true, strict: true, target: 9 } },
+    ];
+    const describe = async (snapshot) => {
+      const { program, checker } = snapshot.getProjects().find((p) => !p.configFileName);
+      const binary = nodes(await program.getSourceFile(other), BINARY)[0];
+      return [
+        await typeText(checker, await checker.getTypeAtLocation(binary)),
+        (await program.getSemanticDiagnostics()).map((d) => [d.code, d.pos]),
+      ];
+    };
+    return run(async (snapshot, project, api) => {
+      const seen = [];
+      let current = await snapshot.update({
+        ...layer({ [other]: scoped + leak }),
+        createPrograms: created,
+      });
+      seen.push(await describe(current));
+      for (const text of [unscoped, scoped]) {
+        current = await current.update({
+          ...layer({ [other]: text + leak }),
+          ensurePrograms: true,
+        });
+        seen.push(await describe(current));
+      }
+      const own = await api.createSnapshot({
+        ...layer({ [other]: scoped + leak }),
+        createPrograms: created,
+      });
+      seen.push(await describe(own));
+      return seen;
+    });
+  },
+
+  // Globals of the user's named like a helper, in a module's global
+  // augmentation and in a script: the diagnostics and emit, and whether any
+  // of them names the helper file.
+  async 'helper-collisions'() {
+    const seen = {};
+    for (const [label, text, options] of [
+      [
+        'module',
+        `${PLAIN}declare global { var __tsover_add: number; }\nexport const leak = __tsover_add;\n`,
+        {},
+      ],
+      [
+        'script',
+        "'use tsover'; var __tsover_add = 42; const sum = Math.PI + 1; const leak = __tsover_add;\n",
+        { moduleDetection: 'legacy' },
+      ],
+    ]) {
+      seen[label] = await run(
+        async (snapshot, { program }) => {
+          const semantic = await program.getSemanticDiagnostics();
+          const emitted = await program.emitToString();
+          return {
+            semantic: semantic.map((d) => [d.code, d.pos, d.end, d.relatedInformation?.length]),
+            emit: [emitted.emitSkipped, emitted.diagnostics.map((d) => d.code)],
+            helperFile: JSON.stringify([semantic, emitted.diagnostics]).includes('tsover-helpers'),
+          };
+        },
+        { text, options: { ...GATE, ...options } },
+      );
+    }
+    return seen;
+  },
+
+  // Helper names written in a rewritten file and in an unscoped one beside
+  // it, under ES5 libraries, where `SymbolConstructor` is one of them: the
+  // diagnostics of one clean file, of the others and of the project, the
+  // types at the names, and emit under noEmitOnError.
+  async 'written-siblings'() {
+    const clean = path.join(cwd, 'c.ts');
+    const access = 'export const h = globalThis.__tsover_add;\n';
+    const sibling = `export type T = SymbolConstructor;\n${access}`;
+    return run(
+      async (snapshot, { program, checker }) => {
+        const diagnostics = async (files) =>
+          (await program.getSemanticDiagnostics(files)).map((d) => [
+            base(d.fileName),
+            d.code,
+            d.pos,
+            d.end,
+          ]);
+        const sourceFile = await program.getSourceFile(other);
+        const emitted = await program.emitToString();
+        return {
+          clean: await diagnostics(clean),
+          listed: await diagnostics([clean]),
+          sibling: await diagnostics([other, clean]),
+          all: await diagnostics(),
+          types: [
+            await typeText(checker, await checker.getTypeAtPosition(other, 15)),
+            await typeText(
+              checker,
+              await checker.getTypeAtLocation(nodes(sourceFile, PROPERTY_ACCESS)[0]),
+            ),
+          ],
+          emit: [emitted.emitSkipped, names(emitted), emitted.diagnostics.map((d) => d.code)],
+        };
+      },
+      {
+        text: PLAIN + access,
+        more: { [other]: sibling, [clean]: 'export const ok = 42;\n' },
+        options: { ...GATE, lib: ['es5'] },
+      },
+    );
+  },
+
   // Helpers the user names, which the stock checker does not know, in a
   // rewritten file: no symbol, `any`, and its diagnostics. Answers about
   // several items keep a slot for each.
@@ -1697,6 +1916,47 @@ const cases = {
         fs.writeFileSync(path.join(root, name), text);
       }
       const api = new API({ tsserverPath: exe, cwd: root });
+      try {
+        seen[label] = await attempt(async () => {
+          const orchestrator = await api.createBuildOrchestrator([path.join(root, 'app')], {
+            cwd: root,
+            dry: true,
+          });
+          await orchestrator.dispose();
+          return 'created';
+        });
+      } finally {
+        await api.close();
+      }
+    }
+    return seen;
+  },
+
+  // A build orchestrator for an app that references a library whose file
+  // the client's `readFile` callback supplies, with another text on disk: a
+  // scope only the callback has, one only the disk has, and the
+  // `tsover-runtime` declarations only the callback brings in.
+  async 'build-callback'() {
+    const plain = 'export const v = 1 + 2;\n';
+    const seen = {};
+    for (const [label, onDisk, supplied] of [
+      ['scoped', plain, "'use tsover'; export const v = Math.PI + 2;\n"],
+      ['plain', "'use tsover'; export const v = Math.PI + 2;\n", plain],
+      ['runtime', plain, `import type { Operator } from 'tsover-runtime';\n${plain}`],
+    ]) {
+      const root = path.join(cwd, label);
+      const library = path.join(root, 'lib', 'v.ts');
+      for (const [name, text] of [
+        ['lib/tsconfig.json', '{ "compilerOptions": { "composite": true }, "files": ["v.ts"] }'],
+        ['lib/v.ts', onDisk],
+        ['app/tsconfig.json', '{ "files": ["w.ts"], "references": [{ "path": "../lib" }] }'],
+        ['app/w.ts', 'export const w = 1;\n'],
+      ]) {
+        fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+        fs.writeFileSync(path.join(root, name), text);
+      }
+      const readFile = (name) => (same(name, library) ? supplied : serverFS.useOS);
+      const api = new API({ tsserverPath: exe, cwd: root, fs: callbacks({ readFile }) });
       try {
         seen[label] = await attempt(async () => {
           const orchestrator = await api.createBuildOrchestrator([path.join(root, 'app')], {
