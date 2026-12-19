@@ -3,6 +3,23 @@
 
 use super::*;
 
+/// A plain snapshot the server just made, as tsover models it.
+pub(super) struct NewSnap {
+    pub projects: Vec<ProjectInfo>,
+    pub fs: ClientFs,
+    pub host: HostTexts,
+    /// The file the client asked to prepare auto-imports for.
+    pub prepare: Option<Value>,
+}
+
+/// The snapshot a new one is derived from.
+pub(super) struct Base<'a> {
+    pub snap: &'a Arc<Snap>,
+    /// The client's changes, when the checked snapshot follows them (an
+    /// update); `None` makes it from the plain one.
+    pub changes: Option<Value>,
+}
+
 impl Core {
     pub(super) fn parse_projects(value: Option<&Value>) -> Vec<ProjectInfo> {
         value
@@ -55,7 +72,13 @@ impl Core {
         let fs = self.derive_fs(&ClientFs::default(), params.get_mut("fileSystem"));
         let mut response = json_result(up.call("createSnapshot", &params)?);
         let projects = Self::parse_projects(response.get("projects"));
-        self.pair(up, &mut response, projects, fs, HostTexts::default(), None)?;
+        let new = NewSnap {
+            projects,
+            fs,
+            host: HostTexts::default(),
+            prepare: params.get("prepareAutoImports").cloned(),
+        };
+        self.pair(up, &mut response, new, None)?;
         Ok(Payload::Json(response))
     }
 
@@ -76,15 +99,17 @@ impl Core {
         let host = base.host.inherit(&changed);
         let fs = self.derive_fs(&base.fs, params.pointer_mut("/changes/fileSystem"));
         let mut response = json_result(up.call("updateSnapshot", &params)?);
-        let projects = Self::merge_projects(&base.projects, &response);
-        self.pair(
-            up,
-            &mut response,
-            projects,
+        let new = NewSnap {
+            projects: Self::merge_projects(&base.projects, &response),
             fs,
             host,
-            Some((&base, client_changes)),
-        )?;
+            prepare: client_changes.get("prepareAutoImports").cloned(),
+        };
+        let base = Base {
+            snap: &base,
+            changes: Some(client_changes),
+        };
+        self.pair(up, &mut response, new, Some(base))?;
         Ok(Payload::Json(response))
     }
 
@@ -109,7 +134,19 @@ impl Core {
                 HostTexts::default(),
             ),
         };
-        self.pair(up, &mut response, projects, ClientFs::default(), host, None)?;
+        let new = NewSnap {
+            projects,
+            fs: ClientFs::default(),
+            host,
+            prepare: None,
+        };
+        // The language server's changes are its own, so the checked
+        // snapshot is made from the plain one.
+        let base = base.as_ref().map(|snap| Base {
+            snap,
+            changes: None,
+        });
+        self.pair(up, &mut response, new, base)?;
         Ok(Payload::Json(response))
     }
 
@@ -124,10 +161,8 @@ impl Core {
         &self,
         up: &dyn Upstream,
         response: &mut Value,
-        projects: Vec<ProjectInfo>,
-        fs: ClientFs,
-        host: HostTexts,
-        base: Option<(&Arc<Snap>, Value)>,
+        new: NewSnap,
+        base: Option<Base>,
     ) -> Result<(), RpcError> {
         let Some(plain) = snapshot_id(response.get("snapshot")) else {
             return Ok(());
@@ -139,22 +174,25 @@ impl Core {
         let mut snap = Snap {
             id: plain,
             plain,
-            projects,
+            projects: new.projects,
             checked_handles: HashMap::new(),
-            fs,
-            host,
+            fs: new.fs,
+            host: new.host,
             files: HashMap::new(),
             disabled: HashSet::new(),
             pins: HashMap::new(),
             used: Mutex::new(Vec::new()),
         };
-        let previous = base.as_ref().map(|(base, _)| &***base);
+        let previous = base.as_ref().map(|base| &**base.snap);
         let (files, disabled) = self
             .find_rewrites(up, &snap, previous)
             .map_err(release_plain)?;
         snap.files = files;
         snap.disabled = disabled;
-        if let Some((base, _)) = &base {
+        let derive_from = base
+            .as_ref()
+            .and_then(|base| Some((base.snap, base.changes.clone()?)));
+        if let Some((base, _)) = &derive_from {
             // Programs not rebuilt are the base snapshot's.
             for project in snap.projects.iter().filter(|project| project.dirty) {
                 let key = handle_key(&project.handle);
@@ -167,11 +205,11 @@ impl Core {
             }
         }
         if snap.is_paired() {
-            let derived = match &base {
+            let derived = match derive_from {
                 Some((base, changes)) if base.is_paired() => {
-                    self.derive_from_checked(up, &mut snap, base, changes.clone())
+                    self.derive_from_checked(up, &mut snap, base, changes)
                 }
-                _ => self.derive_from_plain(up, &mut snap),
+                _ => self.derive_from_plain(up, &mut snap, new.prepare),
             };
             snap.id = derived.map_err(release_plain)?;
             response["snapshot"] = json!(snap.id);
@@ -180,8 +218,42 @@ impl Core {
         if snap.is_paired() {
             state.paired += 1;
         }
+        if let Some(base) = previous {
+            Self::inherit_trees(&mut state, base, &snap);
+        }
         state.snapshots.insert(snap.id, Arc::new(snap));
         Ok(())
+    }
+
+    /// Makes `snap` an owner of the user trees `base` owns that it still
+    /// has: the same text of the same file, in any of its projects. The client
+    /// keeps using those trees in the new snapshot without asking for them
+    /// again, as the server keeps them while the text and the parse options
+    /// stay the same.
+    fn inherit_trees(state: &mut State, base: &Snap, snap: &Snap) {
+        let mut inherited = Vec::new();
+        for (id, entry) in &state.trees {
+            if !entry.owners.contains(&base.id) || entry.owners.contains(&snap.id) {
+                continue;
+            }
+            let user = &entry.user;
+            let key = Self::key_in(state, &user.file.file_name);
+            // Projects that parse the text alike share the tree, so any
+            // project that still has the text keeps it.
+            let same = snap.files.values().any(|files| {
+                files
+                    .get(&key)
+                    .is_some_and(|file| file.original == user.file.original)
+            });
+            if same {
+                inherited.push(*id);
+            }
+        }
+        for id in inherited {
+            if let Some(entry) = state.trees.get_mut(&id) {
+                entry.owners.push(snap.id);
+            }
+        }
     }
 
     /// The rewritten files of every project the server built for `snap`
@@ -284,6 +356,7 @@ impl Core {
         &self,
         up: &dyn Upstream,
         snap: &mut Snap,
+        prepare: Option<Value>,
     ) -> Result<u64, RpcError> {
         let mut layer = Map::new();
         for (_, file) in snap.unique_files() {
@@ -298,6 +371,11 @@ impl Core {
         let ensure = Self::clean_project_ids(snap);
         if !ensure.is_empty() {
             changes["ensurePrograms"] = Value::Array(ensure);
+        }
+        // Auto-import indexes are prepared per snapshot: the checked one
+        // answers completions.
+        if let Some(prepare) = prepare.filter(|prepare| !prepare.is_null()) {
+            changes["prepareAutoImports"] = prepare;
         }
         // Projects keep their handles across updates of one snapshot.
         let (checked, _) = self.checked_update(up, snap, snap.plain, changes, HashMap::new())?;

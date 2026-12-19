@@ -963,3 +963,16 @@ fn overhead() {
         }
     }
 }
+
+#[test]
+fn trees_outlive_the_snapshot_they_came_from() {
+    let seen = same_as_stock("release-parent", &MODES);
+    assert_eq!(seen["other file"], json!([false, "number"]));
+    assert_eq!(seen["dirty"], json!([true, "number"]));
+}
+
+#[test]
+fn prepared_snapshots_complete_with_symbols() {
+    let seen = same_as_stock("prepared-completions", &MODES);
+    assert_eq!(seen, json!([[["a", "a"]], [["a", null]]]));
+}

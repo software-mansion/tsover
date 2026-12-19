@@ -998,6 +998,87 @@ const cases = {
     await server.close();
     return result;
   },
+
+  // Trees the client keeps using after the snapshot it got them from is
+  // released: a child that left the file alone, a child whose program was
+  // not rebuilt, and projects that take turns being rebuilt.
+  async 'release-parent'() {
+    const text = "'use tsover'; let a = 1; export const z = a + 2;\n";
+    const typeOfSum = async (project) => {
+      const sourceFile = await project.program.getSourceFile(file);
+      return attempt(async () =>
+        typeText(
+          project.checker,
+          await project.checker.getTypeAtLocation(nodes(sourceFile, BINARY)[0]),
+        ),
+      );
+    };
+    const seen = {};
+    for (const [label, changes] of [
+      ['other file', { ...layer({ [other]: 'export const y = 2;' }), ensurePrograms: true }],
+      ['dirty', { ...layer({ [file]: `${text}// changed\n` }), ensurePrograms: [] }],
+    ]) {
+      seen[label] = await run(
+        async (snapshot, project) => {
+          await typeOfSum(project);
+          const next = await snapshot.update(changes);
+          await snapshot.dispose();
+          const child = next.getProjects()[0];
+          return [child.dirty, await typeOfSum(child)];
+        },
+        { text, more: { [other]: 'export const y = 1;' } },
+      );
+    }
+    seen.alternating = await run(
+      async (snapshot, project, api, files) => {
+        const settings = { ...JSON.parse(files[config]) };
+        settings.compilerOptions = { ...settings.compilerOptions, strict: false };
+        let current = await snapshot.update({
+          ...layer({ [second]: JSON.stringify(settings) }),
+          openProjects: [second],
+          ensurePrograms: true,
+        });
+        const rows = [];
+        for (let round = 0; round < 4; round++) {
+          const row = [];
+          for (const each of current.getProjects()) row.push([each.dirty, await typeOfSum(each)]);
+          rows.push(row);
+          const next = await current.update({
+            ...layer({ [file]: `// ${round}\n${text}` }),
+            ensurePrograms: [current.getProjects()[round % 2].id],
+          });
+          await current.dispose();
+          current = next;
+        }
+        return rows;
+      },
+      { text },
+    );
+    return seen;
+  },
+
+  // Completions with symbols from a snapshot prepared for auto-imports.
+  async 'prepared-completions'() {
+    const text = "'use tsover'; export const a = 1; const z = a + 2;\na";
+    return run(
+      async (snapshot, { languageService }) => {
+        const seen = [];
+        for (const includeSymbol of [true, false]) {
+          const completions = await attempt(() =>
+            languageService.getCompletionsAtPosition(file, text.length, { includeSymbol }),
+          );
+          seen.push(
+            completions?.error ??
+              completions?.entries
+                .filter((entry) => entry.name === 'a')
+                .map((entry) => [entry.name, entry.symbol?.name ?? null]),
+          );
+        }
+        return seen;
+      },
+      { text, extra: { prepareAutoImports: file } },
+    );
+  },
 };
 
 function frame(message) {
