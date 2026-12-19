@@ -6800,7 +6800,7 @@ mod tests {
         assert!(runtime_resolves(&root.join("x.ts").to_string_lossy()));
         assert!(!runtime_resolves("/tsover-nowhere/x.ts"));
 
-        let text = "declare const v: number;\nexport const c = v + 1;\n";
+        let text = "declare const v: unknown;\nexport const c = v + 1;\n";
         let uri = path_to_uri(&root.join("open.ts"));
         let key = document_key(&uri);
         let probed = |state: &State| {
