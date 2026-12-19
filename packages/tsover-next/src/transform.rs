@@ -529,6 +529,7 @@ fn collect(
             quiet: HashSet::new(),
         },
         primitives: HashSet::new(),
+        literal_typed: HashSet::new(),
     };
     collector.visit_program(&parsed.program);
     Some(collector.collected)
@@ -676,6 +677,9 @@ struct Collector<'s> {
     /// Variables and parameters declared so far whose declared type is a
     /// primitive's (see [`Self::cannot_overload`]).
     primitives: HashSet<SymbolId>,
+    /// Variables and parameters declared so far with literal types (see
+    /// [`Self::compound_like`]).
+    literal_typed: HashSet<SymbolId>,
 }
 
 fn directive_scopes(directives: &[Directive<'_>]) -> (u32, u32) {
@@ -765,6 +769,17 @@ fn is_primitive_type(annotation: &TSType<'_>) -> bool {
         | TSType::TSTemplateLiteralType(_) => true,
         TSType::TSUnionType(union) => union.types.iter().all(is_primitive_type),
         TSType::TSParenthesizedType(inner) => is_primitive_type(&inner.type_annotation),
+        _ => false,
+    }
+}
+
+/// A type annotation that names literal types, whose base types are not
+/// themselves: `1 | 2`, or `'a' | V`.
+fn names_literal_types(annotation: &TSType<'_>) -> bool {
+    match annotation {
+        TSType::TSLiteralType(_) | TSType::TSTemplateLiteralType(_) => true,
+        TSType::TSUnionType(union) => union.types.iter().any(names_literal_types),
+        TSType::TSParenthesizedType(inner) => names_literal_types(&inner.type_annotation),
         _ => false,
     }
 }
@@ -1324,6 +1339,40 @@ impl<'s> Collector<'s> {
         }
     }
 
+    /// The variable `identifier` names is declared with literal types.
+    fn names_literal_typed(&self, identifier: &IdentifierReference<'_>) -> bool {
+        let Some(scoping) = &self.scoping else {
+            return false;
+        };
+        identifier
+            .reference_id
+            .get()
+            .and_then(|reference| scoping.get_reference(reference).symbol_id())
+            .is_some_and(|symbol| self.literal_typed.contains(&symbol))
+    }
+
+    /// The variable `identifier` names is read somewhere, or named in a type,
+    /// or is not declared in the file.
+    fn is_read(&self, identifier: &IdentifierReference<'_>) -> bool {
+        let Some(scoping) = &self.scoping else {
+            return true;
+        };
+        let Some(symbol) = identifier
+            .reference_id
+            .get()
+            .and_then(|reference| scoping.get_reference(reference).symbol_id())
+        else {
+            return true;
+        };
+        scoping
+            .get_resolved_reference_ids(symbol)
+            .iter()
+            .any(|reference| {
+                let reference = scoping.get_reference(*reference);
+                reference.is_read() || reference.is_type()
+            })
+    }
+
     /// `identifier` names a variable or parameter declared with a primitive
     /// type, or `undefined`.
     fn names_primitive(&self, identifier: &IdentifierReference<'_>) -> bool {
@@ -1355,6 +1404,13 @@ impl<'s> Collector<'s> {
         };
         if self.javascript {
             return;
+        }
+        if let Some(symbol) = id
+            .symbol_id
+            .get()
+            .filter(|_| annotation.is_some_and(names_literal_types))
+        {
+            self.literal_typed.insert(symbol);
         }
         let primitive = match annotation {
             Some(annotation) => is_primitive_type(annotation),
@@ -2157,16 +2213,21 @@ impl<'s> Collector<'s> {
     /// type of the variable's type, and narrows that base type by the value.
     /// It does so for an assignment of an arithmetic operator expression
     /// only (`isCompoundLikeAssignment`), and the rewritten value is a call.
-    /// So in check mode the variable is written once more by such an
-    /// expression, which reads nothing but what the call gave (see
-    /// `globals.d.ts`): `x = __tsover.value = __tsover_add(a , b), x =
-    /// __tsover.base(__tsover.value) + __tsover.base(__tsover.value)` for a
-    /// statement, and
-    /// the two writes are the arguments of `__tsover.widened` where the value
-    /// is used. Where the namespace cannot be named, a statement gets `x =
-    /// any + any` instead, which narrows to the base type itself.
+    /// The diagnostics compare the value with the base type (see
+    /// `compared_with_base_type`), and in check mode the variable is then
+    /// written once more by a compound assignment, which narrows it to the
+    /// base type of what the first write narrowed it to: `x = __tsover_add(a
+    /// , b), x += __tsover.any` for a statement, and the two writes are the
+    /// arguments of `__tsover.widened` where the value is used. That is the
+    /// operator's result where it is an object (`let x;` or `x?: V`, which
+    /// a write of `any` would leave as they were declared), and its base type
+    /// where it is a primitive of a literal-typed variable.
+    ///
+    /// A compound assignment reads the variable too, so a variable nothing
+    /// else reads gets no second write: what it narrows to does not matter,
+    /// and the checker still says that its value is never read.
     fn compound_like(&mut self, expression: &AssignmentExpression<'_>) {
-        let AssignmentTarget::AssignmentTargetIdentifier(_) = &expression.left else {
+        let AssignmentTarget::AssignmentTargetIdentifier(variable) = &expression.left else {
             return;
         };
         let value = strip_parentheses(&expression.right).span();
@@ -2176,7 +2237,7 @@ impl<'s> Collector<'s> {
             return;
         };
         rewrite.assigned = true;
-        if self.mode != Some(Mode::Check) {
+        if self.mode != Some(Mode::Check) || !self.is_read(variable) {
             return;
         }
         let left = expression.left.span();
@@ -2184,22 +2245,32 @@ impl<'s> Collector<'s> {
         let unused = self.unused.contains(&key(expression.span));
         // The second write: `, x = ...` after a statement, `, x = ...)` as
         // the second argument of `widened`.
+        let literal = self.names_literal_typed(variable);
+        let any = self.sentinel("any");
         let (prefix, write, suffix) = if self.sentinels == Sentinels::Asserted {
             if !unused {
                 return;
             }
-            let any = self.sentinel("any");
-            (", ", format!(" = {any} + {any}"), "")
+            let write = if literal {
+                format!(" = {any} + {any}")
+            } else {
+                format!(" += {any}")
+            };
+            (", ", write, "")
         } else {
-            let slot = self.sentinel("value");
-            self.push(
-                self.front(expression.right.span().start),
-                0,
-                EditKind::Prefix,
-                vec![format!("{slot} = ")],
-            );
-            let base = self.sentinel("base");
-            let write = format!(" = {base}({slot}) + {base}({slot})");
+            let write = if literal {
+                let slot = self.sentinel("value");
+                self.push(
+                    self.front(expression.right.span().start),
+                    0,
+                    EditKind::Prefix,
+                    vec![format!("{slot} = ")],
+                );
+                let base = self.sentinel("base");
+                format!(" = {base}({slot}) + {base}({slot})")
+            } else {
+                format!(" += {any}")
+            };
             if unused {
                 (", ", write, "")
             } else {
@@ -4075,7 +4146,7 @@ mod tests {
             // A variable assigned an operator's value is written once more.
             (
                 "x = a * b;",
-                "x = __tsover.value = __tsover_mul(a , b , a satisfies unknown , b satisfies unknown).__tsover_mul(), x = __tsover.base(__tsover.value) + __tsover.base(__tsover.value);",
+                "x = __tsover_mul(a , b , a satisfies unknown , b satisfies unknown).__tsover_mul(), x += __tsover.any;",
             ),
             // The syntax error stays the checker's.
             ("o.x = -a ** 2;", "o.x = -a ** 2;"),
@@ -4565,14 +4636,12 @@ t = t * 2;
             "f(x = a + b);"
         );
         assert_eq!(
-            untransformed(
-                "x = __tsover.value = __tsover_add(a , b).__tsover_add(), x = __tsover.base(__tsover.value) + __tsover.base(__tsover.value);"
-            ),
+            untransformed("x = __tsover_add(a , b).__tsover_add(), x += __tsover.any;"),
             "x = a + b;"
         );
         assert_eq!(
             untransformed(
-                "f(__tsover.widened(x = globalThis.__tsover.value = __tsover_add(a , b).__tsover_add(), x = globalThis.__tsover.base(globalThis.__tsover.value) + globalThis.__tsover.base(globalThis.__tsover.value)));"
+                "f(__tsover.widened(x = __tsover_add(a , b).__tsover_add(), x += globalThis.__tsover.any));"
             ),
             "f(x = a + b);"
         );
@@ -4839,8 +4908,8 @@ t = t * 2;
         assert!(edit_in(compound, "q satisfies", "z").is_none());
         assert!(edit_in(compound, "q = __tsover_w", "z").is_none());
         assert!(edit_in(compound, "q) ,", "z").is_none());
-        let assigned = "'use tsover';\nlet q = 1;\nq = a * b;";
-        assert!(edit_in(assigned, "q = __tsover.base", "z").is_none());
+        let assigned = "'use tsover';\nlet q = 1;\nq = a * b;\nf(q);";
+        assert!(edit_in(assigned, "q += __tsover.any", "z").is_none());
         // Every copy at once is a change of the operand.
         assert_eq!(
             mapped(compound, ("q", "y")).as_deref(),
@@ -4848,7 +4917,7 @@ t = t * 2;
         );
         assert_eq!(
             mapped(assigned, ("q", "y")).as_deref(),
-            Some("'use tsover';\nlet y = 1;\ny = a * b;")
+            Some("'use tsover';\nlet y = 1;\ny = a * b;\nf(y);")
         );
     }
 

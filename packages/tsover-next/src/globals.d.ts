@@ -138,12 +138,20 @@ declare namespace __tsover {
    * checker calls compound-like: it compares the value with the base type
    * of the variable's type, and narrows that base type by the value. The
    * rewritten value is a call, so the rewrite writes the variable once more
-   * by such an expression, which does not read it:
-   * `x = __tsover.value = <call>, x = __tsover.base(__tsover.value) +
-   * __tsover.base(__tsover.value)`. `value` is narrowed to what the call
-   * gives, and the sum of its `base` is that as a primitive, or `any` for
-   * an object (whose type is no literal's). Where the assignment is used,
-   * both writes are the arguments of `widened`, which gives the first.
+   * by a compound assignment, which narrows it to the base type of what the
+   * first write narrowed it to: `x = <call>, x += __tsover.any`.
+   *
+   * A plain write narrows a type with literal members by a primitive to the
+   * type itself, `1 | 2 | string` by `number`, which the checker narrows
+   * from its base type to `number`. Where the variable is declared with
+   * literal types, the second write is a compound-like one instead, which
+   * reads nothing but what the call gave: `x = __tsover.value = <call>, x =
+   * __tsover.base(__tsover.value) + __tsover.base(__tsover.value)`. `value`
+   * is narrowed to what the call gives, and the sum of its `base` is that as
+   * a primitive, or `any` for an object (whose type is no literal's).
+   *
+   * Where the assignment is used, both writes are the arguments of
+   * `widened`, which gives the first.
    */
   let value: string | number | bigint | boolean | symbol | object | null | undefined;
   function base<T>(

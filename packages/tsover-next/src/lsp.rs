@@ -5548,7 +5548,7 @@ mod tests {
             (
                 "c = a * b;",
                 "c = a * b",
-                "c = __tsover.value = __tsover_mul(a … .__tsover_mul()",
+                "c = __tsover_mul(a … .__tsover_mul()",
             ),
         ] {
             let source = format!("{head}{code}");

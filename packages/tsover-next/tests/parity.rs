@@ -1383,3 +1383,99 @@ export const q7 = `${v}` * 2;
         assert_eq!(lines(&run.stdout), expected, "{}", run.stdout);
     }
 }
+
+/// Each case is a whole file, recorded as the fork checks it.
+fn forked_files(project_name: &str, options: &str, recorded: &[Recorded]) {
+    let sources: Vec<String> = recorded
+        .iter()
+        .map(|recorded| recorded.case.source.to_string())
+        .collect();
+    forked(project_name, options, recorded, &sources);
+}
+
+#[test]
+fn assignments_of_operators_narrow_like_the_fork() {
+    // `x = a + b` narrows `x` to the base type of its declared type, then
+    // to the value: an object result where the variable was declared
+    // without a type, optional, or with a union.
+    forked_files(
+        "parity-assigned-narrowing",
+        &declaring(""),
+        &[
+            Recorded {
+                case: Case {
+                    name: "widen",
+                    source: "'use tsover';
+import 'tsover-runtime';
+interface V { [Symbol.operatorPlus](a:V,b:number):V; length:number }
+export function shift(v:V){let x; x=v+1; return x;}
+export function bad(v:V){let x; x=v+1; return x.missing;}
+export function size(v:V,x?:V){x=v+1;return x.length;}
+",
+                },
+                diagnostics: &[
+                    "(5,49): error TS2339: Property 'missing' does not exist on type 'V'.",
+                ],
+                declarations: &[
+                    "export declare function shift(v: V): V;",
+                    "export declare function size(v: V, x?: V): number;",
+                ],
+            },
+            Recorded {
+                case: Case {
+                    name: "matrix",
+                    source: "'use tsover';
+import 'tsover-runtime';
+interface V { x:number; [Symbol.operatorStar](a:V,b:number):V }
+interface P { [Symbol.operatorStar](a:P,b:number):number }
+export function a(x?:number,n=2){x=n*2; return x;}
+export function b(x:number|bigint,n=2){x=n*2;return x;}
+export function c(v:V,x?:V){x=v*2; return x.x;}
+export function d(v:V,x?:V){const y=x=v*2;return [x,y] as const;}
+export function e(v:V,x?:V){if (x=v*2) return x.x;}
+export function f(v:V,x?:V){if (!x) x=v*2;return x.x;}
+export function g(v:V,x?:V){x=v*2;return x*2;}
+export function h(v:V,x?:V){x=v*2;return x;}
+export function i(v:V,x?:V){if (x) return x;x=v*2;return x;}
+export function j(v:V,x:V|null){x=v*2;return x;}
+export function k(v:V,x:V|number){x=v*2;return x;}
+export function l(v:V,x:V|number){let n=x=v*2;return [x,n] as const;}
+export function m(v:V,x:V|number){x=v*2;return x*2;}
+export function n(v:V){let x:V|null=null;x=v*2;return x.x;}
+export function o(v:V){let x:V|null=null;x=v*2;return x;}
+export function p(v:V){let x=null;x=v*2;return x;}
+export function q(v:V){let x;x=v*2;return x;}
+export function r(n:number){let x;x=n*2;return x;}
+export function s(n:number){let x=null;x=n*2;return x;}
+export function t(n:number){let x;const y=x=n*2;return [x,y] as const;}
+export function u(n:number){let x; x=n*2; return x.toFixed();}
+export function w(n:number){let x; x=n*2; return x.foo;}
+export function y(v:V){let x; x=v*2; return x.foo;}
+",
+                },
+                diagnostics: &[
+                    "(26,52): error TS2339: Property 'foo' does not exist on type 'number'.",
+                    "(27,47): error TS2339: Property 'foo' does not exist on type 'V'.",
+                ],
+                declarations: &[
+                    "export declare function a(x?: number, n?: number): number;",
+                    "export declare function b(x: number | bigint, n?: number): number;",
+                    "export declare function d(v: V, x?: V): readonly [V, V];",
+                    "export declare function e(v: V, x?: V): number | undefined;",
+                    "export declare function g(v: V, x?: V): V;",
+                    "export declare function h(v: V, x?: V): V;",
+                    "export declare function i(v: V, x?: V): V;",
+                    "export declare function j(v: V, x: V | null): V;",
+                    "export declare function k(v: V, x: V | number): V;",
+                    "export declare function l(v: V, x: V | number): readonly [V, V];",
+                    "export declare function m(v: V, x: V | number): V;",
+                    "export declare function o(v: V): V;",
+                    "export declare function p(v: V): V;",
+                    "export declare function q(v: V): V;",
+                    "export declare function s(n: number): number;",
+                    "export declare function t(n: number): readonly [number, number];",
+                ],
+            },
+        ],
+    );
+}
