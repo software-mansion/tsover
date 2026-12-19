@@ -275,7 +275,14 @@ impl Pair {
     /// Asks both and insists on the same answer. With `TSOVER_DIFF` set to a
     /// directory, a mismatch is also written there as two JSON files.
     fn same(&mut self, method: &str, params: Value) -> Value {
-        let (tsover, stock) = self.ask(method, params.clone());
+        let (tsover, mut stock) = self.ask(method, params.clone());
+        // The stock server here has tsover's declarations in its lib, which
+        // the stock compiler does not.
+        if method == "textDocument/references" {
+            if let Value::Array(locations) = &mut stock {
+                locations.retain(|location| !in_tsovers_lib(location));
+            }
+        }
         if tsover != stock {
             if let Ok(directory) = std::env::var("TSOVER_DIFF") {
                 let name = method.replace('/', "_");
@@ -1836,6 +1843,112 @@ fn a_target_in_parentheses_is_reported_whole() {
         );
         assert!(report.to_string().contains("2322"), "{report}");
     }
+}
+
+/// Whether a location is in what tsover appends to `lib.es5.d.ts`.
+fn in_tsovers_lib(location: &Value) -> bool {
+    let uri = location["uri"].as_str().unwrap_or_default();
+    if !uri.ends_with("/lib.es5.d.ts") {
+        return false;
+    }
+    let text = std::fs::read_to_string(path_of(uri)).unwrap();
+    let appended = text[..text.find("// tsover: type-level implementation").unwrap()]
+        .lines()
+        .count() as u64;
+    location["range"]["start"]["line"].as_u64().unwrap() >= appended
+}
+
+/// The file a `file:` URI from the server names.
+fn path_of(uri: &str) -> std::path::PathBuf {
+    let path = uri.strip_prefix("file://").unwrap();
+    // `file:///C:/dir` is `C:/dir`.
+    let path = match path.as_bytes() {
+        [b'/', _, b':', ..] => &path[1..],
+        _ => path,
+    };
+    let mut bytes = Vec::new();
+    let mut rest = path.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        if byte == b'%' && tail.len() >= 2 {
+            let hex = std::str::from_utf8(&tail[..2]).unwrap();
+            bytes.push(u8::from_str_radix(hex, 16).unwrap());
+            rest = &tail[2..];
+        } else {
+            bytes.push(byte);
+            rest = tail;
+        }
+    }
+    std::path::PathBuf::from(String::from_utf8(bytes).unwrap())
+}
+
+#[test]
+fn nothing_is_found_in_what_tsover_adds_to_the_lib() {
+    // `null` is all over tsover's declarations, which the compiler behind
+    // both editors has at the end of `lib.es5.d.ts`.
+    let text = "'use tsover';\nlet a = 1;\nexport const b = a + null;\n";
+    let mut pair = Pair::open(&fixture("editor"), "unsaved-null.ts", text, json!({}));
+    let mut params = pair.at(2, 21);
+    params["context"] = json!({ "includeDeclaration": true });
+    let (references, stock) = pair.ask("textDocument/references", params);
+    let in_lib = |locations: &Value| -> Vec<(String, u64)> {
+        locations
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|location| location["uri"].as_str().unwrap().ends_with("/lib.es5.d.ts"))
+            .map(|location| {
+                let uri = location["uri"].as_str().unwrap().to_string();
+                (uri, location["range"]["start"]["line"].as_u64().unwrap())
+            })
+            .collect()
+    };
+    let (lib, _) = in_lib(&stock)[0].clone();
+    let lib_text = std::fs::read_to_string(path_of(&lib)).unwrap();
+    let appended = lib_text[..lib_text
+        .find("// tsover: type-level implementation")
+        .unwrap()]
+        .lines()
+        .count() as u64;
+    let added =
+        |found: &[(String, u64)]| found.iter().filter(|(_, line)| *line >= appended).count();
+    assert!(added(&in_lib(&stock)) > 0, "{stock}");
+    assert_eq!(added(&in_lib(&references)), 0, "{references}");
+    assert_eq!(
+        in_lib(&references).len(),
+        in_lib(&stock).len() - added(&in_lib(&stock))
+    );
+
+    // Highlights in the lib itself, on a `null` before what tsover adds.
+    for editor in [&mut pair.tsover, &mut pair.stock] {
+        editor.notify(
+            "textDocument/didOpen",
+            json!({ "textDocument": { "uri": lib, "languageId": "typescript", "version": 1, "text": lib_text } }),
+        );
+    }
+    let (line, character) = lib_text
+        .lines()
+        .enumerate()
+        .find_map(|(line, content)| Some((line, content.find("| null")? + 2)))
+        .unwrap();
+    let position = json!({ "textDocument": { "uri": lib }, "position": { "line": line, "character": character } });
+    let (highlights, stock) = pair.ask("textDocument/documentHighlight", position);
+    let lines = |highlights: &Value| -> Vec<u64> {
+        highlights
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|highlight| highlight["range"]["start"]["line"].as_u64().unwrap())
+            .collect()
+    };
+    assert!(
+        lines(&stock).iter().any(|line| *line >= appended),
+        "{stock}"
+    );
+    let expected: Vec<u64> = lines(&stock)
+        .into_iter()
+        .filter(|line| *line < appended)
+        .collect();
+    assert_eq!(lines(&highlights), expected);
 }
 
 #[test]

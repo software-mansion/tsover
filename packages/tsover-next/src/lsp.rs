@@ -37,7 +37,7 @@ use crate::mapping::{self, Encoding, Inverse, Inverter, LineIndex, Position, Spa
 use crate::rpc;
 use crate::transform::{self, Mode, Outcome, Rewrite, Transformed};
 use crate::unbound::{self, Names};
-use crate::upstream::Upstream;
+use crate::upstream::{self, Upstream};
 
 /// Directories that never hold a project's own sources.
 const SKIPPED_DIRECTORIES: &[&str] =
@@ -3633,7 +3633,10 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
 
     if matches!(
         method.as_str(),
-        "completionItem/resolve" | "textDocument/diagnostic" | "workspace/diagnostic"
+        "completionItem/resolve"
+            | "textDocument/diagnostic"
+            | "workspace/diagnostic"
+            | "textDocument/documentHighlight"
     ) {
         pending.original = message.get("params").cloned();
     }
@@ -3875,6 +3878,32 @@ fn map_result(
             }
             return None;
         }
+        "textDocument/references" => {
+            if let Value::Array(locations) = result {
+                locations.retain(|location| {
+                    let uri = location.get("uri").and_then(Value::as_str);
+                    let line = location
+                        .pointer("/range/start/line")
+                        .and_then(Value::as_u64);
+                    !uri.zip(line)
+                        .is_some_and(|(uri, line)| is_tsovers_own_lib_line(uri, line))
+                });
+            }
+        }
+        "textDocument/documentHighlight" => {
+            let uri = pending
+                .original
+                .as_ref()
+                .and_then(|params| params.pointer("/textDocument/uri").and_then(Value::as_str));
+            if let (Some(uri), Value::Array(highlights)) = (uri, &mut *result) {
+                highlights.retain(|highlight| {
+                    let line = highlight
+                        .pointer("/range/start/line")
+                        .and_then(Value::as_u64);
+                    !line.is_some_and(|line| is_tsovers_own_lib_line(uri, line))
+                });
+            }
+        }
         // Workspace symbols come from declarations, which the rewrite adds
         // none of; the helpers' own are in a library file.
         "textDocument/prepareCallHierarchy" => {
@@ -3915,6 +3944,23 @@ fn map_result(
         *result = Value::Null;
     }
     None
+}
+
+/// Whether a line of a file is part of what tsover appends to the
+/// compiler's `lib.es5.d.ts`: its declarations are no program's without
+/// tsover, so nothing found in them is shown.
+fn is_tsovers_own_lib_line(uri: &str, line: u64) -> bool {
+    static APPENDED: OnceLock<Mutex<HashMap<String, Option<u64>>>> = OnceLock::new();
+    if !uri.ends_with("/lib.es5.d.ts") {
+        return false;
+    }
+    let mut appended = lock(APPENDED.get_or_init(Default::default));
+    let first = *appended.entry(uri.to_string()).or_insert_with(|| {
+        let text = fs::read_to_string(uri_to_path(uri)?).ok()?;
+        let start = text.rfind(upstream::GLOBALS)?;
+        Some(LineIndex::new(&text).position(&text, start as u32).line as u64)
+    });
+    first.is_some_and(|first| line >= first)
 }
 
 /// How many diagnostics of each code a report holds.
