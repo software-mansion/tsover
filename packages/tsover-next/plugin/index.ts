@@ -383,13 +383,23 @@ const factory: UnpluginFactory<TsOverPluginOptions | undefined> = (
 };
 
 /**
- * Whether a module id is a component file itself, as a framework's plugin
- * compiles it (`Widget.vue`), rather than one of its blocks
- * (`Widget.vue?vue&type=style&index=0&lang.css`).
+ * Whether a module id is a component, as a framework's plugin compiles it:
+ * the file (`Widget.vue`), with any query of the project's own
+ * (`Widget.vue?page`, as `import.meta.glob` adds), but not one of the
+ * framework's requests of its blocks (`Widget.vue?vue&type=style&index=0`,
+ * `Widget.svelte?svelte&type=style`) nor of the file as text or an asset
+ * (`?raw`, `?url`), which plugin-vue and vite-plugin-svelte do not compile.
  */
 function isComponent(id: string): boolean {
-  return /\.(vue|svelte|astro)$/.test(id);
+  if (!/\.(vue|svelte|astro)$/.test(fileOf(id))) {
+    return false;
+  }
+  const query = new URLSearchParams(/\?([^#]*)/.exec(id)?.[1] ?? '');
+  return !notComponents.some((name) => query.has(name));
 }
+
+/** Query parameters of a component's id that ask for something else of it. */
+const notComponents = ['vue', 'svelte', 'astro', 'raw', 'url', 'inline', 'direct'];
 
 /**
  * Rewrites the scripts of a component that its framework's plugin compiles

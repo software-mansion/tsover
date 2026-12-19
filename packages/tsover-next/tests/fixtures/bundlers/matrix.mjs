@@ -219,6 +219,12 @@ ${code}
 
 const vecSum = 'new Vec(1, 2) + new Vec(3, 4)';
 
+/** `files` with the line of `main.ts` that imports `Widget` replaced. */
+const importedAs = (files, line) => ({
+  ...files,
+  'main.ts': files['main.ts'].replace(/^import Widget(?:, \{ \w+ \})? from .*$/m, line),
+});
+
 /** A sum of plain numbers, shown as a `Vec` would be. */
 const numberSum = 'const one = 1;\nconst sum = { x: one + 3, y: one + 5 };\n';
 
@@ -477,7 +483,9 @@ ${print}
       hot: {
         type: 'module',
         files: {
-          'main.ts': guarded("if (typeof window !== 'undefined' && module.hot) module.hot.accept();"),
+          'main.ts': guarded(
+            "if (typeof window !== 'undefined' && module.hot) module.hot.accept();",
+          ),
         },
       },
     },
@@ -701,6 +709,42 @@ ${print}
   // macros, which go to the component's options. They are rewritten in the
   // component's source, where they are in the directive's scope. And a
   // directive behind another, before a top-level `await`.
+  // A component imported with a query of the project's own, as
+  // `import.meta.glob` adds one, is the component all the same. The first
+  // two in JavaScript, which plugin-vue compiles into the component.
+  'vue-query': {
+    kinds: {
+      glob: {
+        type: 'module',
+        files: importedAs(
+          vueSetup({ lang: 'js', code: `const sum = ${vecSum};` }),
+          "const [Widget] = Object.values(import.meta.glob('./*.vue', { eager: true, import: 'default', query: '?page' }));",
+        ),
+      },
+      direct: {
+        type: 'module',
+        files: importedAs(
+          vueSetup({ lang: 'js', code: `const sum = ${vecSum};` }),
+          "import Widget from './Widget.vue?page';",
+        ),
+      },
+      // A prop default, which only a rewrite of the source takes in.
+      'destructure-default': {
+        type: 'module',
+        files: importedAs(
+          vueSetup({ code: `const { sum = ${vecSum} } = defineProps<{ sum?: object }>();` }),
+          "import Widget from './Widget.vue?page';",
+        ),
+      },
+    },
+    builds: {
+      vite: ['glob ssr', 'direct ssr', 'destructure-default ssr'],
+      webpack: ['direct', 'destructure-default'],
+      rspack: ['direct', 'destructure-default'],
+    },
+    plugins: vuePlugins,
+    expected: { overloaded: [4, 6] },
+  },
   'vue-macros': {
     kinds: {
       'destructure-default': {
@@ -841,9 +885,16 @@ ${print}
         type: 'module',
         files: svelteFiles('ts', " generics='T extends () => number'"),
       },
+      query: {
+        type: 'module',
+        files: importedAs(
+          svelteFiles('ts'),
+          "import Widget, { plain } from './Widget.svelte?page';",
+        ),
+      },
     },
     builds: {
-      vite: ['ts ssr', 'js ssr', 'generic ssr', 'generic-arrow ssr'],
+      vite: ['ts ssr', 'js ssr', 'generic ssr', 'generic-arrow ssr', 'query ssr'],
     },
     plugins: { vite: async () => [(await load('@sveltejs/vite-plugin-svelte')).svelte()] },
     expected,
