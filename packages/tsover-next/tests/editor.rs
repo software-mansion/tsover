@@ -1739,6 +1739,64 @@ fn moved_code_keeps_what_the_user_wrote() {
     }
 }
 
+#[test]
+fn an_added_assertion_keeps_what_it_asserts() {
+    // The quick fix for an export without a declared type asserts the
+    // whole operator expression, a compound assignment included.
+    for (expression, stock_text) in [("s += b", true), ("a + b", false), ("a ** b", false)] {
+        let text =
+            format!("'use tsover';\nlet s = '', a = 1, b = 2;\nexport default {expression};\n");
+        let mut pair = Pair::open(
+            &fixture("editor-fixes"),
+            "unsaved-asserted.ts",
+            &text,
+            json!({}),
+        );
+        let document = json!({ "textDocument": text_document(&pair.path) });
+        let mut fixed = Vec::new();
+        for editor in [&mut pair.tsover, &mut pair.stock] {
+            let report = editor.request("textDocument/diagnostic", document.clone());
+            let diagnostic = report["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["code"] == 9037)
+                .cloned()
+                .unwrap_or_else(|| panic!("{report}"));
+            let actions = editor.request(
+                "textDocument/codeAction",
+                json!({
+                    "textDocument": text_document(&pair.path),
+                    "range": diagnostic["range"],
+                    "context": { "diagnostics": [diagnostic], "only": ["quickfix"] },
+                }),
+            );
+            let action = actions
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|action| {
+                    action["title"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("Add satisfies and an inline type assertion")
+                })
+                .cloned()
+                .unwrap_or_else(|| panic!("{actions}"));
+            let edited = apply(&text, &edits_for(&action["edit"], &pair.path));
+            editor.change(&pair.path, 2, json!([{ "text": edited }]));
+            let report = editor.request("textDocument/diagnostic", document.clone());
+            fixed.push((edited, report["items"].clone()));
+        }
+        // What is left is that `a` or `s` is never read.
+        assert_eq!(fixed[0].1, fixed[1].1, "{}", fixed[0].0);
+        assert!(!fixed[0].1.to_string().contains("9037"), "{}", fixed[0].0);
+        if stock_text {
+            assert_eq!(fixed[0].0, fixed[1].0);
+        }
+    }
+}
+
 /// Every shape check mode writes: compound assignments in statement and
 /// value position, reported apart under a directive, with member and element
 /// targets, whose value is awaited or yielded; a plain assignment of an

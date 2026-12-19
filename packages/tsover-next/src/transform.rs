@@ -3793,6 +3793,13 @@ impl Untransformer<'_> {
 impl<'a> Visit<'a> for Untransformer<'_> {
     fn enter_node(&mut self, kind: AstKind<'a>) {
         let primary = |expression: &Expression<'_>| (key(expression.span()), Slot::Primary);
+        let asserted = |expression: &Expression<'_>| {
+            let slot = Slot::Operand {
+                precedence: Precedence::Compare,
+                left: true,
+            };
+            (key(expression.span()), slot)
+        };
         let entries: Vec<((u32, u32), Slot)> = match kind {
             AstKind::StaticMemberExpression(it) => vec![primary(&it.object)],
             AstKind::ComputedMemberExpression(it) => vec![primary(&it.object)],
@@ -3801,6 +3808,10 @@ impl<'a> Visit<'a> for Untransformer<'_> {
             AstKind::NewExpression(it) => vec![primary(&it.callee)],
             AstKind::TaggedTemplateExpression(it) => vec![primary(&it.tag)],
             AstKind::TSNonNullExpression(it) => vec![primary(&it.expression)],
+            // `x as T` binds like a comparison, more loosely than any operator
+            // put back but an assignment: `(t += x) as T`.
+            AstKind::TSAsExpression(it) => vec![asserted(&it.expression)],
+            AstKind::TSSatisfiesExpression(it) => vec![asserted(&it.expression)],
             AstKind::UnaryExpression(it) => vec![primary(&it.argument)],
             AstKind::AwaitExpression(it) => vec![primary(&it.argument)],
             AstKind::TSTypeAssertion(it) => vec![primary(&it.expression)],
