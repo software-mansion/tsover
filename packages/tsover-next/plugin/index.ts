@@ -7,12 +7,7 @@ import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, extname, isAbsolute, join, parse, relative } from 'node:path';
 import { minimatch } from 'minimatch';
-import {
-  createUnplugin,
-  type UnpluginFactory,
-  type UnpluginInstance,
-  type UnpluginOptions,
-} from 'unplugin';
+import { createUnplugin, type UnpluginFactory, type UnpluginOptions } from 'unplugin';
 import { findBinary } from './binary.ts';
 import {
   TransformClient,
@@ -227,10 +222,31 @@ function core(options: TsOverPluginOptions): Core {
 let instances = 0;
 
 /**
- * Factory function for creating the tsover unplugin. The esbuild plugin is
- * {@link esbuildPlugin}, not unplugin's.
+ * The plugin for each bundler unplugin has an adapter for. Declared here
+ * rather than as unplugin's `UnpluginInstance`, whose declarations take in
+ * those of every bundler unplugin supports, some of which no project has
+ * installed (`@farmfe/core`, `unloader`).
  */
-export const unpluginFactory: UnpluginFactory<TsOverPluginOptions | undefined> = (
+export interface TsOverUnplugin {
+  vite(options?: TsOverPluginOptions): RollupLikePlugin;
+  rollup(options?: TsOverPluginOptions): RollupLikePlugin;
+  rolldown(options?: TsOverPluginOptions): RollupLikePlugin;
+  webpack(options?: TsOverPluginOptions): WebpackLikePlugin;
+  rspack(options?: TsOverPluginOptions): WebpackLikePlugin;
+  /** unplugin's esbuild adapter. {@link esbuildPlugin} is tsover's. */
+  esbuild(options?: TsOverPluginOptions): EsbuildPlugin;
+}
+
+/**
+ * The factory `createUnplugin` takes, declared without unplugin's types
+ * for the same reason as {@link TsOverUnplugin}.
+ */
+export type TsOverUnpluginFactory = (
+  options: TsOverPluginOptions | undefined,
+  meta: { framework: string },
+) => { name: string; enforce?: 'pre' | 'post' };
+
+const factory: UnpluginFactory<TsOverPluginOptions | undefined> = (
   options = {},
   meta,
 ): UnpluginOptions => {
@@ -529,19 +545,18 @@ function loaderPath(): string {
 }
 
 /**
- * Create the unplugin instance
+ * Factory function for creating the tsover unplugin. The esbuild plugin is
+ * {@link esbuildPlugin}, not unplugin's.
  */
-export const unplugin: UnpluginInstance<TsOverPluginOptions | undefined, false> =
-  createUnplugin(unpluginFactory);
+export const unpluginFactory: TsOverUnpluginFactory = factory as never;
 
-export const vitePlugin: (options?: TsOverPluginOptions) => RollupLikePlugin =
-  unplugin.vite as never;
-export const rollupPlugin: (options?: TsOverPluginOptions) => RollupLikePlugin =
-  unplugin.rollup as never;
+/** The unplugin instance. */
+export const unplugin: TsOverUnplugin = createUnplugin(factory) as never;
+
+export const vitePlugin: (options?: TsOverPluginOptions) => RollupLikePlugin = unplugin.vite;
+export const rollupPlugin: (options?: TsOverPluginOptions) => RollupLikePlugin = unplugin.rollup;
 export const rolldownPlugin: (options?: TsOverPluginOptions) => RollupLikePlugin =
-  unplugin.rolldown as never;
+  unplugin.rolldown;
 export const esbuildPlugin: (options?: TsOverPluginOptions) => EsbuildPlugin = esbuildAdapter;
-export const webpackPlugin: (options?: TsOverPluginOptions) => WebpackLikePlugin =
-  unplugin.webpack as never;
-export const rspackPlugin: (options?: TsOverPluginOptions) => WebpackLikePlugin =
-  unplugin.rspack as never;
+export const webpackPlugin: (options?: TsOverPluginOptions) => WebpackLikePlugin = unplugin.webpack;
+export const rspackPlugin: (options?: TsOverPluginOptions) => WebpackLikePlugin = unplugin.rspack;

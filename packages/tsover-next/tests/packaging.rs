@@ -709,17 +709,19 @@ fn declarations_match_what_the_modules_export() {
 import esbuild from 'tsover/plugin/esbuild';
 import webpack from 'tsover/plugin/webpack';
 import type { TsOverPluginOptions } from 'tsover/plugin/options';
+import { esbuildPlugin, unplugin, unpluginFactory, vitePlugin } from 'tsover/plugin';
 import { tsoverVersion, version } from 'typescript';
 
-// `tsover/plugin` exports this type too, but also unplugin itself, whose
-// declarations need every bundler's.
+// The aggregate entry, whose declarations must not take in unplugin's: they
+// need every bundler's, `@farmfe/core` and `unloader` among them.
+const all = [esbuildPlugin(), vitePlugin(), unplugin.rollup(), unplugin.webpack(), typeof unpluginFactory];
 const options: TsOverPluginOptions = { include: 'src/**/*.ts' };
 const same: Parameters<typeof vite>[0] = options;
 // One plugin, not an array: assignable to a bundler's plugin type.
 const plugin: { name: string } = vite(options);
 const setup: (build: { onLoad(): void }) => void | Promise<void> = esbuild().setup;
 const apply: (compiler: { hooks: object }) => void = webpack().apply;
-export const used: string[] = [plugin.name, typeof setup, typeof apply, tsoverVersion, version, typeof same];
+export const used: string[] = [plugin.name, typeof setup, typeof apply, tsoverVersion, version, typeof same, typeof all];
 "#,
     )
     .unwrap();
@@ -727,7 +729,10 @@ export const used: string[] = [plugin.name, typeof setup, typeof apply, tsoverVe
         dir.join("types/cjs.cts"),
         r#"import vite = require('tsover/plugin/vite');
 import rspack = require('tsover/plugin/rspack');
+import aggregate = require('tsover/plugin');
 import type { TsOverPluginOptions } from 'tsover/plugin/options';
+
+export const rollup = aggregate.rollupPlugin();
 
 export const options: TsOverPluginOptions = { mode: 'runtime' };
 
