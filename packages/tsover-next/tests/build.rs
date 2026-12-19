@@ -1428,3 +1428,68 @@ fn a_build_without_javascript_keeps_the_mode_of_the_javascript_there() {
         }
     }
 }
+
+#[test]
+fn helpers_that_cannot_be_bound_are_errors_before_anything_is_written() {
+    let source = "'use tsover';\nexport const __tsover_add = 1;\nconst one = 1;\nexport const x = one + 2;\n";
+    for (name, extra, args) in [
+        (
+            "binding-compile-no-emit-on-error",
+            r#", "noEmitOnError": true"#,
+            &["-p", "."][..],
+        ),
+        (
+            "binding-build-no-emit-on-error",
+            r#", "noEmitOnError": true"#,
+            &["-b"],
+        ),
+        ("binding-build", "", &["-b"]),
+    ] {
+        let directory = project(
+            name,
+            &[
+                (
+                    "tsconfig.json",
+                    &options_with(&format!(
+                        r#", "declaration": true, "sourceMap": true{extra}"#
+                    )),
+                ),
+                ("a.ts", source),
+                ("b.ts", "export const b = 1;\n"),
+            ],
+        );
+        let mut all = args.to_vec();
+        all.push("--rewriteOperators");
+        let output = tsover(&all, &directory);
+        assert_ne!(output.code, 0, "{name}");
+        assert!(
+            output.stdout.contains("TS95197"),
+            "{name}: {}",
+            output.stdout
+        );
+        assert!(
+            !output.stdout.contains("TS5033"),
+            "{name}: {}",
+            output.stdout
+        );
+        let written: Vec<String> = fs::read_dir(directory.join("out"))
+            .map(|entries| {
+                let mut names: Vec<String> = entries
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .filter(|name| !name.ends_with(".tsbuildinfo"))
+                    .collect();
+                names.sort();
+                names
+            })
+            .unwrap_or_default();
+        if extra.is_empty() {
+            // Everything but the file that cannot be bound, and its map.
+            assert_eq!(written, ["a.d.ts", "b.d.ts", "b.js", "b.js.map"], "{name}");
+        } else {
+            assert!(written.is_empty(), "{name}: {written:?}");
+        }
+        // The error is reported again next time.
+        let again = tsover(&all, &directory);
+        assert!(again.stdout.contains("TS95197"), "{name}: {}", again.stdout);
+    }
+}

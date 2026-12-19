@@ -876,6 +876,8 @@ struct Host<'a> {
     options: &'a Map<String, Value>,
     /// Files whose runtime helpers could not be bound.
     binding_errors: &'a mut Vec<Diagnostic>,
+    /// The compiler options of the project each root file belongs to.
+    file_options: &'a HashMap<String, Map<String, Value>>,
     /// Build info that reads as missing until this request writes it: the
     /// project is rebuilt from scratch, and its build info on disk stays
     /// until replaced.
@@ -951,17 +953,24 @@ impl Host<'_> {
         let Some(file) = self.files.get(path) else {
             return use_os();
         };
-        match &file.transformed {
-            Some(output) => {
-                let text = output.text.clone();
-                if !self.checked.contains(path) {
-                    self.checked
-                        .insert(path, file.original.clone(), output.clone());
-                }
-                value(text)
-            }
-            None => use_os(),
+        let Some(output) = &file.transformed else {
+            return use_os();
+        };
+        let mut text = output.text.clone();
+        if !self.checked.contains(path) {
+            self.checked
+                .insert(path, file.original.clone(), output.clone());
         }
+        if self.rewrite_operators {
+            let original = file.original.clone();
+            let options = self.file_options.get(path).cloned().unwrap_or_default();
+            if let Some(Err(why)) = cli::runtime_rewrite(&original, path, &options) {
+                // The compiler reports it, so it counts like any error.
+                self.files.binding_errors.insert(path.to_string(), why);
+                text.push_str(&format!("\n;{};", report::BINDING_MARKER));
+            }
+        }
+        value(text)
     }
 
     fn write_file(&mut self, params: &Value) -> Value {
@@ -985,7 +994,9 @@ impl Host<'_> {
         };
         // A source is read before anything is emitted from it, so until a
         // checked rewrite was read, JavaScript is the original's.
-        if cli::is_javascript(path) && !self.checked.is_empty() {
+        let javascript_or_map =
+            cli::is_javascript(path) || path.strip_suffix(".map").is_some_and(cli::is_javascript);
+        if javascript_or_map && !self.checked.is_empty() {
             self.held.push(output);
             return json!({ "kind": "noop" });
         }
@@ -1654,6 +1665,8 @@ pub struct Builder {
     decided: Option<(Vec<Project>, bool)>,
     /// Build info this build removed that tsover wrote in the other mode.
     other_mode: HashSet<String>,
+    /// The compiler options of the project each root file belongs to.
+    file_options: HashMap<String, Map<String, Value>>,
 }
 
 impl Builder {
@@ -1717,6 +1730,7 @@ impl Builder {
             legacy_lib: false,
             decided: None,
             other_mode: HashSet::new(),
+            file_options: HashMap::new(),
         })
     }
 
@@ -1821,6 +1835,7 @@ impl Builder {
             &self.build_infos,
             &self.config_files,
             &self.sources,
+            &self.file_options,
             &mut scratch,
             self.rewrite_operators,
         );
@@ -1982,12 +1997,15 @@ impl Builder {
             .filter_map(|project| project.build_info.clone())
             .collect();
         self.sources = SourceDirs::default();
+        self.file_options.clear();
         for project in order {
-            self.sources.add(
-                &project.options(),
-                Some(&project.config),
-                &project.root_files(),
-            );
+            let options = project.options();
+            let root_files = project.root_files();
+            self.sources
+                .add(&options, Some(&project.config), &root_files);
+            for file in root_files {
+                self.file_options.insert(file, options.clone());
+            }
         }
         self.order = order.to_vec();
         Ok(())
@@ -2304,12 +2322,14 @@ impl Builder {
             .unwrap_or_default()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn host<'a>(
         session: &'a mut Session,
         phase: Phase,
         build_infos: &'a HashSet<String>,
         config_files: &'a HashSet<String>,
         sources: &'a SourceDirs,
+        file_options: &'a HashMap<String, Map<String, Value>>,
         scratch: &'a mut Scratch,
         rewrite_operators: bool,
     ) -> (&'a mut crate::api::Api, Host<'a>) {
@@ -2331,6 +2351,7 @@ impl Builder {
                 rewrite_operators,
                 options: &scratch.options,
                 binding_errors: &mut scratch.binding_errors,
+                file_options,
                 forced: &scratch.forced,
             },
         )
@@ -2355,6 +2376,7 @@ impl Builder {
             &self.build_infos,
             &self.config_files,
             &self.sources,
+            &self.file_options,
             scratch,
             self.rewrite_operators,
         );
@@ -2427,6 +2449,7 @@ impl Builder {
                 &self.build_infos,
                 &self.config_files,
                 &self.sources,
+                &self.file_options,
                 &mut scratch,
                 self.rewrite_operators,
             );
@@ -2478,6 +2501,7 @@ impl Builder {
         let Replaced {
             maps,
             unwritten,
+            dropped,
             errors,
         } = match replaced {
             Ok(replaced) => replaced,
@@ -2490,12 +2514,20 @@ impl Builder {
         // written, and neither is build info that would call it current.
         let mut complete = unwritten.is_empty() && errors.is_empty();
         diagnostics.extend(errors);
-        for index in unwritten.iter().rev() {
-            let output = held.remove(*index);
-            diagnostics.push(cli::write_error(format!(
-                "Could not write file '{}': tsover could not tell which program it was emitted for.",
-                output.file
-            )));
+        let mut removed: Vec<(usize, bool)> = unwritten
+            .iter()
+            .map(|index| (*index, true))
+            .chain(dropped.iter().map(|index| (*index, false)))
+            .collect();
+        removed.sort_unstable();
+        for (index, unexplained) in removed.into_iter().rev() {
+            let output = held.remove(index);
+            if unexplained {
+                diagnostics.push(cli::write_error(format!(
+                    "Could not write file '{}': tsover could not tell which program it was emitted for.",
+                    output.file
+                )));
+            }
         }
         for output in held.iter().chain(&maps) {
             match cli::write_output(output) {
@@ -2584,10 +2616,18 @@ impl Builder {
             let (snapshot, handle) = self.snapshot(&definition, phase, &mut scratch)?;
             let runtime = scratch.runtime;
             for error in scratch.binding_errors {
-                if let Some(location) = &error.location {
-                    unbound.insert(location.file.clone());
-                }
-                if !replaced.errors.contains(&error) {
+                let Some(location) = &error.location else {
+                    continue;
+                };
+                unbound.insert(location.file.clone());
+                // The compiler reported it already, through the marker in the
+                // text it checked.
+                let reported = self
+                    .session
+                    .files
+                    .binding_errors
+                    .contains_key(&location.file);
+                if !reported && !replaced.errors.contains(&error) {
                     replaced.errors.push(error);
                 }
             }
@@ -2619,7 +2659,8 @@ impl Builder {
                     runtime.remap(&mut output, &self.sources);
                     if let Some(index) = pending.remove(&output.file) {
                         if unbound {
-                            replaced.unwritten.push(index);
+                            // Its binding error says why.
+                            replaced.dropped.push(index);
                         } else {
                             held[index].text = output.text;
                         }
@@ -2812,6 +2853,9 @@ struct Replaced {
     maps: Vec<Output>,
     /// Indices of held files that must not be written, in order.
     unwritten: Vec<usize>,
+    /// Indices of held files of sources whose helpers cannot be bound, which
+    /// their binding errors explain.
+    dropped: Vec<usize>,
     /// Why some could not be replaced.
     errors: Vec<Diagnostic>,
 }

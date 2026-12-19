@@ -1768,6 +1768,10 @@ pub fn compile(
             config_file.as_deref().and_then(Path::to_str),
             &names,
         );
+        // Helpers that cannot be bound are errors like the checker's, found
+        // before anything is written.
+        let mut runtime = (rewrite_operators && checked.is_some() && !no_emit && !declaration_only)
+            .then(|| Rewritten::collect_runtime(&names, &session.files, &options, &mut all));
         let has_errors = all.iter().any(Diagnostic::is_error);
         if !no_emit {
             let invalidated = forget_build_info(session, &[&config_options, &options]);
@@ -1801,16 +1805,9 @@ pub fn compile(
                             // original operators are no reason to hold it back.
                             let mut javascript = definition.clone();
                             javascript["compilerOptions"]["noEmitOnError"] = json!(false);
-                            let (runtime_files, runtime_layer) = if rewrite_operators {
-                                Rewritten::collect_runtime(
-                                    &names,
-                                    &session.files,
-                                    &options,
-                                    &mut all,
-                                )
-                            } else {
-                                (Rewritten::new(), Map::new())
-                            };
+                            let (runtime_files, runtime_layer) = runtime
+                                .take()
+                                .unwrap_or_else(|| (Rewritten::new(), Map::new()));
                             let program = if runtime_layer.is_empty() && !no_emit_on_error {
                                 None
                             } else {
