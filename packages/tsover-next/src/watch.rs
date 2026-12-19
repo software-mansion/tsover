@@ -419,8 +419,11 @@ pub fn compile(upstream: &Upstream, line: &cli::CommandLine) -> i32 {
         };
         let compiled = match cli::compile(&mut session, &compile_args, rewrite_operators, run) {
             Ok(Compilation::Compiled(compiled)) => compiled,
+            // Nothing to compile, no config and no files: the stock
+            // compiler's answer, its help.
             Ok(Compilation::Stock(_)) => {
-                unreachable!("only a compilation that runs once goes to the stock compiler")
+                drop(session);
+                return cli::passthrough(upstream, &line.stock);
             }
             // An incremental project is build mode's, which keeps its build
             // info.

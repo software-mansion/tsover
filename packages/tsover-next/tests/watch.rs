@@ -3,7 +3,7 @@
 mod common;
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -844,4 +844,57 @@ fn a_watcher_that_starts_plain_warns_after_an_edit() {
         assert!(run.stdout.contains("TS95198"), "{name}: {}", run.stdout);
         assert_ne!(run.code, 0, "{name}");
     }
+}
+
+/// `--watch` with nothing to compile is the stock compiler's: its help,
+/// and exit code 1.
+#[test]
+fn watching_nothing_prints_the_help() {
+    // A directory no config applies to: one at the root of the temporary
+    // directory, not under this package.
+    let directory =
+        std::env::temp_dir().join(format!("tsover-watch-nothing-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir_all(&directory).unwrap();
+    assert!(
+        directory
+            .ancestors()
+            .all(|dir| !dir.join("tsconfig.json").is_file()),
+        "a config applies to {}",
+        directory.display()
+    );
+    // Stdin stays open, as in a terminal: a watcher stops when it closes.
+    let mut child = Command::new(BINARY)
+        .args(["tsc", "--watch", "--pretty", "false"])
+        .current_dir(&directory)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + WAIT;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "it kept running");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(status.code(), Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("COMMON COMMANDS"), "{stdout}");
+    let _ = fs::remove_dir_all(&directory);
 }
