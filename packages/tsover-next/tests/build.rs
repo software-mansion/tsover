@@ -2,6 +2,8 @@
 mod common;
 
 use std::fs;
+use std::path::Path;
+use std::process::{Command, Stdio};
 
 use common::*;
 
@@ -738,8 +740,10 @@ fn response_files_with_byte_order_marks_name_projects() {
     assert!(text.contains("one + 2"), "{text}");
 }
 
+/// Output only the stock command line writes is an error for a build with
+/// operator scopes, never left out.
 #[test]
-fn build_statistics_are_printed_for_projects_with_operator_scopes() {
+fn reporting_flags_tsover_cannot_honour_fail_for_operator_scopes() {
     let directory = project(
         "build-diagnostics",
         &[
@@ -747,13 +751,483 @@ fn build_statistics_are_printed_for_projects_with_operator_scopes() {
             ("a.ts", DEFAULT_SOURCE),
         ],
     );
-    let output = tsover(&["-b", "--diagnostics"], &directory);
-    assert_eq!(output.code, 0, "{}", output.stdout);
-    for line in [
-        "Projects in scope:",
-        "Projects built:",
-        "Timestamps only updates:",
+    for (flags, option) in [
+        (&["--diagnostics"][..], "--diagnostics"),
+        (&["--extendedDiagnostics"], "--extendedDiagnostics"),
+        (&["--traceResolution"], "--traceResolution"),
+        (&["--generateTrace", "trace"], "--generateTrace"),
     ] {
-        assert!(output.stdout.contains(line), "{}", output.stdout);
+        let mut args = vec!["-b"];
+        args.extend_from_slice(flags);
+        let output = tsover(&args, &directory);
+        assert_eq!(output.code, 1, "{args:?}: {}", output.stdout);
+        assert!(
+            output
+                .stderr
+                .contains(&format!("{option} is not available")),
+            "{args:?}: {}",
+            output.stderr
+        );
+        assert!(!directory.join("out").exists(), "{args:?}");
+    }
+}
+
+/// A build without operator scopes is the stock compiler's: reporting flags
+/// change nothing about what is current.
+#[test]
+fn reporting_flags_keep_a_plain_build_current() {
+    let directory = project(
+        "build-plain-diagnostics",
+        &[
+            ("tsconfig.json", &options_with(r#", "incremental": true"#)),
+            ("a.ts", "export const a = 1;\n"),
+        ],
+    );
+    assert_eq!(tsover(&["-b"], &directory).code, 0);
+    let output = tsover(&["-b", "--diagnostics", "--listEmittedFiles"], &directory);
+    assert_eq!(output.code, 0, "{}", output.stdout);
+    assert!(!output.stdout.contains("TSFILE"), "{}", output.stdout);
+    let output = tsover(&["-b", "--listEmittedFiles"], &directory);
+    assert_eq!((output.code, output.stdout.as_str()), (0, ""));
+}
+
+/// Two configs that compile one source into different directories each get
+/// JavaScript of their own, never what only the checker reads.
+#[test]
+fn two_configs_compiling_one_source_keep_their_own_javascript() {
+    let config = |out: &str| {
+        options_with(r#", "incremental": true"#)
+            .replace(r#""outDir": "out""#, &format!(r#""outDir": "{out}""#))
+            .replace(" } }", r#" }, "files": ["a.ts"] }"#)
+    };
+    let directory = project(
+        "build-shared-source",
+        &[
+            ("es.json", &config("es")),
+            ("cjs.json", &config("cjs")),
+            ("a.ts", DEFAULT_SOURCE),
+        ],
+    );
+    for (args, expected) in [
+        (&["-b", "es.json", "cjs.json"][..], "one + 2"),
+        (
+            &["-b", "es.json", "cjs.json", "--rewriteOperators"],
+            "__tsover_add(one, 2);",
+        ),
+    ] {
+        let output = tsover(args, &directory);
+        assert_eq!((output.code, output.stdout.as_str()), (0, ""), "{args:?}");
+        for out in ["es", "cjs"] {
+            let text = fs::read_to_string(directory.join(out).join("a.js")).unwrap();
+            assert!(text.contains(expected), "{args:?} {out}: {text}");
+            assert!(!text.contains(".__tsover"), "{args:?} {out}: {text}");
+        }
+    }
+}
+
+/// `-d` is `--declaration`, not `--dry`, when a compilation goes through
+/// build mode.
+#[test]
+fn compile_aliases_keep_their_meaning_in_incremental_compilations() {
+    let directory = project(
+        "build-declaration-alias",
+        &[
+            ("tsconfig.json", &options_with(r#", "incremental": true"#)),
+            ("a.ts", DEFAULT_SOURCE),
+        ],
+    );
+    let output = tsover(&["-i", "-d"], &directory);
+    assert_eq!((output.code, output.stdout.as_str()), (0, ""));
+    for file in ["a.js", "a.d.ts", "tsconfig.tsbuildinfo"] {
+        assert!(directory.join("out").join(file).is_file(), "{file}");
+    }
+}
+
+/// A compilation that keeps its build info elsewhere still invalidates the
+/// build info of the outputs it replaces.
+#[test]
+fn redirected_build_info_still_invalidates_the_build() {
+    let directory = project(
+        "build-redirected-build-info",
+        &[
+            ("tsconfig.json", &options_with(r#", "incremental": true"#)),
+            ("a.ts", DEFAULT_SOURCE),
+        ],
+    );
+    assert_eq!(tsover(&["-b"], &directory).code, 0);
+    let output = tsover(
+        &[
+            "-p",
+            ".",
+            "--rewriteOperators",
+            "--tsBuildInfoFile",
+            "other",
+        ],
+        &directory,
+    );
+    assert_eq!(output.code, 0, "{}", output.stdout);
+    let output = tsover(&["-b", "--listEmittedFiles"], &directory);
+    assert!(output.stdout.contains("out/a.js"), "{}", output.stdout);
+    let text = fs::read_to_string(directory.join("out/a.js")).unwrap();
+    assert!(text.contains("one + 2"), "{text}");
+}
+
+/// Whether removing entries of a directory without write permission fails
+/// here (not for the superuser).
+#[cfg(unix)]
+fn permissions_hold(directory: &std::path::Path) -> bool {
+    let probe = directory.join("probe");
+    let held = fs::write(&probe, "").is_err();
+    let _ = fs::remove_file(probe);
+    held
+}
+
+#[cfg(unix)]
+fn set_mode(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Build info that cannot be removed stops a compilation before it replaces
+/// anything the build info calls current.
+#[cfg(unix)]
+#[test]
+fn build_info_that_cannot_be_invalidated_stops_the_compilation() {
+    for (name, args) in [
+        (
+            "build-locked-build-info-compile",
+            &["-p", ".", "--rewriteOperators"][..],
+        ),
+        (
+            "build-locked-build-info-build",
+            &["-b", "--rewriteOperators"],
+        ),
+    ] {
+        let directory = project(
+            name,
+            &[
+                (
+                    "tsconfig.json",
+                    &options_with(r#", "incremental": true, "tsBuildInfoFile": "cache/meta""#),
+                ),
+                ("a.ts", DEFAULT_SOURCE),
+            ],
+        );
+        assert_eq!(tsover(&["-b"], &directory).code, 0);
+        let cache = directory.join("cache");
+        set_mode(&cache, 0o555);
+        if !permissions_hold(&cache) {
+            set_mode(&cache, 0o755);
+            return;
+        }
+        let output = tsover(args, &directory);
+        set_mode(&cache, 0o755);
+        assert_ne!(output.code, 0, "{args:?}: {}", output.stdout);
+        assert!(
+            output.stdout.contains("TS5033"),
+            "{args:?}: {}",
+            output.stdout
+        );
+        let text = fs::read_to_string(directory.join("out/a.js")).unwrap();
+        assert!(text.contains("one + 2"), "{args:?}: {text}");
+        let output = tsover(&["-b", "--listEmittedFiles"], &directory);
+        assert_eq!((output.code, output.stdout.as_str()), (0, ""), "{args:?}");
+    }
+}
+
+/// `--force` rewrites every output it can, as the stock compiler does.
+#[cfg(unix)]
+#[test]
+fn force_rewrites_what_it_can() {
+    let directory = project(
+        "build-force-read-only",
+        &[
+            ("tsconfig.json", &options_with("")),
+            ("a.ts", DEFAULT_SOURCE),
+        ],
+    );
+    assert_eq!(tsover(&["-b"], &directory).code, 0);
+    let out = directory.join("out");
+    set_mode(&out, 0o555);
+    if !permissions_hold(&out) {
+        set_mode(&out, 0o755);
+        return;
+    }
+    let output = tsover(&["-b", "--force", "--listEmittedFiles"], &directory);
+    set_mode(&out, 0o755);
+    assert_eq!(output.code, 0, "{}", output.stdout);
+    assert!(output.stdout.contains("TSFILE: "), "{}", output.stdout);
+}
+
+/// Incremental compilations with flags build mode also takes keep their
+/// build info.
+#[test]
+fn incremental_compilations_with_build_flags_keep_build_info() {
+    for (name, flags) in [
+        ("build-incremental-no-check", &["--noCheck"][..]),
+        ("build-incremental-quiet", &["--quiet"]),
+        ("build-incremental-list-files", &["--listFiles"]),
+    ] {
+        let directory = project(
+            name,
+            &[
+                ("tsconfig.json", &options_with(r#", "incremental": true"#)),
+                ("a.ts", DEFAULT_SOURCE),
+            ],
+        );
+        let output = tsover(flags, &directory);
+        assert_eq!(output.code, 0, "{flags:?}: {}", output.stdout);
+        assert!(
+            directory.join("out/tsconfig.tsbuildinfo").is_file(),
+            "{flags:?}"
+        );
+        assert!(directory.join("out/a.js").is_file(), "{flags:?}");
+    }
+}
+
+/// A config with a byte order mark still hides its legacy lib entry.
+#[test]
+fn configs_with_byte_order_marks_hide_the_legacy_lib_entry() {
+    let config = options_with(r#", "noEmitOnError": true"#)
+        .replace(r#""lib": ["ES2022"]"#, r#""lib": ["ES2022", "tsover"]"#);
+    let mut utf16 = vec![0xFF, 0xFE];
+    utf16.extend(config.encode_utf16().flat_map(u16::to_le_bytes));
+    let mut utf8 = vec![0xEF, 0xBB, 0xBF];
+    utf8.extend(config.as_bytes());
+    for (name, bytes) in [("utf8", utf8), ("utf16", utf16)] {
+        for args in [&["-b"][..], &["-p", "."]] {
+            let directory = project(
+                &format!(
+                    "build-bom-config-{name}-{}",
+                    args[0].trim_start_matches('-')
+                ),
+                &[("a.ts", DEFAULT_SOURCE)],
+            );
+            fs::write(directory.join("tsconfig.json"), &bytes).unwrap();
+            let output = tsover(&[args, &["--pretty", "false"]].concat(), &directory);
+            assert_eq!(
+                (output.code, output.stdout.as_str()),
+                (0, ""),
+                "{name} {args:?}"
+            );
+            assert!(directory.join("out/a.js").is_file(), "{name} {args:?}");
+        }
+    }
+}
+
+/// Build info is written like the compiler writes it: never over a file
+/// without write permission, and through a link to where the link points.
+#[test]
+fn build_info_keeps_its_permissions_and_links() {
+    let files = [
+        ("tsconfig.json", options_with(r#", "incremental": true"#)),
+        ("a.ts", DEFAULT_SOURCE.to_string()),
+    ];
+    let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (*a, b.as_str())).collect();
+    let edit = |directory: &std::path::Path| {
+        fs::write(
+            directory.join("a.ts"),
+            format!("{DEFAULT_SOURCE}export const y = 2;\n"),
+        )
+        .unwrap();
+    };
+
+    let directory = project("build-info-read-only", &files);
+    assert_eq!(tsover(&["-b"], &directory).code, 0);
+    let build_info = directory.join("out/tsconfig.tsbuildinfo");
+    let mut permissions = fs::metadata(&build_info).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&build_info, permissions).unwrap();
+    edit(&directory);
+    let output = tsover(&["-b", "--pretty", "false"], &directory);
+    let after = fs::metadata(&build_info).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    {
+        let mut permissions = after.clone();
+        permissions.set_readonly(false);
+        fs::set_permissions(&build_info, permissions).unwrap();
+    }
+    assert!(after.readonly());
+    assert_eq!(output.code, 2, "{}", output.stdout);
+    assert!(output.stdout.contains("TS5033"), "{}", output.stdout);
+
+    if !can_link() {
+        return;
+    }
+    let directory = project("build-info-linked", &files);
+    assert_eq!(tsover(&["-b"], &directory).code, 0);
+    let target = directory.join("cache.tsbuildinfo");
+    fs::rename(build_info_path(&directory), &target).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, build_info_path(&directory)).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&target, build_info_path(&directory)).unwrap();
+    edit(&directory);
+    assert_eq!(tsover(&["-b"], &directory).code, 0);
+    let link = fs::symlink_metadata(build_info_path(&directory)).unwrap();
+    assert!(link.file_type().is_symlink());
+    let text = fs::read_to_string(&target).unwrap();
+    assert!(text.contains("+tsover") && text.contains("a.ts"), "{text}");
+}
+
+fn build_info_path(directory: &std::path::Path) -> std::path::PathBuf {
+    directory.join("out/tsconfig.tsbuildinfo")
+}
+
+/// Build info the compiler cannot read, older or empty, is a private file
+/// of a status query too: a verbose build marks what it writes.
+#[test]
+fn verbose_builds_mark_build_info_that_was_unreadable() {
+    let config = options_with(r#", "incremental": true"#);
+    let directory = project(
+        "build-verbose-old-build-info",
+        &[
+            ("x/tsconfig.json", &config),
+            ("x/a.ts", DEFAULT_SOURCE),
+            ("y/tsconfig.json", &config),
+            ("y/a.ts", DEFAULT_SOURCE),
+            ("x/out/tsconfig.tsbuildinfo", ""),
+        ],
+    );
+    let output = tsover(
+        &["-b", "x", "y", "--verbose", "--rewriteOperators"],
+        &directory,
+    );
+    assert_eq!(output.code, 0, "{}", output.stdout);
+    let text = fs::read_to_string(directory.join("x/out/tsconfig.tsbuildinfo")).unwrap();
+    assert!(text.contains("+tsover-rewriteOperators"), "{text}");
+    // The stock compiler takes none of it for its own and rebuilds.
+    let stock = run(&stock_tsc(), &["-b", "x", "--listEmittedFiles"], &directory);
+    assert!(stock.stdout.contains("x/out/a.js"), "{}", stock.stdout);
+    let text = fs::read_to_string(directory.join("x/out/a.js")).unwrap();
+    assert!(text.contains("one + 2"), "{text}");
+}
+
+/// Status queries read configs that name absolute paths the way the build
+/// does.
+#[test]
+fn status_queries_follow_absolute_paths_in_configs() {
+    let directory = scratch("build-absolute-paths");
+    let absolute = |name: &str| {
+        serde_json::Value::String(directory.join(name).to_string_lossy().into_owned()).to_string()
+    };
+    let config = options_with(&format!(
+        r#", "incremental": true, "tsBuildInfoFile": {}"#,
+        absolute("cache/meta")
+    ))
+    .replace(
+        r#""outDir": "out""#,
+        &format!(r#""outDir": {}"#, absolute("out")),
+    );
+    write_files(
+        &directory,
+        &[("tsconfig.json", &config), ("a.ts", DEFAULT_SOURCE)],
+    );
+    assert_eq!(tsover(&["-b"], &directory).code, 0);
+    let dry = tsover(&["-b", "--dry", "--verbose"], &directory);
+    assert!(dry.stdout.contains("is up to date"), "{}", dry.stdout);
+    let output = tsover(&["-b", "--verbose", "--listEmittedFiles"], &directory);
+    assert!(output.stdout.contains("is up to date"), "{}", output.stdout);
+    assert!(!output.stdout.contains("TSFILE"), "{}", output.stdout);
+}
+
+/// Views of status queries that a process left behind go with the next
+/// query, and terminating a query leaves none.
+#[cfg(unix)]
+#[test]
+fn status_views_never_stay_behind() {
+    let directory = project(
+        "build-view-cleanup",
+        &[
+            ("tsconfig.json", &options_with(r#", "incremental": true"#)),
+            ("a.ts", DEFAULT_SOURCE),
+        ],
+    );
+    for index in 0..1200 {
+        fs::write(directory.join(format!("note{index}.txt")), "").unwrap();
+    }
+    let temporary = scratch("build-view-cleanup-tmp");
+    let views = || {
+        fs::read_dir(&temporary)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("tsover-view-")
+            })
+            .count()
+    };
+    // Left by a process that is gone: its lock is free.
+    let abandoned = temporary.join("tsover-view-1-0-0");
+    fs::create_dir_all(abandoned.join("root/somewhere")).unwrap();
+    fs::write(abandoned.join("lock"), "").unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+    fs::File::open(&abandoned)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let dry = |directory: &std::path::Path| {
+        Command::new(BINARY)
+            .args(["tsc", "-b", "--dry"])
+            .current_dir(directory)
+            .env("TMPDIR", &temporary)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    assert!(dry(&directory).wait().unwrap().success());
+    assert_eq!(views(), 0);
+
+    for delay in [100, 200, 300] {
+        let mut child = dry(&directory);
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        run(Path::new("kill"), &[&child.id().to_string()], &directory);
+        child.wait().unwrap();
+        assert_eq!(views(), 0, "terminated after {delay} ms");
+    }
+}
+
+/// Two builds in different modes at once leave outputs of one mode, under
+/// build info of that mode.
+#[test]
+fn concurrent_builds_leave_one_mode() {
+    let mut files = vec![(
+        "tsconfig.json".to_string(),
+        options_with(r#", "incremental": true"#),
+    )];
+    for index in 0..40 {
+        files.push((format!("a{index}.ts"), DEFAULT_SOURCE.to_string()));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    for round in 0..3 {
+        let directory = project(&format!("build-concurrent-{round}"), &files);
+        let start = |extra: &[&str]| {
+            Command::new(BINARY)
+                .args(["tsc", "-b", "--force"])
+                .args(extra)
+                .current_dir(&directory)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let mut plain = start(&[]);
+        let mut rewriting = start(&["--rewriteOperators"]);
+        assert!(plain.wait().unwrap().success());
+        assert!(rewriting.wait().unwrap().success());
+        let output = tsover(&["-b", "--rewriteOperators"], &directory);
+        assert_eq!(output.code, 0, "{}", output.stdout);
+        for index in 0..40 {
+            let text = fs::read_to_string(directory.join(format!("out/a{index}.js"))).unwrap();
+            assert!(
+                text.contains("__tsover_add(one, 2)"),
+                "round {round}, a{index}: {text}"
+            );
+        }
     }
 }

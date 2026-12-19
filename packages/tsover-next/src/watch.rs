@@ -22,7 +22,7 @@ use serde_json::Value;
 use crate::api::Stopper;
 use crate::build::{Builder, Flags, Inputs};
 use crate::cli::{self, Compilation, Compiled, Session};
-use crate::report::{self, CLEAR_SCREEN};
+use crate::report::{self, Diagnostic, CLEAR_SCREEN};
 use crate::upstream::Upstream;
 
 /// How often files are checked for changes.
@@ -48,14 +48,14 @@ fn install_signal_handlers() {
         STOP.store(true, Ordering::SeqCst);
     }
     extern "C" {
-        fn signal(signal: c_int, handler: extern "C" fn(c_int)) -> usize;
+        fn signal(signal: c_int, handler: usize) -> usize;
     }
     const SIGINT: c_int = 2;
     const SIGTERM: c_int = 15;
     // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
     unsafe {
-        signal(SIGINT, on_signal);
-        signal(SIGTERM, on_signal);
+        signal(SIGINT, on_signal as extern "C" fn(c_int) as usize);
+        signal(SIGTERM, on_signal as extern "C" fn(c_int) as usize);
     }
 }
 
@@ -358,13 +358,27 @@ pub fn compile(upstream: &Upstream, args: &[String], rewrite_operators: bool) ->
     loop {
         let started = SystemTime::now();
         let timer = Instant::now();
-        let compiled = match cli::compile(&mut session, &compile_args, rewrite_operators, false) {
+        let run = if first {
+            cli::Run::WatchStart
+        } else {
+            cli::Run::Watching
+        };
+        let compiled = match cli::compile(&mut session, &compile_args, rewrite_operators, run) {
             Ok(Compilation::Compiled(compiled)) => compiled,
-            Ok(_) if first => {
+            // A program without operator scopes is the stock compiler's to
+            // watch, and an incremental project build mode's, which keeps
+            // its build info.
+            Ok(Compilation::Stock) => {
                 drop(session);
                 return cli::passthrough(upstream, args);
             }
-            Ok(_) => return failed("nothing to compile any more"),
+            Ok(Compilation::Incremental(config, options)) => {
+                drop(session);
+                let mut build_args =
+                    cli::incremental_build_args(&config, &options, rewrite_operators);
+                build_args.push("--watch".to_string());
+                return crate::build::run(upstream, &build_args);
+            }
             Err(error) => return failed(&error),
         };
         first = false;
@@ -432,6 +446,7 @@ fn watched_for_compile(session: &Session, compiled: &Compiled) -> Watched {
     // patterns start from, or without a config, those of the root files,
     // where a missing import could appear.
     let mut roots = compiled.watch_directories.clone();
+    roots.extend(missing_import_directories(&compiled.diagnostics));
     if compiled.config_file.is_none() {
         roots.extend(
             compiled
@@ -455,7 +470,7 @@ fn watched_for_compile(session: &Session, compiled: &Compiled) -> Watched {
     Watched::new(files, roots, output_directories(&compiled.options))
 }
 
-/// Config files named by `extends`, when they are relative paths.
+/// Config files named by `extends`, by path or from a package.
 fn extended_configs(config: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut seen = BTreeSet::new();
@@ -471,17 +486,63 @@ fn extended_configs(config: &Path) -> Vec<PathBuf> {
             continue;
         };
         for reference in extends_of(&text) {
-            if reference.starts_with('.') || Path::new(&reference).is_absolute() {
-                let mut path = directory.join(&reference);
-                if path.extension().is_none() {
-                    path.set_extension("json");
-                }
+            if let Some(path) = resolve_extends(directory, &reference) {
                 found.push(path.clone());
                 pending.push(path);
             }
         }
     }
     found
+}
+
+/// The config an `extends` entry names: a path, or a config in a package
+/// found in `node_modules` from `directory` up. Packages that map their
+/// configs through `exports` are not followed.
+fn resolve_extends(directory: &Path, reference: &str) -> Option<PathBuf> {
+    if reference.starts_with('.') || Path::new(reference).is_absolute() {
+        let mut path = directory.join(reference);
+        if path.extension().is_none() {
+            path.set_extension("json");
+        }
+        return Some(path);
+    }
+    directory.ancestors().find_map(|ancestor| {
+        let base = ancestor.join("node_modules").join(reference);
+        let mut with_extension = base.clone().into_os_string();
+        with_extension.push(".json");
+        let named = fs::read_to_string(base.join("package.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|package| Some(base.join(package.get("tsconfig")?.as_str()?)));
+        [
+            Some(base.clone()),
+            Some(PathBuf::from(with_extension)),
+            named,
+            Some(base.join("tsconfig.json")),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|candidate| candidate.is_file())
+    })
+}
+
+/// Directories where a relative import that did not resolve (TS2307)
+/// would find its file, so that the file appearing is noticed even outside
+/// the directories the program is watched in otherwise.
+fn missing_import_directories(diagnostics: &[Diagnostic]) -> Vec<PathBuf> {
+    diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == 2307)
+        .filter_map(|diagnostic| {
+            let file = &diagnostic.location.as_ref()?.file;
+            let specifier = diagnostic.message.split('\'').nth(1)?;
+            if !specifier.starts_with("./") && !specifier.starts_with("../") {
+                return None;
+            }
+            let target = Path::new(file).parent()?.join(specifier);
+            Some(PathBuf::from(cli::normalize_path(target.parent()?)))
+        })
+        .collect()
 }
 
 /// The `extends` entries of a tsconfig, found without a JSONC parser: the
@@ -513,7 +574,14 @@ fn extends_of(text: &str) -> Vec<String> {
 }
 
 /// `tsc --build --watch`.
-pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operators: bool) -> i32 {
+/// `stock` is the command line the stock compiler would be given.
+pub fn build(
+    upstream: &Upstream,
+    args: &[String],
+    flags: &Flags,
+    rewrite_operators: bool,
+    stock: &[String],
+) -> i32 {
     install_signal_handlers();
     watch_stdin();
     let started = Builder::start_with(
@@ -528,6 +596,15 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
         Ok(builder) => builder,
         Err(error) => return failed(&error),
     };
+    // A build without operator scopes is the stock compiler's to watch.
+    match builder.stock_answers() {
+        Ok(true) => {
+            drop(builder);
+            return cli::passthrough(upstream, stock);
+        }
+        Ok(false) => {}
+        Err(error) => return failed(&error),
+    }
     let pretty = flags.pretty();
     let clear = !(flags.has("--preservewatchoutput")
         || flags.has("--diagnostics")
@@ -571,7 +648,11 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
             .filter(|file| !written.contains(file))
             .map(PathBuf::from)
             .collect();
-        let roots = roots.into_iter().map(PathBuf::from).collect();
+        let roots = roots
+            .into_iter()
+            .map(PathBuf::from)
+            .chain(missing_import_directories(&outcome.diagnostics))
+            .collect();
         let outputs = outputs.into_iter().map(PathBuf::from).collect();
         let mut watched = Watched::new(files, roots, outputs);
         let dirty = watched.changed_since(started, &written, before.as_ref());
