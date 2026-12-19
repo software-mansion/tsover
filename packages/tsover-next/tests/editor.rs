@@ -2558,6 +2558,46 @@ fn selections_and_folds_follow_the_code_the_user_wrote() {
 }
 
 #[test]
+fn files_outside_the_workspace_imported_late_or_indirectly_are_shadowed() {
+    let (first, other) = (common::scratch("late-first"), common::scratch("late-other"));
+    std::fs::write(
+        first.join("tsconfig.json"),
+        r#"{ "extends": "../../../tests/fixtures/tsconfig.base.json", "include": ["*.ts"] }"#,
+    )
+    .unwrap();
+    std::fs::write(other.join("lib.ts"), LIBRARY).unwrap();
+    let library = "'../late-other/lib'";
+    // A barrel in the workspace without a scope of its own.
+    std::fs::write(
+        first.join("index.ts"),
+        format!("export {{ double }} from {library};\n"),
+    )
+    .unwrap();
+    let user = first.join("use.ts");
+    for (case, import) in [
+        ("edited in", library.to_string()),
+        ("through a barrel", "'./index'".to_string()),
+        ("after a comment", format!("/* the library */ {library}")),
+    ] {
+        let text = USE.replace("'./lib'", &import);
+        let mut editor = Editor::start(&first);
+        if case == "edited in" {
+            std::fs::write(&user, "export {};\n").unwrap();
+            editor.open(&user);
+            assert_eq!(editor.diagnostics(&user), Vec::<Value>::new());
+            editor.change(&user, 2, json!([{ "text": text }]));
+        } else {
+            std::fs::write(&user, &text).unwrap();
+            editor.open(&user);
+        }
+        assert_eq!(double_returns(&mut editor, &user), "Vec2f", "{case}");
+        let diagnostics = editor.diagnostics(&user);
+        let codes: Vec<&Value> = diagnostics.iter().map(|item| &item["code"]).collect();
+        assert_eq!(codes, [&json!(2322)], "{case}: {diagnostics:?}");
+    }
+}
+
+#[test]
 fn files_outside_the_workspace_that_it_imports_are_shadowed() {
     // The same answers whether the folder with the library was never in the
     // workspace, or was and has been taken out of it.

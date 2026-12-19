@@ -2486,6 +2486,14 @@ fn relative_imports(text: &str, file: &Path) -> Vec<PathBuf> {
     let Some(directory) = file.parent() else {
         return Vec::new();
     };
+    import_specifiers(text)
+        .into_iter()
+        .filter_map(|specifier| resolve_relative(directory, specifier))
+        .collect()
+}
+
+/// The relative module specifiers a text imports, as written.
+fn import_specifiers(text: &str) -> Vec<&str> {
     let mut found = Vec::new();
     let mut index = 0;
     while let Some(offset) = text[index..].find(['\'', '"']) {
@@ -2501,19 +2509,34 @@ fn relative_imports(text: &str, file: &Path) -> Vec<PathBuf> {
         if !(specifier.starts_with("./") || specifier.starts_with("../")) {
             continue;
         }
-        let before = text[..start].trim_end();
-        let before = before.strip_suffix('(').map_or(before, str::trim_end);
-        let imports = ["from", "import", "require"]
+        let before = without_trailing_comments(&text[..start]);
+        let before = before
+            .strip_suffix('(')
+            .map_or(before, without_trailing_comments);
+        if ["from", "import", "require"]
             .iter()
-            .any(|word| before.ends_with(word));
-        if let Some(path) = imports
-            .then(|| resolve_relative(directory, specifier))
-            .flatten()
+            .any(|word| before.ends_with(word))
         {
-            found.push(path);
+            found.push(specifier);
         }
     }
     found
+}
+
+/// `text` without the white space and comments it ends with.
+fn without_trailing_comments(mut text: &str) -> &str {
+    loop {
+        text = text.trim_end();
+        if let Some(open) = text.strip_suffix("*/").and_then(|rest| rest.rfind("/*")) {
+            text = &text[..open];
+            continue;
+        }
+        let line = text.rfind('\n').map_or(0, |at| at + 1);
+        match text[line..].find("//") {
+            Some(comment) => text = &text[..line + comment],
+            None => return text,
+        }
+    }
 }
 
 /// The file a relative module specifier names, as the compiler resolves it:
@@ -2555,7 +2578,7 @@ fn resolve_relative(directory: &Path, specifier: &str) -> Option<PathBuf> {
 }
 
 /// Opens shadows for the files outside the workspace roots that `files`
-/// import, and that those import in turn. Inside the roots the scan finds
+/// import, directly or through other files. Inside the roots the scan finds
 /// them; outside, a file that imports one is the only way to know of it.
 fn shadow_imports(state: &mut State, files: Vec<PathBuf>, messages: &mut Vec<Value>) {
     let mut queue = files;
@@ -2571,11 +2594,14 @@ fn shadow_imports(state: &mut State, files: Vec<PathBuf>, messages: &mut Vec<Val
             },
         };
         for imported in relative_imports(&text, &file) {
-            let outside = !state.roots.iter().any(|root| imported.starts_with(root));
-            if outside && seen.insert(imported.clone()) {
-                refresh_shadow(state, &path_to_uri(&imported), messages);
-                queue.push(imported);
+            if !seen.insert(imported.clone()) {
+                continue;
             }
+            // A file in the workspace may import one outside it in turn.
+            if !state.roots.iter().any(|root| imported.starts_with(root)) {
+                refresh_shadow(state, &path_to_uri(&imported), messages);
+            }
+            queue.push(imported);
         }
     }
 }
@@ -3217,6 +3243,10 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
                 return routed;
             };
             let was_rewritten = document.transformed.is_some();
+            let imported: Vec<String> = import_specifiers(&document.text)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
             let changes = message
                 .pointer("/params/contentChanges")
                 .and_then(Value::as_array)
@@ -3242,6 +3272,15 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
                 if let Some(params) = message.get_mut("params") {
                     set_member(params, "contentChanges", text);
                 }
+            }
+            // An import written since may bring a file outside the workspace.
+            let imports_changed = import_specifiers(&document.text) != imported;
+            if let Some(file) = uri
+                .as_deref()
+                .and_then(uri_to_path)
+                .filter(|_| imports_changed)
+            {
+                shadow_imports(state, vec![PathBuf::from(file)], &mut routed.server);
             }
             routed.server.push(message);
             return routed;
@@ -5494,6 +5533,12 @@ mod tests {
             edit(&mut state, 3, start, end, text);
             assert!(!rewritten(&state), "{text}");
         }
+    }
+
+    #[test]
+    fn imports_are_found_past_comments() {
+        let text = "import { a } from /* here */ './a';\nexport * from // there\n  '../b';\nconst c = require( /* c */ './c');\nconst d = './d';\n";
+        assert_eq!(import_specifiers(text), ["./a", "../b", "./c"]);
     }
 
     #[test]
