@@ -1227,14 +1227,17 @@ fn outside_probes_warn_like_the_fork() {
 fn probes_keep_what_the_stock_checker_says() {
     // Where no operand has an overload, the probed text says what the
     // original says: the same diagnostics and the same declarations.
+    // `T` keeps the probe of `x + 1`: an operand declared `1 | 2` cannot
+    // have an overload, and its operator is not probed.
     let source = "import 'tsover-runtime';
-export function f(x: 1 | 2) { const r = x = x + 1; return [x, r] as const; }
+export function f(x: T) { const r = x = x + 1; return [x, r] as const; }
 export function g(n: number) { let x: number; x = n + 1; }
 export function h(x: number | string) { x = x + '!'; return x; }
 export function k(n: never) { return n * 2; }
 export function m(a: never, b: number) { return [b + a, a ** b] as const; }
 declare let i: number;
 export const e = [1][i++] * 2;
+type T = 1 | 2;
 ";
     let options = declaring(r#", "noUnusedLocals": true"#);
     let original = project(
@@ -1281,4 +1284,93 @@ export const e = [1][i++] * 2;
         fs::read_to_string(directory.join("out/x.d.ts")).unwrap(),
         fs::read_to_string(original.join("out/x.d.ts")).unwrap()
     );
+}
+
+#[test]
+fn operands_that_cannot_overload_are_not_warned_about() {
+    // The fork warns about an operator outside scopes only where an operand
+    // has an overload. Literals, results of the builtin operators and names
+    // declared with a primitive type have none, whatever else the stock
+    // checker says about the operator, so neither the explanation of an
+    // operator error nor a probe warns about them. A name the checker can
+    // narrow to anything, `unknown` here, may have one.
+    let source = "import 'tsover-runtime';
+interface V { x: number; [Symbol.operatorPlus](a: V, b: V): V; [Symbol.operatorStar](a: V | number, b: V | number): V }
+declare const v: V;
+declare const VC: { new (): V };
+declare let sx: string, un: unknown, bo: boolean;
+export const q1 = sx * 2;
+export const q2 = bo + 1;
+export const q3 = (sx < 'a') * 2;
+export function q4(x: number, y: number = 2) { return x * y; }
+export function q5() { if (un instanceof VC) return un * 2; }
+let k = 0;
+k *= sx;
+export const q6 = typeof v * 2;
+export const q7 = `${v}` * 2;
+";
+    let recorded: &[Diagnosed] = &[
+        (6, "TS2362"),
+        (7, "TS2365"),
+        (8, "TS2362"),
+        (10, "TS2362"),
+        (10, "TS95198"),
+        (12, "TS2363"),
+        (13, "TS2362"),
+        (14, "TS2362"),
+    ];
+    let mut expected: Vec<(u32, String)> = recorded
+        .iter()
+        .map(|&(line, code)| (line, code.to_string()))
+        .collect();
+    expected.sort();
+    let lines = |stdout: &str| -> Vec<(u32, String)> {
+        let mut lines: Vec<(u32, String)> = lines_and_codes(stdout)
+            .into_iter()
+            .map(|(line, code, _)| (line, code))
+            .collect();
+        lines.sort();
+        lines
+    };
+    let options = options_with("");
+    let directory = project(
+        "ours/parity-cannot-overload",
+        &[("x.ts", source), ("tsconfig.json", options.as_str())],
+    );
+    let ours = tsover(&["-p", ".", "--pretty", "false"], &directory);
+    assert_eq!(lines(&ours.stdout), expected, "{}", ours.stdout);
+
+    // Probed, only the operator on the narrowed name is.
+    let probed = run(
+        Path::new(common::BINARY),
+        &["transform", "--check", "--outside", "x.ts"],
+        &directory,
+    );
+    assert_eq!(probed.code, 0, "{}", probed.stderr);
+    assert_eq!(
+        probed.stdout.matches("__tsover.outside(").count(),
+        1,
+        "{}",
+        probed.stdout
+    );
+
+    if let Some(fork) = std::env::var_os("TSOVER_FORK_TSC") {
+        let directory = scratch("fork/parity-cannot-overload");
+        write_files(
+            &directory,
+            &[("x.ts", source), ("tsconfig.json", options.as_str())],
+        );
+        let run = run(
+            Path::new("node"),
+            &[
+                PathBuf::from(fork).to_str().unwrap(),
+                "-p",
+                ".",
+                "--pretty",
+                "false",
+            ],
+            &directory,
+        );
+        assert_eq!(lines(&run.stdout), expected, "{}", run.stdout);
+    }
 }

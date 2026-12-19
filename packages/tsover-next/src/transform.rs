@@ -12,10 +12,11 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget,
     AwaitExpression, BinaryExpression, BindingPattern, CallExpression, ChainElement, Directive,
-    Expression, ExpressionStatement, ForStatement, ForStatementInit, Function, IdentifierReference,
-    LogicalExpression, MemberExpression, Program, SequenceExpression, Statement, TSEnumDeclaration,
-    TSEnumMember, TSEnumMemberName, TSType, UnaryExpression, UpdateExpression, VariableDeclaration,
-    VariableDeclarationKind, VariableDeclarator, YieldExpression,
+    Expression, ExpressionStatement, ForStatement, ForStatementInit, FormalParameter, Function,
+    IdentifierReference, LogicalExpression, MemberExpression, Program, SequenceExpression,
+    Statement, TSEnumDeclaration, TSEnumMember, TSEnumMemberName, TSType, UnaryExpression,
+    UpdateExpression, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
+    YieldExpression,
 };
 use oxc_ast::AstKind;
 use oxc_ast_visit::{walk, Visit};
@@ -341,6 +342,25 @@ pub fn operators_outside_scopes(source: &str, file_name: &str) -> Vec<OperatorSi
         .unwrap_or_default()
 }
 
+/// The operators outside scopes an operand of which may have an overload,
+/// which the patched checker may have warned about: the others are on
+/// operands that cannot have one by their syntax alone, such as literals,
+/// results of builtin operators and names declared with a primitive type.
+pub fn overloadable_operators_outside_scopes(source: &str, file_name: &str) -> Vec<OperatorSite> {
+    if !is_supported_file(file_name) {
+        return Vec::new();
+    }
+    let Some(collected) = collect(source, file_name, None, &Options::default()) else {
+        return Vec::new();
+    };
+    let quiet = collected.quiet;
+    collected
+        .outside
+        .into_iter()
+        .filter(|site| !quiet.contains(&site.token.start))
+        .collect()
+}
+
 struct Edit {
     position: u32,
     delete: u32,
@@ -411,6 +431,9 @@ struct Collected {
     edits: Vec<Edit>,
     rewrites: Vec<PendingRewrite>,
     outside: Vec<OperatorSite>,
+    /// Where the operator tokens are of the operators outside scopes no
+    /// operand of which can have an overload (see [`Collector::cannot_overload`]).
+    quiet: HashSet<u32>,
 }
 
 fn collect(
@@ -428,8 +451,9 @@ fn collect(
         return None;
     }
     // Check mode asks what names refer to: the rewrite reads globals that a
-    // binding of the file may shadow.
-    let scoping = (mode == Some(Mode::Check)).then(|| {
+    // binding of the file may shadow. So does finding the operators outside
+    // scopes: a name declared with a primitive type has no overload.
+    let scoping = (mode != Some(Mode::Runtime)).then(|| {
         SemanticBuilder::new()
             .build(&parsed.program)
             .semantic
@@ -492,7 +516,9 @@ fn collect(
             edits: Vec::new(),
             rewrites: Vec::new(),
             outside: Vec::new(),
+            quiet: HashSet::new(),
         },
+        primitives: HashSet::new(),
     };
     collector.visit_program(&parsed.program);
     Some(collector.collected)
@@ -613,6 +639,9 @@ struct Collector<'s> {
     /// Names of the enums declared so far, where names are not resolved.
     enums: HashSet<&'s str>,
     collected: Collected,
+    /// Variables and parameters declared so far whose declared type is a
+    /// primitive's (see [`Self::cannot_overload`]).
+    primitives: HashSet<SymbolId>,
 }
 
 fn directive_scopes(directives: &[Directive<'_>]) -> (u32, u32) {
@@ -683,6 +712,26 @@ fn entity_name(expression: &Expression<'_>) -> Option<String> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// A type annotation that names primitives only, which have no overloads.
+/// `unknown`, `any` and `object` may narrow to a type that has one, and a
+/// type reference may be any type.
+fn is_primitive_type(annotation: &TSType<'_>) -> bool {
+    match annotation {
+        TSType::TSNumberKeyword(_)
+        | TSType::TSStringKeyword(_)
+        | TSType::TSBooleanKeyword(_)
+        | TSType::TSBigIntKeyword(_)
+        | TSType::TSSymbolKeyword(_)
+        | TSType::TSNullKeyword(_)
+        | TSType::TSUndefinedKeyword(_)
+        | TSType::TSLiteralType(_)
+        | TSType::TSTemplateLiteralType(_) => true,
+        TSType::TSUnionType(union) => union.types.iter().all(is_primitive_type),
+        TSType::TSParenthesizedType(inner) => is_primitive_type(&inner.type_annotation),
+        _ => false,
     }
 }
 
@@ -1195,6 +1244,93 @@ impl<'s> Collector<'s> {
         }
     }
 
+    /// `operand` can have no overload, by its syntax alone: it is a
+    /// literal, the result of an operator no overload applies to, or a name
+    /// declared with a primitive type, which no narrowing gives one. The
+    /// patched checker warns about an operator outside scopes only where an
+    /// operand has an overload, so an operator on two such operands needs
+    /// neither a probe nor an explanation. Like the probes' `skip`, this
+    /// counts on no overload being declared on the primitives themselves.
+    fn cannot_overload(&self, operand: &Expression<'_>) -> bool {
+        match strip_parentheses(operand) {
+            Expression::NumericLiteral(_)
+            | Expression::StringLiteral(_)
+            | Expression::BigIntLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::TemplateLiteral(_)
+            | Expression::UnaryExpression(_)
+            | Expression::UpdateExpression(_)
+            | Expression::PrivateInExpression(_) => true,
+            Expression::Identifier(identifier) => self.names_primitive(identifier),
+            // Inside a scope the arithmetic operators may be overloaded.
+            Expression::BinaryExpression(binary) => {
+                Operator::from_binary(binary.operator).is_none() || !self.in_scope()
+            }
+            Expression::AssignmentExpression(assignment) => match assignment.operator {
+                AssignmentOperator::Assign => self.cannot_overload(&assignment.right),
+                // `a ||= b` gives `a` or `b`.
+                AssignmentOperator::LogicalAnd
+                | AssignmentOperator::LogicalOr
+                | AssignmentOperator::LogicalNullish => false,
+                operator => Operator::from_assignment(operator).is_none() || !self.in_scope(),
+            },
+            Expression::ConditionalExpression(conditional) => {
+                self.cannot_overload(&conditional.consequent)
+                    && self.cannot_overload(&conditional.alternate)
+            }
+            Expression::LogicalExpression(logical) => {
+                self.cannot_overload(&logical.left) && self.cannot_overload(&logical.right)
+            }
+            Expression::SequenceExpression(sequence) => sequence
+                .expressions
+                .last()
+                .is_some_and(|last| self.cannot_overload(last)),
+            _ => false,
+        }
+    }
+
+    /// `identifier` names a variable or parameter declared with a primitive
+    /// type, or `undefined`.
+    fn names_primitive(&self, identifier: &IdentifierReference<'_>) -> bool {
+        let Some(scoping) = &self.scoping else {
+            return false;
+        };
+        match identifier
+            .reference_id
+            .get()
+            .and_then(|reference| scoping.get_reference(reference).symbol_id())
+        {
+            Some(symbol) => self.primitives.contains(&symbol),
+            None => identifier.name == "undefined",
+        }
+    }
+
+    /// Records a variable or parameter whose declared type is a
+    /// primitive's: its type annotation names primitives only, or, without
+    /// one, its initializer is an operand that cannot overload. JavaScript
+    /// may declare any type in a JSDoc comment, so is left out.
+    fn declare(
+        &mut self,
+        id: &BindingPattern<'_>,
+        annotation: Option<&TSType<'_>>,
+        init: Option<&Expression<'_>>,
+    ) {
+        let BindingPattern::BindingIdentifier(id) = id else {
+            return;
+        };
+        if self.javascript {
+            return;
+        }
+        let primitive = match annotation {
+            Some(annotation) => is_primitive_type(annotation),
+            None => init.is_some_and(|init| self.cannot_overload(init)),
+        };
+        if let Some(symbol) = id.symbol_id.get().filter(|_| primitive) {
+            self.primitives.insert(symbol);
+        }
+    }
+
     /// What a probe of an operator outside scopes takes for an operand: its
     /// second view where it has one, else a copy of it, which types the same
     /// where every operator in it is the builtin one, or `skip` for an
@@ -1508,7 +1644,14 @@ impl<'s> Collector<'s> {
             return;
         }
         if !self.in_scope() {
-            if self.probes {
+            let quiet =
+                self.cannot_overload(&expression.left) && self.cannot_overload(&expression.right);
+            if quiet {
+                self.collected.quiet.insert(token.start);
+            }
+            // What the stock checker says about the syntax is asked for all
+            // the same.
+            if self.probes && (!quiet || self.syntactic.contains_key(&key(expression.span))) {
                 let views = [
                     self.probe_view(&expression.left),
                     self.probe_view(&expression.right),
@@ -1648,7 +1791,14 @@ impl<'s> Collector<'s> {
             return;
         }
         if !self.in_scope() {
-            if self.probes {
+            let quiet = matches!(&expression.left,
+                AssignmentTarget::AssignmentTargetIdentifier(identifier)
+                    if self.names_primitive(identifier))
+                && self.cannot_overload(&expression.right);
+            if quiet {
+                self.collected.quiet.insert(token.start);
+            }
+            if self.probes && (!quiet || self.syntactic.contains_key(&key(expression.span))) {
                 let mut contents = TargetContents::default();
                 contents.visit_assignment_target(&expression.left);
                 let target_end = self.after_parentheses(left.end, token.start);
@@ -2253,6 +2403,14 @@ impl<'a> Visit<'a> for Collector<'a> {
     }
 
     fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
+        self.declare(
+            &declarator.id,
+            declarator
+                .type_annotation
+                .as_ref()
+                .map(|annotation| &annotation.type_annotation),
+            declarator.init.as_ref(),
+        );
         // An enum member may count on a constant initialized with literals
         // and other such constants: its initializer stays as it is.
         let fixed = matches!(&declarator.id, BindingPattern::BindingIdentifier(id)
@@ -2265,6 +2423,15 @@ impl<'a> Visit<'a> for Collector<'a> {
         self.constant_depth += u32::from(fixed);
         walk::walk_variable_declarator(self, declarator);
         self.constant_depth -= u32::from(fixed);
+    }
+
+    fn visit_formal_parameter(&mut self, parameter: &FormalParameter<'a>) {
+        // A parameter typed by its initializer alone is typed by the
+        // signature the function is passed for instead, if any.
+        if let Some(annotation) = &parameter.type_annotation {
+            self.declare(&parameter.pattern, Some(&annotation.type_annotation), None);
+        }
+        walk::walk_formal_parameter(self, parameter);
     }
 
     fn visit_ts_enum_declaration(&mut self, declaration: &TSEnumDeclaration<'a>) {
@@ -4145,6 +4312,63 @@ mod tests {
             .map(|site| &source[site.token.start as usize..site.token.end as usize])
             .collect();
         assert_eq!(tokens, ["+", "*="]);
+    }
+
+    #[test]
+    fn probes_only_operators_an_operand_of_which_may_overload() {
+        // Literals, results of builtin operators and names declared with a
+        // primitive type have no overload: an operator on two of them is
+        // neither probed nor explained.
+        let source = "declare let n: number, s: string | 1, u: unknown, k: K;
+type K = number;
+const a = n * 2 + s;
+const b = `${u}` + typeof u + -u + (n < 1) * n++;
+function f(x: number, y: 1 | 2, z?: bigint) { let i = 0; i += x; return [x * y, z ** z, i * y]; }
+const c = n ? 1 : 2;
+const d = c * (n ? 'a' : n) + (n || 2) * 2;
+const e = u * 2 + k * n + n * w;
+function g() { 'use tsover'; const m = n * 2; return m * 2; }
+let t = n * 2 + s;
+t = t * 2;
+";
+        let options = Options {
+            outside: true,
+            ..Options::default()
+        };
+        let output = transform_with(source, "file.ts", Mode::Check, &options).unwrap();
+        let probed: Vec<&str> = output
+            .rewrites
+            .iter()
+            .filter(|rewrite| rewrite.outside)
+            .map(|rewrite| {
+                let site = &rewrite.site;
+                &source[site.expression.start as usize..site.expression.end as usize]
+            })
+            .collect();
+        // `u` may narrow to anything, `K` may be any type, and `w` is not
+        // declared here.
+        assert_eq!(probed, ["u * 2", "k * n", "n * w"]);
+        let explained: Vec<&str> = overloadable_operators_outside_scopes(source, "file.ts")
+            .iter()
+            .map(|site| &source[site.expression.start as usize..site.expression.end as usize])
+            .collect();
+        assert_eq!(explained, ["u * 2", "k * n", "n * w"]);
+        // JSDoc may declare any type in JavaScript.
+        let output = transform_with(
+            "/** @param {V} x */\nfunction f(x = 0) { let i = 0; return [x * 2, i * 2]; }",
+            "file.js",
+            Mode::Check,
+            &options,
+        )
+        .unwrap();
+        assert_eq!(
+            output
+                .rewrites
+                .iter()
+                .filter(|rewrite| rewrite.outside)
+                .count(),
+            2
+        );
     }
 
     fn untransformed(virtual_text: &str) -> String {

@@ -12,7 +12,9 @@
 use std::cell::OnceCell;
 use std::ops::Range;
 
-use crate::transform::{operators_outside_scopes, Operator, OperatorSite, Rewrite, Transformed};
+use crate::transform::{
+    overloadable_operators_outside_scopes, Operator, OperatorSite, Rewrite, Transformed,
+};
 
 /// What the checker reports on a value that does not fit an assignment's
 /// target: TS2322 and its variants for missing properties (TS2739-TS2741),
@@ -103,7 +105,7 @@ impl<'a> FileContext<'a> {
 
     fn outside(&self) -> &[OperatorSite] {
         self.outside
-            .get_or_init(|| operators_outside_scopes(self.original, self.file_name))
+            .get_or_init(|| overloadable_operators_outside_scopes(self.original, self.file_name))
     }
 }
 
