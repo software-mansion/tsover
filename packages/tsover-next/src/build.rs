@@ -1316,6 +1316,8 @@ fn latest(staged: Vec<(String, Option<String>)>) -> Vec<(String, Option<String>)
 /// SIGINT or SIGTERM is put off until the view is removed.
 mod status_view {
     use std::collections::HashSet;
+
+    use crate::cli::in_parallel;
     use std::fs;
     use std::io::{self, Write};
     use std::path::{Component, Path, PathBuf};
@@ -1402,31 +1404,56 @@ mod status_view {
             for directory in &directories {
                 fs::create_dir_all(self.mirror(directory))?;
             }
-            for directory in &directories {
+            // Views of large builds hold thousands of entries, so they are
+            // made on several threads.
+            let listed: Vec<&Path> = directories.iter().copied().collect();
+            let entries = in_parallel(&listed, |directory| -> io::Result<Vec<PathBuf>> {
                 let Ok(entries) = fs::read_dir(directory) else {
-                    continue;
+                    return Ok(Vec::new());
                 };
+                let mut linked = Vec::new();
                 for entry in entries {
-                    if termination::received() {
-                        return Err(io::ErrorKind::Interrupted.into());
-                    }
                     let real = entry?.path();
                     if !directories.contains(real.as_path()) && !private.contains(real.as_path()) {
-                        link(&real, &self.mirror(&real))?;
+                        linked.push(real);
                     }
                 }
-            }
-            for (path, contents) in files {
-                if let Some((bytes, modified)) = contents {
-                    self.write_private(path, bytes, *modified)?;
+                Ok(linked)
+            });
+            let linked: Vec<PathBuf> = entries
+                .into_iter()
+                .collect::<io::Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect();
+            in_parallel(&linked, |real| {
+                if termination::received() {
+                    return Err(io::ErrorKind::Interrupted.into());
                 }
-            }
-            for (path, text, modified) in configs {
-                if !files.iter().any(|(file, _)| file == path) {
-                    self.write_private(path, self.translate(text).as_bytes(), *modified)?;
-                }
-            }
-            Ok(())
+                link(real, &self.mirror(real))
+            })
+            .into_iter()
+            .collect::<io::Result<()>>()?;
+            let mut written: Vec<(&Path, Vec<u8>, SystemTime)> = files
+                .iter()
+                .filter_map(|(path, contents)| {
+                    let (bytes, modified) = contents.as_ref()?;
+                    Some((path.as_path(), bytes.clone(), *modified))
+                })
+                .collect();
+            written.extend(
+                configs
+                    .iter()
+                    .filter(|(path, _, _)| !files.iter().any(|(file, _)| file == path))
+                    .map(|(path, text, modified)| {
+                        (path.as_path(), self.translate(text).into_bytes(), *modified)
+                    }),
+            );
+            in_parallel(&written, |(path, bytes, modified)| {
+                self.write_private(path, bytes, *modified)
+            })
+            .into_iter()
+            .collect()
         }
 
         /// Writes a private file of the view, which is never a link.
@@ -1543,8 +1570,7 @@ mod status_view {
         fn drop(&mut self) {
             // An open file cannot be removed on Windows.
             drop(self.lock.take());
-            // Links are removed, not followed.
-            let _ = fs::remove_dir_all(&self.home);
+            remove_tree(&self.home);
         }
     }
 
@@ -1587,6 +1613,36 @@ mod status_view {
                 let _ = fs::remove_dir_all(&home);
             }
         }
+    }
+
+    /// Removes `root` and everything in it, links without following them,
+    /// with the entries removed on several threads.
+    fn remove_tree(root: &Path) {
+        let mut directories = vec![root.to_path_buf()];
+        let mut entries = Vec::new();
+        let mut index = 0;
+        while let Some(directory) = directories.get(index).cloned() {
+            index += 1;
+            let Ok(listing) = fs::read_dir(&directory) else {
+                continue;
+            };
+            for entry in listing.flatten() {
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => directories.push(entry.path()),
+                    _ => entries.push(entry.path()),
+                }
+            }
+        }
+        in_parallel(&entries, |entry| {
+            // A link to a directory is one on Windows.
+            fs::remove_file(entry).or_else(|_| fs::remove_dir(entry))
+        });
+        // Deepest first: each one is listed after its parent.
+        for directory in directories.iter().rev() {
+            let _ = fs::remove_dir(directory);
+        }
+        // Whatever is left, such as entries that appeared meanwhile.
+        let _ = fs::remove_dir_all(root);
     }
 
     /// A new directory only this user can enter, with its real path, outside
