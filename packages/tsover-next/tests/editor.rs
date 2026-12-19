@@ -1863,6 +1863,54 @@ fn a_target_in_parentheses_is_reported_whole() {
 }
 
 #[test]
+fn names_only_tsover_declares_are_reported_like_the_stock_compiler() {
+    // What the stock compiler reports, without tsover's globals in its lib.
+    let text = "'use tsover';\nlet z = 1;\nz = z + z;\n\
+        export const a = __tsover_add;\n\
+        export const b = globalThis.__tsover_sub;\n\
+        export const c = globalThis['__tsover'];\n\
+        export let d: __tsover.Skip;\n\
+        export let e: __tsover_mul;\n\
+        export let f: __tsover;\n\
+        export const g = __tsover_w;\n\
+        // @ts-ignore\n\
+        export const h = __tsover_add;\n\
+        // @ts-expect-error\n\
+        export const i = __tsover__enabled;\n\
+        export function j(__tsover_add: number) { return __tsover_add; }\n";
+    let expected = [
+        (3, 17, 29, 2304, "Cannot find name '__tsover_add'."),
+        (4, 28, 40, 7017, "Element implicitly has an 'any' type because type 'typeof globalThis' has no index signature."),
+        (5, 17, 39, 7053, "Element implicitly has an 'any' type because expression of type '\"__tsover\"' can't be used to index type 'typeof globalThis'.\n  Property '__tsover' does not exist on type 'typeof globalThis'."),
+        (6, 14, 22, 2503, "Cannot find namespace '__tsover'."),
+        (7, 14, 26, 2304, "Cannot find name '__tsover_mul'."),
+        (8, 14, 22, 2304, "Cannot find name '__tsover'."),
+        (9, 17, 27, 2304, "Cannot find name '__tsover_w'."),
+    ];
+    let mut pair = Pair::open(&fixture("editor"), "unsaved-names.ts", text, json!({}));
+    let report = pair.tsover.request(
+        "textDocument/diagnostic",
+        json!({ "textDocument": text_document(&pair.path) }),
+    );
+    let found: Vec<_> = report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            let range = &item["range"];
+            (
+                range["start"]["line"].as_u64().unwrap(),
+                range["start"]["character"].as_u64().unwrap(),
+                range["end"]["character"].as_u64().unwrap(),
+                item["code"].as_i64().unwrap(),
+                item["message"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(found, expected, "{report}");
+}
+
+#[test]
 fn directives_apply_by_the_lines_written() {
     // The rewrite checks an assigned property on the right operand's line,
     // so a directive there must not hide it, and one above the target must.

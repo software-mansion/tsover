@@ -1,0 +1,304 @@
+//! Names only tsover declares, written by the user.
+//!
+//! The compiler behind the editor has the helpers, the `__tsover` namespace
+//! and `__tsover__enabled` among its globals, which no program has without
+//! tsover. What the stock compiler reports on a mention of one, this one
+//! cannot, so it is found here and added.
+
+use std::ops::Range;
+
+use oxc_ast::ast::{
+    ComputedMemberExpression, Expression, IdentifierReference, StaticMemberExpression,
+    TSClassImplements, TSQualifiedName, TSTypeName, TSTypeReference,
+};
+use oxc_ast_visit::{walk, Visit};
+use oxc_semantic::{Scoping, SemanticBuilder};
+use oxc_span::{GetSpan, SourceType};
+
+use crate::directives::{Directives, Moved};
+use crate::transform::{Operator, SCAFFOLDING_PREFIX};
+
+/// A diagnostic the stock compiler reports on such a name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unbound {
+    pub range: Range<u32>,
+    pub code: i64,
+    pub message: String,
+    /// The name is a type's: the compiler reports another error on it
+    /// instead, which goes.
+    pub replaces: bool,
+}
+
+/// What a document adds to what the compiler reports for such names.
+#[derive(Clone, Debug, Default)]
+pub struct Names {
+    pub unbound: Vec<Unbound>,
+    /// The `@ts-expect-error` directives the server applies that hide one:
+    /// the server finds them unused.
+    pub expected: Vec<Range<u32>>,
+}
+
+impl Names {
+    /// The names of `text` only tsover declares, less those a directive the
+    /// server applies hides. Those a directive applied by the lines written
+    /// hides (see [`Moved`]) are left to it.
+    pub fn find(
+        text: &str,
+        file_name: &str,
+        directives: Option<&Directives>,
+        moved: Option<&Moved>,
+    ) -> Self {
+        let mut names = Self::default();
+        for unbound in find(text, file_name) {
+            let covering =
+                directives.and_then(|directives| directives.covering(unbound.range.start));
+            match covering {
+                Some(directive) if !moved.is_some_and(|moved| moved.moves(directive)) => {
+                    if directive.expects_error && !names.expected.contains(&directive.range) {
+                        names.expected.push(directive.range.clone());
+                    }
+                }
+                _ => names.unbound.push(unbound),
+            }
+        }
+        names
+    }
+}
+
+impl Names {
+    /// Whether the server reports this, with code `code` on `range`, on
+    /// one of the names instead of what the stock compiler does: it calls a
+    /// helper a value used as a type, or `__tsover` a namespace, or finds an
+    /// `@ts-expect-error` unused that hides one.
+    pub fn replace(&self, code: i64, range: &Range<u32>) -> bool {
+        const VALUE_USED_AS_TYPE: i64 = 2749;
+        const NAMESPACE_USED_AS_TYPE: i64 = 2709;
+        const UNUSED_EXPECT_ERROR: i64 = 2578;
+        match code {
+            VALUE_USED_AS_TYPE | NAMESPACE_USED_AS_TYPE => self
+                .unbound
+                .iter()
+                .any(|unbound| unbound.replaces && unbound.range == *range),
+            UNUSED_EXPECT_ERROR => self.expected.contains(range),
+            _ => false,
+        }
+    }
+}
+
+/// Whether the compiler behind the editor declares a global of this name
+/// and the stock one does not.
+pub fn is_declared_by_tsover(name: &str) -> bool {
+    name == SCAFFOLDING_PREFIX
+        || name == "__tsover__enabled"
+        || Operator::from_helper(name).is_some()
+}
+
+/// What the stock compiler reports on the mentions of such names in `text`
+/// that no declaration of the file binds, in the order they are written.
+fn find(text: &str, file_name: &str) -> Vec<Unbound> {
+    if !text.contains(SCAFFOLDING_PREFIX) {
+        return Vec::new();
+    }
+    let Ok(source_type) = SourceType::from_path(file_name) else {
+        return Vec::new();
+    };
+    let allocator = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&allocator, text, source_type).parse();
+    if parsed.fatal_error {
+        return Vec::new();
+    }
+    let scoping = SemanticBuilder::new()
+        .build(&parsed.program)
+        .semantic
+        .into_scoping();
+    let mut finder = Finder {
+        scoping: &scoping,
+        found: Vec::new(),
+    };
+    finder.visit_program(&parsed.program);
+    finder.found.sort_by_key(|unbound| unbound.range.start);
+    finder.found
+}
+
+struct Finder<'s> {
+    scoping: &'s Scoping,
+    found: Vec<Unbound>,
+}
+
+impl Finder<'_> {
+    /// Whether a name only tsover declares is mentioned and nothing in the
+    /// file declares it.
+    fn unbound(&self, identifier: &IdentifierReference<'_>) -> bool {
+        is_declared_by_tsover(&identifier.name) && self.is_global(identifier)
+    }
+
+    fn is_global(&self, identifier: &IdentifierReference<'_>) -> bool {
+        identifier
+            .reference_id
+            .get()
+            .is_none_or(|reference| self.scoping.get_reference(reference).symbol_id().is_none())
+    }
+
+    fn is_global_this(&self, expression: &Expression<'_>) -> bool {
+        match expression.without_parentheses() {
+            Expression::Identifier(identifier) => {
+                identifier.name == "globalThis" && self.is_global(identifier)
+            }
+            _ => false,
+        }
+    }
+
+    fn report(&mut self, range: Range<u32>, code: i64, message: String, replaces: bool) {
+        self.found.push(Unbound {
+            range,
+            code,
+            message,
+            replaces,
+        });
+    }
+
+    /// A qualified type name whose first name is the `__tsover` namespace.
+    fn qualified(&mut self, name: &TSQualifiedName<'_>) {
+        let mut left = &name.left;
+        while let TSTypeName::QualifiedName(name) = left {
+            left = &name.left;
+        }
+        if let TSTypeName::IdentifierReference(identifier) = left {
+            if self.unbound(identifier) {
+                let span = identifier.span;
+                let message = format!("Cannot find namespace '{}'.", identifier.name);
+                self.report(span.start..span.end, 2503, message, false);
+            }
+        }
+    }
+
+    /// A type named by a type reference or a class's `implements`.
+    fn type_name(&mut self, name: &TSTypeName<'_>) {
+        match name {
+            TSTypeName::IdentifierReference(identifier) if self.unbound(identifier) => {
+                let span = identifier.span;
+                let message = format!("Cannot find name '{}'.", identifier.name);
+                self.report(span.start..span.end, 2304, message, true);
+            }
+            TSTypeName::QualifiedName(name) => self.qualified(name),
+            _ => {}
+        }
+    }
+}
+
+impl<'a> Visit<'a> for Finder<'_> {
+    fn visit_identifier_reference(&mut self, identifier: &IdentifierReference<'a>) {
+        if self.unbound(identifier) {
+            let span = identifier.span;
+            let message = format!("Cannot find name '{}'.", identifier.name);
+            self.report(span.start..span.end, 2304, message, false);
+        }
+    }
+
+    fn visit_ts_type_reference(&mut self, reference: &TSTypeReference<'a>) {
+        self.type_name(&reference.type_name);
+        if let Some(arguments) = &reference.type_arguments {
+            self.visit_ts_type_parameter_instantiation(arguments);
+        }
+    }
+
+    fn visit_ts_class_implements(&mut self, implements: &TSClassImplements<'a>) {
+        self.type_name(&implements.expression);
+        if let Some(arguments) = &implements.type_arguments {
+            self.visit_ts_type_parameter_instantiation(arguments);
+        }
+    }
+
+    fn visit_static_member_expression(&mut self, member: &StaticMemberExpression<'a>) {
+        if self.is_global_this(&member.object) && is_declared_by_tsover(&member.property.name) {
+            let span = member.property.span;
+            let message = "Element implicitly has an 'any' type because type 'typeof globalThis' has no index signature.";
+            self.report(span.start..span.end, 7017, message.to_string(), false);
+        }
+        walk::walk_static_member_expression(self, member);
+    }
+
+    fn visit_computed_member_expression(&mut self, member: &ComputedMemberExpression<'a>) {
+        let key = match &member.expression {
+            Expression::StringLiteral(key) => key.value.as_str(),
+            _ => None,
+        };
+        if let Some(key) = key {
+            if self.is_global_this(&member.object) && is_declared_by_tsover(key) {
+                let span = member.span();
+                let message = format!(
+                    "Element implicitly has an 'any' type because expression of type '\"{0}\"' can't be used to index type 'typeof globalThis'.\n  Property '{0}' does not exist on type 'typeof globalThis'.",
+                    key
+                );
+                self.report(span.start..span.end, 7053, message, false);
+            }
+        }
+        walk::walk_computed_member_expression(self, member);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(text: &str) -> Vec<(&str, i64, bool)> {
+        find(text, "test.ts")
+            .into_iter()
+            .map(|unbound| {
+                let range = unbound.range.start as usize..unbound.range.end as usize;
+                (&text[range], unbound.code, unbound.replaces)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mentions_of_names_only_tsover_declares_are_reported_as_stock_reports_them() {
+        let text = "\
+            export const a = __tsover_add;\n\
+            export const b = (globalThis)?.__tsover_sub;\n\
+            export const c = globalThis['__tsover'];\n\
+            export let d: __tsover.Skip<number>;\n\
+            export let e: typeof __tsover.any;\n\
+            export let f: __tsover_mul;\n\
+            class T implements __tsover.Skip {}\n\
+            export const g = typeof __tsover__enabled;\n";
+        assert_eq!(
+            found(text),
+            [
+                ("__tsover_add", 2304, false),
+                ("__tsover_sub", 7017, false),
+                ("globalThis['__tsover']", 7053, false),
+                ("__tsover", 2503, false),
+                ("__tsover", 2304, false),
+                ("__tsover_mul", 2304, true),
+                ("__tsover", 2503, false),
+                ("__tsover__enabled", 2304, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn names_the_file_declares_or_that_are_not_tsovers_are_left() {
+        let text = "\
+            export function f(__tsover_add: number) { return __tsover_add; }\n\
+            export const o = { __tsover_add: 1 }.__tsover_add;\n\
+            export const t = __tsover_test + __tsover_w;\n\
+            const globalThis = { __tsover_add: 1 };\n\
+            export const g = globalThis.__tsover_add;\n";
+        assert_eq!(found(text), []);
+    }
+
+    #[test]
+    fn a_directive_the_server_applies_hides_a_name_and_counts_as_used() {
+        let text = "// @ts-expect-error\nexport const a = __tsover_add;\n// @ts-ignore\nexport const b = __tsover_sub;\nexport const c = __tsover_mul;\n";
+        let directives = Directives::of(text, "test.ts");
+        let names = Names::find(text, "test.ts", directives.as_ref(), None);
+        let unbound: Vec<_> = names
+            .unbound
+            .iter()
+            .map(|unbound| &text[unbound.range.start as usize..unbound.range.end as usize])
+            .collect();
+        assert_eq!(unbound, ["__tsover_mul"]);
+        assert_eq!(names.expected, vec![Range { start: 0, end: 19 }]);
+    }
+}

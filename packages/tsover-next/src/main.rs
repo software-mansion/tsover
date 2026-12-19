@@ -24,6 +24,7 @@ mod rpc;
 mod serve;
 mod sourcemap;
 mod transform;
+mod unbound;
 mod upstream;
 mod watch;
 

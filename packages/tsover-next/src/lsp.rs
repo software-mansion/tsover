@@ -32,10 +32,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Map, Value};
 
 use crate::diagnostics::{self, FileContext, Severity};
-use crate::directives::Moved;
+use crate::directives::{Directives, Moved};
 use crate::mapping::{self, Encoding, Inverse, Inverter, LineIndex, Position, SpanMap, TextEdit};
 use crate::rpc;
 use crate::transform::{self, Mode, Outcome, Rewrite, Transformed};
+use crate::unbound::{self, Names};
 use crate::upstream::Upstream;
 
 /// Directories that never hold a project's own sources.
@@ -100,6 +101,9 @@ struct Document {
     /// The directives next to rewrites, which are applied to what the
     /// server reports by the lines the user wrote rather than by the server.
     directives: Option<Moved>,
+    /// What the stock compiler reports on the names only tsover declares
+    /// that the user wrote, which the server knows.
+    names: Names,
     /// Open in the editor, as opposed to opened by the proxy alone.
     client_open: bool,
     /// For documents only the proxy opened: the file's modification time when
@@ -172,6 +176,7 @@ impl Document {
             transformed: None,
             virtual_lines: None,
             directives: None,
+            names: Names::default(),
             client_open: true,
             disk_modified: None,
             encoding,
@@ -223,9 +228,17 @@ impl Document {
             .as_ref()
             .map(|output| LineIndex::with_encoding(&output.text, self.encoding));
         let file_name = self.file_name();
+        let directives = Directives::of(&text, &file_name);
         self.directives = transformed
             .as_ref()
-            .and_then(|output| Moved::find(&text, output, &file_name));
+            .zip(directives.as_ref())
+            .and_then(|(output, all)| Moved::find(all, output, &file_name));
+        self.names = Names::find(
+            &text,
+            &file_name,
+            directives.as_ref(),
+            self.directives.as_ref(),
+        );
         self.transformed = transformed;
         self.lines = LineIndex::with_encoding(&text, self.encoding);
         self.text = text;
@@ -1546,7 +1559,12 @@ fn rewrite_diagnostics(items: &mut Vec<Value>, key: &str, view: &View) {
         let outcome = diagnostics::rewrite(&context, range, diagnostic_code(&diagnostic), &message);
         let source = diagnostic.get("source").cloned();
 
-        if let Some(kept) = outcome.keep {
+        let code = diagnostic_code(&diagnostic);
+        if let Some(kept) = outcome
+            .keep
+            .filter(|kept| !document.names.replace(code, kept))
+        {
+            unbind_suggestion(&mut diagnostic);
             diagnostic["range"] =
                 range_json(document.position(kept.start), document.position(kept.end));
             if let Some(related) = diagnostic.get_mut("relatedInformation") {
@@ -1570,10 +1588,67 @@ fn rewrite_diagnostics(items: &mut Vec<Value>, key: &str, view: &View) {
             result.push(added);
         }
     }
+    for unbound in &document.names.unbound {
+        let added = json!({
+            "range": range_json(document.position(unbound.range.start), document.position(unbound.range.end)),
+            "severity": 1,
+            "code": unbound.code,
+            "source": "ts",
+            "message": unbound.message,
+        });
+        insert_checked(&mut result, &mut starts, added, unbound.range.start);
+    }
     if let Some(moved) = &document.directives {
         apply_directives(&mut result, &starts, moved, document);
     }
     *items = result;
+}
+
+/// A name the server cannot find, where it suggests one only tsover
+/// declares, is reported as the stock compiler does when it has no other
+/// name to suggest.
+fn unbind_suggestion(diagnostic: &mut Value) {
+    const CANNOT_FIND_NAME_DID_YOU_MEAN: i64 = 2552;
+    if diagnostic_code(diagnostic) != CANNOT_FIND_NAME_DID_YOU_MEAN {
+        return;
+    }
+    let Some(message) = diagnostic.get("message").and_then(Value::as_str) else {
+        return;
+    };
+    let Some((name, suggested)) = message.split_once(" Did you mean '") else {
+        return;
+    };
+    if suggested
+        .strip_suffix("'?")
+        .is_some_and(unbound::is_declared_by_tsover)
+    {
+        diagnostic["message"] = json!(name);
+        diagnostic["code"] = json!(2304);
+    }
+}
+
+/// Inserts a diagnostic the compiler checks where it sorts them: by where
+/// they start, ahead of suggestions and what declaration emit reports.
+/// `starts` says where each of `items` starts, for those a directive could
+/// hide, and has the new one inserted as well.
+fn insert_checked(items: &mut Vec<Value>, starts: &mut Vec<Option<u32>>, item: Value, start: u32) {
+    let at = starts
+        .iter()
+        .position(|other| other.is_some_and(|other| other > start))
+        .or_else(|| {
+            starts
+                .iter()
+                .rposition(Option::is_some)
+                .map(|last| last + 1)
+        })
+        .or_else(|| {
+            items.iter().position(|item| {
+                !matches!(item.get("severity").and_then(Value::as_i64), Some(1 | 2))
+            })
+        })
+        .unwrap_or(items.len());
+    items.insert(at, item);
+    starts.insert(at, Some(start));
 }
 
 /// Whether the compiler would let a directive hide a diagnostic: what it
@@ -1608,32 +1683,14 @@ fn apply_directives(
         .unzip();
     *items = kept;
     for range in unused {
-        let at = starts
-            .iter()
-            .position(|start| start.is_some_and(|start| start > range.start))
-            .or_else(|| {
-                starts
-                    .iter()
-                    .rposition(Option::is_some)
-                    .map(|last| last + 1)
-            })
-            .or_else(|| {
-                items.iter().position(|item| {
-                    !matches!(item.get("severity").and_then(Value::as_i64), Some(1 | 2))
-                })
-            })
-            .unwrap_or(items.len());
-        items.insert(
-            at,
-            json!({
-                "range": range_json(document.position(range.start), document.position(range.end)),
-                "severity": 1,
-                "code": 2578,
-                "source": "ts",
-                "message": "Unused '@ts-expect-error' directive.",
-            }),
-        );
-        starts.insert(at, Some(range.start));
+        let unused = json!({
+            "range": range_json(document.position(range.start), document.position(range.end)),
+            "severity": 1,
+            "code": 2578,
+            "source": "ts",
+            "message": "Unused '@ts-expect-error' directive.",
+        });
+        insert_checked(items, &mut starts, unused, range.start);
     }
 }
 

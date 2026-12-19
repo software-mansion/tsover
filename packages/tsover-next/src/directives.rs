@@ -16,17 +16,46 @@ use crate::transform::{Rewrite, Transformed};
 
 /// A directive as the compiler finds it in a comment.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Directive {
+pub struct Directive {
     /// From the start of the comment's last line to its end: what the
     /// compiler reports an unused `@ts-expect-error` on.
-    range: Range<u32>,
+    pub range: Range<u32>,
+    /// `@ts-expect-error`, rather than `@ts-ignore`.
+    pub expects_error: bool,
     /// Where its `@` is.
     at: u32,
-    /// `@ts-expect-error`, rather than `@ts-ignore`.
-    expects_error: bool,
     /// The lines it covers what starts on: those after its own, down to the
     /// first that holds code or another directive.
     covers: Range<u32>,
+}
+
+/// The directives of a text, the last on a line standing for it.
+#[derive(Clone, Debug)]
+pub struct Directives {
+    /// Where the lines of the text start.
+    lines: Vec<u32>,
+    list: Vec<Directive>,
+}
+
+impl Directives {
+    /// The directives of `text`, if it mentions any.
+    pub fn of(text: &str, file_name: &str) -> Option<Self> {
+        if !text.contains("@ts-expect-error") && !text.contains("@ts-ignore") {
+            return None;
+        }
+        let source_type = SourceType::from_path(file_name).ok()?;
+        let lines = line_starts(text);
+        let list = directives_in(text, &lines, source_type);
+        Some(Self { lines, list })
+    }
+
+    /// The directive that covers what starts at `offset`, if any.
+    pub fn covering(&self, offset: u32) -> Option<&Directive> {
+        let line = line_of(&self.lines, offset);
+        self.list
+            .iter()
+            .find(|directive| directive.covers.contains(&line))
+    }
 }
 
 /// The directives of one document that are applied here rather than by the
@@ -35,24 +64,16 @@ struct Directive {
 pub struct Moved {
     /// The text the compiler is given, with its copies of them disarmed.
     pub server_text: String,
-    /// Where the lines of the original text start.
-    lines: Vec<u32>,
-    directives: Vec<Directive>,
+    directives: Directives,
 }
 
 impl Moved {
-    /// The directives of `original` whose lines a rewrite in `output` takes
-    /// part in, if there are any.
-    pub fn find(original: &str, output: &Transformed, file_name: &str) -> Option<Self> {
-        if !original.contains("@ts-expect-error") && !original.contains("@ts-ignore") {
-            return None;
-        }
+    /// Those of the directives of `original` whose lines a rewrite in
+    /// `output` takes part in, if there are any.
+    pub fn find(original: &Directives, output: &Transformed, file_name: &str) -> Option<Self> {
         let source_type = SourceType::from_path(file_name).ok()?;
-        let lines = line_starts(original);
         let virtual_lines = line_starts(&output.text);
-        let mut directives = directives_in(original, &lines, source_type);
         let copies = directives_in(&output.text, &virtual_lines, source_type);
-
         let extents: Vec<[Range<u32>; 2]> = output
             .rewrites
             .iter()
@@ -63,12 +84,13 @@ impl Moved {
             directive.range.start < extent.end && extent.start < directive.range.end
                 || directive.covers.start < spanned.end && spanned.start < directive.covers.end
         };
-        let mut moved: Vec<bool> = directives
+        let mut moved: Vec<bool> = original
+            .list
             .iter()
             .map(|directive| {
                 extents
                     .iter()
-                    .any(|[extent, _]| near(directive, extent, &lines))
+                    .any(|[extent, _]| near(directive, extent, &original.lines))
             })
             .collect();
         let mut disarmed: Vec<bool> = copies
@@ -82,7 +104,8 @@ impl Moved {
         // A directive moved on either side is moved on both.
         let original_of = |copy: &Directive| {
             let start = output.map.to_original(copy.range.start);
-            directives
+            original
+                .list
                 .iter()
                 .position(|directive| directive.range.contains(&start))
         };
@@ -105,26 +128,31 @@ impl Moved {
             server_text.replace_range(hyphen..hyphen + 1, "_");
         }
         let mut moved = moved.into_iter();
-        directives.retain(|_| moved.next().unwrap_or(false));
+        let mut directives = original.clone();
+        directives.list.retain(|_| moved.next().unwrap_or(false));
         Some(Self {
             server_text,
-            lines,
             directives,
         })
+    }
+
+    /// Whether `directive` is one of these.
+    pub fn moves(&self, directive: &Directive) -> bool {
+        self.directives.list.contains(directive)
     }
 
     /// Applies the directives to diagnostics, given where each starts in the
     /// original text, or `None` for one no directive hides. Says which stay,
     /// and where the `@ts-expect-error` directives that hid nothing are.
     pub fn apply(&self, starts: &[Option<u32>]) -> (Vec<bool>, Vec<Range<u32>>) {
-        let mut used = vec![false; self.directives.len()];
+        let list = &self.directives.list;
+        let mut used = vec![false; list.len()];
         let keep = starts
             .iter()
             .map(|start| {
                 let Some(start) = start else { return true };
-                let line = line_of(&self.lines, *start);
-                match self
-                    .directives
+                let line = line_of(&self.directives.lines, *start);
+                match list
                     .iter()
                     .position(|directive| directive.covers.contains(&line))
                 {
@@ -136,8 +164,7 @@ impl Moved {
                 }
             })
             .collect();
-        let unused = self
-            .directives
+        let unused = list
             .iter()
             .zip(used)
             .filter(|(directive, used)| directive.expects_error && !used)
@@ -288,7 +315,7 @@ mod tests {
 
     fn moved(text: &str) -> Option<Moved> {
         let output = transform::transform(text, "test.ts", Mode::Check).unwrap();
-        Moved::find(text, &output, "test.ts")
+        Moved::find(&Directives::of(text, "test.ts")?, &output, "test.ts")
     }
 
     #[test]
@@ -341,6 +368,7 @@ mod tests {
         );
         let ranges: Vec<_> = moved
             .directives
+            .list
             .iter()
             .map(|directive| slice(text, &directive.range))
             .collect();
