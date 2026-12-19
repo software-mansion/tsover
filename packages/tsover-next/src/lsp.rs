@@ -309,6 +309,19 @@ impl Document {
         )
     }
 
+    /// Whether a server position is where a call the rewrite wrote starts:
+    /// everything from there to the end of a helper's name was inserted.
+    /// The server reports calls from there, the result read's too.
+    fn starts_a_helper_call(&self, position: Position) -> bool {
+        let Some(output) = &self.transformed else {
+            return false;
+        };
+        let start = self.server_offset(position);
+        output.rewrites.iter().any(|rewrite| {
+            start <= rewrite.callee.start && output.map.is_synthesized(start, rewrite.callee.end)
+        })
+    }
+
     /// Whether a server position lies strictly inside text the rewrite
     /// inserted, such as a copy of an assignment target.
     fn is_inside_insertion(&self, position: Position) -> bool {
@@ -1626,6 +1639,7 @@ fn filter_inlay_hints(result: &mut Value, document: &Document) {
 }
 
 /// Call hierarchy results pair an item with ranges in some other document.
+/// The calls the rewrite wrote are left out, whatever they call.
 fn remap_calls(result: &mut Value, incoming: bool, key: Option<&str>, view: &View) {
     let Value::Array(calls) = result else { return };
     calls.retain_mut(|call| {
@@ -1642,6 +1656,12 @@ fn remap_calls(result: &mut Value, incoming: bool, key: Option<&str>, view: &Vie
             key.map(str::to_string)
         };
         if let Some(ranges) = call.get_mut("fromRanges") {
+            let document = ranges_key.as_deref().and_then(|key| view.document(key));
+            if let (Some(document), Value::Array(items)) = (document, &mut *ranges) {
+                items.retain(|range| {
+                    !as_range(range).is_some_and(|(start, _)| document.starts_a_helper_call(start))
+                });
+            }
             map_to_client(ranges, ranges_key.as_deref(), view);
             if ranges.as_array().is_some_and(Vec::is_empty) {
                 return false;
