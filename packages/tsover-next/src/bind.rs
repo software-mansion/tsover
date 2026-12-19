@@ -27,13 +27,18 @@ use std::path::Path;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::ImportOrExportKind;
 use oxc_ast::ast::{
-    BindingIdentifier, CallExpression, Comment, CommentContent, Expression,
-    ImportDeclarationSpecifier, ModuleDeclaration, ModuleExportName, Program, Statement,
-    StaticMemberExpression, TSModuleReference,
+    ArrowFunctionExpression, AwaitExpression, BindingIdentifier, CallExpression, Comment,
+    CommentContent, ExportDefaultDeclarationKind, Expression, ForOfStatement, Function,
+    IdentifierReference, ImportDeclaration, ImportDeclarationSpecifier, ImportMeta,
+    ModuleDeclaration, ModuleExportName, Program, Statement, StaticMemberExpression,
+    TSModuleReference,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
+use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType};
+use oxc_syntax::scope::ScopeFlags;
+use oxc_syntax::symbol::{SymbolFlags, SymbolId};
 
 use crate::transform::{Operator, Rewrite, Transformed};
 
@@ -77,9 +82,8 @@ const OPERATORS: [Operator; 6] = [
 ///
 /// The binding is an `import` or a `require` by the file's module kind,
 /// decided the way bundlers and Node decide it: a `.mts`/`.mjs` or
-/// `.cts`/`.cjs` extension first; then the file's own syntax (`import` and
-/// `export` declarations, or `module.exports`, `exports.x`, `require(...)`,
-/// `export =` and `import x = require(...)`); then `assumed`, what the caller
+/// `.cts`/`.cjs` extension first; then the file's own syntax as it is once
+/// its types are stripped (see [`syntax_kind`]); then `assumed`, what the caller
 /// knows about how the file will be loaded (a bundler that treats every file
 /// as an ES module says so here); then the `"type"` of the nearest
 /// `package.json`; and otherwise an ES module.
@@ -116,8 +120,10 @@ pub fn bind_runtime(
         return Err("the file does not parse, so the runtime helpers cannot be bound".into());
     }
     let program = &parsed.program;
+    let semantic = SemanticBuilder::new().build(program).semantic;
+    let scoping = semantic.scoping();
     let imported = imported_helpers(program, module);
-    let mut scan = Scan::default();
+    let mut scan = Scan::new(scoping);
     scan.visit_program(program);
 
     let mut missing = Vec::new();
@@ -146,7 +152,7 @@ pub fn bind_runtime(
     }
 
     let kind = extension_kind(file)
-        .or_else(|| syntax_kind(program, &scan))
+        .or_else(|| syntax_kind(program, &scan, scoping))
         .or(assumed)
         .or_else(|| package_type(Path::new(file)))
         .unwrap_or(ModuleKind::Esm);
@@ -208,26 +214,138 @@ fn extension_kind(file: &str) -> Option<ModuleKind> {
     }
 }
 
-/// The module kind a file's own syntax shows. A file with `import` or
-/// `export` declarations is an ES module whatever else it does.
-fn syntax_kind(program: &Program, scan: &Scan) -> Option<ModuleKind> {
-    let mut commonjs = scan.commonjs;
-    for statement in &program.body {
-        match statement.as_module_declaration() {
-            Some(ModuleDeclaration::TSExportAssignment(_)) => commonjs = true,
-            Some(ModuleDeclaration::TSNamespaceExportDeclaration(_)) | None => {}
-            Some(_) => return Some(ModuleKind::Esm),
-        }
-        if let Statement::TSImportEqualsDeclaration(declaration) = statement {
-            if matches!(
-                declaration.module_reference,
-                TSModuleReference::ExternalModuleReference(_)
-            ) {
-                commonjs = true;
-            }
-        }
+/// The module kind a file's own syntax shows, judged on what is left once
+/// its types are stripped, since that is what the bundler loads.
+///
+/// `export =` and `import x = require(...)` compile to CommonJS whatever else
+/// the file holds. Otherwise `import` and `export` declarations that survive
+/// stripping, `import.meta` and a top-level `await` make an ES module; and
+/// `module.exports`, `exports.x` or a `require(...)` call, on the names the
+/// module system provides rather than a variable of the file's, CommonJS.
+/// Type-only imports and exports (`import type`, an import used only in
+/// types, `export interface`) are erased, and say nothing.
+fn syntax_kind(program: &Program, scan: &Scan, scoping: &Scoping) -> Option<ModuleKind> {
+    if program.body.iter().any(is_commonjs_declaration) {
+        return Some(ModuleKind::CommonJs);
     }
-    commonjs.then_some(ModuleKind::CommonJs)
+    let esm = scan.esm
+        || program
+            .body
+            .iter()
+            .any(|statement| survives_stripping(statement, scoping));
+    if esm {
+        Some(ModuleKind::Esm)
+    } else {
+        scan.commonjs.then_some(ModuleKind::CommonJs)
+    }
+}
+
+/// `export = ...`, or `import x = require(...)` that is not type-only.
+fn is_commonjs_declaration(statement: &Statement) -> bool {
+    match statement {
+        Statement::TSExportAssignment(_) => true,
+        Statement::TSImportEqualsDeclaration(declaration) => {
+            declaration.import_kind == ImportOrExportKind::Value
+                && matches!(
+                    declaration.module_reference,
+                    TSModuleReference::ExternalModuleReference(_)
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Whether a statement is an `import` or `export` declaration that is still
+/// there once types are stripped.
+fn survives_stripping(statement: &Statement, scoping: &Scoping) -> bool {
+    let Some(declaration) = statement.as_module_declaration() else {
+        return false;
+    };
+    match declaration {
+        ModuleDeclaration::ImportDeclaration(import) => import_survives(import, scoping),
+        ModuleDeclaration::ExportDeclaration(export) => {
+            export.export_kind() == ImportOrExportKind::Value
+        }
+        ModuleDeclaration::ExportDefaultDeclaration(export) => !matches!(
+            export.declaration,
+            ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)
+        ),
+        ModuleDeclaration::ExportNamedDeclaration(export) => {
+            // `export {}` marks a module.
+            export.export_kind == ImportOrExportKind::Value
+                && (export.specifiers.is_empty()
+                    || export.specifiers.iter().any(|specifier| {
+                        specifier.export_kind == ImportOrExportKind::Value
+                            && !names_a_type(&specifier.local, scoping)
+                    }))
+        }
+        ModuleDeclaration::ExportFromDeclaration(export) => {
+            export.export_kind == ImportOrExportKind::Value
+                && (export.specifiers.is_empty()
+                    || export
+                        .specifiers
+                        .iter()
+                        .any(|specifier| specifier.export_kind == ImportOrExportKind::Value))
+        }
+        ModuleDeclaration::ExportAllDeclaration(export) => {
+            export.export_kind == ImportOrExportKind::Value
+        }
+        ModuleDeclaration::TSExportAssignment(_)
+        | ModuleDeclaration::TSNamespaceExportDeclaration(_) => false,
+    }
+}
+
+/// Whether an import is kept when types are stripped: one that imports
+/// nothing by name (`import "./polyfill"`), or a name the file uses as a
+/// value. TypeScript and esbuild remove the others.
+fn import_survives(import: &ImportDeclaration, scoping: &Scoping) -> bool {
+    if import.import_kind == ImportOrExportKind::Type {
+        return false;
+    }
+    let Some(specifiers) = &import.specifiers else {
+        return true;
+    };
+    if specifiers.is_empty() {
+        return true;
+    }
+    specifiers.iter().any(|specifier| {
+        let (local, kind) = match specifier {
+            ImportDeclarationSpecifier::ImportSpecifier(specifier) => {
+                (&specifier.local, specifier.import_kind)
+            }
+            ImportDeclarationSpecifier::ImportDefaultSpecifier(specifier) => {
+                (&specifier.local, ImportOrExportKind::Value)
+            }
+            ImportDeclarationSpecifier::ImportNamespaceSpecifier(specifier) => {
+                (&specifier.local, ImportOrExportKind::Value)
+            }
+        };
+        kind == ImportOrExportKind::Value
+            && local.symbol_id.get().is_some_and(|symbol| {
+                scoping
+                    .get_resolved_reference_ids(symbol)
+                    .iter()
+                    .any(|&reference| scoping.get_reference(reference).is_value())
+            })
+    })
+}
+
+/// Whether an exported local name is a type alone (an interface, a type
+/// alias, a type-only import), which stripping removes from the export.
+fn names_a_type(name: &ModuleExportName, scoping: &Scoping) -> bool {
+    let ModuleExportName::IdentifierReference(reference) = name else {
+        return false;
+    };
+    symbol_of(reference, scoping).is_some_and(|symbol| {
+        let flags = scoping.symbol_flags(symbol);
+        !flags.intersects(SymbolFlags::Value | SymbolFlags::Import)
+    })
+}
+
+/// The declaration a reference resolves to, if it is one of the file's own.
+fn symbol_of(reference: &IdentifierReference, scoping: &Scoping) -> Option<SymbolId> {
+    let id = reference.reference_id.get()?;
+    scoping.get_reference(id).symbol_id()
 }
 
 /// The `"type"` of the `package.json` nearest to `file`, the way Node reads
@@ -358,15 +476,38 @@ fn imported_helpers(program: &Program, module: &str) -> Vec<u32> {
 }
 
 /// What one pass over the file finds.
-#[derive(Default)]
-struct Scan {
+struct Scan<'s> {
+    scoping: &'s Scoping,
     /// Declarations of names a helper has, with where they start.
     helper_bindings: Vec<(String, u32)>,
-    /// `module.exports`, `exports.x` or a `require(...)` call.
+    /// `module.exports`, `exports.x` or a `require(...)` call, on the names
+    /// the module system provides.
     commonjs: bool,
+    /// `import.meta`, or `await` outside every function.
+    esm: bool,
+    /// How many functions the pass is inside.
+    depth: u32,
 }
 
-impl<'a> Visit<'a> for Scan {
+impl<'s> Scan<'s> {
+    fn new(scoping: &'s Scoping) -> Self {
+        Scan {
+            scoping,
+            helper_bindings: Vec::new(),
+            commonjs: false,
+            esm: false,
+            depth: 0,
+        }
+    }
+
+    /// Whether `name` is the module system's own: `require` that no
+    /// declaration of the file shadows, say, rather than a local variable.
+    fn is_free(&self, reference: &IdentifierReference) -> bool {
+        symbol_of(reference, self.scoping).is_none()
+    }
+}
+
+impl<'a> Visit<'a> for Scan<'_> {
     fn visit_binding_identifier(&mut self, it: &BindingIdentifier<'a>) {
         let name = it.name.as_str();
         if OPERATORS.iter().any(|operator| operator.helper() == name) {
@@ -376,8 +517,9 @@ impl<'a> Visit<'a> for Scan {
 
     fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
         if let Expression::Identifier(object) = &it.object {
-            if object.name == "exports"
-                || (object.name == "module" && it.property.name == "exports")
+            if (object.name == "exports"
+                || (object.name == "module" && it.property.name == "exports"))
+                && self.is_free(object)
             {
                 self.commonjs = true;
             }
@@ -387,11 +529,37 @@ impl<'a> Visit<'a> for Scan {
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         if let Expression::Identifier(callee) = &it.callee {
-            if callee.name == "require" {
+            if callee.name == "require" && self.is_free(callee) {
                 self.commonjs = true;
             }
         }
         walk::walk_call_expression(self, it);
+    }
+
+    fn visit_import_meta(&mut self, _: &ImportMeta) {
+        self.esm = true;
+    }
+
+    fn visit_await_expression(&mut self, it: &AwaitExpression<'a>) {
+        self.esm |= self.depth == 0;
+        walk::walk_await_expression(self, it);
+    }
+
+    fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
+        self.esm |= it.r#await && self.depth == 0;
+        walk::walk_for_of_statement(self, it);
+    }
+
+    fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
+        self.depth += 1;
+        walk::walk_function(self, it, flags);
+        self.depth -= 1;
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+        self.depth += 1;
+        walk::walk_arrow_function_expression(self, it);
+        self.depth -= 1;
     }
 }
 
@@ -533,6 +701,115 @@ mod tests {
         )
         .unwrap()
         .contains(require));
+    }
+
+    #[test]
+    fn erased_imports_and_exports_say_nothing_about_the_module_kind() {
+        // What a type-stripping bundler loads is CommonJS: `module.exports`
+        // and no import or export left.
+        for code in [
+            "'use tsover'; import type { T } from './t'; module.exports = a + b;",
+            "'use tsover'; import { type T } from './t'; module.exports = a + b;",
+            "'use tsover'; import { T } from './t'; const c: T = a + b; module.exports = c;",
+            "'use tsover'; import D, * as N from './t'; let c: D | N.T = a + b; module.exports = c;",
+            "'use tsover'; export type { T } from './t'; module.exports = a + b;",
+            "'use tsover'; export interface I {} module.exports = a + b;",
+            "'use tsover'; export type A = number; module.exports = a + b;",
+            "'use tsover'; export declare const d: number; module.exports = a + b;",
+            "'use tsover'; export default interface I {} module.exports = a + b;",
+            "'use tsover'; interface I {} type A = I; export { I, type A }; module.exports = a + b;",
+            "'use tsover'; import type { T } from './t'; export { T }; module.exports = a + b;",
+        ] {
+            assert!(
+                bound("/a.ts", code, Some(ModuleKind::Esm))
+                    .unwrap()
+                    .contains("= require("),
+                "{code}"
+            );
+        }
+        // An import or export that stays is an ES module.
+        for code in [
+            "'use tsover'; import { f } from './t'; module.exports = a + f();",
+            "'use tsover'; import './polyfill'; module.exports = a + b;",
+            "'use tsover'; import {} from './t'; module.exports = a + b;",
+            "'use tsover'; export {}; module.exports = a + b;",
+            "'use tsover'; export enum E { A } module.exports = a + b;",
+            "'use tsover'; const c = a + b; export { c }; module.exports = c;",
+            "'use tsover'; export * from './t'; module.exports = a + b;",
+        ] {
+            assert!(
+                bound("/a.ts", code, Some(ModuleKind::CommonJs))
+                    .unwrap()
+                    .contains("import {"),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_assignment_and_import_require_make_commonjs_whatever_else() {
+        for code in [
+            "'use tsover'; import { f } from './t'; export = a + f();",
+            "'use tsover'; import type { T } from './t'; const c: T = a + b; export = c;",
+            "'use tsover'; import fs = require('fs'); export const c = a + fs.b;",
+        ] {
+            assert!(
+                bound("/a.ts", code, Some(ModuleKind::Esm))
+                    .unwrap()
+                    .contains("= require("),
+                "{code}"
+            );
+        }
+        // A type-only `import = require` is erased.
+        assert!(bound(
+            "/a.ts",
+            "'use tsover'; import type T = require('./t'); let c: T = a + b;",
+            Some(ModuleKind::Esm)
+        )
+        .unwrap()
+        .contains("import {"));
+    }
+
+    #[test]
+    fn only_the_module_systems_own_names_make_commonjs() {
+        // Variables, parameters and functions of the file's own with those
+        // names are not the module system's.
+        for code in [
+            "'use tsover'; const exports = { sep: '/' }; exports.x = a + b;",
+            "'use tsover'; const module = { exports: 0 }; module.exports = a + b;",
+            "'use tsover'; function require(name: string) { return name; } x = require('y') + b;",
+            "'use tsover'; function f(exports: any, require: any) { exports.x = require('y') + b; }",
+        ] {
+            assert!(
+                bound("/a.ts", code, Some(ModuleKind::Esm))
+                    .unwrap()
+                    .contains("import {"),
+                "{code}"
+            );
+        }
+        // `import.meta` and a top-level `await` only work in an ES module,
+        // so they decide over `require` and over what the caller assumes.
+        for code in [
+            "'use tsover'; const require = createRequire(import.meta.url); x = require('y') + b;",
+            "'use tsover'; const exports = await import('node:path'); x = exports.sep + b;",
+            "'use tsover'; for await (const v of vs) x = v + b;",
+            "'use tsover'; x = a + b; console.log(import.meta.url);",
+        ] {
+            assert!(
+                bound("/a.ts", code, Some(ModuleKind::CommonJs))
+                    .unwrap()
+                    .contains("import {"),
+                "{code}"
+            );
+        }
+        // `await` inside a function says nothing.
+        assert!(bound(
+            "/a.ts",
+            "'use tsover'; async function f() { await g(); } module.exports = a + b;",
+            Some(ModuleKind::Esm)
+        )
+        .unwrap()
+        .contains("= require("));
     }
 
     #[test]
