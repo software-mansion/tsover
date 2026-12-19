@@ -1134,30 +1134,38 @@ fn map_text_edits(document: &Document, edits: &[Value], writer: Writer) -> Optio
         .transformed
         .as_ref()
         .map_or(&identity, |output| &output.map);
-    // The targets of compound assignments, which the rewrite copies: an edit
-    // of one copy alone cannot be mapped one to one. And where an edit may
-    // put any expression in place of an operand, the edges of operands: the
-    // helper call keeps it apart, the operator might not.
+    // Where the server edits the workspace: the targets the rewrite copies,
+    // of compound assignments and of plain ones it writes once more, where
+    // an edit of one copy alone cannot be mapped one to one; and the edges
+    // of operands, where an edit may put any expression: the helper call
+    // keeps it apart, the operator might not. A completion is the user's
+    // own edit of the text, wherever the rewrite copied it to.
     let mut guarded: Vec<std::ops::Range<u32>> = Vec::new();
     for rewrite in document
         .transformed
         .iter()
         .flat_map(|output| &output.rewrites)
+        .filter(|_| matches!(writer, Writer::Workspace(_)))
     {
         let site = &rewrite.site;
-        if site.compound {
-            guarded.push(map.to_virtual(site.left.start)..map.to_virtual(site.left.end));
+        let targets = [
+            site.compound.then(|| site.left.clone()),
+            rewrite
+                .target
+                .as_ref()
+                .map(|target| target.original.clone()),
+        ];
+        for target in targets.into_iter().flatten() {
+            guarded.push(map.to_virtual(target.start)..map.to_virtual(target.end));
         }
-        if matches!(writer, Writer::Workspace(_)) {
-            for edge in [
-                site.left.start,
-                site.left.end,
-                site.right.start,
-                site.right.end,
-            ] {
-                let edge = map.to_virtual(edge);
-                guarded.push(edge..edge);
-            }
+        for edge in [
+            site.left.start,
+            site.left.end,
+            site.right.start,
+            site.right.end,
+        ] {
+            let edge = map.to_virtual(edge);
+            guarded.push(edge..edge);
         }
     }
     let inverter = DocumentInverter {
@@ -5417,6 +5425,45 @@ mod tests {
                 Ok(expected),
                 "{source}"
             );
+        }
+    }
+
+    #[test]
+    fn a_rename_of_one_copy_of_an_assigned_variable_is_refused() {
+        // `foo = bar + baz` writes `foo` once more after the statement.
+        let source = "'use tsover';\nlet foo=1,bar=2,baz=3;\nfoo = bar + baz;\n";
+        let uri = "file:///p/r.ts";
+        let mut state = state_with(uri, source);
+        let document = state.document(&document_key(uri)).unwrap();
+        let text = document.server_text().to_string();
+        let ranges: Vec<Value> = text
+            .match_indices("foo =")
+            .map(|(at, _)| {
+                let start = at as u32;
+                range_json(
+                    document.server_position(start),
+                    document.server_position(start + 3),
+                )
+            })
+            .collect();
+        assert_eq!(ranges.len(), 2, "{text}");
+        for range in ranges {
+            let edit = json!({ "range": range, "newText": "foo_one" });
+            let id = ask(
+                &mut state,
+                request(
+                    json!(1),
+                    "textDocument/rename",
+                    json!({ "textDocument": { "uri": uri }, "position": position_json(at(2, 0)), "newName": "foo_one" }),
+                ),
+            );
+            let reply = from_server(
+                &mut state,
+                json!({ "jsonrpc": "2.0", "id": id, "result": { "changes": { uri: [edit] } } }),
+            )
+            .client
+            .remove(0);
+            assert!(reply.get("error").is_some(), "{reply}");
         }
     }
 

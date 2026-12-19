@@ -1776,6 +1776,46 @@ fn locals_only_written_are_reported_unread_like_the_stock_server() {
 }
 
 #[test]
+fn members_of_a_compound_target_are_completed() {
+    let capabilities = json!({ "textDocument": { "completion": { "completionItem": {
+        "insertReplaceSupport": true, "snippetSupport": true,
+    } } } });
+    let probing = [("TSOVER_PROBE_OUTSIDE", std::ffi::OsStr::new("1"))];
+    for (text, environment) in [
+        (
+            "'use tsover';\nlet o = { size: 1, side: 2 };\no.si += 1;\n",
+            &[][..],
+        ),
+        ("let o = { size: 1, side: 2 };\no.si += 1;\n", &probing[..]),
+        (
+            "'use tsover';\nlet o = { size: 1, side: 2 }, n = 0;\nn = o.si + 1;\n",
+            &[][..],
+        ),
+    ] {
+        let mut pair = Pair::open_in(
+            &fixture("editor"),
+            "unsaved-members.ts",
+            text,
+            capabilities.clone(),
+            environment,
+        );
+        let line = text.lines().count() as u32 - 1;
+        let column = text.lines().last().unwrap().find("si").unwrap() as u32;
+        for character in column..=column + 2 {
+            let (mut ours, mut stock) =
+                pair.ask("textDocument/completion", pair.at(line, character));
+            for list in [&mut ours, &mut stock] {
+                for item in list["items"].as_array_mut().unwrap() {
+                    item.as_object_mut().unwrap().remove("data");
+                }
+            }
+            assert_eq!(ours, stock, "{text} at {character}");
+            assert!(ours.to_string().contains("\"size\""), "{ours}");
+        }
+    }
+}
+
+#[test]
 fn a_target_in_parentheses_is_reported_whole() {
     for target in ["(arr[i++] as number)", "(o.x)", "((o).x)", "( o.x )", "o.x"] {
         let text =
