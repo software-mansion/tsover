@@ -1175,7 +1175,11 @@ const cases = {
         const symbols = await checker.getSymbolAtPosition(file, positions);
         const seen = [];
         for (const position of positions) {
-          seen.push([position, await typeText(checker, types[position]), symbols[position]?.name ?? null]);
+          seen.push([
+            position,
+            await typeText(checker, types[position]),
+            symbols[position]?.name ?? null,
+          ]);
         }
         return seen;
       },
@@ -1195,7 +1199,9 @@ const cases = {
         // The function, and the variable its results go to.
         for (const declaration of [nodes(sourceFile, 263)[0], nodes(sourceFile, 261)[0]]) {
           const usages = await languageService.getSignatureUsage(declaration);
-          seen.push(usages.map((usage) => [usage.name.index, usage.name.kind, usage.call?.index ?? null]));
+          seen.push(
+            usages.map((usage) => [usage.name.index, usage.name.kind, usage.call?.index ?? null]),
+          );
         }
         return seen;
       },
@@ -1223,7 +1229,9 @@ const cases = {
             node.kind,
             node.pos,
             await typeText(checker, await checker.getTypeAtLocation(node)),
-            symbol ? await typeText(checker, await checker.getTypeOfSymbolAtLocation(symbol, node)) : null,
+            symbol
+              ? await typeText(checker, await checker.getTypeOfSymbolAtLocation(symbol, node))
+              : null,
             await typeText(checker, (await checker.getTypeAtPosition(file, [node.end - 1]))[0]),
           ]);
         }
@@ -1267,18 +1275,17 @@ const cases = {
         const resolved = await checker.resolveName('__tsover_add', SymbolFlags.Value, at);
         // The runtime's exports of the other helpers' names are no
         // completions with tsover (see the sweep's `isShadowedImport`).
-        const names = async (position) =>
+        const completed = async (position) =>
           ((await languageService.getCompletionsAtPosition(file, position))?.entries ?? [])
             .map((entry) => entry.name)
-            .filter((name) => name === '__tsover_add')
-            .sort();
+            .filter((name) => name === '__tsover_add');
         return [
           resolved?.name ?? null,
           (await checker.getSymbolsInScope(at, SymbolFlags.Value))
             .filter((symbol) => symbol.name.startsWith('__tsover'))
             .map((symbol) => symbol.name),
-          await names(inBody),
-          await names(text.length),
+          await completed(inBody),
+          await completed(text.length),
         ];
       },
       { text },
@@ -1287,7 +1294,8 @@ const cases = {
 
   // The signature of an operator expression, which is a call in the rewrite.
   async 'operator-signature'() {
-    const text = "'use tsover';\nlet y = 1;\nexport const z = y + 2;\nexport const same = y === 1;\n";
+    const text =
+      "'use tsover';\nlet y = 1;\nexport const z = y + 2;\nexport const same = y === 1;\n";
     return run(
       async (snapshot, { program, checker }) => {
         const sourceFile = await program.getSourceFile(file);
@@ -1311,7 +1319,8 @@ const cases = {
 
   // A helper the user names through `globalThis`, which has none.
   async 'written-helper'() {
-    const text = "'use tsover';\nexport const h = globalThis.__tsover_add;\nexport const s = h + 1;\n";
+    const text =
+      "'use tsover';\nexport const h = globalThis.__tsover_add;\nexport const s = h + 1;\n";
     return run(
       async (snapshot, { program, checker }) => {
         const sourceFile = await program.getSourceFile(file);
@@ -1339,7 +1348,11 @@ const cases = {
         const sourceFile = await program.getSourceFile(file);
         const seen = [];
         for (const node of nodes(sourceFile)) {
-          seen.push([node.kind, node.pos, await typeText(checker, await checker.getContextualType(node))]);
+          seen.push([
+            node.kind,
+            node.pos,
+            await typeText(checker, await checker.getContextualType(node)),
+          ]);
         }
         return seen;
       },

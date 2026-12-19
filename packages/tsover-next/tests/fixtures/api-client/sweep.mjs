@@ -209,7 +209,7 @@ class Session {
     return list
       .filter((symbol) => symbol.declarations.some((h) => base(h.path ?? '') === this.user.file))
       .map((symbol) => symbol.name)
-      .sort();
+      .toSorted();
   }
 }
 
@@ -222,54 +222,170 @@ async function sweepNodes(session, nodes, names) {
       const value = await attempt(fn);
       session.record(key, value?.failed ? value : await describe(value, key));
     };
-    await ask('getTypeAtLocation', () => checker.getTypeAtLocation(node), (t, k) => session.type(t, k));
-    await ask('getSymbolAtLocation', () => checker.getSymbolAtLocation(node), (s, k) => session.symbol(s, k));
-    await ask('getSymbolOfNode', () => checker.getSymbolOfNode(node), (s, k) => session.symbol(s, k));
-    await ask('getResolvedSymbol', () => checker.getResolvedSymbol(node), (s, k) => session.symbol(s, k));
-    await ask('getShorthandAssignmentValueSymbol', () => checker.getShorthandAssignmentValueSymbol(node), (s, k) => session.symbol(s, k));
-    await ask('getExportSpecifierLocalTargetSymbol', () => checker.getExportSpecifierLocalTargetSymbol(node), (s, k) => session.symbol(s, k));
-    await ask('getPropertySymbolOfDestructuringAssignment', () => checker.getPropertySymbolOfDestructuringAssignment(node), (s, k) => session.symbol(s, k));
-    await ask('getResolvedSignature', () => checker.getResolvedSignature(node), (s, k) => session.signature(s, k));
-    await ask('getSignatureFromDeclaration', () => checker.getSignatureFromDeclaration(node), (s, k) => session.signature(s, k));
-    await ask('getContextualType', () => checker.getContextualType(node), (t, k) => session.type(t, k));
-    await ask('getContextualTypeForArgumentAtIndex', () => checker.getContextualTypeForArgumentAtIndex(node, 0), (t, k) => session.type(t, k));
-    await ask('getTypeFromTypeNode', () => checker.getTypeFromTypeNode(node), (t, k) => session.type(t, k));
-    await ask('getTypeOfAssignmentPattern', () => checker.getTypeOfAssignmentPattern(node), (t, k) => session.type(t, k));
-    await ask('getConstantValue', () => checker.getConstantValue(node), (v) => v ?? null);
-    await ask('isContextSensitive', () => checker.isContextSensitive(node), (v) => v);
-    await ask('isImplementationOfOverload', () => checker.isImplementationOfOverload(node), (v) => v);
-    await ask('isOptionalParameter', () => checker.isOptionalParameter(node), (v) => v);
-    await ask('isValidPropertyAccess', () => checker.isValidPropertyAccess(node, 'p'), (v) => v);
-    await ask('getSymbolsOfParameterPropertyDeclaration', () => checker.getSymbolsOfParameterPropertyDeclaration(node), (v) => v && [v.parameterSymbol?.name, v.propertySymbol?.name]);
-    await ask('getJsxIntrinsicTagNamesAt', () => checker.getJsxIntrinsicTagNamesAt(node), (l, k) => session.symbolList(l, k));
-    await ask('getSymbolsInScope', () => checker.getSymbolsInScope(node, SymbolFlags.Value | SymbolFlags.Type), (l) => session.scope(l));
+    await ask(
+      'getTypeAtLocation',
+      () => checker.getTypeAtLocation(node),
+      (t, k) => session.type(t, k),
+    );
+    await ask(
+      'getSymbolAtLocation',
+      () => checker.getSymbolAtLocation(node),
+      (s, k) => session.symbol(s, k),
+    );
+    await ask(
+      'getSymbolOfNode',
+      () => checker.getSymbolOfNode(node),
+      (s, k) => session.symbol(s, k),
+    );
+    await ask(
+      'getResolvedSymbol',
+      () => checker.getResolvedSymbol(node),
+      (s, k) => session.symbol(s, k),
+    );
+    await ask(
+      'getShorthandAssignmentValueSymbol',
+      () => checker.getShorthandAssignmentValueSymbol(node),
+      (s, k) => session.symbol(s, k),
+    );
+    await ask(
+      'getExportSpecifierLocalTargetSymbol',
+      () => checker.getExportSpecifierLocalTargetSymbol(node),
+      (s, k) => session.symbol(s, k),
+    );
+    await ask(
+      'getPropertySymbolOfDestructuringAssignment',
+      () => checker.getPropertySymbolOfDestructuringAssignment(node),
+      (s, k) => session.symbol(s, k),
+    );
+    await ask(
+      'getResolvedSignature',
+      () => checker.getResolvedSignature(node),
+      (s, k) => session.signature(s, k),
+    );
+    await ask(
+      'getSignatureFromDeclaration',
+      () => checker.getSignatureFromDeclaration(node),
+      (s, k) => session.signature(s, k),
+    );
+    await ask(
+      'getContextualType',
+      () => checker.getContextualType(node),
+      (t, k) => session.type(t, k),
+    );
+    await ask(
+      'getContextualTypeForArgumentAtIndex',
+      () => checker.getContextualTypeForArgumentAtIndex(node, 0),
+      (t, k) => session.type(t, k),
+    );
+    await ask(
+      'getTypeFromTypeNode',
+      () => checker.getTypeFromTypeNode(node),
+      (t, k) => session.type(t, k),
+    );
+    await ask(
+      'getTypeOfAssignmentPattern',
+      () => checker.getTypeOfAssignmentPattern(node),
+      (t, k) => session.type(t, k),
+    );
+    await ask(
+      'getConstantValue',
+      () => checker.getConstantValue(node),
+      (v) => v ?? null,
+    );
+    await ask(
+      'isContextSensitive',
+      () => checker.isContextSensitive(node),
+      (v) => v,
+    );
+    await ask(
+      'isImplementationOfOverload',
+      () => checker.isImplementationOfOverload(node),
+      (v) => v,
+    );
+    await ask(
+      'isOptionalParameter',
+      () => checker.isOptionalParameter(node),
+      (v) => v,
+    );
+    await ask(
+      'isValidPropertyAccess',
+      () => checker.isValidPropertyAccess(node, 'p'),
+      (v) => v,
+    );
+    await ask(
+      'getSymbolsOfParameterPropertyDeclaration',
+      () => checker.getSymbolsOfParameterPropertyDeclaration(node),
+      (v) => v && [v.parameterSymbol?.name, v.propertySymbol?.name],
+    );
+    await ask(
+      'getJsxIntrinsicTagNamesAt',
+      () => checker.getJsxIntrinsicTagNamesAt(node),
+      (l, k) => session.symbolList(l, k),
+    );
+    await ask(
+      'getSymbolsInScope',
+      () => checker.getSymbolsInScope(node, SymbolFlags.Value | SymbolFlags.Type),
+      (l) => session.scope(l),
+    );
     for (const name of names) {
-      await ask(`resolveName ${name}`, () => checker.resolveName(name, SymbolFlags.Value, node), (s, k) => session.symbol(s, k));
+      await ask(
+        `resolveName ${name}`,
+        () => checker.resolveName(name, SymbolFlags.Value, node),
+        (s, k) => session.symbol(s, k),
+      );
     }
-    await ask('getReferencedSymbolsForNode', () => ls.getReferencedSymbolsForNode(node, node.end - 1), async (entries, k) => {
-      const out = [];
-      for (const entry of entries ?? []) {
-        out.push([session.handle(entry.definition, k), session.handles(entry.references, k)]);
-      }
-      return out;
-    });
-    await ask('getSignatureUsage', () => ls.getSignatureUsage(node), (usages, k) => {
-      const out = (usages ?? []).map((usage) => [session.handle(usage.name, k), session.handle(usage.call, k)]);
-      session.unique(out, k);
-      return out;
-    });
+    await ask(
+      'getReferencedSymbolsForNode',
+      () => ls.getReferencedSymbolsForNode(node, node.end - 1),
+      async (entries, k) => {
+        const out = [];
+        for (const entry of entries ?? []) {
+          out.push([session.handle(entry.definition, k), session.handles(entry.references, k)]);
+        }
+        return out;
+      },
+    );
+    await ask(
+      'getSignatureUsage',
+      () => ls.getSignatureUsage(node),
+      (usages, k) => {
+        const out = (usages ?? []).map((usage) => [
+          session.handle(usage.name, k),
+          session.handle(usage.call, k),
+        ]);
+        session.unique(out, k);
+        return out;
+      },
+    );
     // The narrowed type of what the node names, there.
     const symbol = await attempt(() => checker.getSymbolAtLocation(node));
     if (symbol && !symbol.failed) {
-      await ask('getTypeOfSymbolAtLocation', () => checker.getTypeOfSymbolAtLocation(symbol, node), (t, k) => session.type(t, k));
-      await ask('symbolToString at', () => checker.symbolToString(symbol, node), (v) => v);
+      await ask(
+        'getTypeOfSymbolAtLocation',
+        () => checker.getTypeOfSymbolAtLocation(symbol, node),
+        (t, k) => session.type(t, k),
+      );
+      await ask(
+        'symbolToString at',
+        () => checker.symbolToString(symbol, node),
+        (v) => v,
+      );
     }
     const type = await attempt(() => checker.getTypeAtLocation(node));
     if (type && !type.failed) {
-      await ask('typeToString at', () => checker.typeToString(type, node), (v, k) => (session.typed.add(normal(k)), v));
+      await ask(
+        'typeToString at',
+        () => checker.typeToString(type, node),
+        (v, k) => (session.typed.add(normal(k)), v),
+      );
     }
   }
 }
+
+/** Whether a completion entry imports from a module. */
+const isImported = (entry) =>
+  Boolean(entry.source || entry.data || entry.labelDetails?.description);
+const entryNames = (list) => list.map((entry) => entry.name).toSorted();
 
 async function sweepPositions(session) {
   const { checker, ls, user } = session;
@@ -277,8 +393,14 @@ async function sweepPositions(session) {
   const types = await checker.getTypeAtPosition(user.name, positions);
   const symbols = await checker.getSymbolAtPosition(user.name, positions);
   for (const position of positions) {
-    session.record(`getTypeAtPosition ${position}`, await session.type(types[position], `getTypeAtPosition ${position}`));
-    session.record(`getSymbolAtPosition ${position}`, await session.symbol(symbols[position], `getSymbolAtPosition ${position}`));
+    session.record(
+      `getTypeAtPosition ${position}`,
+      await session.type(types[position], `getTypeAtPosition ${position}`),
+    );
+    session.record(
+      `getSymbolAtPosition ${position}`,
+      await session.symbol(symbols[position], `getSymbolAtPosition ${position}`),
+    );
     const document = { document: user.name, position };
     session.record(
       `getSymbolsInScope ${position}`,
@@ -287,13 +409,14 @@ async function sweepPositions(session) {
     const completions = await attempt(() => ls.getCompletionsAtPosition(user.name, position));
     // Names in scope, and imports from modules, apart (see `isShadowedImport`).
     const entries = completions?.entries ?? [];
-    const imported = (entry) => Boolean(entry.source || entry.data || entry.labelDetails?.description);
-    const names = (list) => list.map((entry) => entry.name).sort();
     session.record(
       `getCompletionsAtPosition ${position}`,
       completions?.failed
         ? completions
-        : [names(entries.filter((entry) => !imported(entry))), names(entries.filter(imported))],
+        : [
+            entryNames(entries.filter((entry) => !isImported(entry))),
+            entryNames(entries.filter(isImported)),
+          ],
     );
   }
 }
@@ -316,11 +439,15 @@ async function sweepFound(session) {
       const at = `type ${JSON.stringify(text)}`;
       await ask(`getPropertiesOfType ${at}`, () => checker.getPropertiesOfType(t), symbols);
       for (const kind of [0, 1]) {
-        await ask(`getSignaturesOfType ${kind} ${at}`, () => checker.getSignaturesOfType(t, kind), async (list, k) => {
-          const out = [];
-          for (const s of list ?? []) out.push(await session.signature(s, k));
-          return out;
-        });
+        await ask(
+          `getSignaturesOfType ${kind} ${at}`,
+          () => checker.getSignaturesOfType(t, kind),
+          async (list, k) => {
+            const out = [];
+            for (const s of list ?? []) out.push(await session.signature(s, k));
+            return out;
+          },
+        );
       }
       await ask(`getApparentType ${at}`, () => checker.getApparentType(t), type);
       await ask(`getBaseTypeOfLiteralType ${at}`, () => checker.getBaseTypeOfLiteralType(t), type);
@@ -329,9 +456,21 @@ async function sweepFound(session) {
       await ask(`getAwaitedType ${at}`, () => checker.getAwaitedType(t), type);
       await ask(`getReducedType ${at}`, () => checker.getReducedType(t), type);
       await ask(`getBaseConstraintOfType ${at}`, () => checker.getBaseConstraintOfType(t), type);
-      await ask(`getIndexInfosOfType ${at}`, () => checker.getIndexInfosOfType(t), (l) => (l ?? []).length);
-      await ask(`isArrayType ${at}`, () => checker.isArrayType(t), (v) => v);
-      await ask(`isArrayLikeType ${at}`, () => checker.isArrayLikeType(t), (v) => v);
+      await ask(
+        `getIndexInfosOfType ${at}`,
+        () => checker.getIndexInfosOfType(t),
+        (l) => (l ?? []).length,
+      );
+      await ask(
+        `isArrayType ${at}`,
+        () => checker.isArrayType(t),
+        (v) => v,
+      );
+      await ask(
+        `isArrayLikeType ${at}`,
+        () => checker.isArrayLikeType(t),
+        (v) => v,
+      );
       await ask(`getSymbolOfType ${at}`, async () => t.getSymbol?.(), symbol);
     }
     const found = session.pendingSymbols.splice(0);
@@ -339,17 +478,45 @@ async function sweepFound(session) {
       const at = `symbol ${JSON.stringify(session.symbols.get(s.id))}`;
       await ask(`getTypeOfSymbol ${at}`, () => checker.getTypeOfSymbol(s), type);
       await ask(`getDeclaredTypeOfSymbol ${at}`, () => checker.getDeclaredTypeOfSymbol(s), type);
-      await ask(`getNonMissingTypeOfSymbol ${at}`, () => checker.getNonMissingTypeOfSymbol(s), type);
+      await ask(
+        `getNonMissingTypeOfSymbol ${at}`,
+        () => checker.getNonMissingTypeOfSymbol(s),
+        type,
+      );
       await ask(`getParentOfSymbol ${at}`, () => checker.getParentOfSymbol(s), symbol);
       await ask(`getMergedSymbol ${at}`, () => checker.getMergedSymbol(s), symbol);
       await ask(`getExportSymbolOfSymbol ${at}`, () => checker.getExportSymbolOfSymbol(s), symbol);
       await ask(`getRootSymbols ${at}`, () => checker.getRootSymbols(s), symbols);
-      await ask(`getSymbolFlags ${at}`, () => checker.getSymbolFlags(s), (v) => v);
-      await ask(`getFullyQualifiedName ${at}`, () => checker.getFullyQualifiedName(s), (v) => v);
-      await ask(`symbolToString ${at}`, () => checker.symbolToString(s), (v) => v);
-      await ask(`isReadonlySymbol ${at}`, () => checker.isReadonlySymbol(s), (v) => v);
-      await ask(`getDocumentationCommentOfSymbol ${at}`, () => checker.getDocumentationCommentOfSymbol(s), (v) => v);
-      await ask(`getReferencesToSymbolInFile ${at}`, () => checker.getReferencesToSymbolInFile(session.user.name, s), (l, k) => session.handles(l, k));
+      await ask(
+        `getSymbolFlags ${at}`,
+        () => checker.getSymbolFlags(s),
+        (v) => v,
+      );
+      await ask(
+        `getFullyQualifiedName ${at}`,
+        () => checker.getFullyQualifiedName(s),
+        (v) => v,
+      );
+      await ask(
+        `symbolToString ${at}`,
+        () => checker.symbolToString(s),
+        (v) => v,
+      );
+      await ask(
+        `isReadonlySymbol ${at}`,
+        () => checker.isReadonlySymbol(s),
+        (v) => v,
+      );
+      await ask(
+        `getDocumentationCommentOfSymbol ${at}`,
+        () => checker.getDocumentationCommentOfSymbol(s),
+        (v) => v,
+      );
+      await ask(
+        `getReferencesToSymbolInFile ${at}`,
+        () => checker.getReferencesToSymbolInFile(session.user.name, s),
+        (l, k) => session.handles(l, k),
+      );
     }
     const signatures = session.pendingSignatures.splice(0);
     for (const s of signatures) {
@@ -357,7 +524,11 @@ async function sweepFound(session) {
       await ask(`getReturnTypeOfSignature ${at}`, () => checker.getReturnTypeOfSignature(s), type);
       await ask(`getRestTypeOfSignature ${at}`, () => checker.getRestTypeOfSignature(s), type);
       await ask(`getParameters ${at}`, () => s.getParameters(), symbols);
-      await ask(`isUnknownSignature ${at}`, () => checker.isUnknownSignature(s), (v) => v);
+      await ask(
+        `isUnknownSignature ${at}`,
+        () => checker.isUnknownSignature(s),
+        (v) => v,
+      );
     }
   }
 }
@@ -431,7 +602,8 @@ async function sweep(exe, program) {
     await sweepPositions(session);
     await sweepFound(session);
     for (const diagnostic of await project.program.getSemanticDiagnostics(name)) {
-      if (diagnostic.end > program.text.length) session.problem('outside', 'diagnostic', diagnostic.code);
+      if (diagnostic.end > program.text.length)
+        session.problem('outside', 'diagnostic', diagnostic.code);
     }
     for (const [method, json] of leaks) session.problem('helper', method, json);
     return session;
