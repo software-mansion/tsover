@@ -885,13 +885,24 @@ fn map_to_client(value: &mut Value, context: Option<&str>, view: &View) -> bool 
 
 // --- Edits ------------------------------------------------------------------
 
+/// What wrote a set of edits, which says how they may be mapped.
+#[derive(Clone, Copy)]
+enum Writer<'a> {
+    /// A completion or an inlay hint: names, members and annotations, which
+    /// bind the same next to any operator.
+    Names,
+    /// A workspace edit, which may put any expression in place of an
+    /// operand: a code action, or a rename to the given name.
+    Workspace(Option<&'a str>),
+}
+
 /// Carries LSP text edits the server made to a document over to the text the
 /// user sees. `None` if they cannot be expressed there.
-fn map_text_edits(
-    document: &Document,
-    edits: &[Value],
-    new_name: Option<&str>,
-) -> Option<Vec<Value>> {
+fn map_text_edits(document: &Document, edits: &[Value], writer: Writer) -> Option<Vec<Value>> {
+    let new_name = match writer {
+        Writer::Workspace(new_name) => new_name,
+        Writer::Names => None,
+    };
     let mut plain = Vec::with_capacity(edits.len());
     for edit in edits {
         let (start, end) = as_range(edit.get("range")?)?;
@@ -916,16 +927,31 @@ fn map_text_edits(
         .as_ref()
         .map_or(&identity, |output| &output.map);
     // The targets of compound assignments, which the rewrite copies: an edit
-    // of one copy alone cannot be mapped one to one.
-    let guarded: Vec<std::ops::Range<u32>> = document
+    // of one copy alone cannot be mapped one to one. And where an edit may
+    // put any expression in place of an operand, the edges of operands: the
+    // helper call keeps it apart, the operator might not.
+    let mut guarded: Vec<std::ops::Range<u32>> = Vec::new();
+    for rewrite in document
         .transformed
         .iter()
         .flat_map(|output| &output.rewrites)
-        .filter(|rewrite| rewrite.site.compound)
-        .map(|rewrite| {
-            map.to_virtual(rewrite.site.left.start)..map.to_virtual(rewrite.site.left.end)
-        })
-        .collect();
+    {
+        let site = &rewrite.site;
+        if site.compound {
+            guarded.push(map.to_virtual(site.left.start)..map.to_virtual(site.left.end));
+        }
+        if matches!(writer, Writer::Workspace(_)) {
+            for edge in [
+                site.left.start,
+                site.left.end,
+                site.right.start,
+                site.right.end,
+            ] {
+                let edge = map.to_virtual(edge);
+                guarded.push(edge..edge);
+            }
+        }
+    }
     let inverter = DocumentInverter {
         document,
         file_name: document.file_name(),
@@ -960,7 +986,7 @@ fn map_text_edits(
 
 /// Like [`map_text_edits`], but every given edit must survive as itself.
 fn map_text_edits_one_to_one(document: &Document, edits: &[Value]) -> Option<Vec<Value>> {
-    let mapped = map_text_edits(document, edits, None)?;
+    let mapped = map_text_edits(document, edits, Writer::Names)?;
     (mapped.len() == edits.len()).then_some(mapped)
 }
 
@@ -988,7 +1014,7 @@ fn map_document_edits(uri: &str, edits: &mut Value, view: &View) -> bool {
     };
     let key = document_key(uri);
     match view.source(&key, uri) {
-        Some(document) => match map_text_edits(&document, list, view.new_name) {
+        Some(document) => match map_text_edits(&document, list, Writer::Workspace(view.new_name)) {
             Some(mapped) => {
                 *edits = Value::Array(mapped);
                 true
@@ -1156,7 +1182,7 @@ fn map_result_edits(value: &mut Value, key: Option<&str>, view: &View) -> bool {
             if let Some(Value::Array(edits)) = object.get("textEdits").cloned() {
                 // Inlay hints: a hint without its edit is still a hint.
                 match key.and_then(|key| view.document(key)) {
-                    Some(document) => match map_text_edits(document, &edits, None) {
+                    Some(document) => match map_text_edits(document, &edits, Writer::Names) {
                         Some(mapped) => {
                             object.insert("textEdits".to_string(), Value::Array(mapped));
                         }
@@ -4159,6 +4185,39 @@ mod tests {
         assert!(routed.client.is_empty(), "{:?}", routed.client);
         assert_eq!(routed.server[0]["id"], "s2");
         assert_eq!(routed.server[0]["result"]["applied"], false);
+    }
+
+    #[test]
+    fn an_operand_replaced_by_the_server_keeps_its_grouping() {
+        let source = "'use tsover';\nconst x = a + b * c;\n";
+        for (operand, replacement, expected) in [
+            ("b , c", "p ? q : r", "a + (p ? q : r) * c"),
+            ("c , b", "p ?? q", "a + b * (p ?? q)"),
+            ("a , __tsover_mul", "p = q", "(p = q) + b * c"),
+            ("a , __tsover_mul", "p", "p + b * c"),
+        ] {
+            let mut state = state_with("file:///p/a.ts", source);
+            let document = &state.documents[&document_key("file:///p/a.ts")];
+            let text = document.server_text();
+            let start = text.find(operand).unwrap() as u32;
+            let edit = json!({
+                "range": range_json(document.server_position(start), document.server_position(start + 1)),
+                "newText": replacement,
+            });
+            let routed = from_server(
+                &mut state,
+                json!({ "jsonrpc": "2.0", "id": "s1", "method": "workspace/applyEdit", "params": {
+                    "edit": { "changes": { "file:///p/a.ts": [edit] } },
+                } }),
+            );
+            assert!(!routed.client.is_empty(), "{replacement}: {routed:?}");
+            let edits = &routed.client[0]["params"]["edit"]["changes"]["file:///p/a.ts"];
+            assert_eq!(
+                apply_lsp(source, edits),
+                source.replace("a + b * c", expected),
+                "{replacement}"
+            );
+        }
     }
 
     #[test]
