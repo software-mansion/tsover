@@ -1,9 +1,9 @@
 /**
- * The script blocks of a Vue component that its compiler takes from the
- * component's source rather than from a module tsover sees: @vitejs/plugin-vue
- * compiles some into the component's own module, and vue-loader compiles
- * each block from the component's source that its request is given. tsover
- * rewrites those in the component's source, before the compiler reads it.
+ * The script blocks of a Vue component, which tsover rewrites in the
+ * component's source before its compiler reads it: @vitejs/plugin-vue and
+ * vue-loader both compile a block from that source, and move parts of it
+ * (the arguments of `<script setup>`'s macros) where a rewrite of the
+ * compiled module would no longer see them in the directive's scope.
  */
 
 import { createRequire } from 'node:module';
@@ -40,33 +40,17 @@ export function vueParser(root: string): VueParse | undefined {
 }
 
 /**
- * What compiles a component: plugin-vue in a Vite build or under its dev
- * server, or vue-loader.
- */
-export type VueCompiler = 'vite build' | 'vite serve' | 'vue-loader';
-
-/**
  * The script blocks of a component to rewrite in its source, in the order
- * they are written: those with a `'use tsover'` that its compiler compiles
- * from that source. For vue-loader that is all of them. plugin-vue compiles
- * them into the component's module where it can (`canInlineMain` in
- * plugin-vue): for JavaScript, and for TypeScript under the dev server.
- * Otherwise it makes a module of them
- * (`Widget.vue?vue&type=script&setup=true&lang.ts`), which tsover rewrites
- * like any other: then there are none here.
+ * they are written: those with a `'use tsover'`. Every compiler takes them
+ * from there. plugin-vue makes a module of a TypeScript block in a build
+ * (`Widget.vue?vue&type=script&setup=true&lang.ts`), but the arguments of
+ * `<script setup>`'s macros (prop defaults, `withDefaults`, `defineModel`,
+ * `defineEmits`) go to the component's options, out of `setup()` and so out
+ * of the directive's scope there: they are only in it in the source.
  */
-export function sourceScripts(descriptor: VueDescriptor, compiler: VueCompiler): ScriptBlock[] {
+export function sourceScripts(descriptor: VueDescriptor): ScriptBlock[] {
   const { script, scriptSetup } = descriptor;
   if (script?.src || scriptSetup?.src) {
-    return [];
-  }
-  const lang = script?.lang || scriptSetup?.lang;
-  const inline =
-    compiler === 'vue-loader' ||
-    !lang ||
-    lang === 'js' ||
-    (lang === 'ts' && compiler === 'vite serve');
-  if (!inline) {
     return [];
   }
   const blocks = [script, scriptSetup].filter(
@@ -77,7 +61,7 @@ export function sourceScripts(descriptor: VueDescriptor, compiler: VueCompiler):
     first && second && second.loc.start.offset < first.loc.start.offset ? [second, first] : blocks;
   return ordered.map((block) => {
     const start = block.loc.start.offset;
-    const directive = leadingDirective(block.content);
+    const directive = prologueDirective(block.content);
     // Vue puts `<script setup>` in the same module, behind `<script>`, so a
     // directive at the top of `<script>` would take in what `<script
     // setup>` says too; and where plugin-vue makes a module of the two,
@@ -90,11 +74,46 @@ export function sourceScripts(descriptor: VueDescriptor, compiler: VueCompiler):
   });
 }
 
+/** Spaces, line breaks and comments. */
+const gap = /^(?:\s|\/\/[^\n]*|\/\*[\s\S]*?\*\/)*/;
+
 /**
- * Where a `'use tsover'` directive at the top of a block is, relative to
- * the block, if there is one.
+ * What, at the start of the next line, carries an expression on rather than
+ * starting a statement (`++` and `--` there start one).
  */
-function leadingDirective(content: string): [number, number] | undefined {
-  const found = /^((?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*)(['"])use tsover\2;?/.exec(content);
-  return found ? [found[1]!.length, found[0].length] : undefined;
+const continues = /^(?:(?!\+\+|--)[-+*/%.([?:,=<>&|^`]|in\b|instanceof\b)/;
+
+/** A string literal, as a directive is written. */
+const directiveString = /^(['"])((?:(?!\1)[^\\\n]|\\.)*)\1/;
+
+/**
+ * Where a `'use tsover'` directive in the prologue of a block is, relative
+ * to the block, if there is one: the directives at its top, such as
+ * `'use strict'`, each a string on its own.
+ */
+function prologueDirective(content: string): [number, number] | undefined {
+  let at = 0;
+  for (;;) {
+    at += gap.exec(content.slice(at))![0].length;
+    const found = directiveString.exec(content.slice(at));
+    if (!found) {
+      return undefined;
+    }
+    const start = at;
+    at += found[0].length;
+    const rest = content.slice(at);
+    const after = gap.exec(rest)![0];
+    // A string followed by more of an expression (`'a' + b`, or `'a'` and a
+    // line that starts with `(`) is no directive.
+    const next = rest.slice(after.length);
+    const ends = next === '' || next[0] === ';' || (after.includes('\n') && !continues.test(next));
+    if (!ends) {
+      return undefined;
+    }
+    const semicolon = next[0] === ';' ? after.length + 1 : 0;
+    if (found[2] === 'use tsover') {
+      return [start, at + semicolon];
+    }
+    at += semicolon;
+  }
 }

@@ -27,11 +27,11 @@ use std::path::Path;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::ImportOrExportKind;
 use oxc_ast::ast::{
-    ArrowFunctionExpression, AwaitExpression, BindingIdentifier, CallExpression, Comment,
-    CommentContent, ComputedMemberExpression, ExportDefaultDeclarationKind, Expression,
-    ForOfStatement, Function, IdentifierReference, ImportDeclaration, ImportDeclarationSpecifier,
-    ImportMeta, ModuleDeclaration, ModuleExportName, Program, Statement, StaticMemberExpression,
-    TSModuleReference, UnaryExpression, VariableDeclaration, VariableDeclarationKind,
+    ArrowFunctionExpression, AwaitExpression, BindingIdentifier, Comment, CommentContent,
+    ExportDefaultDeclarationKind, Expression, ForOfStatement, Function, IdentifierReference,
+    ImportDeclaration, ImportDeclarationSpecifier, ImportMeta, ModuleDeclaration, ModuleExportName,
+    Program, Statement, TSModuleReference, TryStatement, UnaryExpression, VariableDeclaration,
+    VariableDeclarationKind,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
@@ -96,10 +96,12 @@ pub enum Stripping {
 /// decided the way bundlers and Node decide it: a `.mts`/`.mjs` or
 /// `.cts`/`.cjs` extension first; then the file's own syntax as it is once
 /// its types are stripped the way `stripping` says (see [`syntax_kind`]);
-/// then `assumed`, what the caller
-/// knows about how the file will be loaded (a bundler that treats every file
-/// as an ES module says so here); then the `"type"` of the nearest
-/// `package.json`; and otherwise an ES module.
+/// then `assumed`, what the caller knows about how the file will be loaded
+/// (a bundler that treats every file as an ES module says so here); then,
+/// for a caller that knows nothing, any use of `module` or `exports`, by
+/// which webpack and esbuild take a file for CommonJS, even one that only
+/// tests for them; then the `"type"` of the nearest `package.json`; and
+/// otherwise an ES module.
 ///
 /// Fails, with a message for the user, when the file declares a name of a
 /// helper it calls: the rewritten call would reach the file's own binding,
@@ -126,6 +128,7 @@ pub fn bind_runtime(
             extension_kind(file)
                 .or_else(|| syntax_kind(program, scan, scoping, stripping))
                 .or(assumed)
+                .or_else(|| scan.module_objects.then_some(ModuleKind::CommonJs))
                 .or_else(|| package_type(Path::new(file)))
                 .unwrap_or(ModuleKind::Esm)
         },
@@ -141,7 +144,20 @@ pub fn bind_runtime_as(
     module: &str,
     kind: ModuleKind,
 ) -> Result<Transformed, String> {
-    bind_with(original, file, transformed, module, &[], |_, _, _| kind)
+    bind_runtime_decided(original, file, transformed, module, kind, &[])
+}
+
+/// [`bind_runtime_as`] for code that ends up in a module which binds the
+/// helpers in `bound` elsewhere, as [`bind_runtime`] takes them.
+pub fn bind_runtime_decided(
+    original: &str,
+    file: &str,
+    transformed: Transformed,
+    module: &str,
+    kind: ModuleKind,
+    bound: &[&str],
+) -> Result<Transformed, String> {
+    bind_with(original, file, transformed, module, bound, |_, _, _| kind)
 }
 
 fn bind_with(
@@ -280,8 +296,7 @@ fn extension_kind(file: &str) -> Option<ModuleKind> {
 /// `export =` and `import x = require(...)` compile to CommonJS whatever else
 /// the file holds. Otherwise `import` and `export` declarations that survive
 /// stripping, `import.meta` and a top-level `await` (or `await using`) make
-/// an ES module; and
-/// what [`Scan::commonjs`] finds, CommonJS. Type-only imports and exports
+/// an ES module; and what [`Scan::commonjs`] finds, CommonJS. Type-only imports and exports
 /// (`import type`, an import used only in types, `export interface`) are
 /// erased, and say nothing, unless the stripping keeps their module an ES
 /// module: then they decide first.
@@ -554,6 +569,9 @@ fn imported_helpers(program: &Program, module: &str) -> Vec<u32> {
     starts
 }
 
+/// The names the CommonJS module system provides a module with.
+const MODULE_SYSTEM: [&str; 3] = ["require", "module", "exports"];
+
 /// What one pass over the file finds.
 struct Scan<'s> {
     scoping: &'s Scoping,
@@ -561,17 +579,20 @@ struct Scan<'s> {
     typescript: bool,
     /// Declarations of names a helper has, with where they start.
     helper_bindings: Vec<(String, u32)>,
-    /// A use of `exports`, or `module.exports`, on the names the module
-    /// system provides.
-    exports: bool,
-    /// A call of the module system's `require`.
-    require: bool,
-    /// `typeof require`: code that works with or without `require`.
-    require_tested: bool,
+    /// A use of `require`, `module` or `exports`, as the module system
+    /// provides them, that nothing guards.
+    uses: bool,
+    /// Code that works with or without the module system: `typeof require`
+    /// (or `module`, or `exports`), or a use of one inside a `try` block.
+    tests: bool,
+    /// Any mention of `module` or `exports` as values, tested for or not.
+    module_objects: bool,
     /// `import.meta`, or `await` outside every function.
     esm: bool,
     /// How many functions the pass is inside.
     depth: u32,
+    /// How many `try` blocks the pass is inside.
+    tried: u32,
 }
 
 impl<'s> Scan<'s> {
@@ -580,20 +601,23 @@ impl<'s> Scan<'s> {
             scoping,
             typescript,
             helper_bindings: Vec::new(),
-            exports: false,
-            require: false,
-            require_tested: false,
+            uses: false,
+            tests: false,
+            module_objects: false,
             esm: false,
             depth: 0,
+            tried: 0,
         }
     }
 
-    /// Whether the file uses CommonJS: its `exports` object in any way
-    /// (`exports.x`, `exports["x"]`, `Object.assign(exports, ...)`),
-    /// `module.exports`, or a `require` call it does not first test for with
-    /// `typeof require`, which code meant to run as an ES module too does.
+    /// Whether the file is CommonJS by what it uses: `require`, `module` or
+    /// `exports` in any way (`module.exports`, `(module as any).exports`,
+    /// `exports["x"]`, `Object.assign(module, ...)`), unless it tests for
+    /// them, as code meant to run as an ES module too does (a UMD wrapper,
+    /// `if (typeof require !== "undefined")`, a `require` that may throw).
+    /// Such code is loaded the way the caller says.
     fn commonjs(&self) -> bool {
-        self.exports || self.require && !self.require_tested
+        self.uses && !self.tests
     }
 
     /// Whether `name` is the module system's own: `require` that no
@@ -607,11 +631,13 @@ impl<'s> Scan<'s> {
         })
     }
 
-    /// Whether `object` is the module system's `module` and `property` its
-    /// `exports`.
-    fn is_module_exports(&self, object: &Expression, property: Option<&str>) -> bool {
-        matches!(object, Expression::Identifier(module) if module.name == "module" && self.is_free(module))
-            && property == Some("exports")
+    /// Whether `reference` is one of the module system's names, as a value.
+    fn is_module_system(&self, reference: &IdentifierReference) -> bool {
+        let value = reference
+            .reference_id
+            .get()
+            .is_some_and(|id| self.scoping.get_reference(id).is_value());
+        value && MODULE_SYSTEM.contains(&reference.name.as_str()) && self.is_free(reference)
     }
 }
 
@@ -624,45 +650,40 @@ impl<'a> Visit<'a> for Scan<'_> {
     }
 
     fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
-        let value = it
-            .reference_id
-            .get()
-            .is_some_and(|id| self.scoping.get_reference(id).is_value());
-        if it.name == "exports" && value && self.is_free(it) {
-            self.exports = true;
-        }
-    }
-
-    fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
-        self.exports |= self.is_module_exports(&it.object, Some(it.property.name.as_str()));
-        walk::walk_static_member_expression(self, it);
-    }
-
-    fn visit_computed_member_expression(&mut self, it: &ComputedMemberExpression<'a>) {
-        let property = match &it.expression {
-            Expression::StringLiteral(literal) => literal.value.as_str(),
-            _ => None,
-        };
-        self.exports |= self.is_module_exports(&it.object, property);
-        walk::walk_computed_member_expression(self, it);
-    }
-
-    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        if let Expression::Identifier(callee) = &it.callee {
-            if callee.name == "require" && self.is_free(callee) {
-                self.require = true;
+        if self.is_module_system(it) {
+            self.module_objects |= it.name != "require";
+            if self.tried > 0 {
+                self.tests = true;
+            } else {
+                self.uses = true;
             }
         }
-        walk::walk_call_expression(self, it);
     }
 
     fn visit_unary_expression(&mut self, it: &UnaryExpression<'a>) {
         if it.operator == UnaryOperator::Typeof {
-            if let Expression::Identifier(name) = &it.argument {
-                self.require_tested |= name.name == "require" && self.is_free(name);
+            // `typeof (require)` too, and `typeof (module as any)`.
+            if let Expression::Identifier(name) = it.argument.get_inner_expression() {
+                if self.is_module_system(name) {
+                    self.tests = true;
+                    self.module_objects |= name.name != "require";
+                    return;
+                }
             }
         }
         walk::walk_unary_expression(self, it);
+    }
+
+    fn visit_try_statement(&mut self, it: &TryStatement<'a>) {
+        self.tried += 1;
+        self.visit_block_statement(&it.block);
+        self.tried -= 1;
+        if let Some(handler) = &it.handler {
+            self.visit_catch_clause(handler);
+        }
+        if let Some(finalizer) = &it.finalizer {
+            self.visit_block_statement(finalizer);
+        }
     }
 
     fn visit_import_meta(&mut self, _: &ImportMeta) {
@@ -1005,8 +1026,13 @@ mod tests {
             "'use tsover'; exports[\"answer\"] = a + b;",
             "'use tsover'; Object.assign(exports, { answer: a + b });",
             "'use tsover'; module[\"exports\"] = a + b;",
-            // A guard does not make it an ES module: this is how UMD exports.
-            "'use tsover'; if (typeof module === 'object') module.exports = a + b;",
+            // A cast, a key the file computes, the object itself.
+            "'use tsover'; (module as any).exports = a + b;",
+            "'use tsover'; module!.exports = a + b;",
+            "'use tsover'; (module).exports = a + b;",
+            "'use tsover'; module[`exports`] = a + b;",
+            "'use tsover'; const key = 'exports'; module[key] = a + b;",
+            "'use tsover'; Object.assign(module, { exports: a + b });",
         ] {
             assert!(
                 bound("/a.ts", code, Some(ModuleKind::Esm))
@@ -1040,6 +1066,32 @@ mod tests {
                 "{code}"
             );
         }
+    }
+
+    #[test]
+    fn a_file_that_tests_for_the_module_system_is_loaded_as_the_caller_says() {
+        let tested = [
+            "'use tsover'; if (typeof (require) !== 'undefined') require('node:path'); x = a + b;",
+            "'use tsover'; console.log(typeof exports, a + b);",
+            "'use tsover'; (function (factory) { if (typeof module === 'object' && module.exports) \
+             module.exports = factory(); else globalThis.answer = factory(); })(() => a + b);",
+            "'use tsover'; try { require('node:path'); } catch {} x = a + b;",
+        ];
+        for code in tested {
+            assert!(
+                bound("/a.ts", code, Some(ModuleKind::Esm))
+                    .unwrap()
+                    .contains("import {"),
+                "{code}"
+            );
+        }
+        // Knowing nothing, it is CommonJS where it mentions `module` or
+        // `exports`, as webpack and esbuild take it to be.
+        let commonjs = |code: &str| bound("/a.ts", code, None).unwrap().contains("= require(");
+        assert!(!commonjs(tested[0]));
+        assert!(commonjs(tested[1]));
+        assert!(commonjs(tested[2]));
+        assert!(!commonjs(tested[3]));
     }
 
     #[test]

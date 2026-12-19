@@ -10,7 +10,7 @@
 //! and its answer, which carries the same `id`:
 //!
 //! ```json
-//! {"id": 1, "code": "...", "map": { "version": 3, ... }}
+//! {"id": 1, "code": "...", "map": { "version": 3, ... }, "helpers": ["__tsover_add"]}
 //! {"id": 1}                                // nothing to rewrite
 //! {"id": 1, "warning": "..."}             // left alone, and why
 //! {"id": 1, "error": "..."}               // a bad request, or a failure
@@ -28,6 +28,8 @@
 //! [`crate::bind`]). `moduleKind`, `"esm"` or `"commonjs"`, says how the
 //! bundler loads a file whose extension and syntax do not tell: Rollup and
 //! Vite load every file as an ES module, webpack knows from its rules.
+//! `bindAs`, with the same values, decides it whatever the file says, for
+//! code that is written out as it is, as esbuild does without bundling.
 //!
 //! `typeOnlyEsm`, also optional, is `true` when the bundler's TypeScript
 //! transform keeps a file whose `import` and `export` declarations are all
@@ -43,14 +45,17 @@
 //! the block had: `<script setup>` becomes a `setup()` function that starts
 //! with `__expose()`, and with `let __temp, __restore` for a top-level
 //! `await`. A `'use tsover'` that only those keep from the start of its
-//! function is taken for that function's directive.
+//! function, with or without the rest of the block's directives
+//! (`'use strict'`), is taken for that function's directive.
 //!
 //! `block`, `[start, end]` in UTF-16 code units, says that only that part
 //! of `code` is the script, when `code` is a whole component whose compiler
 //! takes its scripts from its source (a Svelte component, say); the rest is
 //! left as it is. `bound` lists helpers (`__tsover_add`) that the module
 //! the code ends up in imports already, as a component's earlier script
-//! does for its later ones: the code then gets no import of them.
+//! does for its later ones: the code then gets no import of them. A
+//! rewrite's answer lists the helpers it calls as `helpers`, which, once
+//! it is in place, the module binds.
 //!
 //! An answer carries a `warning` too when a `'use tsover'` cannot take
 //! effect, so that the operators it was meant for are not left alone
@@ -177,6 +182,19 @@ pub fn handle(request: &Value) -> Value {
             }
         },
     };
+    let decided = match request.get("bindAs").and_then(Value::as_str) {
+        None => None,
+        Some(name) => match ModuleKind::from_name(name) {
+            Some(kind) => Some(kind),
+            None => {
+                answer.insert(
+                    "error".into(),
+                    format!("unsupported bindAs `{name}`: expected `esm` or `commonjs`").into(),
+                );
+                return Value::Object(answer);
+            }
+        },
+    };
     let stripping = match request.get("typeOnlyEsm").and_then(Value::as_bool) {
         Some(true) => Stripping::KeepsModule,
         _ => Stripping::Erases,
@@ -253,12 +271,18 @@ pub fn handle(request: &Value) -> Value {
                 Some(displaced) => displaced.unrestored(rewritten),
                 None => rewritten,
             };
+            answer.insert("helpers".into(), helpers(&rewritten).into());
             let rewritten = match runtime {
                 Some(module) => {
-                    let bound = &bound;
-                    match bind::bind_runtime(
-                        script, &name, rewritten, module, assumed, stripping, bound,
-                    ) {
+                    let binding = match decided {
+                        Some(kind) => bind::bind_runtime_decided(
+                            script, &name, rewritten, module, kind, &bound,
+                        ),
+                        None => bind::bind_runtime(
+                            script, &name, rewritten, module, assumed, stripping, &bound,
+                        ),
+                    };
+                    match binding {
                         Ok(bound) => bound,
                         Err(error) => {
                             answer.insert("error".into(), error.into());
@@ -275,6 +299,18 @@ pub fn handle(request: &Value) -> Value {
         }
     }
     Value::Object(answer)
+}
+
+/// The helpers the rewrite calls, each once.
+fn helpers(transformed: &Transformed) -> Vec<&'static str> {
+    let mut names = Vec::new();
+    for rewrite in &transformed.rewrites {
+        let name = rewrite.site.operator.helper();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 /// The byte range of `code` that `value`, `[start, end]` in UTF-16 code
@@ -319,8 +355,9 @@ fn in_place(code: &str, block: &Range<usize>, transformed: Transformed) -> Trans
 struct Displaced {
     /// Where the first of those statements starts.
     at: u32,
-    /// The `'use tsover'` statement.
-    statement: Range<u32>,
+    /// The `'use tsover'` string of the statement. What ends the statement
+    /// stays, so that the strings around it stay statements of their own.
+    string: Range<u32>,
 }
 
 impl Displaced {
@@ -330,8 +367,8 @@ impl Displaced {
     fn restored(&self, code: &str) -> String {
         let (at, start, end) = (
             self.at as usize,
-            self.statement.start as usize,
-            self.statement.end as usize,
+            self.string.start as usize,
+            self.string.end as usize,
         );
         format!(
             "{}{DIRECTIVE}{}{}{}",
@@ -379,14 +416,18 @@ impl<'a> Visit<'a> for DisplacedDirective {
             .iter()
             .take_while(|statement| is_compiler_preamble(statement))
             .count();
-        let directive = it.statements.get(preamble).filter(|_| preamble > 0);
-        if let (Some(statement), None) = (directive, &self.found) {
-            if is_use_tsover(statement) && it.directives.is_empty() {
-                self.found = Some(Displaced {
-                    at: it.statements[0].span().start,
-                    statement: statement.span().start..statement.span().end,
-                });
-            }
+        // The prologue the block had, `'use strict'` in front, say: string
+        // statements now.
+        let directive = it.statements[preamble..]
+            .iter()
+            .take_while(|statement| string_statement(statement).is_some())
+            .find(|statement| string_statement(statement) == Some("use tsover"))
+            .filter(|_| preamble > 0 && it.directives.is_empty());
+        if let (Some(Statement::ExpressionStatement(statement)), None) = (directive, &self.found) {
+            self.found = Some(Displaced {
+                at: it.statements[0].span().start,
+                string: statement.expression.span().start..statement.expression.span().end,
+            });
         }
         walk::walk_function_body(self, it);
     }
@@ -416,14 +457,16 @@ fn is_compiler_preamble(statement: &Statement) -> bool {
     }
 }
 
-/// Whether a statement is `'use tsover'`, as a statement rather than a
-/// directive.
-fn is_use_tsover(statement: &Statement) -> bool {
-    matches!(
-        statement,
-        Statement::ExpressionStatement(statement)
-            if matches!(&statement.expression, Expression::StringLiteral(literal) if literal.value.as_str() == Some("use tsover"))
-    )
+/// The text of a statement that is a string alone, as a directive is
+/// once it is a statement rather than a directive.
+fn string_statement<'a>(statement: &Statement<'a>) -> Option<&'a str> {
+    match statement {
+        Statement::ExpressionStatement(statement) => match &statement.expression {
+            Expression::StringLiteral(literal) => literal.value.as_str(),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The languages a request's `lang` may name.
@@ -880,6 +923,30 @@ mod tests {
     }
 
     #[test]
+    fn bind_as_decides_over_what_the_file_says() {
+        let bind_as = |file: &str, code: &str, kind: &str| {
+            let answer = handle(&json!({
+                "id": 1, "file": file, "code": code, "runtime": "tsover-runtime", "bindAs": kind,
+            }));
+            answer["code"].as_str().unwrap_or_default().to_string()
+        };
+        let commonjs = "'use tsover';\nmodule.exports = a + b;\n";
+        assert!(bind_as("/a.cts", commonjs, "esm").contains("import {"));
+        assert!(bind_as(
+            "/a.mts",
+            "'use tsover'; export const c = a * b;",
+            "commonjs"
+        )
+        .contains("= require("));
+        assert!(handle(&json!({
+            "id": 1, "file": "/a.ts", "code": commonjs, "runtime": "tsover-runtime", "bindAs": "amd",
+        }))["error"]
+            .as_str()
+            .unwrap()
+            .contains("bindAs"));
+    }
+
+    #[test]
     fn a_helper_name_the_file_declares_is_reported() {
         let answer = runtime_request(
             "/src/a.ts",
@@ -1036,6 +1103,25 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("__tsover_add(x , y)"));
+        // Behind another directive of the block's.
+        let code = "export default { async setup(__props) {\n\
+                    let __temp, __restore\n\
+                    'use strict'\n\
+                    'use tsover'\n\
+                    ;(([__temp,__restore] = _w(() => p)), await __temp, __restore());\n\
+                    const total = x + y;\n\
+                    }}\n";
+        let answer = block(code);
+        assert!(answer.get("warning").is_none(), "{answer}");
+        assert!(answer["code"]
+            .as_str()
+            .unwrap()
+            .contains("__tsover_add(x , y)"));
+        assert_eq!(lookup(&answer, 5, "y", 0), (5, 18));
+        // `'use strict'` stays a statement of its own, not a callee.
+        let lines: Vec<&str> = answer["code"].as_str().unwrap().lines().collect();
+        assert_eq!(lines[2], "'use strict'");
+        assert!(lines[4].starts_with(";(("), "{}", lines[4]);
         // Not after anything else, nor outside a component's block.
         let code = "function f() {\n  g();\n  'use tsover';\n  return x + y;\n}\n";
         assert!(block(code)["warning"].is_string());
@@ -1070,6 +1156,8 @@ mod tests {
         );
         assert_eq!(lookup(&answer, 3, "b", 0), (3, 14));
         assert_eq!(lookup(&answer, 0, "b", 0), (0, 20));
+        // What the module binds once the block is in it.
+        assert_eq!(answer["helpers"], json!(["__tsover_add"]));
         // A helper an earlier script imports is not imported again.
         let answer = handle(&json!({
             "id": 7, "file": "/src/W.vue", "lang": "ts", "code": component,
