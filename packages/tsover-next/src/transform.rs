@@ -946,6 +946,15 @@ impl<'s> Collector<'s> {
         }
     }
 
+    /// `expression` is a constant ([`Self::is_constant`]) or a member of an
+    /// enum, `E.A`, which a constant expression may count on too.
+    fn is_constant_operand(&self, expression: &Expression<'_>) -> bool {
+        match expression {
+            Expression::StaticMemberExpression(member) => self.is_enum(&member.object),
+            _ => self.is_constant(expression),
+        }
+    }
+
     /// `expression` names an enum.
     fn is_enum(&self, expression: &Expression<'_>) -> bool {
         let Expression::Identifier(identifier) = expression else {
@@ -1571,7 +1580,8 @@ impl<'s> Collector<'s> {
         } else {
             2
         } + if forced { 4 } else { 0 }
-            + if self.checked_by_target(expression) {
+            // Without the write of the copy, the value is checked here.
+            + if !contents.yields && self.checked_by_target(expression) {
                 8
             } else {
                 0
@@ -1635,6 +1645,7 @@ impl<'s> Collector<'s> {
         let parenthesized = expression.span.start < expression.left.span().start;
         match &expression.left {
             AssignmentTarget::StaticMemberExpression(_)
+            | AssignmentTarget::ComputedMemberExpression(_)
             | AssignmentTarget::PrivateFieldExpression(_) => !parenthesized,
             AssignmentTarget::AssignmentTargetIdentifier(identifier) => self
                 .symbol_flags(identifier)
@@ -1933,7 +1944,7 @@ impl<'a> Visit<'a> for Collector<'a> {
                 if let (BindingPattern::BindingIdentifier(id), Some(init)) =
                     (&declarator.id, &declarator.init)
                 {
-                    let constant = |operand: &Expression<'_>| self.is_constant(operand);
+                    let constant = |operand: &Expression<'_>| self.is_constant_operand(operand);
                     if is_literal_only(init, &constant) {
                         match id.symbol_id.get().filter(|_| self.scoping.is_some()) {
                             Some(symbol) => self.constant_symbols.insert(symbol),
@@ -1952,7 +1963,9 @@ impl<'a> Visit<'a> for Collector<'a> {
         let fixed = matches!(&declarator.id, BindingPattern::BindingIdentifier(id)
                 if id.symbol_id.get().is_some_and(|symbol| self.enum_constants.contains(&symbol)))
             && declarator.init.as_ref().is_some_and(|init| {
-                is_literal_only(init, &|operand: &Expression<'_>| self.is_constant(operand))
+                is_literal_only(init, &|operand: &Expression<'_>| {
+                    self.is_constant_operand(operand)
+                })
             });
         self.constant_depth += u32::from(fixed);
         walk::walk_variable_declarator(self, declarator);
@@ -3086,7 +3099,7 @@ mod tests {
             ),
             (
                 "a[i++] /* i */ += 2;",
-                "__tsover_add((a[i++] /* i */ += __tsover.any, a[i++]) , 2).__tsover_add(1, (__tsover_w) => a[i++] = __tsover_w);",
+                "__tsover_add((a[i++] /* i */ += __tsover.any, a[i++]) , 2).__tsover_add(9, (__tsover_w) => a[i++] = __tsover_w);",
             ),
             (
                 "async function g() { (a[await k]\n) -= 1; }",

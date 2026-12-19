@@ -135,7 +135,14 @@ fn compound_assignments_type_like_the_stock_checker() {
             Case {
                 name: "setter",
                 source: "export function f(o: { get v(): number; set v(x: string) }) { o.v += 1; }\n\
-                         export function g(o: { get v(): number; set v(x: string) }) { o.v += 's'; }",
+                         export function g(o: { get v(): number; set v(x: string) }) { o.v += 's'; }\n\
+                         export function h(o: { get v(): number; set v(x: string) }) { o['v'] += 's'; }",
+            },
+            // A target that yields is checked without a copy of it.
+            Case {
+                name: "yielded",
+                source: "export function* f(): Generator<number, void, { n: number }> { (yield 1).n += 's'; }\n\
+                         export function* g(a: number[]): Generator<number, void, number> { a[yield 1] += 's'; }",
             },
             // A target that cannot be written takes no value.
             Case {
@@ -240,6 +247,11 @@ fn constant_expressions_stay_constant() {
             Case {
                 name: "literals",
                 source: "export const x = 1 + 2 * 3;\nexport const y = `${1 + 1}` + 'a';",
+            },
+            // A constant of an enum member.
+            Case {
+                name: "via_constant",
+                source: "enum E { A = 1 }\nconst a = E.A + 1;\nexport enum F { A = a, B }",
             },
         ],
     );
