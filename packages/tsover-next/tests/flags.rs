@@ -468,3 +468,78 @@ fn reporting_flags_on_scoped_compilations_are_honoured_or_refused() {
         assert!(directory.join("out/a.js").is_file(), "{args:?}");
     }
 }
+
+#[test]
+fn a_flag_given_as_false_is_not_asked_for() {
+    let files = plain_project("", SCOPED);
+    for flag in [
+        "--listFilesOnly",
+        "--showConfig",
+        "--version",
+        "--help",
+        "--all",
+        "--init",
+    ] {
+        let directory = project(
+            &format!("flags-false{}", flag.to_lowercase()),
+            &as_files(&files),
+        );
+        let output = tsover(&[flag, "false", "--rewriteOperators"], &directory);
+        assert_eq!((output.code, output.stdout.as_str()), (0, ""), "{flag}");
+        let javascript = fs::read_to_string(directory.join("out/a.js")).unwrap();
+        assert!(javascript.contains("__tsover_"), "{flag}: {javascript}");
+    }
+    for flag in [
+        "--diagnostics",
+        "--traceResolution",
+        "--extendedDiagnostics",
+    ] {
+        let directory = project(
+            &format!("flags-false-build{}", flag.to_lowercase()),
+            &as_files(&files),
+        );
+        let output = tsover(&["-b", flag, "false"], &directory);
+        assert_eq!(
+            (output.code, output.stdout.as_str(), output.stderr.as_str()),
+            (0, "", ""),
+            "{flag}"
+        );
+        assert!(directory.join("out/a.js").is_file(), "{flag}");
+    }
+}
+
+/// Inspecting a config with the legacy `"tsover"` lib entry, which tsover
+/// accepts, answers as the stock compiler does for the config without it.
+#[test]
+fn inspecting_a_config_takes_the_legacy_lib_entry() {
+    let config =
+        |lib: &str| options_with("").replace(r#""lib": ["ES2022"]"#, &format!(r#""lib": [{lib}]"#));
+    const SOURCE: &str = "'use tsover';\nconst one = 1;\nexport const x = one + 2;\n";
+    let directory = project(
+        "inspect-legacy-lib",
+        &[
+            ("tsconfig.json", &config(r#""ES2022", "tsover""#)),
+            ("a.ts", SOURCE),
+        ],
+    );
+    let plain = project(
+        "inspect-legacy-lib-plain",
+        &[("tsconfig.json", &config(r#""ES2022""#)), ("a.ts", SOURCE)],
+    );
+    for args in [&["--showConfig"][..], &["-p", ".", "--listFilesOnly"]] {
+        let output = tsover(args, &directory);
+        let stock = run(&stock_tsc(), args, &plain);
+        assert_eq!(
+            output.code, 0,
+            "{args:?}: {}{}",
+            output.stdout, output.stderr
+        );
+        assert_eq!(
+            output
+                .stdout
+                .replace("inspect-legacy-lib", "inspect-legacy-lib-plain"),
+            stock.stdout,
+            "{args:?}"
+        );
+    }
+}

@@ -856,6 +856,24 @@ pub fn locate() -> Result<Upstream, String> {
     prepare(&find_compiler()?)
 }
 
+/// The stock compiler tsover would make its overlay from, as it is: for
+/// programs it compiles without tsover, which need no overlay.
+pub fn find_stock_compiler() -> Result<PathBuf, String> {
+    let compiler = find_compiler()?;
+    fs::canonicalize(&compiler)
+        .map(without_verbatim_prefix)
+        .map_err(|error| format!("cannot resolve {}: {error}", compiler.display()))
+}
+
+/// A directory for what tsover remembers between runs, named `name`, in the
+/// first cache directory that only this user can write to.
+pub fn state_dir(name: &str) -> Option<PathBuf> {
+    cache_roots()
+        .into_iter()
+        .find(|root| trusted_root(root).is_ok())
+        .map(|root| root.join(name))
+}
+
 /// The lib directory of the compiler an overlay was made from, as its marker
 /// records it. API clients know that directory, not the overlay.
 pub fn stock_lib_dir(overlay: &Path) -> Option<PathBuf> {

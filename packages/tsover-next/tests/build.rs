@@ -2,7 +2,7 @@
 mod common;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use common::*;
@@ -1230,4 +1230,614 @@ fn concurrent_builds_leave_one_mode() {
             );
         }
     }
+}
+
+// --- The stock compiler first -------------------------------------------------
+
+/// A project in `app` whose only scopes are in a file of it outside its
+/// directory, so that nothing tells before a compilation that it needs
+/// tsover. The stock compiler reports the overloaded operators there
+/// as errors.
+fn scope_outside_the_project(name: &str, composite: bool) -> PathBuf {
+    let vec = fs::read_to_string(fixture("build").join("vec/index.ts")).unwrap();
+    let kind = if composite {
+        "composite"
+    } else {
+        "incremental"
+    };
+    let config = format!(
+        r#"{{ "compilerOptions": {{ "target": "ES2022", "module": "esnext", "moduleResolution": "bundler", "lib": ["ES2022"], "strict": true, "skipLibCheck": true, "types": [], "rootDir": "..", "outDir": "../out", "declaration": true, "{kind}": true }}, "files": ["main.ts", "../lib/vec.ts"] }}"#
+    );
+    project(
+        name,
+        &[
+            ("app/tsconfig.json", &config),
+            (
+                "app/main.ts",
+                "import { Vec2f, double } from '../lib/vec.js';\nexport const doubled: Vec2f = double(new Vec2f(1, 2));\n",
+            ),
+            ("lib/vec.ts", &vec),
+        ],
+    )
+}
+
+fn assert_compiled_by_tsover(output: &Run, directory: &Path) {
+    assert_eq!(
+        (output.code, output.stdout.as_str()),
+        (0, ""),
+        "{}",
+        output.stderr
+    );
+    let build_info = fs::read_to_string(directory.join("out/app/tsconfig.tsbuildinfo")).unwrap();
+    assert!(build_info.contains("+tsover"), "{build_info}");
+    let declarations = fs::read_to_string(directory.join("out/lib/vec.d.ts")).unwrap();
+    assert!(
+        declarations.contains("export declare function double(v: Vec2f): Vec2f;"),
+        "{declarations}"
+    );
+}
+
+#[test]
+fn a_scope_found_only_by_compiling_is_never_reported_by_the_stock_compiler() {
+    let directory = scope_outside_the_project("front-door-compile", false);
+    let output = tsover(&["-p", "app"], &directory);
+    assert_compiled_by_tsover(&output, &directory);
+    let again = tsover(&["-p", "app"], &directory);
+    assert_eq!((again.code, again.stdout.as_str()), (0, ""));
+
+    let directory = scope_outside_the_project("front-door-build", true);
+    let output = tsover(&["-b", "app"], &directory);
+    assert_compiled_by_tsover(&output, &directory);
+    let again = tsover(&["-b", "app", "--verbose"], &directory);
+    assert!(again.stdout.contains("is up to date"), "{}", again.stdout);
+}
+
+#[test]
+fn a_scope_added_to_a_plain_project_is_taken_over() {
+    let plain = "const one = 1;\nexport const x = one + 2;\n";
+    for (name, args) in [
+        ("front-door-added-compile", &["-p", "."][..]),
+        ("front-door-added-build", &["-b"]),
+    ] {
+        let directory = project(
+            name,
+            &[
+                ("tsconfig.json", &options_with(r#", "incremental": true"#)),
+                ("a.ts", plain),
+            ],
+        );
+        // Twice, so that the second run finds the build info it found plain.
+        for _ in 0..2 {
+            assert_eq!(tsover(args, &directory).code, 0);
+        }
+        let build_info = directory.join("out/tsconfig.tsbuildinfo");
+        assert!(!fs::read_to_string(&build_info).unwrap().contains("+tsover"));
+        fs::write(
+            directory.join("a.ts"),
+            "'use tsover';\nimport { Operator } from 'tsover-runtime';\ntype N = number & { [Operator.plus](a: N, b: number): string };\ndeclare const n: N;\nexport const x: string = n + 1;\n",
+        )
+        .unwrap();
+        let output = tsover(args, &directory);
+        assert_eq!((output.code, output.stdout.as_str()), (0, ""), "{name}");
+        assert!(
+            fs::read_to_string(&build_info).unwrap().contains("+tsover"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_plain_program_handed_to_the_stock_compiler_invalidates_tsovers_build_info() {
+    let config = options_with(
+        r#", "incremental": true, "declaration": true, "sourceMap": true, "declarationMap": true, "inlineSources": true"#,
+    );
+    for (name, plain_args) in [
+        (
+            "handover-not-incremental",
+            &["-p", ".", "--incremental", "false"][..],
+        ),
+        (
+            "handover-other-build-info",
+            &["-p", ".", "--tsBuildInfoFile", "other.tsbuildinfo"],
+        ),
+    ] {
+        let directory = project(
+            name,
+            &[("tsconfig.json", &config), ("a.ts", DEFAULT_SOURCE)],
+        );
+        assert_eq!(tsover(&["-b", "--rewriteOperators"], &directory).code, 0);
+        fs::write(directory.join("a.ts"), "export const x = \"plain\";\n").unwrap();
+        let output = tsover(plain_args, &directory);
+        assert_eq!(output.code, 0, "{name}: {}", output.stdout);
+        fs::write(directory.join("a.ts"), DEFAULT_SOURCE).unwrap();
+        let output = tsover(
+            &["-b", "--rewriteOperators", "--listEmittedFiles"],
+            &directory,
+        );
+        assert_eq!(output.code, 0, "{name}: {}", output.stdout);
+        let javascript = fs::read_to_string(directory.join("out/a.js")).unwrap();
+        assert!(
+            javascript.contains("__tsover_add(one, 2)"),
+            "{name}: {javascript}"
+        );
+        let declarations = fs::read_to_string(directory.join("out/a.d.ts")).unwrap();
+        assert!(declarations.contains("number"), "{name}: {declarations}");
+    }
+}
+
+#[test]
+fn a_response_file_starting_with_build_is_not_build_mode() {
+    let files = [
+        ("tsconfig.json", options_with(r#", "incremental": true"#)),
+        (
+            "a.ts",
+            "const one = 1;\nexport const x = one + 2;\n".to_string(),
+        ),
+        ("args", "-b --clean\n".to_string()),
+    ];
+    let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (*a, b.as_str())).collect();
+    let (stock_dir, ours_dir) = same_as_stock_for("response-build-first", &files, &["-b"]);
+    let stock = run(&stock_tsc(), &["@args"], &stock_dir);
+    let ours = tsover(&["@args"], &ours_dir);
+    assert_ne!(stock.code, 0, "{}", stock.stdout);
+    assert_eq!((ours.code, &ours.stdout), (stock.code, &stock.stdout));
+    assert!(ours_dir.join("out/a.js").is_file());
+    assert!(ours_dir.join("out/tsconfig.tsbuildinfo").is_file());
+}
+
+#[test]
+fn a_build_without_javascript_keeps_the_mode_of_the_javascript_there() {
+    for (name, quiet) in [
+        ("modes-no-emit", &["--noEmit"][..]),
+        (
+            "modes-declarations-only",
+            &["--declaration", "--emitDeclarationOnly"],
+        ),
+    ] {
+        // Not incremental: its build info records no pending output.
+        let directory = project(
+            name,
+            &[
+                ("tsconfig.json", &options_with("")),
+                ("a.ts", DEFAULT_SOURCE),
+            ],
+        );
+        for (first, then, expected) in [
+            (true, false, "one + 2"),
+            (false, true, "__tsover_add(one, 2)"),
+        ] {
+            let with_mode = |rewrite: bool, extra: &[&str]| {
+                let mut args = vec!["-b"];
+                args.extend_from_slice(extra);
+                if rewrite {
+                    args.push("--rewriteOperators");
+                }
+                let output = tsover(&args, &directory);
+                assert_eq!(output.code, 0, "{name} {args:?}: {}", output.stdout);
+                output
+            };
+            with_mode(first, &["--force"]);
+            with_mode(then, quiet);
+            let output = with_mode(then, &["--listEmittedFiles"]);
+            let javascript = fs::read_to_string(directory.join("out/a.js")).unwrap();
+            assert!(
+                javascript.contains(expected),
+                "{name}, {first} then {then}: {}{javascript}",
+                output.stdout
+            );
+        }
+    }
+}
+
+#[test]
+fn helpers_that_cannot_be_bound_are_errors_before_anything_is_written() {
+    let source = "'use tsover';\nexport const __tsover_add = 1;\nconst one = 1;\nexport const x = one + 2;\n";
+    for (name, extra, args) in [
+        (
+            "binding-compile-no-emit-on-error",
+            r#", "noEmitOnError": true"#,
+            &["-p", "."][..],
+        ),
+        (
+            "binding-build-no-emit-on-error",
+            r#", "noEmitOnError": true"#,
+            &["-b"],
+        ),
+        ("binding-build", "", &["-b"]),
+    ] {
+        let directory = project(
+            name,
+            &[
+                (
+                    "tsconfig.json",
+                    &options_with(&format!(
+                        r#", "declaration": true, "sourceMap": true{extra}"#
+                    )),
+                ),
+                ("a.ts", source),
+                ("b.ts", "export const b = 1;\n"),
+            ],
+        );
+        let mut all = args.to_vec();
+        all.push("--rewriteOperators");
+        let output = tsover(&all, &directory);
+        assert_ne!(output.code, 0, "{name}");
+        assert!(
+            output.stdout.contains("TS95197"),
+            "{name}: {}",
+            output.stdout
+        );
+        assert!(
+            !output.stdout.contains("TS5033"),
+            "{name}: {}",
+            output.stdout
+        );
+        let written: Vec<String> = fs::read_dir(directory.join("out"))
+            .map(|entries| {
+                let mut names: Vec<String> = entries
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .filter(|name| !name.ends_with(".tsbuildinfo"))
+                    .collect();
+                names.sort();
+                names
+            })
+            .unwrap_or_default();
+        if extra.is_empty() {
+            // Everything but the file that cannot be bound, and its map.
+            assert_eq!(written, ["a.d.ts", "b.d.ts", "b.js", "b.js.map"], "{name}");
+        } else {
+            assert!(written.is_empty(), "{name}: {written:?}");
+        }
+        // The error is reported again next time.
+        let again = tsover(&all, &directory);
+        assert!(again.stdout.contains("TS95197"), "{name}: {}", again.stdout);
+    }
+}
+
+/// Two writers at once leave either one's outputs, never build info that
+/// calls a mix of both current.
+#[test]
+fn concurrent_writers_never_leave_mixed_outputs_current() {
+    let mut files = vec![(
+        "tsconfig.json".to_string(),
+        options_with(r#", "incremental": true"#),
+    )];
+    for index in 0..121 {
+        files.push((format!("f{index}.ts"), DEFAULT_SOURCE.to_string()));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let directory = project("concurrent-writers", &files);
+    let temporary = |name: &str| {
+        let path = directory.join(name);
+        fs::create_dir_all(&path).unwrap();
+        path
+    };
+    // The same directory under another spelling, where the file system
+    // ignores case.
+    let upper = directory.with_file_name("CONCURRENT-WRITERS");
+    let other_spelling = if upper.is_dir() {
+        upper
+    } else {
+        directory.clone()
+    };
+    let races: [(&[&str], &Path, &[&str], &Path); 3] = [
+        (
+            &["-b", "--force"],
+            &directory,
+            &["-p", ".", "--rootDir", ".", "--rewriteOperators"],
+            &directory,
+        ),
+        (
+            &["-b", "--force"],
+            &directory,
+            &["-b", "--force", "--rewriteOperators"],
+            &directory,
+        ),
+        (
+            &["-b", "--force"],
+            &directory,
+            &["-b", "--force", "--rewriteOperators"],
+            &other_spelling,
+        ),
+    ];
+    for round in 0..2 {
+        for (index, (first, first_dir, second, second_dir)) in races.iter().enumerate() {
+            let spawn = |args: &[&str], cwd: &Path, tmp: &str| {
+                Command::new(BINARY)
+                    .arg("tsc")
+                    .args(args)
+                    .current_dir(cwd)
+                    .env("TMPDIR", temporary(tmp))
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            };
+            let mut a = spawn(first, first_dir, "tmp-a");
+            let mut b = spawn(second, second_dir, "tmp-b");
+            assert!(a.wait().unwrap().success(), "round {round}, race {index}");
+            assert!(b.wait().unwrap().success(), "round {round}, race {index}");
+            let check = tsover(&["-b", "--listEmittedFiles"], &directory);
+            if check.stdout.is_empty() {
+                for index in 0..121 {
+                    let javascript =
+                        fs::read_to_string(directory.join(format!("out/f{index}.js"))).unwrap();
+                    assert!(
+                        !javascript.contains("__tsover_add"),
+                        "round {round}, race {index}: f{index}.js is rewritten under ordinary build info"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Reports a project's own config asks for are printed the way the stock
+/// compiler prints them, compiled or built, and keep the project
+/// incremental. Those tsover cannot produce fail by name instead of going
+/// silent.
+#[test]
+fn reports_a_config_asks_for_are_given_or_refused() {
+    let configured = |name: &str, option: &str| {
+        project(
+            name,
+            &[
+                (
+                    "tsconfig.json",
+                    &options_with(&format!(r#", "incremental": true, {option}"#)),
+                ),
+                ("a.ts", DEFAULT_SOURCE),
+            ],
+        )
+    };
+    for option in ["listFiles", "listEmittedFiles", "explainFiles"] {
+        let directory = configured(
+            &format!("config-reports-{option}"),
+            &format!(r#""{option}": true"#),
+        );
+        for args in [&["-p", "."][..], &["-b"]] {
+            let _ = fs::remove_dir_all(directory.join("out"));
+            let output = tsover(args, &directory);
+            assert!(
+                directory.join("out/tsconfig.tsbuildinfo").is_file(),
+                "{option} {args:?}"
+            );
+            let _ = fs::remove_dir_all(directory.join("out"));
+            let stock = run(&stock_tsc(), args, &directory);
+            assert_eq!(
+                (output.code, output.stdout.as_str()),
+                (stock.code, stock.stdout.as_str()),
+                "{option} {args:?}"
+            );
+        }
+    }
+    for (option, value, compiles) in [
+        ("diagnostics", "true", true),
+        ("extendedDiagnostics", "true", false),
+        ("traceResolution", "true", false),
+        ("generateTrace", r#""trace""#, false),
+    ] {
+        let directory = configured(
+            &format!("config-reports-{option}"),
+            &format!(r#""{option}": {value}"#),
+        );
+        let output = tsover(&["-p", "."], &directory);
+        if compiles {
+            assert_eq!(output.code, 0, "{option}: {}", output.stderr);
+            assert!(
+                output.stdout.contains("Files:"),
+                "{option}: {}",
+                output.stdout
+            );
+        } else {
+            assert_eq!(output.code, 1, "{option}: {}", output.stdout);
+            assert!(output
+                .stderr
+                .contains(&format!("--{option} is not available")));
+        }
+        // Stock `tsc -b` ignores a configured trace.
+        let output = tsover(&["-b"], &directory);
+        if option == "generateTrace" {
+            assert_eq!(output.code, 0, "{option}: {}", output.stderr);
+            assert!(!directory.join("trace").exists());
+        } else {
+            assert_eq!(output.code, 1, "{option}: {}", output.stdout);
+            assert!(output
+                .stderr
+                .contains(&format!("--{option} is not available")));
+        }
+    }
+}
+
+/// Profiling an incremental compilation keeps its build info, and writes
+/// one pair of profiles, as stock `tsc` does.
+#[test]
+fn profiling_an_incremental_compilation_keeps_build_info() {
+    let directory = project(
+        "profile-incremental",
+        &[
+            ("tsconfig.json", &options_with(r#", "incremental": true"#)),
+            ("a.ts", DEFAULT_SOURCE),
+        ],
+    );
+    assert_eq!(tsover(&["-b"], &directory).code, 0);
+    let output = tsover(&["-p", ".", "--pprofDir", "profile"], &directory);
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    assert!(directory.join("out/tsconfig.tsbuildinfo").is_file());
+    let profiles = fs::read_dir(directory.join("profile")).unwrap().count();
+    assert_eq!(profiles, 2, "{}", output.stdout);
+    let output = tsover(&["-b", "--listEmittedFiles"], &directory);
+    assert_eq!((output.code, output.stdout.as_str()), (0, ""));
+}
+
+/// Explaining files asks the stock compiler for the explanation, which must
+/// not profile itself on top of the compilation.
+#[test]
+fn explaining_files_writes_one_pair_of_profiles() {
+    let directory = project(
+        "explain-profile",
+        &[
+            ("tsconfig.json", &options_with("")),
+            ("a.ts", DEFAULT_SOURCE),
+        ],
+    );
+    let output = tsover(
+        &["-p", ".", "--explainFiles", "--pprofDir", "profile"],
+        &directory,
+    );
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    let profiles = fs::read_dir(directory.join("profile")).unwrap().count();
+    assert_eq!(profiles, 2, "{}", output.stdout);
+}
+
+/// The compiler's API reports in English only, so a program with operator
+/// scopes fails for another `--locale` instead of ignoring it. A program
+/// without scopes gets the stock compiler's translation.
+#[test]
+fn a_locale_other_than_english_fails_for_operator_scopes() {
+    let error = "export const y: string = 1;\n";
+    let scoped = project(
+        "locale-scoped",
+        &[
+            ("tsconfig.json", &options_with("")),
+            ("a.ts", &format!("{DEFAULT_SOURCE}{error}")),
+        ],
+    );
+    for args in [&["-p", "."][..], &["-b"]] {
+        for (locale, code) in [("pl", 1), ("en-US", 2), ("en", 2)] {
+            let mut args = args.to_vec();
+            args.extend(["--locale", locale]);
+            let output = tsover(&args, &scoped);
+            assert_eq!(output.code, code, "{args:?}: {}", output.stdout);
+            assert_eq!(
+                output.stderr.contains("--locale is not available"),
+                locale == "pl",
+                "{args:?}: {}",
+                output.stderr
+            );
+        }
+    }
+    let plain = project(
+        "locale-plain",
+        &[("tsconfig.json", &options_with("")), ("a.ts", error)],
+    );
+    let args = ["-p", ".", "--locale", "pl"];
+    let output = tsover(&args, &plain);
+    let stock = run(&stock_tsc(), &args, &plain);
+    assert_eq!(
+        (output.code, output.stdout.as_str()),
+        (stock.code, stock.stdout.as_str())
+    );
+}
+
+/// A dependency's TypeScript source with an operator scope declares its
+/// overloads like the program's own sources do, also when it is reached
+/// through a workspace link the program keeps (`preserveSymlinks`).
+#[test]
+fn scopes_in_a_dependencys_sources_declare_their_overloads() {
+    let library = "'use tsover';\nimport { Operator } from 'tsover-runtime';\ntype N = number & { [Operator.plus](lhs: N, rhs: number): string };\ndeclare const a: N;\nexport const x = a + 1;\n";
+    let program = "import { x } from 'lib';\nexport const y: string = x;\n";
+    let config = options_with(r#", "noEmit": true, "preserveSymlinks": true"#);
+    let direct = project(
+        "dependency-scope",
+        &[
+            ("tsconfig.json", &config),
+            ("a.ts", program),
+            ("node_modules/lib/package.json", r#"{ "name": "lib" }"#),
+            ("node_modules/lib/index.ts", library),
+        ],
+    );
+    let mut directories = vec![direct];
+    if can_link() {
+        let linked = project(
+            "dependency-scope-linked",
+            &[
+                ("app/tsconfig.json", &config),
+                ("app/a.ts", program),
+                ("lib/package.json", r#"{ "name": "lib" }"#),
+                ("lib/index.ts", library),
+            ],
+        );
+        fs::create_dir_all(linked.join("app/node_modules")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../../lib", linked.join("app/node_modules/lib")).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(linked.join("lib"), linked.join("app/node_modules/lib"))
+            .unwrap();
+        directories.push(linked.join("app"));
+    }
+    for directory in &directories {
+        let stock = run(&stock_tsc(), &["-p", "."], directory);
+        assert!(stock.stdout.contains("TS2322"), "{}", stock.stdout);
+        for args in [&["-p", "."][..], &["-b"]] {
+            let output = tsover(args, directory);
+            assert_eq!(
+                (output.code, output.stdout.as_str()),
+                (0, ""),
+                "{} {args:?}",
+                directory.display()
+            );
+        }
+    }
+}
+
+/// A status query tells the truth wherever the temporary directory is:
+/// missing, read-only, or inside the project it looks at, where a view
+/// would mirror itself. tsover's own state directory takes the view
+/// instead.
+#[test]
+fn status_queries_hold_wherever_the_temporary_directory_is() {
+    let directory = project(
+        "status-temporary",
+        &[
+            ("tsconfig.json", &options_with(r#", "incremental": true"#)),
+            ("a.ts", DEFAULT_SOURCE),
+        ],
+    );
+    assert_eq!(tsover(&["-b"], &directory).code, 0);
+    let read_only = directory.join("read-only");
+    fs::create_dir_all(&read_only).unwrap();
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut temporaries = vec![directory.join("missing"), directory.clone()];
+    #[cfg(unix)]
+    {
+        set_mode(&read_only, 0o555);
+        if permissions_hold(&read_only) {
+            temporaries.push(read_only.clone());
+        }
+    }
+    for temporary in &temporaries {
+        let mut child = Command::new(BINARY)
+            .args(["tsc", "-b", "--dry", "--verbose"])
+            .current_dir(&directory)
+            .env("TMPDIR", temporary)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if started.elapsed() > std::time::Duration::from_secs(60) {
+                kill_process(child.id());
+                panic!(
+                    "a status query with TMPDIR {} never ends",
+                    temporary.display()
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{}: {stdout}", temporary.display());
+        assert!(
+            stdout.contains("is up to date") && !stdout.contains("would build"),
+            "{}: {stdout}",
+            temporary.display()
+        );
+    }
+    #[cfg(unix)]
+    set_mode(&read_only, 0o755);
 }

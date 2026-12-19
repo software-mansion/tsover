@@ -2,7 +2,7 @@
 //! answers back into the user's coordinates, and formatting them, status lines
 //! and summaries the way stock `tsc` does.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 
@@ -189,7 +189,18 @@ pub struct Files {
     pub lib_dir: String,
     pub disabled: bool,
     cache: HashMap<String, Option<SourceFile>>,
+    /// Sources whose text was already found to mention no scope.
+    pub without_scopes: HashSet<String>,
+    /// Why the runtime helpers of a source cannot be bound, for sources
+    /// whose checked text carries [`BINDING_MARKER`].
+    pub binding_errors: HashMap<String, String>,
 }
+
+/// A name the checked text of a source whose helpers cannot be bound refers
+/// to, so that the compiler reports an error in it (and with `noEmitOnError`
+/// writes nothing of its project). The error is reported as the binding
+/// error.
+pub const BINDING_MARKER: &str = "__tsover_helpers_cannot_be_bound";
 
 impl Files {
     pub fn new(lib_dir: String) -> Self {
@@ -197,13 +208,23 @@ impl Files {
             lib_dir,
             disabled: false,
             cache: HashMap::new(),
+            without_scopes: HashSet::new(),
+            binding_errors: HashMap::new(),
         }
     }
 
+    /// Whether `path` is a TypeScript source the checker reads as tsover
+    /// rewrites it: anything but declarations and the lib. A dependency's
+    /// sources count too: an operator scope in one changes the types the
+    /// program sees.
     pub fn is_user_source(&self, path: &str) -> bool {
-        transform::is_supported_file(path)
-            && !path.starts_with(&self.lib_dir)
-            && !path.contains("/node_modules/")
+        transform::is_supported_file(path) && !path.starts_with(&self.lib_dir)
+    }
+
+    /// Whether the compiler emits JavaScript for a user source. A
+    /// dependency's sources are only checked.
+    pub fn is_emitted_source(&self, path: &str) -> bool {
+        self.is_user_source(path) && !path.contains("/node_modules/")
     }
 
     /// Loads a file the way the checked snapshot saw it.
@@ -219,6 +240,8 @@ impl Files {
     /// Forgets everything read so far, for the next compilation in watch mode.
     pub fn clear(&mut self) {
         self.cache.clear();
+        self.without_scopes.clear();
+        self.binding_errors.clear();
         self.disabled = false;
     }
 }
@@ -286,6 +309,12 @@ pub fn convert(raw: &Value, files: &mut Files, virtual_text: bool, out: &mut Vec
         return;
     };
 
+    if message.contains(BINDING_MARKER) {
+        if let Some(why) = files.binding_errors.get(file_name) {
+            out.push(crate::cli::binding_error(file_name, why.clone()));
+            return;
+        }
+    }
     let disabled = files.disabled;
     let Some(file) = files.get(file_name) else {
         out.push(Diagnostic {

@@ -381,3 +381,208 @@ fn rename_and_completions_ignore_the_scaffolding() {
         "{labels:?}"
     );
 }
+
+/// Runs every emitted file of `files` (paths relative to `directory`) in one
+/// Node process, in order, and returns what each printed by its name: its
+/// line, or the error that stopped it. Files after `globals_from` run once
+/// `tsover-runtime` is loaded, which installs its helpers as globals.
+fn run_emitted(
+    directory: &std::path::Path,
+    files: &[String],
+    globals_from: usize,
+) -> std::collections::BTreeMap<String, String> {
+    let runner = r#"
+import { pathToFileURL } from 'node:url';
+import { basename } from 'node:path';
+const [globalsFrom, ...files] = process.argv.slice(2);
+for (const [index, file] of files.entries()) {
+  if (index === Number(globalsFrom)) await import('tsover-runtime');
+  try {
+    await import(pathToFileURL(file).href);
+  } catch (error) {
+    console.log(basename(file).split('.')[0], 'ERROR', error.constructor.name);
+  }
+}
+"#;
+    fs::write(directory.join("runner.mjs"), runner).unwrap();
+    let run = Command::new("node")
+        .arg("runner.mjs")
+        .arg(globals_from.to_string())
+        .args(files)
+        .current_dir(directory)
+        .output()
+        .expect("node is available");
+    String::from_utf8_lossy(&run.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (name, rest) = line.split_once(' ')?;
+            Some((name.to_string(), rest.to_string()))
+        })
+        .collect()
+}
+
+/// Whether emitted JavaScript is a script: nothing in it imports, requires
+/// or exports.
+fn is_emitted_script(javascript: &str) -> bool {
+    ![
+        "import ",
+        "import(",
+        "export ",
+        "require(",
+        "exports",
+        "__esModule",
+    ]
+    .iter()
+    .any(|word| javascript.contains(word))
+}
+
+/// The helpers are bound the way the compiler emits each file, and every
+/// rewritten file runs under Node as the stock compiler's output does:
+/// across `module` settings, `package.json` types, extensions, module
+/// detection and the module syntax a file has. A script binds nothing and
+/// runs once the runtime is loaded.
+#[test]
+fn rewritten_files_run_wherever_the_stock_compilers_do() {
+    let bodies = [
+        ("none", "console.log('{id}', one + 2);\n"),
+        ("comment", "// import.meta\nconsole.log('{id}', one + 2);\n"),
+        (
+            "export",
+            "export const sum = one + 2;\nconsole.log('{id}', sum);\n",
+        ),
+        (
+            "require",
+            "import rt = require('tsover-runtime');\nvoid rt;\nconsole.log('{id}', one + 2);\n",
+        ),
+        (
+            "assign",
+            "const sum = one + 2;\nconsole.log('{id}', sum);\nexport = { sum };\n",
+        ),
+    ];
+    let extensions = ["ts", "mts", "cts", "tsx"];
+    let mut compared = 0;
+    for module in ["commonjs", "esnext", "node16", "nodenext", "preserve"] {
+        for package in [Some("module"), Some("commonjs"), None] {
+            for detection in [None, Some("legacy"), Some("force")] {
+                let name = format!(
+                    "module-formats/{module}-{}-{}",
+                    package.unwrap_or("none"),
+                    detection.unwrap_or("auto")
+                );
+                let directory = scratch(&name);
+                let detection_option = detection
+                    .map(|detection| format!(r#", "moduleDetection": "{detection}""#))
+                    .unwrap_or_default();
+                fs::write(
+                    directory.join("tsconfig.json"),
+                    format!(
+                        r#"{{ "compilerOptions": {{ "target": "ES2022", "module": "{module}", "lib": ["ES2022", "DOM"], "types": [], "skipLibCheck": true{detection_option} }}, "include": ["*.ts", "*.mts", "*.cts", "*.tsx"] }}"#
+                    ),
+                )
+                .unwrap();
+                if let Some(package) = package {
+                    fs::write(
+                        directory.join("package.json"),
+                        format!(r#"{{ "type": "{package}" }}"#),
+                    )
+                    .unwrap();
+                }
+                let mut stems = Vec::new();
+                for extension in extensions {
+                    for (kind, body) in bodies {
+                        let id = format!("{extension}_{kind}");
+                        let text = format!(
+                            "'use tsover';\nconst one = 1;\n{}",
+                            body.replace("{id}", &id)
+                        );
+                        fs::write(directory.join(format!("{id}.{extension}")), text).unwrap();
+                        stems.push((id, extension));
+                    }
+                }
+                let stock = common::run(
+                    &common::stock_tsc(),
+                    &["-p", ".", "--outDir", "stock", "--pretty", "false"],
+                    &directory,
+                );
+                let ours = common::tsover(
+                    &[
+                        "-p",
+                        ".",
+                        "--outDir",
+                        "ours",
+                        "--rewriteOperators",
+                        "--pretty",
+                        "false",
+                    ],
+                    &directory,
+                );
+                assert_eq!(
+                    ours.code, stock.code,
+                    "{name}: {}{}",
+                    ours.stdout, stock.stdout
+                );
+                // Files the stock compiler rejects in this setting are not
+                // ones anybody runs.
+                let rejected = |id: &str| stock.stdout.contains(&format!("{id}."));
+                let emitted = |root: &str, id: &str, extension: &str| {
+                    let output = match extension {
+                        "mts" => "mjs",
+                        "cts" => "cjs",
+                        _ => "js",
+                    };
+                    format!("{root}/{id}.{output}")
+                };
+                let (mut modules, mut scripts) = (Vec::new(), Vec::new());
+                for (id, extension) in &stems {
+                    if rejected(id) {
+                        continue;
+                    }
+                    let javascript =
+                        fs::read_to_string(directory.join(emitted("stock", id, extension)))
+                            .unwrap();
+                    // A script stays one: nothing is imported or required.
+                    // (`preserve` adds nothing to a module without module
+                    // syntax, so its output does not tell the two apart.)
+                    if is_emitted_script(&javascript) && module != "preserve" {
+                        let ours =
+                            fs::read_to_string(directory.join(emitted("ours", id, extension)))
+                                .unwrap();
+                        assert!(is_emitted_script(&ours), "{name}, {id}:\n{ours}");
+                    }
+                    // Files that load the runtime themselves go last.
+                    if is_emitted_script(&javascript) || id.ends_with("_require") {
+                        scripts.push((id.clone(), *extension));
+                    } else {
+                        modules.push((id.clone(), *extension));
+                    }
+                }
+                let in_order = |root: &str| -> Vec<String> {
+                    modules
+                        .iter()
+                        .chain(&scripts)
+                        .map(|(id, extension)| emitted(root, id, extension))
+                        .collect()
+                };
+                let expected = run_emitted(&directory, &in_order("stock"), modules.len());
+                let actual = run_emitted(&directory, &in_order("ours"), modules.len());
+                for (id, line) in &expected {
+                    if line.contains("ERROR") {
+                        continue;
+                    }
+                    let javascript = fs::read_to_string(
+                        directory.join(
+                            in_order("ours")
+                                .iter()
+                                .find(|file| file.contains(&format!("/{id}.")))
+                                .unwrap(),
+                        ),
+                    )
+                    .unwrap();
+                    assert_eq!(actual.get(id), Some(line), "{name}, {id}:\n{javascript}");
+                    compared += 1;
+                }
+            }
+        }
+    }
+    assert!(compared > 200, "only {compared} files ran");
+}

@@ -468,32 +468,40 @@ fn watch_follows_configs_extended_from_packages() {
 }
 
 /// Watching an incremental project keeps its build info, as stock `tsc -w`
-/// does.
+/// does, also when the output is not cleared between compilations.
 #[test]
 fn watching_an_incremental_project_keeps_build_info() {
-    let directory = project(
-        "watch-incremental",
-        &[
-            ("tsconfig.json", &options_with(r#", "incremental": true"#)),
-            ("a.ts", SCOPED),
-        ],
-    );
-    let build_info = directory.join("out/tsconfig.tsbuildinfo");
-    let mut watcher = Watcher::start(&["--watch"], &directory);
-    settle(&mut watcher);
-    let first = fs::read_to_string(&build_info).unwrap();
-    save(
-        &directory.join("a.ts"),
-        &format!("{SCOPED}export const b: string = 1;\n"),
-    );
-    let lines = watcher.wait_for("Watching for file changes.");
-    expect_line(&lines, "a.ts(3,14): error TS2322");
-    let second = fs::read_to_string(&build_info).unwrap();
-    assert_ne!(first, second);
+    for (name, args) in [
+        ("watch-incremental", &["--watch"][..]),
+        (
+            "watch-incremental-preserved",
+            &["--watch", "--preserveWatchOutput"],
+        ),
+    ] {
+        let directory = project(
+            name,
+            &[
+                ("tsconfig.json", &options_with(r#", "incremental": true"#)),
+                ("a.ts", SCOPED),
+            ],
+        );
+        let build_info = directory.join("out/tsconfig.tsbuildinfo");
+        let mut watcher = Watcher::start(args, &directory);
+        settle(&mut watcher);
+        let first = fs::read_to_string(&build_info).unwrap();
+        save(
+            &directory.join("a.ts"),
+            &format!("{SCOPED}export const b: string = 1;\n"),
+        );
+        let lines = watcher.wait_for("Watching for file changes.");
+        expect_line(&lines, "a.ts(3,14): error TS2322");
+        let second = fs::read_to_string(&build_info).unwrap();
+        assert_ne!(first, second, "{args:?}");
+    }
 }
 
 /// A program without operator scopes is watched by the stock compiler, which
-/// goes when tsover is stopped.
+/// goes when tsover is killed: its guard ends it once tsover is gone.
 #[cfg(unix)]
 #[test]
 fn a_watcher_handed_to_the_stock_compiler_goes_with_tsover() {
@@ -507,10 +515,73 @@ fn a_watcher_handed_to_the_stock_compiler_goes_with_tsover() {
     let mut watcher = Watcher::start(&["--watch"], &directory);
     let first = settle(&mut watcher);
     expect_line(&first, "a.ts(1,14): error TS2322");
-    let compilers = watcher.compilers();
-    let pid = watcher.child.id();
+    let mut processes = watcher.compilers();
+    let mut index = 0;
+    while let Some(pid) = processes.get(index).copied() {
+        processes.extend(common::child_processes(pid));
+        index += 1;
+    }
+    assert!(
+        processes.len() >= 2,
+        "a guard and a compiler: {processes:?}"
+    );
+    processes.push(watcher.child.id());
     drop(watcher);
-    for pid in compilers.iter().chain([&pid]) {
-        assert!(!common::process_alive(*pid), "{pid} outlived tsover");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for pid in processes {
+        while common::process_alive(pid) {
+            assert!(Instant::now() < deadline, "{pid} outlived tsover");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// A watched program that gains an operator scope is taken over from the
+/// stock compiler's watcher before the stock compiler reports it: its error
+/// for the overload is never shown, and tsover reports from then on.
+#[test]
+fn a_scope_added_to_a_watched_plain_program_is_taken_over() {
+    for (name, args) in [
+        ("watch-plain-gains-scope", &["--watch"][..]),
+        ("build-watch-plain-gains-scope", &["--build", "--watch"]),
+    ] {
+        let directory = project(
+            name,
+            &[
+                ("tsconfig.json", &options_with("")),
+                ("a.ts", "export const a: string = 'a';\n"),
+            ],
+        );
+        let mut watcher = Watcher::start(args, &directory);
+        let first = settle(&mut watcher);
+        assert!(
+            first.iter().any(|line| line.contains("Found 0 errors.")),
+            "{first:?}"
+        );
+        assert_eq!(
+            watcher.compilers().len(),
+            1,
+            "a guard over the stock compiler"
+        );
+        save(
+            &directory.join("a.ts"),
+            "'use tsover';\nimport { Operator } from 'tsover-runtime';\ntype N = number & { [Operator.plus](a: N, b: number): string };\ndeclare const n: N;\nexport const a: string = n + 1;\n",
+        );
+        let lines = watcher.wait_for("Watching for file changes.");
+        assert!(
+            lines.iter().any(|line| line.contains("Found 0 errors.")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("TS2322")),
+            "{lines:?}"
+        );
+        edit(
+            &directory.join("a.ts"),
+            "n + 1;",
+            "n + 1;\nexport const b: string = 2;",
+        );
+        let lines = watcher.wait_for("Watching for file changes.");
+        expect_line(&lines, "a.ts(6,14): error TS2322");
     }
 }

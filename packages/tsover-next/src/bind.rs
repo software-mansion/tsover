@@ -113,6 +113,40 @@ pub fn bind_runtime(
     assumed: Option<ModuleKind>,
     stripping: Stripping,
 ) -> Result<Transformed, String> {
+    bind_with(
+        original,
+        file,
+        transformed,
+        module,
+        |program, scan, scoping| {
+            extension_kind(file)
+                .or_else(|| syntax_kind(program, scan, scoping, stripping))
+                .or(assumed)
+                .or_else(|| package_type(Path::new(file)))
+                .unwrap_or(ModuleKind::Esm)
+        },
+    )
+}
+
+/// [`bind_runtime`] for a file whose module kind the caller decided, as the
+/// compiler decides it for the file it emits.
+pub fn bind_runtime_as(
+    original: &str,
+    file: &str,
+    transformed: Transformed,
+    module: &str,
+    kind: ModuleKind,
+) -> Result<Transformed, String> {
+    bind_with(original, file, transformed, module, |_, _, _| kind)
+}
+
+fn bind_with(
+    original: &str,
+    file: &str,
+    transformed: Transformed,
+    module: &str,
+    kind: impl FnOnce(&Program, &Scan, &Scoping) -> ModuleKind,
+) -> Result<Transformed, String> {
     let used: Vec<Operator> = OPERATORS
         .into_iter()
         .filter(|operator| {
@@ -164,11 +198,7 @@ pub fn bind_runtime(
         return Ok(transformed);
     }
 
-    let kind = extension_kind(file)
-        .or_else(|| syntax_kind(program, &scan, scoping, stripping))
-        .or(assumed)
-        .or_else(|| package_type(Path::new(file)))
-        .unwrap_or(ModuleKind::Esm);
+    let kind = kind(program, &scan, scoping);
     let specifier = serde_json::to_string(module).unwrap_or_default();
     let names = missing.join(", ");
     let statement = match kind {

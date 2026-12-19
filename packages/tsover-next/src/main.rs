@@ -78,7 +78,7 @@ fn tsc(args: &[String]) -> ExitCode {
     } else if has("--api") {
         with_upstream(|upstream| api_server::run(upstream, args))
     } else {
-        with_upstream(|upstream| cli::run(upstream, args))
+        exit(cli::main(args, upstream::locate))
     }
 }
 

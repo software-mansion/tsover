@@ -24,18 +24,16 @@ use crate::transform::{self, Mode};
 use crate::upstream::{self, Upstream};
 use crate::{build, watch};
 
+#[path = "handover.rs"]
+pub mod handover;
+use handover::Handover;
+
 /// Flags the stock compiler answers on its own, without building a program.
-const PASSTHROUGH_FLAGS: &[&str] = &[
-    "--help",
-    "-h",
-    "-?",
-    "--all",
-    "--version",
-    "-v",
-    "--init",
-    "--showconfig",
-    "--listfilesonly",
-];
+const PASSTHROUGH_FLAGS: &[&str] = &["--help", "-h", "-?", "--all", "--version", "-v", "--init"];
+
+/// Flags that only inspect a config, which the stock compiler answers as
+/// tsover reads the config: without the legacy `"tsover"` lib entry.
+const INSPECTION_FLAGS: &[&str] = &["--showconfig", "--listfilesonly"];
 
 /// tsover's own flag: emit JavaScript with operators already rewritten into
 /// `tsover-runtime` calls, so no bundler plugin is needed afterwards.
@@ -61,13 +59,17 @@ pub fn stock_compiler(upstream: &Upstream) -> PathBuf {
 
 /// Hands the command line to the stock compiler, which then prints and
 /// writes exactly what it would have on its own.
+pub fn passthrough(upstream: &Upstream, args: &[String]) -> i32 {
+    exec_stock(&stock_compiler(upstream), args)
+}
+
+/// Runs `compiler` with `args` in tsover's place.
 ///
 /// On Unix the process becomes the compiler, so that signals and the end of
 /// the process are the compiler's own: a watcher handed over goes when
 /// tsover is stopped. Elsewhere tsover waits for the compiler.
-pub fn passthrough(upstream: &Upstream, args: &[String]) -> i32 {
-    let compiler = stock_compiler(upstream);
-    let mut command = Command::new(&compiler);
+pub fn exec_stock(compiler: &Path, args: &[String]) -> i32 {
+    let mut command = Command::new(compiler);
     command.args(args);
     let _ = io::stdout().flush();
     #[cfg(unix)]
@@ -81,6 +83,148 @@ pub fn passthrough(upstream: &Upstream, args: &[String]) -> i32 {
         eprintln!("tsover: cannot run {}: {error}", compiler.display());
         1
     })
+}
+
+/// Locks that keep two writers (tsover's builds and compilations, and the
+/// stock compiler it runs) from writing the outputs of one project at once,
+/// which would leave a mix of both under the build info of one: one per
+/// project directory, taken in order and held while writing, so that the
+/// second writer waits and then sees what the first left.
+///
+/// On Unix the lock is on the directory itself, so it is the same for every
+/// spelling of its path and needs no file anywhere. Elsewhere it is a file
+/// in tsover's cache, named after the directory's full path in lower case.
+/// A lock that cannot be taken fails the build before anything is written.
+pub fn lock_projects(directories: &[PathBuf]) -> Result<Vec<fs::File>, String> {
+    let mut locks: Vec<(String, fs::File)> = Vec::new();
+    for directory in directories {
+        let (key, file) = project_lock(directory).map_err(|error| {
+            format!(
+                "cannot lock {} against other builds: {error}",
+                directory.display()
+            )
+        })?;
+        if !locks.iter().any(|(taken, _)| *taken == key) {
+            locks.push((key, file));
+        }
+    }
+    // One order for everybody, so that two writers never wait for each other.
+    locks.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, file) in &locks {
+        file.lock()
+            .map_err(|error| format!("cannot lock against other builds: {error}"))?;
+    }
+    Ok(locks.into_iter().map(|(_, file)| file).collect())
+}
+
+/// What locks `directory`, and the key that orders it among the others.
+#[cfg(unix)]
+fn project_lock(directory: &Path) -> io::Result<(String, fs::File)> {
+    use std::os::unix::fs::MetadataExt;
+    let file = fs::File::open(directory)?;
+    let metadata = file.metadata()?;
+    Ok((format!("{:x}:{:x}", metadata.dev(), metadata.ino()), file))
+}
+
+#[cfg(not(unix))]
+fn project_lock(directory: &Path) -> io::Result<(String, fs::File)> {
+    use std::hash::{Hash, Hasher};
+    let path = fs::canonicalize(directory)?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.to_string_lossy().to_lowercase().hash(&mut hasher);
+    let key = format!("{:016x}", hasher.finish());
+    let locks = upstream::state_dir("locks")
+        .ok_or_else(|| io::Error::other("tsover has no cache directory for its locks"))?;
+    fs::create_dir_all(&locks)?;
+    let file = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(locks.join(&key))?;
+    Ok((key, file))
+}
+
+/// A command line as tsover reads it and as the stock compiler gets it.
+#[derive(Clone)]
+pub struct CommandLine {
+    /// The words, with response files expanded and tsover's flag taken out.
+    pub words: Vec<String>,
+    /// What the stock compiler gets: the command line as it was given, but
+    /// for tsover's flag, so that a response file is still one (its first
+    /// word is not the first of the command line).
+    pub stock: Vec<String>,
+    pub rewrite_operators: bool,
+}
+
+impl CommandLine {
+    /// `args` after `prefix` (`--build` in build mode, which the stock
+    /// command line starts with).
+    pub fn parse(prefix: &[&str], args: &[String]) -> Result<Self, Vec<String>> {
+        let mut stock: Vec<String> = prefix.iter().map(|word| word.to_string()).collect();
+        stock.extend(without_flag(args, &[REWRITE_FLAG]));
+        let Ok(expanded) = expand_response_files(args) else {
+            return Err(stock);
+        };
+        let (words, rewrite_operators) = take_rewrite_flag(&expanded);
+        // tsover's flag inside a response file would be an unknown option
+        // to the stock compiler, which gets the expanded words instead.
+        if has_flag(&expanded, &[REWRITE_FLAG]) && !has_flag(args, &[REWRITE_FLAG]) {
+            stock.truncate(prefix.len());
+            stock.extend(words.iter().cloned());
+        }
+        Ok(Self {
+            words,
+            stock,
+            rewrite_operators,
+        })
+    }
+}
+
+/// What a `tsc` command line without `--build` asks for.
+enum Route {
+    /// The stock compiler's to answer, with this command line.
+    Stock(Vec<String>),
+    /// The stock compiler's to answer, with configs read as tsover reads
+    /// them.
+    Inspect(CommandLine),
+    Watch(CommandLine),
+    Compile(CommandLine),
+}
+
+fn route(args: &[String]) -> Route {
+    let line = match CommandLine::parse(&[], args) {
+        Ok(line) => line,
+        // A response file tsover cannot expand: the stock compiler says
+        // what is wrong with it.
+        Err(stock) => return Route::Stock(stock),
+    };
+    // A flag given as `false` is not asked for.
+    if PASSTHROUGH_FLAGS
+        .iter()
+        .any(|flag| flag_value(&line.words, &[flag]) == Some(true))
+    {
+        return Route::Stock(line.stock);
+    }
+    if INSPECTION_FLAGS
+        .iter()
+        .any(|flag| flag_value(&line.words, &[flag]) == Some(true))
+    {
+        return Route::Inspect(line);
+    }
+    // `--watch false` is not watching, and the compiler's own parser takes it
+    // the same way.
+    if flag_value(&line.words, &["--watch", "-w"]) == Some(true) {
+        return Route::Watch(line);
+    }
+    Route::Compile(line)
+}
+
+/// Whether a command line is build mode, which needs `--build` first, like
+/// stock `tsc`. Its flags differ (`-v` is `--verbose` there), so it is told
+/// apart first.
+fn is_build(args: &[String]) -> bool {
+    args.first()
+        .is_some_and(|first| matches!(normalized_flag(first).as_str(), "--build" | "-b"))
 }
 
 /// Splits off tsover's own flags, with an explicit `true` or `false` after
@@ -174,35 +318,66 @@ fn response_file_words(text: &str) -> Result<Vec<String>, BadResponseFile> {
     Ok(words)
 }
 
-/// Hands a command line with a response file tsover cannot expand to the
-/// stock compiler, which says what is wrong with it.
-pub fn reject_response_files(upstream: &Upstream, args: &[String]) -> i32 {
-    passthrough(upstream, &without_flag(args, &[REWRITE_FLAG]))
+/// `tsover tsc`, for neither the language server nor the API. The stock
+/// compiler answers what does not need tsover before tsover prepares
+/// anything of its own ([`handover`]).
+pub fn main(args: &[String], locate: impl FnOnce() -> Result<Upstream, String>) -> i32 {
+    if args.first().map(String::as_str) == Some(watch::GUARD_FLAG) {
+        return watch::guard(&args[1..]);
+    }
+    let stock = match handover::Stock::find() {
+        Ok(stock) => stock,
+        Err(error) => {
+            eprintln!("tsover: {error}");
+            return 1;
+        }
+    };
+    let start = match front_door(&stock, args) {
+        Handover::Answered(code) => return code,
+        Handover::Takeover => watch::Start::Fresh,
+        Handover::Resumed { shown } => watch::Start::Resumed { shown },
+    };
+    match locate() {
+        Ok(upstream) => run(&upstream, args, start),
+        Err(error) => {
+            eprintln!("tsover: {error}");
+            1
+        }
+    }
 }
 
-pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
-    // Like stock `tsc`, build mode needs `--build` to come first. Its flags
-    // differ (`-v` is `--verbose` there), so it is told apart first.
-    if args
-        .first()
-        .is_some_and(|first| matches!(normalized_flag(first).as_str(), "--build" | "-b"))
-    {
-        return build::run(upstream, &args[1..]);
+/// What the stock compiler answers of a command line, and what it leaves
+/// to tsover.
+fn front_door(stock: &handover::Stock, args: &[String]) -> Handover {
+    if is_build(args) {
+        return build::front_door(stock, &args[1..]);
     }
-    let Ok(args) = expand_response_files(args) else {
-        return reject_response_files(upstream, args);
-    };
-    // tsover's own flag means nothing to the stock compiler.
-    let (args, rewrite_operators) = take_rewrite_flag(&args);
-    if has_flag(&args, PASSTHROUGH_FLAGS) {
-        return passthrough(upstream, &args);
+    match route(args) {
+        Route::Stock(args) => Handover::Answered(exec_stock(&stock.compiler, &args)),
+        Route::Inspect(line) => Handover::Answered(build::inspect(&stock.compiler, &line)),
+        Route::Watch(line) => handover::watch(stock, &line),
+        Route::Compile(line) => handover::compile(stock, &line),
     }
-    if flag_value(&args, &["--watch", "-w"]) == Some(true) {
-        return watch::compile(upstream, &args, rewrite_operators);
-    }
-    // `--watch false` is not watching, and the compiler's own parser takes it
-    // the same way.
+}
 
+/// Runs a command line the front door left to tsover; a watcher starts as
+/// `start` says.
+fn run(upstream: &Upstream, args: &[String], start: watch::Start) -> i32 {
+    if is_build(args) {
+        return build::run(upstream, &args[1..], start);
+    }
+    match route(args) {
+        Route::Stock(args) => passthrough(upstream, &args),
+        Route::Inspect(line) => build::inspect(&stock_compiler(upstream), &line),
+        Route::Watch(line) => watch::compile(upstream, &line, start),
+        Route::Compile(line) => compile_through_tsover(upstream, &line),
+    }
+}
+
+/// Compiles with tsover, which hands what turns out not to need it to the
+/// stock compiler, and incremental projects to its own build.
+fn compile_through_tsover(upstream: &Upstream, line: &CommandLine) -> i32 {
+    let (args, rewrite_operators) = (&line.words, line.rewrite_operators);
     let mut session = match Session::start(upstream, &[], api::never) {
         Ok(session) => session,
         Err(error) => {
@@ -210,7 +385,7 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
             return 1;
         }
     };
-    match compile(&mut session, &args, rewrite_operators, Run::Once) {
+    match compile(&mut session, args, rewrite_operators, Run::Once) {
         Ok(Compilation::Compiled(compiled)) => {
             let stdout = io::stdout();
             let mut out = stdout.lock();
@@ -224,13 +399,14 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
         }
         Ok(Compilation::Stock) => {
             drop(session);
-            passthrough(upstream, &args)
+            passthrough(upstream, &line.stock)
         }
         Ok(Compilation::Incremental(config, options)) => {
             drop(session);
             build::run(
                 upstream,
                 &incremental_build_args(&config, &options, rewrite_operators),
+                watch::Start::Fresh,
             )
         }
         Err(error) => {
@@ -251,9 +427,14 @@ pub fn incremental_build_args(
 ) -> Vec<String> {
     let mut build_args = vec![config.to_string_lossy().into_owned()];
     for (option, value) in options {
-        if let (false, Some(value)) = (option == "project", value.as_bool()) {
+        let value = match value {
+            Value::Bool(value) => value.to_string(),
+            Value::String(value) => value.clone(),
+            _ => continue,
+        };
+        if option != "project" {
             build_args.push(format!("--{option}"));
-            build_args.push(value.to_string());
+            build_args.push(value);
         }
     }
     if rewrite_operators {
@@ -341,14 +522,94 @@ impl Session {
 /// place that decides it, and the rule may change, so nothing else may
 /// depend on what it is.
 pub fn needs_tsover(files: &mut Files, names: &[String]) -> bool {
-    names.iter().any(|name| {
-        name.contains("/tsover-runtime/")
-            || (files.is_user_source(name)
-                && report::read_source(name).is_ok_and(|text| transform::may_contain_scope(&text))
-                && files
-                    .get(name)
-                    .is_some_and(|file| file.transformed.is_some()))
+    let mut packages = HashMap::new();
+    if names
+        .iter()
+        .any(|name| is_runtime_declaration(name, &mut packages))
+    {
+        return true;
+    }
+    mentioning_scopes(files, names).into_iter().any(|name| {
+        files
+            .get(name)
+            .is_some_and(|file| file.transformed.is_some())
     })
+}
+
+/// The user sources among `names` whose text mentions a scope, read in
+/// parallel: reading is most of the time a decision takes.
+fn mentioning_scopes<'a>(files: &Files, names: &'a [String]) -> Vec<&'a String> {
+    let sources: Vec<&String> = names
+        .iter()
+        .filter(|name| files.is_user_source(name) && !files.without_scopes.contains(*name))
+        .collect();
+    let mentions = in_parallel(&sources, |name| {
+        report::read_source(name).is_ok_and(|text| transform::may_contain_scope(&text))
+    });
+    sources
+        .into_iter()
+        .zip(mentions)
+        .filter_map(|(name, mentions)| mentions.then_some(name))
+        .collect()
+}
+
+/// `work` done for each of `items`, on several threads when there are
+/// enough of them to be worth it.
+pub fn in_parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8);
+    if items.len() < 64 || threads < 2 {
+        return items.iter().map(work).collect();
+    }
+    let work = &work;
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = items
+            .chunks(items.len().div_ceil(threads))
+            .map(|part| scope.spawn(move || part.iter().map(work).collect::<Vec<R>>()))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("a reading thread panicked"))
+            .collect()
+    })
+}
+
+/// Whether `name` is a declaration file of the `tsover-runtime` package, as
+/// the `package.json` nearest to it says, wherever the package is (a
+/// workspace package is listed by its real path). `packages` remembers the
+/// name found for each directory.
+fn is_runtime_declaration(name: &str, packages: &mut HashMap<PathBuf, bool>) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if ![".d.ts", ".d.mts", ".d.cts"]
+        .iter()
+        .any(|extension| lower.ends_with(extension))
+    {
+        return false;
+    }
+    let mut visited = Vec::new();
+    let mut found = false;
+    for directory in Path::new(name).ancestors().skip(1) {
+        if let Some(&known) = packages.get(directory) {
+            found = known;
+            break;
+        }
+        visited.push(directory.to_path_buf());
+        // A `package.json` without a name (one that only sets `type` for a
+        // directory) does not end a package.
+        let package_name = fs::read_to_string(directory.join("package.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|package| Some(package.get("name")?.as_str()?.to_string()));
+        if let Some(package_name) = package_name {
+            found = package_name == RUNTIME_MODULE;
+            break;
+        }
+    }
+    for directory in visited {
+        packages.insert(directory, found);
+    }
+    found
 }
 
 pub fn find_config(start: &Path) -> Option<PathBuf> {
@@ -603,7 +864,7 @@ impl Rewritten {
         let mut rewritten = Self::new();
         let mut layer = Map::new();
         for name in names {
-            if !files.is_user_source(name) {
+            if !files.is_emitted_source(name) {
                 continue;
             }
             let Ok(text) = report::read_source(name) else {
@@ -672,102 +933,215 @@ impl Default for Rewritten {
 /// The module `--rewriteOperators` output takes its helpers from.
 const RUNTIME_MODULE: &str = "tsover-runtime";
 
-/// The compiler keeps a file whose imports and exports are all type-only a
-/// module (it emits `export {}`), so the helpers are imported there too.
-const TYPE_STRIPPING: bind::Stripping = bind::Stripping::KeepsModule;
-
 /// The runtime rewrite of `original` (the file `file`, compiled with
-/// `options`), with the helpers it calls bound (`bind::bind_runtime`): an
-/// `import`, which the compiler then turns into whatever `module` asks for,
-/// or a `require` in a CommonJS file. `None` when there is nothing to
+/// `options`), with the helpers it calls bound the way the compiler will
+/// load them in that file ([`emitted_format`]): an `import` in an ES
+/// module, a `require` in a CommonJS one. `None` when there is nothing to
 /// rewrite, and an error for the user when the helpers cannot be bound.
 ///
 /// A script (a file the compiler does not take for a module) stays one: an
-/// `import` would make it a module and change what its top-level
-/// declarations mean. It calls the helpers `tsover-runtime` installs as
-/// globals once it is loaded, as rewritten scripts always did.
+/// `import` would make it a module, and a `require` may not exist where it
+/// runs. It calls the helpers `tsover-runtime` installs as globals, so the
+/// runtime has to be loaded before it.
 pub fn runtime_rewrite(
     original: &str,
     file: &str,
     options: &Map<String, Value>,
 ) -> Option<Result<transform::Transformed, String>> {
     let output = transform::transform(original, file, Mode::Runtime)?;
-    if !is_script(original, file, options) {
-        return Some(bind::bind_runtime(
-            original,
-            file,
-            output,
-            RUNTIME_MODULE,
-            None,
-            TYPE_STRIPPING,
-        ));
-    }
-    let import = format!(
-        "from {};",
-        serde_json::to_string(RUNTIME_MODULE).unwrap_or_default()
-    );
-    Some(
-        match bind::bind_runtime(
-            original,
-            file,
-            output.clone(),
-            RUNTIME_MODULE,
-            None,
-            TYPE_STRIPPING,
-        ) {
-            Ok(bound) if bound.text.contains(&import) => Ok(output),
-            bound => bound,
-        },
-    )
+    let kind = match emitted_format(original, file, options) {
+        Format::Script => return Some(Ok(output)),
+        Format::CommonJs => bind::ModuleKind::CommonJs,
+        Format::Esm => bind::ModuleKind::Esm,
+    };
+    Some(bind::bind_runtime_as(
+        original,
+        file,
+        output,
+        RUNTIME_MODULE,
+        kind,
+    ))
 }
 
-/// `moduleDetection` and `jsx` as the compiler's options carry them.
-const MODULE_DETECTION_FORCE: u64 = 3;
-const MODULE_DETECTION_LEGACY: u64 = 2;
-const JSX_REACT_JSX: [u64; 2] = [4, 5];
-/// `module` from `node16` to `nodenext`, where `package.json` decides.
-const NODE_MODULES: std::ops::RangeInclusive<u64> = 100..=199;
+/// What the compiler makes of a file it emits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// Not a module: its top-level declarations are global.
+    Script,
+    /// A module emitted as CommonJS, which loads others with `require`.
+    CommonJs,
+    /// A module emitted with `import` declarations (any ES module format, and
+    /// `module: preserve`, which keeps them).
+    Esm,
+}
 
-/// Whether the compiler takes `file` for a script rather than a module: a
-/// `.ts` or `.tsx` file without `import`, `export` or `import.meta`, unless
-/// `moduleDetection` forces modules, or (when it is `auto`) the nearest
-/// `package.json` makes it an ES module under a Node `module` setting, or
-/// it is a `.tsx` file with the automatic JSX runtime.
-fn is_script(text: &str, file: &str, options: &Map<String, Value>) -> bool {
-    use oxc_ast::ast::{ModuleDeclaration, Statement, TSModuleReference};
-    let lower = file.to_ascii_lowercase();
-    if !(lower.ends_with(".ts") || lower.ends_with(".tsx")) || text.contains("import.meta") {
-        return false;
-    }
+/// `module`, `moduleResolution`, `moduleDetection` and `jsx` as the
+/// compiler's options carry them.
+const MODULE_COMMONJS: u64 = 1;
+/// `node16`, `node18`, `node20` and `nodenext`.
+const MODULE_NODE: std::ops::RangeInclusive<u64> = 100..=199;
+const MODULE_NODENEXT: u64 = 199;
+const RESOLUTION_NODE16: u64 = 3;
+const RESOLUTION_NODENEXT: u64 = 99;
+const RESOLUTION_BUNDLER: u64 = 100;
+const DETECTION_AUTO: u64 = 1;
+const DETECTION_LEGACY: u64 = 2;
+const DETECTION_FORCE: u64 = 3;
+const JSX_REACT_JSX: [u64; 2] = [4, 5];
+/// `target` below ES2015, where an unset `module` means CommonJS.
+const TARGET_ES2015: u64 = 2;
+/// `module: preserve`, which emits each import and export as it is written.
+const MODULE_PRESERVE: u64 = 200;
+
+/// Whether the compiler takes `file` (with the text `text`) for a module, and
+/// how it emits it, decided the way the compiler decides it: from the
+/// options, the extension, the nearest `package.json` and the file's syntax
+/// (`getEmitModuleFormatOfFile`, `getImpliedNodeFormatForFile` and
+/// `isFileProbablyExternalModule` with the module detection in effect).
+pub fn emitted_format(text: &str, file: &str, options: &Map<String, Value>) -> Format {
     let number = |key: &str| options.get(key).and_then(Value::as_u64);
-    let detection = number("moduleDetection").unwrap_or(1);
-    if detection == MODULE_DETECTION_FORCE {
-        return false;
+    let module = number("module").unwrap_or_else(|| {
+        if number("target").is_some_and(|target| target < TARGET_ES2015) {
+            MODULE_COMMONJS
+        } else {
+            99
+        }
+    });
+    let resolution = number("moduleResolution").unwrap_or(match module {
+        MODULE_NODENEXT => RESOLUTION_NODENEXT,
+        node if MODULE_NODE.contains(&node) => RESOLUTION_NODE16,
+        _ => RESOLUTION_BUNDLER,
+    });
+    let lower = file.to_ascii_lowercase();
+    let has_extension = |extensions: &[&str]| extensions.iter().any(|end| lower.ends_with(end));
+    let package_type = || bind::package_type(Path::new(file));
+    // The format Node would load the file in, where the compiler asks.
+    let implied = if has_extension(&[".mts", ".mjs"]) {
+        Some(Format::Esm)
+    } else if has_extension(&[".cts", ".cjs"]) {
+        Some(Format::CommonJs)
+    } else if [RESOLUTION_NODE16, RESOLUTION_NODENEXT].contains(&resolution)
+        || file.contains("/node_modules/")
+    {
+        Some(match package_type() {
+            Some(bind::ModuleKind::Esm) => Format::Esm,
+            _ => Format::CommonJs,
+        })
+    } else {
+        None
+    };
+    let implied_for_emit = if MODULE_NODE.contains(&module) {
+        implied
+    } else {
+        implied.filter(|format| {
+            let (types, extensions) = match format {
+                Format::Esm => (bind::ModuleKind::Esm, [".mts", ".mjs"]),
+                _ => (bind::ModuleKind::CommonJs, [".cts", ".cjs"]),
+            };
+            has_extension(&extensions) || package_type() == Some(types)
+        })
+    };
+    let detection = number("moduleDetection").unwrap_or(if MODULE_NODE.contains(&module) {
+        DETECTION_FORCE
+    } else {
+        DETECTION_AUTO
+    });
+    let syntax = Syntax::of(text, file);
+    let is_module = match detection {
+        DETECTION_FORCE => true,
+        DETECTION_LEGACY => syntax.module,
+        _ => {
+            syntax.module
+                || (syntax.jsx && number("jsx").is_some_and(|jsx| JSX_REACT_JSX.contains(&jsx)))
+                || implied_for_emit == Some(Format::Esm)
+                || has_extension(&[".mts", ".mjs", ".cts", ".cjs"])
+        }
+    };
+    if !is_module {
+        return Format::Script;
     }
-    if detection != MODULE_DETECTION_LEGACY {
-        let node_esm = number("module").is_some_and(|module| NODE_MODULES.contains(&module))
-            && bind::package_type(Path::new(file)) == Some(bind::ModuleKind::Esm);
-        let jsx = lower.ends_with(".tsx")
-            && number("jsx").is_some_and(|jsx| JSX_REACT_JSX.contains(&jsx));
-        if node_esm || jsx {
-            return false;
+    implied_for_emit.unwrap_or(match module {
+        MODULE_COMMONJS => Format::CommonJs,
+        // `export =` and `import x = require(...)` come out as CommonJS, and
+        // a file without module syntax (a module only by detection) comes
+        // out as it is, for whatever loads it to decide.
+        MODULE_PRESERVE
+            if syntax.commonjs
+                || (!syntax.module && package_type() == Some(bind::ModuleKind::CommonJs)) =>
+        {
+            Format::CommonJs
+        }
+        _ => Format::Esm,
+    })
+}
+
+/// What a file's syntax says about it as a module.
+struct Syntax {
+    /// It is a module: it has an `import` or `export` declaration, `export
+    /// =`, `import x = require(...)` or `import.meta`.
+    module: bool,
+    /// It has `export =` or a value `import x = require(...)`.
+    commonjs: bool,
+    /// It has JSX, which makes a module with the automatic JSX runtime.
+    jsx: bool,
+}
+
+impl Syntax {
+    fn of(text: &str, file: &str) -> Self {
+        use oxc_ast::ast::{
+            ImportMeta, ImportOrExportKind, JSXElement, JSXFragment, ModuleDeclaration, Statement,
+            TSModuleReference,
+        };
+        use oxc_ast_visit::{walk, Visit};
+
+        #[derive(Default)]
+        struct Found {
+            import_meta: bool,
+            jsx: bool,
+        }
+        impl<'a> Visit<'a> for Found {
+            fn visit_import_meta(&mut self, _: &ImportMeta) {
+                self.import_meta = true;
+            }
+            fn visit_jsx_element(&mut self, element: &JSXElement<'a>) {
+                self.jsx = true;
+                walk::walk_jsx_element(self, element);
+            }
+            fn visit_jsx_fragment(&mut self, fragment: &JSXFragment<'a>) {
+                self.jsx = true;
+                walk::walk_jsx_fragment(self, fragment);
+            }
+        }
+
+        let allocator = oxc_allocator::Allocator::default();
+        let source_type = oxc_span::SourceType::from_path(file).unwrap_or_default();
+        let parsed = oxc_parser::Parser::new(&allocator, text, source_type).parse();
+        let body = &parsed.program.body;
+        let required = |statement: &Statement, values_only: bool| {
+            matches!(
+                statement,
+                Statement::TSImportEqualsDeclaration(declaration)
+                    if matches!(declaration.module_reference, TSModuleReference::ExternalModuleReference(_))
+                        && (!values_only || declaration.import_kind == ImportOrExportKind::Value)
+            )
+        };
+        let declares = body.iter().any(|statement| {
+            matches!(
+                statement.as_module_declaration(),
+                Some(declaration) if !matches!(declaration, ModuleDeclaration::TSNamespaceExportDeclaration(_))
+            ) || required(statement, false)
+        });
+        let commonjs = body.iter().any(|statement| {
+            matches!(statement, Statement::TSExportAssignment(_)) || required(statement, true)
+        });
+        let mut found = Found::default();
+        found.visit_program(&parsed.program);
+        Self {
+            module: declares || found.import_meta,
+            commonjs,
+            jsx: found.jsx,
         }
     }
-    let allocator = oxc_allocator::Allocator::default();
-    let source_type = oxc_span::SourceType::from_path(file).unwrap_or_default();
-    let parsed = oxc_parser::Parser::new(&allocator, text, source_type).parse();
-    parsed.program.body.iter().all(|statement| {
-        let module = matches!(
-            statement.as_module_declaration(),
-            Some(declaration) if !matches!(declaration, ModuleDeclaration::TSNamespaceExportDeclaration(_))
-        );
-        let required = matches!(
-            statement,
-            Statement::TSImportEqualsDeclaration(declaration)
-                if matches!(declaration.module_reference, TSModuleReference::ExternalModuleReference(_))
-        );
-        !module && !required
-    })
 }
 
 /// The error for a file whose helpers cannot be bound, at its start.
@@ -1086,10 +1460,26 @@ fn unavailable_option(options: &Map<String, Value>, one_shot: bool) -> Option<&'
         .copied()
         .chain((!one_shot).then_some("pprofDir"))
         .find(|option| is_set(options, option))
+        .or_else(|| {
+            let locale = options.get("locale").and_then(Value::as_str);
+            locale
+                .is_some_and(|locale| !is_english(locale))
+                .then_some("locale")
+        })
+}
+
+/// Whether a `--locale` asks for English, the only language the compiler's
+/// API reports in.
+pub fn is_english(locale: &str) -> bool {
+    let language = locale.split(['-', '_']).next().unwrap_or_default();
+    language.eq_ignore_ascii_case("en")
 }
 
 /// The error for an option tsover cannot honour for a program with scopes.
 pub fn unavailable(option: &str) -> String {
+    if option == "locale" {
+        return "--locale is not available for programs with operator scopes: tsover compiles them through the compiler's API, which reports in English only. Leave the flag out, or run the stock compiler for it.".to_string();
+    }
     format!(
         "--{option} is not available for programs with operator scopes: tsover compiles them through the compiler's API, which cannot produce its output. Leave the flag out, or run the stock compiler for it."
     )
@@ -1127,7 +1517,17 @@ const BUILD_COMPATIBLE_OPTIONS: &[&str] = &[
     "assumeChangesOnlyAffectDirectDependencies",
     "deduplicatePackages",
     "singleThreaded",
+    "preserveWatchOutput",
+    "pprofDir",
 ];
+
+/// Whether `options`, the config's merged with the command line's, ask for
+/// a report that `tsc -p` gives and `tsc -b` does not give the same way:
+/// program statistics, which tsover's build mode cannot produce, and a
+/// configured trace, which stock `tsc -b` ignores.
+fn reports_beyond_build_mode(options: &Map<String, Value>) -> bool {
+    is_set(options, "diagnostics") || unavailable_option(options, true).is_some()
+}
 
 /// Options that decide which files a config's `include` matches: the
 /// extensions it looks for (`checkJs` implies `allowJs`), and the output
@@ -1198,15 +1598,23 @@ pub enum Run {
     /// The first compilation of a watcher, which can still hand the whole
     /// watch over to the stock compiler or to build mode.
     WatchStart,
+    /// The first compilation of a watcher that takes over from the stock
+    /// compiler's, which can still hand the watch over to build mode.
+    WatchResumed,
     /// A later compilation of a watcher.
     Watching,
 }
 
 impl Run {
-    /// Whether the compilation may go elsewhere instead of being compiled
-    /// here: to the stock compiler, or to build mode.
+    /// Whether the compilation may go to build mode instead of being
+    /// compiled here.
     fn hands_over(self) -> bool {
         self != Run::Watching
+    }
+
+    /// Whether the compilation may go to the stock compiler.
+    fn hands_to_stock(self) -> bool {
+        matches!(self, Run::Once | Run::WatchStart)
     }
 }
 
@@ -1337,6 +1745,7 @@ pub fn compile(
                 && command_line_options
                     .keys()
                     .all(|key| BUILD_COMPATIBLE_OPTIONS.contains(&key.as_str()))
+                && !reports_beyond_build_mode(&options)
             {
                 incremental = Some(config.clone());
             }
@@ -1383,10 +1792,13 @@ pub fn compile(
     } else {
         None
     };
-    if run.hands_over()
+    if run.hands_to_stock()
         && !has_legacy_lib_entry(&config_errors, &mut session.files)
         && !needs_tsover(&mut session.files, &names)
     {
+        if config_file.is_some() {
+            forget_tsover_build_info(session, &[&config_options, &options])?;
+        }
         return Ok(Compilation::Stock);
     }
     if let Some(config) = incremental {
@@ -1468,7 +1880,19 @@ pub fn compile(
             config_file.as_deref().and_then(Path::to_str),
             &names,
         );
+        // Helpers that cannot be bound are errors like the checker's, found
+        // before anything is written.
+        let mut runtime = (rewrite_operators && checked.is_some() && !no_emit && !declaration_only)
+            .then(|| Rewritten::collect_runtime(&names, &session.files, &options, &mut all));
         let has_errors = all.iter().any(Diagnostic::is_error);
+        let project_directory = config_file
+            .as_deref()
+            .and_then(Path::parent)
+            .map_or_else(|| PathBuf::from(&session.cwd_text), Path::to_path_buf);
+        let _locks = match no_emit {
+            true => Vec::new(),
+            false => lock_projects(&[project_directory])?,
+        };
         if !no_emit {
             let invalidated = forget_build_info(session, &[&config_options, &options]);
             if no_emit_on_error && has_errors {
@@ -1501,16 +1925,9 @@ pub fn compile(
                             // original operators are no reason to hold it back.
                             let mut javascript = definition.clone();
                             javascript["compilerOptions"]["noEmitOnError"] = json!(false);
-                            let (runtime_files, runtime_layer) = if rewrite_operators {
-                                Rewritten::collect_runtime(
-                                    &names,
-                                    &session.files,
-                                    &options,
-                                    &mut all,
-                                )
-                            } else {
-                                (Rewritten::new(), Map::new())
-                            };
+                            let (runtime_files, runtime_layer) = runtime
+                                .take()
+                                .unwrap_or_else(|| (Rewritten::new(), Map::new()));
                             let program = if runtime_layer.is_empty() && !no_emit_on_error {
                                 None
                             } else {
@@ -1682,11 +2099,47 @@ fn forget_build_info(
     Ok(())
 }
 
+/// Before a program that no longer needs tsover goes to the stock compiler,
+/// which writes over the outputs that tsover's build info describes, that
+/// build info goes, so that no later build calls those outputs current.
+/// Stock build info is the stock compiler's own to keep. When it cannot go,
+/// nothing is compiled.
+fn forget_tsover_build_info(
+    session: &mut Session,
+    option_sets: &[&Map<String, Value>],
+) -> Result<(), String> {
+    let tsover_marked = |options: &Map<String, Value>, session: &mut Session| {
+        let mut options = options.clone();
+        options.insert("incremental".to_string(), json!(true));
+        let path = session
+            .api
+            .request(
+                "getTsBuildInfoEmitOutputFilePath",
+                json!({ "compilerOptions": options }),
+            )
+            .ok()?;
+        let path = path.as_str()?;
+        handover::is_tsover_build_info_file(Path::new(path)).then(|| path.to_string())
+    };
+    for options in option_sets {
+        if let Some(path) = tsover_marked(options, session) {
+            match fs::remove_file(&path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(describe_write_error(&path, &error));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// What `--explainFiles` prints for the program `args` describe, from the
 /// stock compiler, which stops after listing files.
 fn explain_files(session: &Session, args: &[String]) -> String {
+    // The compilation itself writes the profiles that were asked for.
     let output = Command::new(&session.compiler)
-        .args(args)
+        .args(build::without_value_flags(args, build::PROFILE_FLAGS))
         .arg("--listFilesOnly")
         .current_dir(&session.cwd_text)
         .stdin(std::process::Stdio::null())
