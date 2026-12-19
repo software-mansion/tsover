@@ -1559,6 +1559,47 @@ export function g(v:V,i:number){(v+i).n+='s';}
 }
 
 #[test]
+fn variables_assigned_again_may_overload_like_the_fork() {
+    // A variable declared without a type and initialized to a primitive
+    // may still be assigned an overload: `null` and `undefined` give it the
+    // type of what it is assigned. One declared again may have been declared
+    // with an overload first. Both are probed. One initialized otherwise is
+    // only ever narrowed to the primitives its initializer gives.
+    forked_files(
+        "parity-assigned-again",
+        &declaring(""),
+        &[Recorded {
+            case: Case {
+                name: "again",
+                source: "import 'tsover-runtime';
+interface V { [Symbol.operatorPlus](a:V,b:string):V }
+declare function load():V;
+export function label(v:V){let x=null; x=v; return x+'!';}
+export function text(){let value=undefined; value=load(); return value+'!';}
+export function opt(){var value=null;value=load();return value+'!';}
+export function late(){var value; var value=1;value=load();return value+'!';}
+declare var a:V;
+declare var a:number;
+export const s=a+'!';
+export function kept(){let n=1; return n+'!';}
+export function counted(){let n=1; n+=2; n=n*2; return n+'!';}
+",
+            },
+            diagnostics: &[
+                "(4,53): warning TS95198: Operator overloading for '+' is disabled outside of a 'use tsover' or 'use gpu' scope.",
+                "(5,71): warning TS95198: Operator overloading for '+' is disabled outside of a 'use tsover' or 'use gpu' scope.",
+                "(6,63): warning TS95198: Operator overloading for '+' is disabled outside of a 'use tsover' or 'use gpu' scope.",
+                "(7,39): error TS2403: Subsequent variable declarations must have the same type.  Variable 'value' must be of type 'any', but here has type 'number'.",
+                "(7,72): warning TS95198: Operator overloading for '+' is disabled outside of a 'use tsover' or 'use gpu' scope.",
+                "(9,13): error TS2403: Subsequent variable declarations must have the same type.  Variable 'a' must be of type 'V', but here has type 'number'.",
+                "(10,17): warning TS95198: Operator overloading for '+' is disabled outside of a 'use tsover' or 'use gpu' scope.",
+            ],
+            declarations: &["export declare function kept(): string;"],
+        }],
+    );
+}
+
+#[test]
 fn grouped_values_of_literal_variables_check_like_the_fork() {
     // The value of `x = (x + y) * 2` starts at a parenthesis, after a
     // comment, or inside parentheses: wherever it does, it is compared with

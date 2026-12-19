@@ -1474,6 +1474,45 @@ impl<'s> Collector<'s> {
             })
     }
 
+    /// `expression` is `null` or `undefined` by its syntax: a variable it
+    /// initializes takes the type of what it is assigned later.
+    fn is_nullish(&self, expression: &Expression<'_>) -> bool {
+        match strip_parentheses(expression) {
+            Expression::NullLiteral(_) => true,
+            Expression::Identifier(identifier) => {
+                identifier.name == "undefined" && self.names_primitive(identifier)
+            }
+            Expression::UnaryExpression(unary) => unary.operator == UnaryOperator::Void,
+            Expression::ConditionalExpression(conditional) => {
+                self.is_nullish(&conditional.consequent) && self.is_nullish(&conditional.alternate)
+            }
+            Expression::LogicalExpression(logical) => {
+                self.is_nullish(&logical.left) && self.is_nullish(&logical.right)
+            }
+            Expression::SequenceExpression(sequence) => sequence
+                .expressions
+                .last()
+                .is_some_and(|last| self.is_nullish(last)),
+            Expression::AssignmentExpression(assignment) => {
+                assignment.operator == AssignmentOperator::Assign
+                    && self.is_nullish(&assignment.right)
+            }
+            _ => false,
+        }
+    }
+
+    /// `symbol` is written somewhere besides its declaration, or check
+    /// mode did not resolve its references.
+    fn is_written(&self, symbol: SymbolId) -> bool {
+        let Some(scoping) = &self.scoping else {
+            return true;
+        };
+        scoping
+            .get_resolved_reference_ids(symbol)
+            .iter()
+            .any(|reference| scoping.get_reference(*reference).is_write())
+    }
+
     /// `identifier` names a variable or parameter declared with a primitive
     /// type, or `undefined`.
     fn names_primitive(&self, identifier: &IdentifierReference<'_>) -> bool {
@@ -1492,7 +1531,8 @@ impl<'s> Collector<'s> {
 
     /// Records a variable or parameter whose declared type is a
     /// primitive's: its type annotation names primitives only, or, without
-    /// one, its initializer is an operand that cannot overload. JavaScript
+    /// one, its initializer is an operand that cannot overload, and not
+    /// `null` or `undefined` if anything assigns to it again. JavaScript
     /// may declare any type in a JSDoc comment, so is left out.
     fn declare(
         &mut self,
@@ -1513,11 +1553,33 @@ impl<'s> Collector<'s> {
         {
             self.literal_typed.insert(symbol);
         }
+        // Without an annotation, what is assigned later narrows a variable
+        // to the members of the type of its initializer, which are all
+        // primitives, unless that is `null` or `undefined`: `let x = null`
+        // takes the type of whatever it is assigned.
         let primitive = match annotation {
             Some(annotation) => is_primitive_type(annotation),
-            None => init.is_some_and(|init| self.cannot_overload(init)),
+            None => init.is_some_and(|init| {
+                self.cannot_overload(init)
+                    && !(self.is_nullish(init)
+                        && id
+                            .symbol_id
+                            .get()
+                            .is_none_or(|symbol| self.is_written(symbol)))
+            }),
         };
-        if let Some(symbol) = id.symbol_id.get().filter(|_| primitive) {
+        // A declaration again may declare another type, which the checker
+        // takes from the first.
+        let redeclared = |symbol: SymbolId| {
+            self.scoping
+                .as_ref()
+                .is_none_or(|scoping| !scoping.symbol_redeclarations(symbol).is_empty())
+        };
+        if let Some(symbol) = id
+            .symbol_id
+            .get()
+            .filter(|&symbol| primitive && !redeclared(symbol))
+        {
             self.primitives.insert(symbol);
         }
     }
