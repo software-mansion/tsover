@@ -15,7 +15,7 @@
 //! or a `tsover-runtime` import appears, the stock watcher goes, unshown,
 //! and tsover watches from there.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -156,7 +156,27 @@ type Stamp = Option<(SystemTime, u64)>;
 
 fn stamp(path: &Path) -> Stamp {
     let metadata = fs::metadata(path).ok()?;
-    Some((metadata.modified().ok()?, metadata.len()))
+    Some((changed(&metadata)?, metadata.len()))
+}
+
+/// When a file last changed: its modification time, or on Unix its status
+/// change time when later, which a rename sets. A file saved by writing a
+/// copy and renaming it over the original keeps the copy's modification
+/// time, which can be older than the compilation that missed it.
+#[cfg(unix)]
+fn changed(metadata: &fs::Metadata) -> Option<SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    let modified = metadata.modified().ok()?;
+    let status = SystemTime::UNIX_EPOCH.checked_add(Duration::new(
+        u64::try_from(metadata.ctime()).ok()?,
+        u32::try_from(metadata.ctime_nsec()).ok()?,
+    ));
+    Some(status.map_or(modified, |status| status.max(modified)))
+}
+
+#[cfg(not(unix))]
+fn changed(metadata: &fs::Metadata) -> Option<SystemTime> {
+    metadata.modified().ok()
 }
 
 fn dir_stamp(path: &Path) -> Option<SystemTime> {
@@ -226,6 +246,13 @@ impl Listing {
     }
 }
 
+/// What the watched files and directories were like just before a
+/// compilation, to tell what changed while it ran.
+struct Before {
+    listing: Listing,
+    stamps: BTreeMap<PathBuf, Stamp>,
+}
+
 /// What a compilation depended on, with the state it saw.
 #[derive(Default)]
 struct Watched {
@@ -263,6 +290,18 @@ impl Watched {
         Listing::scan(&self.roots, &self.skip)
     }
 
+    /// The state now, taken before the next compilation reads anything.
+    fn before(&self) -> Before {
+        Before {
+            listing: self.rescan(),
+            stamps: self
+                .files
+                .keys()
+                .map(|path| (path.clone(), stamp(path)))
+                .collect(),
+        }
+    }
+
     fn adopt(&mut self, listing: Listing) {
         self.directories = listing
             .directories
@@ -274,23 +313,27 @@ impl Watched {
 
     /// Whether something changed while compiling, which started at
     /// `since`: a watched file, or an input-like file that appeared or
-    /// disappeared since `before` was listed. Files the compilation wrote
-    /// itself do not count. Without an earlier listing, new files are told
-    /// by their modification time.
+    /// disappeared since `before` was taken. Files the compilation wrote
+    /// itself do not count. A file stamped in `before` changed if its stamp
+    /// did; any other, and every file without `before`, if it changed after
+    /// `since`.
     fn changed_since(
         &self,
         since: SystemTime,
         written: &HashSet<String>,
-        before: Option<&Listing>,
+        before: Option<&Before>,
     ) -> bool {
         let recent = |path: &Path| {
             !written.contains(&key(path))
-                && stamp(path).is_some_and(|(modified, _)| modified >= since)
+                && match before.and_then(|before| before.stamps.get(path)) {
+                    Some(old) => stamp(path) != *old,
+                    None => stamp(path).is_some_and(|(changed, _)| changed >= since),
+                }
         };
         if self.files.keys().any(|path| recent(path)) {
             return true;
         }
-        match before {
+        match before.map(|before| &before.listing) {
             Some(before) => {
                 self.listing
                     .files
@@ -393,7 +436,7 @@ pub fn compile(upstream: &Upstream, line: &cli::CommandLine, start: Start) -> i3
     let stdout = io::stdout();
     let mut first = true;
     let mut message = start.message();
-    let mut before: Option<Listing> = None;
+    let mut before: Option<Before> = None;
     loop {
         let started = SystemTime::now();
         let timer = Instant::now();
@@ -462,7 +505,7 @@ pub fn compile(upstream: &Upstream, line: &cli::CommandLine, start: Start) -> i3
             return 0;
         }
         // What the next compilation will see, to tell what changes while it runs.
-        before = Some(watched.rescan());
+        before = Some(watched.before());
     }
 }
 
@@ -666,7 +709,7 @@ pub fn build(
         || flags.has("--extendeddiagnostics"));
     let stdout = io::stdout();
     let mut message = start.message();
-    let mut before: Option<Listing> = None;
+    let mut before: Option<Before> = None;
     loop {
         let started = SystemTime::now();
         let timer = Instant::now();
@@ -715,7 +758,7 @@ pub fn build(
         if !dirty && !wait_for_change(&mut watched) {
             return 0;
         }
-        before = Some(watched.rescan());
+        before = Some(watched.before());
     }
 }
 
@@ -875,7 +918,7 @@ fn is_status_line(visible: &str) -> bool {
 /// Files found to need no tsover, with their size and modification time
 /// then, so that unchanged ones are not read again for every compilation.
 #[derive(Default)]
-struct PlainFiles(std::collections::HashMap<String, (u64, Option<SystemTime>)>);
+struct PlainFiles(HashMap<String, (u64, Option<SystemTime>)>);
 
 impl PlainFiles {
     fn stamp(name: &str) -> Option<(u64, Option<SystemTime>)> {
@@ -883,25 +926,24 @@ impl PlainFiles {
         Some((metadata.len(), metadata.modified().ok()))
     }
 
-    /// Whether the program of `names` needs tsover.
+    /// Whether the program of `names` needs tsover. The files are stamped
+    /// before they are read, so that one saved while they are read keeps
+    /// the stamp from before and is read again next time.
     fn needs_tsover(&mut self, stock: &handover::Stock, names: &[String]) -> bool {
+        let stamps: HashMap<String, (u64, Option<SystemTime>)> = names
+            .iter()
+            .filter_map(|name| Some((name.clone(), Self::stamp(name)?)))
+            .collect();
         let mut files = stock.files();
-        for name in names {
-            if self
-                .0
-                .get(name)
-                .is_some_and(|stamp| Some(*stamp) == Self::stamp(name))
-            {
+        for (name, stamp) in &stamps {
+            if self.0.get(name) == Some(stamp) {
                 files.without_scopes.insert(name.clone());
             }
         }
         if cli::needs_tsover(&mut files, names) {
             return true;
         }
-        self.0 = names
-            .iter()
-            .filter_map(|name| Some((name.clone(), Self::stamp(name)?)))
-            .collect();
+        self.0 = stamps;
         false
     }
 }
@@ -996,7 +1038,11 @@ pub fn guard(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{extends_of, is_status_line, without_escapes};
+    use super::{extends_of, is_status_line, without_escapes, Watched};
+    use std::collections::HashSet;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime};
 
     #[test]
     fn finds_extended_configs() {
@@ -1023,5 +1069,54 @@ mod tests {
         assert!(!is_status_line("a.ts:1:14 - error TS2322: nope"));
         let pretty = "\u{1b}[2J\u{1b}[3J\u{1b}[H[\u{1b}[90m1:24:24 PM\u{1b}[0m] Starting";
         assert!(is_status_line(&without_escapes(pretty)));
+    }
+
+    /// A directory of its own for a test, empty.
+    fn scratch(name: &str) -> PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("tsover-watch-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_renamed_into_place_while_compiling_is_a_change() {
+        let directory = scratch("renamed");
+        let file = directory.join("a.ts");
+        fs::write(&file, "export const a = 1;\n").unwrap();
+        // The editor writes its copy, the compilation starts and reads the
+        // file, and only then is the copy renamed over it.
+        fs::write(directory.join("a.tmp"), "export const a = 2;\n").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let since = SystemTime::now();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::rename(directory.join("a.tmp"), &file).unwrap();
+        let watched = Watched::new([file], Vec::new(), Vec::new());
+        assert!(watched.changed_since(since, &HashSet::new(), None));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_file_rewritten_with_an_old_time_while_compiling_is_a_change() {
+        let directory = scratch("old-time");
+        let file = directory.join("a.ts");
+        fs::write(&file, "export const a = 1;\n").unwrap();
+        let watched = Watched::new([file.clone()], Vec::new(), Vec::new());
+        let before = watched.before();
+        let since = SystemTime::now();
+        // Like a checkout or a copy that keeps the times of what it copies.
+        fs::write(&file, "export const a = 22;\n").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let watched = Watched::new([file], Vec::new(), Vec::new());
+        assert!(watched.changed_since(since, &HashSet::new(), Some(&before)));
+        fs::remove_dir_all(directory).unwrap();
     }
 }

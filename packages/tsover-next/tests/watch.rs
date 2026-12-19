@@ -69,6 +69,21 @@ impl Watcher {
         }
     }
 
+    /// Compilations up to the first that `wanted` accepts, all their lines.
+    /// A watcher may compile more than once for one save, e.g. the stock
+    /// compiler's for the copy an editor writes before renaming it.
+    fn wait_for_compilation(&mut self, wanted: impl Fn(&[String]) -> bool) -> Vec<String> {
+        let mut lines = Vec::new();
+        loop {
+            let compilation = self.wait_for("Watching for file changes.");
+            let done = wanted(&compilation);
+            lines.extend(compilation);
+            if done {
+                return lines;
+            }
+        }
+    }
+
     /// The compiler processes this watcher started.
     fn compilers(&self) -> Vec<u32> {
         common::child_processes(self.child.id())
@@ -538,9 +553,15 @@ fn a_watcher_handed_to_the_stock_compiler_goes_with_tsover() {
 
 /// A watched program that gains an operator scope is taken over from the
 /// stock compiler's watcher before the stock compiler reports it: its error
-/// for the overload is never shown, and tsover reports from then on.
+/// for the overload is never shown, and tsover reports from then on. The
+/// plain program has an error of its own, so that a compilation without
+/// errors is tsover's, however many times the stock compiler compiles.
 #[test]
 fn a_scope_added_to_a_watched_plain_program_is_taken_over() {
+    // The stock compiler's error for the overload.
+    const OVERLOAD: &str = "a.ts(5,14)";
+    let has =
+        |text: &'static str| move |lines: &[String]| lines.iter().any(|line| line.contains(text));
     for (name, args) in [
         ("watch-plain-gains-scope", &["--watch"][..]),
         ("build-watch-plain-gains-scope", &["--build", "--watch"]),
@@ -549,15 +570,12 @@ fn a_scope_added_to_a_watched_plain_program_is_taken_over() {
             name,
             &[
                 ("tsconfig.json", &options_with("")),
-                ("a.ts", "export const a: string = 'a';\n"),
+                ("a.ts", "export const a: string = 1;\n"),
             ],
         );
         let mut watcher = Watcher::start(args, &directory);
         let first = settle(&mut watcher);
-        assert!(
-            first.iter().any(|line| line.contains("Found 0 errors.")),
-            "{first:?}"
-        );
+        expect_line(&first, "a.ts(1,14): error TS2322");
         assert_eq!(
             watcher.compilers().len(),
             1,
@@ -567,21 +585,14 @@ fn a_scope_added_to_a_watched_plain_program_is_taken_over() {
             &directory.join("a.ts"),
             "'use tsover';\nimport { Operator } from 'tsover-runtime';\ntype N = number & { [Operator.plus](a: N, b: number): string };\ndeclare const n: N;\nexport const a: string = n + 1;\n",
         );
-        let lines = watcher.wait_for("Watching for file changes.");
-        assert!(
-            lines.iter().any(|line| line.contains("Found 0 errors.")),
-            "{lines:?}"
-        );
-        assert!(
-            !lines.iter().any(|line| line.contains("TS2322")),
-            "{lines:?}"
-        );
+        let lines = watcher.wait_for_compilation(has("Found 0 errors."));
+        assert!(!has(OVERLOAD)(&lines), "{lines:?}");
         edit(
             &directory.join("a.ts"),
             "n + 1;",
             "n + 1;\nexport const b: string = 2;",
         );
-        let lines = watcher.wait_for("Watching for file changes.");
-        expect_line(&lines, "a.ts(6,14): error TS2322");
+        let lines = watcher.wait_for_compilation(has("a.ts(6,14): error TS2322"));
+        assert!(!has(OVERLOAD)(&lines), "{lines:?}");
     }
 }
