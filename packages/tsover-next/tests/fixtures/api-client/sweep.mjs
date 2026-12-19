@@ -8,9 +8,13 @@
 // answers that name a helper, a node or a position outside the user's text,
 // and answers that give something twice. Types of overloaded operators are
 // the one expected difference: where the stock server types an operator
-// expression on views as `any` (an error), tsover has the operator's result.
+// expression on views as `any` (an error), tsover has the operator's result,
+// and what follows from it (see `knowsLess`).
 // Completions that miss an import tsover's helpers shadow are counted apart
 // (see `isShadowedImport`).
+//
+// A server that dies stops the sweep: it prints `{ "died": ... }`, which
+// server and where, instead of comparing what it has.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -90,6 +94,81 @@ const PROGRAMS = [
       '',
     ].join('\n'),
   },
+  {
+    name: 'targets',
+    file: 'a.ts',
+    views: true,
+    text: [
+      "import { Operator } from 'tsover-runtime';",
+      'export interface V { index: number; [Operator.plus](l: V, r: V): V; }',
+      'declare const a: V;',
+      'declare const list: number[];',
+      'declare const box: { [k: number]: number; v: V };',
+      'export function f() {',
+      "  'use tsover';",
+      '  list[(a + a).index] += 1;',
+      '  box[(a + a).index] *= (a + a).index;',
+      '  box.v += a;',
+      '  return [list, box];',
+      '}',
+      '',
+    ].join('\n'),
+  },
+  {
+    name: 'assignments',
+    file: 'a.ts',
+    views: false,
+    text: [
+      "'use tsover';",
+      'let x = 0;',
+      'let a = 1;',
+      'const o = { p: 1 };',
+      'x = a + 1;',
+      'x = x * 2 + a;',
+      'o.p = o.p - a;',
+      'const used = (x = a - 1);',
+      'for (let i = 0; i < 2; i = i + 1) x = x + i;',
+      'export { x, used };',
+      '',
+    ].join('\n'),
+  },
+  {
+    name: 'directives',
+    file: 'a.ts',
+    views: false,
+    text: [
+      "'use tsover';",
+      'let y = 2;',
+      'export const s = y +',
+      '  1;',
+      'export const t = y -',
+      '  // @ts-expect-error',
+      "  'a';",
+      '// @ts-expect-error',
+      'export const u: string = y *',
+      '  2;',
+      '',
+    ].join('\n'),
+  },
+  {
+    name: 'javascript',
+    file: 'a.js',
+    views: false,
+    options: { allowJs: true, checkJs: true },
+    text: [
+      "'use tsover';",
+      '/** @param {number} n */',
+      'export function f(n) {',
+      '  let x = n + 1;',
+      '  x += 2;',
+      '  const o = { p: 1 };',
+      '  o.p *= x;',
+      '  x = x - 1;',
+      '  return x * 2;',
+      '}',
+      '',
+    ].join('\n'),
+  },
 ];
 
 const base = (name) => name.split(/[\\/]/).pop();
@@ -101,7 +180,8 @@ const normal = (text) => text?.replace(/(__@\w+)@\d+/g, '$1');
 async function attempt(fn) {
   try {
     return await fn();
-  } catch {
+  } catch (error) {
+    if (progress.died) throw error;
     return { failed: true };
   }
 }
@@ -533,21 +613,53 @@ async function sweepFound(session) {
   }
 }
 
-/** Raw answers of the server that name a helper the user did not write. */
 /**
  * Where the sweep is, for the message when a server stops answering: a
  * request that is never answered leaves the process to end on its own.
+ * `died` is set when the server's process is gone.
  */
-const progress = { server: '', program: '', sent: 0, last: [], done: false };
+const progress = {
+  server: '',
+  program: '',
+  sent: 0,
+  last: [],
+  done: false,
+  died: null,
+};
+const which = (exe) => (exe === stockExe ? 'the stock server' : 'tsover');
 process.on('exit', (code) => {
   if (progress.done) return;
-  const which = progress.server === stockExe ? 'the stock server' : 'tsover';
   console.error(
-    `sweep stopped (exit ${code}) with ${which} on program '${progress.program}' after ` +
-      `${progress.sent} requests; the last ones:\n  ${progress.last.join('\n  ')}`,
+    `sweep stopped (exit ${code}) with ${which(progress.server)} on program ` +
+      `'${progress.program}' after ${progress.sent} requests; the last ones:\n  ` +
+      progress.last.join('\n  '),
   );
 });
 
+/** Records that the server is gone, once, and returns the error to throw. */
+function died(detail) {
+  progress.died ??= {
+    server: which(progress.server),
+    program: progress.program,
+    after: progress.sent,
+    detail: String(detail),
+    last: [...progress.last],
+  };
+  return new Error(`${progress.died.server} died: ${progress.died.detail}`);
+}
+
+/** Whether a sync request failed because the server's process is gone. */
+const isLostChannel = (error) =>
+  /Unexpected EOF|EPIPE|ECONNRESET|pipe (is being|has been) (closed|ended)|SyncRpcChannel is closed/i.test(
+    String(error?.message),
+  );
+
+/**
+ * Watches the requests of `api`: for answers that name a helper the user did
+ * not write (`leaks`), and for the server's process ending, which fails the
+ * request in flight and every later one at once (an async request to a
+ * dead server is never answered).
+ */
 function watch(api, leaks, text) {
   const written = new Set(text.match(/__tsover[\w$]*/g) ?? []);
   const client = api.client;
@@ -559,15 +671,55 @@ function watch(api, leaks, text) {
       if (!written.has(name)) leaks.push([method, name]);
     }
   };
+  let watched = null;
+  let reject;
+  const death = new Promise((_, fail) => (reject = fail));
+  death.catch(() => {});
+  const lost = (code, signal) => {
+    if (!api.closing) reject(died(`exit ${signal ?? code}`));
+  };
+  // The client starts the process while it sends the first request, and
+  // the process may be gone by the time it is found.
+  const watchProcess = () => {
+    const child = client.process;
+    if (watched) return;
+    if (!child) return void setTimeout(watchProcess, 10).unref();
+    watched = child;
+    if (child.exitCode !== null || child.signalCode !== null) {
+      lost(child.exitCode, child.signalCode);
+    } else {
+      child.once('exit', lost);
+    }
+  };
   client.apiRequest = (method, params) => {
+    if (progress.died) throw died();
     progress.sent += 1;
     progress.last.push(`${method} ${(JSON.stringify(params) ?? '').slice(0, 300)}`);
     if (progress.last.length > 6) progress.last.shift();
-    const result = request(method, params);
-    if (result instanceof Promise) return result.then((value) => (see(method, value), value));
+    let result;
+    try {
+      result = request(method, params);
+    } catch (error) {
+      throw isLostChannel(error) ? died(error.message) : error;
+    }
+    if (result instanceof Promise) {
+      watchProcess();
+      return Promise.race([result, death]).then((value) => (see(method, value), value));
+    }
     see(method, result);
     return result;
   };
+}
+
+/**
+ * Ends the server of `api`: closed when it is alive, which its process
+ * ending then is no death of, and its process killed when not, as a dead
+ * server answers no request to release what it held.
+ */
+async function end(api) {
+  api.closing = true;
+  if (!progress.died) return api.close();
+  (api.client.process ?? api.client.channel?.child)?.kill();
 }
 
 function allNodes(sourceFile) {
@@ -597,16 +749,24 @@ async function sweep(exe, program) {
         skipLibCheck: true,
         noEmit: true,
         jsx: 'preserve',
+        ...program.options,
       },
       files: [program.file],
     }),
   );
-  Object.assign(progress, { server: exe, program: program.name, sent: 0, last: [] });
+  Object.assign(progress, {
+    server: exe,
+    program: program.name,
+    sent: 0,
+    last: [],
+  });
   const api = new API({ tsserverPath: exe, cwd: dir });
   const leaks = [];
   watch(api, leaks, program.text);
   try {
-    const snapshot = await api.createSnapshot({ openProjects: [path.join(dir, 'tsconfig.json')] });
+    const snapshot = await api.createSnapshot({
+      openProjects: [path.join(dir, 'tsconfig.json')],
+    });
     const project = snapshot.getProjects()[0];
     const sourceFile = await project.program.getSourceFile(name);
     const nodes = allNodes(sourceFile);
@@ -619,14 +779,19 @@ async function sweep(exe, program) {
     await sweepNodes(session, nodes, names);
     await sweepPositions(session);
     await sweepFound(session);
-    for (const diagnostic of await project.program.getSemanticDiagnostics(name)) {
+    const diagnostics = await project.program.getSemanticDiagnostics(name);
+    session.record(
+      'getSemanticDiagnostics',
+      diagnostics.map((d) => [d.code, d.start, d.end]),
+    );
+    for (const diagnostic of diagnostics) {
       if (diagnostic.end > program.text.length)
         session.problem('outside', 'diagnostic', diagnostic.code);
     }
     for (const [method, json] of leaks) session.problem('helper', method, json);
     return session;
   } finally {
-    await api.close();
+    await end(api);
   }
 }
 
@@ -637,7 +802,40 @@ async function sweep(exe, program) {
  */
 const isOperatorType = (program, key, stock, tsover) =>
   program.views &&
-  (stock.typed.has(key) || tsover.typed.has(key) || /^\S+( \d)? (type|signature) /.test(key));
+  (stock.typed.has(key) ||
+    tsover.typed.has(key) ||
+    /^\S+( \d)? (type|signature) /.test(key) ||
+    key === 'getSemanticDiagnostics');
+
+/**
+ * Whether, in the program whose operators work on views, the stock server
+ * answers less than tsover only because an operator is an error there and
+ * its result `any`: nothing about a member of the result (no symbol, no
+ * members to complete, no usages of the operator's signature), a property
+ * access it cannot reject (`any` has every property), or references that
+ * miss those through a result.
+ */
+const knowsLess = (program, key, stock, tsover) => {
+  if (!program.views) return false;
+  if (stock === undefined || ['null', '[]', '[[],[]]'].includes(stock)) return true;
+  if (key.startsWith('isValidPropertyAccess ')) return stock === 'true';
+  const has = (list, item) => list.some((known) => JSON.stringify(known) === JSON.stringify(item));
+  if (key.startsWith('getReferencesToSymbolInFile ')) {
+    const more = JSON.parse(tsover);
+    return JSON.parse(stock).every((reference) => has(more, reference));
+  }
+  if (key.startsWith('getReferencedSymbolsForNode ')) {
+    const more = JSON.parse(tsover);
+    return JSON.parse(stock).every(([definition, references]) =>
+      more.some(
+        ([known, all]) =>
+          JSON.stringify(known) === JSON.stringify(definition) &&
+          references.every((reference) => has(all, reference)),
+      ),
+    );
+  }
+  return false;
+};
 
 /**
  * Whether a difference is the one tsover cannot avoid with what the stock
@@ -657,14 +855,26 @@ const isShadowedImport = (key, stock, tsover) => {
   );
 };
 
+/** Sweeps `program` on one server; a server that dies ends the sweep with its report. */
+async function sweepOrStop(exe, program) {
+  try {
+    return await sweep(exe, program);
+  } catch (error) {
+    if (!progress.died) throw error;
+    progress.done = true;
+    console.log(JSON.stringify({ died: progress.died }));
+    process.exit(0);
+  }
+}
+
 const report = { differences: [], expected: 0, limits: 0, problems: [] };
 for (const program of PROGRAMS) {
-  const stock = await sweep(stockExe, program);
-  const tsover = await sweep(tsoverExe, program);
+  const stock = await sweepOrStop(stockExe, program);
+  const tsover = await sweepOrStop(tsoverExe, program);
   for (const [key, value] of tsover.answers) {
     const expected = stock.answers.get(key);
     if (value === expected) continue;
-    if (isOperatorType(program, key, stock, tsover)) {
+    if (isOperatorType(program, key, stock, tsover) || knowsLess(program, key, expected, value)) {
       report.expected += 1;
       continue;
     }

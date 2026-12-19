@@ -1228,8 +1228,36 @@ fn the_rewrite_is_invisible_to_every_query() {
         assert!(output.status.success(), "sweep ({mode}) failed:\n{stderr}");
         let report: Value = serde_json::from_slice(&output.stdout)
             .unwrap_or_else(|error| panic!("sweep ({mode}) printed no JSON ({error}):\n{stderr}"));
+        if let Some(died) = report.get("died") {
+            panic!("sweep ({mode}): {}", death(died, &stderr));
+        }
         assert_eq!(report["differences"], json!([]), "{mode}");
         assert_eq!(report["problems"], json!([]), "{mode}");
         assert!(report["expected"].as_u64().unwrap() > 0, "{mode}: {report}");
     }
+}
+
+/// What the sweep says when a server died: which, where, and that nothing
+/// was compared, so a dying stock server reads as no difference of tsover's.
+fn death(died: &Value, stderr: &str) -> String {
+    let server = died["server"].as_str().unwrap_or("a server");
+    let blame = if server == "the stock server" {
+        "The stock server failed on its own; this is no difference tsover makes."
+    } else {
+        "tsover failed."
+    };
+    let last: Vec<&str> = died["last"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    format!(
+        "{server} died ({}) on program '{}' after {} requests, so the sweep compared nothing. \
+         {blame}\nThe last requests:\n  {}\n{stderr}",
+        died["detail"].as_str().unwrap_or(""),
+        died["program"].as_str().unwrap_or(""),
+        died["after"],
+        last.join("\n  "),
+    )
 }
