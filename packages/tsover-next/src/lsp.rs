@@ -1391,10 +1391,26 @@ fn rewrite_diagnostic_report(report: &mut Value, key: &str, view: &View) {
     }
 }
 
+/// Ties a report's result id to the states of the documents its ranges
+/// were mapped with: its own, and those its related information points into.
 fn stamp_result_id(report: &mut Value, key: &str, view: &View) {
-    let generation = generation_of(view.documents, key);
+    let own = generation_of(view.documents, key);
+    let mut related: Vec<u64> = report
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("relatedInformation").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|related| related.pointer("/location/uri").and_then(Value::as_str))
+        .filter_map(|uri| view.documents.get(&document_key(uri)))
+        .map(|document| document.generation)
+        .filter(|generation| *generation != own)
+        .collect();
+    related.sort_unstable();
+    related.dedup();
     if let Some(Value::String(result_id)) = report.get_mut("resultId") {
-        *result_id = encode_result_id(result_id, generation);
+        *result_id = encode_result_id(result_id, own, &related);
     }
 }
 
@@ -2484,22 +2500,59 @@ fn set_member(value: &mut Value, name: &str, member: Value) {
     }
 }
 
-/// The diagnostic result id the editor is given: the server's, and the
-/// document state it was reported for.
-fn encode_result_id(result_id: &str, generation: u64) -> String {
-    format!("{result_id}{RESULT_ID_SEPARATOR}{generation}")
+/// Tells this proxy's result ids from those of an earlier one, whose
+/// document states were numbered from the same start.
+fn session_number() -> u64 {
+    static SESSION: OnceLock<u64> = OnceLock::new();
+    *SESSION.get_or_init(|| {
+        let time = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos() as u64);
+        time ^ u64::from(std::process::id()).rotate_left(32)
+    })
 }
 
-/// The server's result id inside one the editor sent back, if the mapping it
-/// was reported under still holds. An `unchanged` answer to anything else
-/// would leave the editor with ranges that no longer fit.
-fn decode_result_id(result_id: &str, generation: u64) -> Option<String> {
+/// The diagnostic result id the editor is given: the server's, this
+/// session's number, the state of the document it was reported for (0 for
+/// none) and those of the other documents it points into.
+fn encode_result_id(result_id: &str, own: u64, related: &[u64]) -> String {
+    let mut stamp = format!("{}.{own}", session_number());
+    for generation in related {
+        stamp.push_str(&format!(".{generation}"));
+    }
+    format!("{result_id}{RESULT_ID_SEPARATOR}{stamp}")
+}
+
+/// The server's result id inside one the editor sent back, if this session
+/// gave it and every document state it was mapped with still holds: `own`
+/// is the reported document's now, `current` all documents' now. An
+/// `unchanged` answer to anything else would leave the editor with ranges
+/// that no longer fit.
+fn decode_result_id(result_id: &str, own: u64, current: &HashSet<u64>) -> Option<String> {
     let (server, stamp) = result_id.rsplit_once(RESULT_ID_SEPARATOR)?;
-    (stamp.parse::<u64>().ok()? == generation).then(|| server.to_string())
+    let mut numbers = stamp.split('.').map(str::parse::<u64>);
+    let session = numbers.next()?.ok()?;
+    let stamped_own = numbers.next()?.ok()?;
+    let mut related = numbers;
+    let holds = session == session_number()
+        && stamped_own == own
+        && related
+            .all(|generation| generation.is_ok_and(|generation| current.contains(&generation)));
+    holds.then(|| server.to_string())
 }
 
 fn generation_of(documents: &Documents, key: &str) -> u64 {
     documents.get(key).map_or(0, |document| document.generation)
+}
+
+/// The states all documents are in now. Each state has a number no other
+/// state of any document has, so a number in here means its document is
+/// still as it was.
+fn generations(documents: &Documents) -> HashSet<u64> {
+    documents
+        .values()
+        .map(|document| document.generation)
+        .collect()
 }
 
 /// The rewritten operator whose token strictly contains `position`.
@@ -2929,11 +2982,12 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
             let generation = key
                 .as_deref()
                 .map_or(0, |key| generation_of(&state.documents, key));
+            let current = generations(&state.documents);
             if let Some(Value::Object(params)) = message.get_mut("params") {
                 let previous = params
                     .get("previousResultId")
                     .and_then(Value::as_str)
-                    .and_then(|previous| decode_result_id(previous, generation));
+                    .and_then(|previous| decode_result_id(previous, generation, &current));
                 match previous {
                     Some(previous) => {
                         params.insert("previousResultId".to_string(), json!(previous));
@@ -2946,6 +3000,7 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
         }
         "workspace/diagnostic" => {
             let documents = Arc::clone(&state.documents);
+            let current = generations(&documents);
             if let Some(Value::Array(previous)) = message.pointer_mut("/params/previousResultIds") {
                 previous.retain_mut(|entry| {
                     let Some(key) = entry.get("uri").and_then(Value::as_str).map(document_key)
@@ -2955,7 +3010,9 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
                     let decoded = entry
                         .get("value")
                         .and_then(Value::as_str)
-                        .and_then(|value| decode_result_id(value, generation_of(&documents, &key)));
+                        .and_then(|value| {
+                            decode_result_id(value, generation_of(&documents, &key), &current)
+                        });
                     match decoded {
                         Some(value) => {
                             set_member(entry, "value", json!(value));
@@ -4891,6 +4948,62 @@ mod tests {
         )
         .server;
         assert_eq!(sent[0]["params"]["previousResultIds"], json!([]));
+    }
+
+    #[test]
+    fn diagnostic_result_ids_hold_only_while_every_mapping_they_used_does() {
+        let mut state = state_with("file:///p/a.ts", "export {};\n");
+        from_client(
+            &mut state,
+            open("file:///p/b.ts", "'use tsover';\n1 ** 2; missing;"),
+        );
+        let pull = |id: i64, previous: Option<&Value>| {
+            let mut params = json!({ "textDocument": { "uri": "file:///p/a.ts" } });
+            if let Some(previous) = previous {
+                params["previousResultId"] = previous.clone();
+            }
+            request(json!(id), "textDocument/diagnostic", params)
+        };
+        let previous_of = |sent: &[Value]| sent[0]["params"].get("previousResultId").cloned();
+        let id = ask(&mut state, pull(1, None));
+        let related = json!([{
+            "location": { "uri": "file:///p/b.ts", "range": range_json(at(1, 36), at(1, 43)) },
+            "message": "here",
+        }]);
+        let reply = from_server(
+            &mut state,
+            json!({ "jsonrpc": "2.0", "id": id, "result": { "kind": "full", "resultId": "36", "items": [{
+                "range": range_json(at(0, 0), at(0, 1)), "message": "m", "relatedInformation": related,
+            }] } }),
+        )
+        .client
+        .remove(0);
+        let result_id = reply["result"]["resultId"].clone();
+        let sent = from_client(&mut state, pull(2, Some(&result_id))).server;
+        assert_eq!(previous_of(&sent), Some(json!("36")));
+
+        // An id given by another session, which numbered its states alike.
+        let text = result_id.as_str().unwrap();
+        let (server, stamp) = text.rsplit_once(RESULT_ID_SEPARATOR).unwrap();
+        let (_, rest) = stamp.split_once('.').unwrap();
+        let other = format!(
+            "{server}{RESULT_ID_SEPARATOR}{}.{rest}",
+            session_number() ^ 1
+        );
+        let sent = from_client(&mut state, pull(3, Some(&json!(other)))).server;
+        assert_eq!(previous_of(&sent), None);
+
+        // The document the related information points into changes.
+        from_client(
+            &mut state,
+            change(
+                "file:///p/b.ts",
+                2,
+                json!([{ "range": range_json(at(1, 2), at(1, 4)), "text": "+" }]),
+            ),
+        );
+        let sent = from_client(&mut state, pull(4, Some(&result_id))).server;
+        assert_eq!(previous_of(&sent), None);
     }
 
     #[test]
