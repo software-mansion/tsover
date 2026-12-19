@@ -2,6 +2,8 @@
 //! prints, exit the same way and write the same files.
 mod common;
 
+use std::fs;
+
 use common::*;
 
 #[test]
@@ -354,4 +356,115 @@ fn files_are_explained_for_projects_with_operator_scopes() {
     let files = plain_project("", SCOPED);
     same_as_stock_everywhere("flags-explain-build", &files, &["-b", "--explainFiles"]);
     same_as_stock_everywhere("flags-explain-compile", &files, &["--explainFiles"]);
+}
+
+/// Programs without operator scopes are the stock compiler's own: its
+/// messages, its libraries and its build info.
+#[test]
+fn programs_without_scopes_are_the_stock_compilers() {
+    let errors = plain_project("", "export const a: string = 1;\n");
+    same_as_stock_everywhere("flags-plain-locale", &errors, &["--locale", "pl"]);
+    same_as_stock_everywhere(
+        "flags-plain-locale-build",
+        &errors,
+        &["-b", "--locale", "pl"],
+    );
+    let files = plain_project("", "export const a = 1;\n");
+    same_as_stock_everywhere("flags-plain-declaration-map", &files, &["--declarationMap"]);
+    same_as_stock_everywhere("flags-plain-list-files", &files, &["--listFiles"]);
+    // Byte for byte, with the compiler's own version and library hashes.
+    same_as_stock_everywhere(
+        "flags-plain-incremental",
+        &plain_project(r#", "incremental": true"#, "export const a = 1;\n"),
+        &[],
+    );
+
+    // Counts, without the times and memory that vary from run to run.
+    let counts = |run: &Run| -> Vec<String> {
+        run.stdout
+            .lines()
+            .filter(|line| !line.contains("time") && !line.contains("Memory"))
+            .map(str::to_string)
+            .collect()
+    };
+    let directory = project("flags-plain-diagnostics", &as_files(&files));
+    let ours = tsover(&["--diagnostics", "--noEmit"], &directory);
+    let stock = run(&stock_tsc(), &["--diagnostics", "--noEmit"], &directory);
+    assert_eq!(counts(&ours), counts(&stock));
+}
+
+/// Profiles and traces of a program without scopes are the stock
+/// compiler's, failures included.
+#[test]
+fn plain_profiling_is_the_stock_compilers() {
+    let files = plain_project("", "export const a = 1;\n");
+    let directory = project("flags-plain-pprof", &as_files(&files));
+    let output = tsover(&["--pprofDir", "profile"], &directory);
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    assert!(output.stdout.contains("CPU profile: "), "{}", output.stdout);
+    assert_eq!(fs::read_dir(directory.join("profile")).unwrap().count(), 2);
+
+    // Stock 7.1.2 cannot write these relative to a build.
+    for (name, args) in [
+        ("trace", &["-b", "--generateTrace", "profile"][..]),
+        ("pprof", &["-b", "--pprofDir", "profile"]),
+    ] {
+        let stock = run(
+            &stock_tsc(),
+            args,
+            &project(
+                &format!("stock/flags-plain-build-{name}"),
+                &as_files(&files),
+            ),
+        );
+        let ours = tsover(
+            args,
+            &project(&format!("ours/flags-plain-build-{name}"), &as_files(&files)),
+        );
+        assert_eq!(ours.code, stock.code, "{args:?}: {}", ours.stderr);
+    }
+}
+
+/// Output tsover cannot produce for a program with operator scopes is an
+/// error that names the flag; `--pprofDir` profiles are written.
+#[test]
+fn reporting_flags_on_scoped_compilations_are_honoured_or_refused() {
+    let files = plain_project("", SCOPED);
+    for flags in [
+        &["--generateTrace", "trace"][..],
+        &["--traceResolution"],
+        &["--extendedDiagnostics"],
+    ] {
+        let directory = project(
+            &format!("flags-scoped-refused{}", flags[0].to_lowercase()),
+            &as_files(&files),
+        );
+        let output = tsover(flags, &directory);
+        assert_eq!(output.code, 1, "{flags:?}: {}", output.stdout);
+        assert!(
+            output
+                .stderr
+                .contains(&format!("{} is not available", flags[0])),
+            "{flags:?}: {}",
+            output.stderr
+        );
+        assert!(!directory.join("out").exists(), "{flags:?}");
+    }
+    for (name, args) in [
+        ("compile", &["--pprofDir", "profile"][..]),
+        ("build", &["-b", "--pprofDir", "profile"]),
+    ] {
+        let directory = project(&format!("flags-scoped-pprof-{name}"), &as_files(&files));
+        let output = tsover(args, &directory);
+        assert_eq!(output.code, 0, "{args:?}: {}", output.stderr);
+        for kind in ["Memory profile: ", "CPU profile: "] {
+            assert!(output.stdout.contains(kind), "{args:?}: {}", output.stdout);
+        }
+        assert_eq!(
+            fs::read_dir(directory.join("profile")).unwrap().count(),
+            2,
+            "{args:?}"
+        );
+        assert!(directory.join("out/a.js").is_file(), "{args:?}");
+    }
 }
