@@ -843,20 +843,28 @@ fn path_to_uri(path: &Path) -> String {
 /// Identifies a document regardless of how its URI happens to be encoded.
 fn document_key(uri: &str) -> String {
     match uri_to_path(uri) {
-        Some(path) if cfg!(windows) => path.to_ascii_lowercase(),
-        Some(path) => path,
+        Some(path) => folded(path),
         None => uri.to_string(),
     }
 }
 
 /// The key of a file name the server put in a result (completion data).
 fn path_key(path: &str) -> String {
-    let path = path.replace('\\', "/");
+    folded(path.replace('\\', "/"))
+}
+
+/// A path as the file system tells paths apart: on Windows, any letter in
+/// either case, `Ä` included, names the same file.
+fn folded(path: String) -> String {
     if cfg!(windows) {
-        path.to_ascii_lowercase()
+        case_folded(&path)
     } else {
         path
     }
+}
+
+fn case_folded(path: &str) -> String {
+    path.to_lowercase()
 }
 
 // --- JSON helpers -----------------------------------------------------------
@@ -4480,6 +4488,14 @@ mod tests {
             } } }),
         );
         state
+    }
+
+    #[test]
+    fn windows_paths_that_differ_in_the_case_of_any_letter_are_one() {
+        assert_eq!(
+            case_folded("C:/Äpfel/Ünits.ts"),
+            case_folded("c:/äpfel/üNITS.ts")
+        );
     }
 
     #[test]
