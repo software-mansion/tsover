@@ -1752,14 +1752,29 @@ mod tests {
         ));
     }
 
+    /// A build of a project with operator scopes is refused before the
+    /// server starts it, and the projects looked at are released.
     #[test]
-    fn build_orchestration_is_refused() {
+    fn builds_of_projects_that_need_tsover_are_refused() {
         let (core, upstream) = scripted();
+        let params = json!({ "rootNames": ["/p/tsconfig.json"], "cwd": "/p" });
         let error = core
-            .handle(&upstream, "createBuildOrchestrator", json!({}))
+            .handle(&upstream, "createBuildOrchestrator", params)
             .unwrap_err();
-        assert!(error.message.contains("not supported"), "{}", error.message);
-        assert!(upstream.calls.borrow().is_empty());
+        assert!(error.message.contains("tsc --build"), "{}", error.message);
+        let methods = methods(&upstream);
+        assert!(
+            !methods
+                .iter()
+                .any(|call| call.starts_with("createBuildOrchestrator")),
+            "{methods:?}"
+        );
+        assert!(
+            methods
+                .last()
+                .is_some_and(|call| call.starts_with("release")),
+            "{methods:?}"
+        );
     }
 
     #[test]
