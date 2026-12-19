@@ -29,6 +29,11 @@
 //! bundler loads a file whose extension and syntax do not tell: Rollup and
 //! Vite load every file as an ES module, webpack knows from its rules.
 //!
+//! `typeOnlyEsm`, also optional, is `true` when the bundler's TypeScript
+//! transform keeps a file whose `import` and `export` declarations are all
+//! type-only an ES module, as Rolldown's does: then those declarations make
+//! the file an ES module, where by default they say nothing about it.
+//!
 //! `lang`, also optional, is the language of a module whose name does not
 //! end in its extension: `ts`, `tsx`, `mts`, `cts`, `js`, `jsx`, `mjs` or
 //! `cjs`, as for the `<script lang="ts">` block of a Vue component
@@ -38,8 +43,9 @@
 //! An answer carries a `warning` too when a `'use tsover'` cannot take
 //! effect, so that the operators it was meant for are not left alone
 //! silently: one that is not at the start of its file or function, and so
-//! not a directive, or a file that starts with a byte order mark and then a
-//! hashbang, which tsover does not parse.
+//! not a directive; a file that starts with a byte order mark and then a
+//! hashbang, which tsover does not parse; or a module that is not a script
+//! at all, such as a whole Vue component.
 //!
 //! A request that fails, even by a bug in the rewrite, gets an `error` answer
 //! and the server carries on with the next one.
@@ -54,7 +60,7 @@ use oxc_parser::Parser;
 use oxc_span::SourceType;
 use serde_json::{json, Map, Value};
 
-use crate::bind::{self, ModuleKind};
+use crate::bind::{self, ModuleKind, Stripping};
 use crate::mapping::{LineIndex, SpanMap};
 use crate::transform::{self, Mode, Outcome};
 
@@ -158,6 +164,10 @@ pub fn handle(request: &Value) -> Value {
             }
         },
     };
+    let stripping = match request.get("typeOnlyEsm").and_then(Value::as_bool) {
+        Some(true) => Stripping::KeepsModule,
+        _ => Stripping::Erases,
+    };
     // The name that says what the code is: its extension or its `lang`.
     let name = match request.get("lang").and_then(Value::as_str) {
         None => file.to_string(),
@@ -187,7 +197,9 @@ pub fn handle(request: &Value) -> Value {
         }
         Outcome::Rewritten(rewritten) => {
             let rewritten = match runtime {
-                Some(module) => match bind::bind_runtime(code, &name, rewritten, module, assumed) {
+                Some(module) => match bind::bind_runtime_with(
+                    code, &name, rewritten, module, assumed, stripping,
+                ) {
                     Ok(bound) => bound,
                     Err(error) => {
                         answer.insert("error".into(), error.into());
@@ -219,7 +231,15 @@ fn ineffective_scope(code: &str, file: &str) -> Option<String> {
                 .into(),
         );
     }
-    let source_type = SourceType::from_path(file).ok()?;
+    let Ok(source_type) = SourceType::from_path(file) else {
+        return Some(
+            "the module is not TypeScript or JavaScript, so tsover does not rewrite it. A \
+             framework's script blocks are rewritten as the modules its plugin makes of them \
+             (`Widget.vue?vue&type=script&lang.ts`), which the default `include` takes in: \
+             leave component files (`.vue`, `.svelte`, `.astro`) out of it."
+                .into(),
+        );
+    };
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, code, source_type).parse();
     let mut stray = StrayDirective::default();
@@ -631,6 +651,19 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("moduleKind"));
+        // Type-only syntax says nothing, unless the bundler keeps it a module.
+        let typed = |keeps: bool| {
+            handle(&json!({
+                "id": 1, "file": "/nowhere/a.ts", "runtime": "tsover-runtime", "moduleKind": "esm",
+                "code": "'use tsover'; import type { T } from './t'; module.exports = a + b;",
+                "typeOnlyEsm": keeps,
+            }))["code"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert!(typed(false).contains("= require("));
+        assert!(typed(true).contains(IMPORT_ADD));
     }
 
     #[test]
@@ -679,7 +712,14 @@ mod tests {
         assert!(answer.get("warning").is_none(), "{answer}");
         // Without `lang` it is not code at all.
         let untyped = handle(&json!({ "id": 1, "file": "/src/Widget.vue", "code": code }));
-        assert_eq!(untyped, json!({ "id": 1 }));
+        assert!(untyped.get("code").is_none());
+        assert!(
+            untyped["warning"]
+                .as_str()
+                .unwrap()
+                .contains("not TypeScript or JavaScript"),
+            "{untyped}"
+        );
         let unknown =
             handle(&json!({ "id": 1, "file": "/src/a.vue", "code": "", "lang": "coffee" }));
         assert!(

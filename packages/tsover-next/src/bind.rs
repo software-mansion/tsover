@@ -100,6 +100,37 @@ pub fn bind_runtime(
     module: &str,
     assumed: Option<ModuleKind>,
 ) -> Result<Transformed, String> {
+    bind_runtime_with(
+        original,
+        file,
+        transformed,
+        module,
+        assumed,
+        Stripping::Erases,
+    )
+}
+
+/// What the tool that strips a file's types makes of a file whose `import`
+/// and `export` declarations are all type-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stripping {
+    /// Takes it for one that never had them, as esbuild does.
+    Erases,
+    /// Keeps it an ES module, as Rolldown's TypeScript transform does by
+    /// adding `export {}`. Then any such declaration makes an ES module.
+    KeepsModule,
+}
+
+/// [`bind_runtime`] for a file whose types are stripped by a tool that
+/// treats type-only module syntax as `stripping` says.
+pub fn bind_runtime_with(
+    original: &str,
+    file: &str,
+    transformed: Transformed,
+    module: &str,
+    assumed: Option<ModuleKind>,
+    stripping: Stripping,
+) -> Result<Transformed, String> {
     let used: Vec<Operator> = OPERATORS
         .into_iter()
         .filter(|operator| {
@@ -152,7 +183,7 @@ pub fn bind_runtime(
     }
 
     let kind = extension_kind(file)
-        .or_else(|| syntax_kind(program, &scan, scoping))
+        .or_else(|| syntax_kind(program, &scan, scoping, stripping))
         .or(assumed)
         .or_else(|| package_type(Path::new(file)))
         .unwrap_or(ModuleKind::Esm);
@@ -223,8 +254,28 @@ fn extension_kind(file: &str) -> Option<ModuleKind> {
 /// `module.exports`, `exports.x` or a `require(...)` call, on the names the
 /// module system provides rather than a variable of the file's, CommonJS.
 /// Type-only imports and exports (`import type`, an import used only in
-/// types, `export interface`) are erased, and say nothing.
-fn syntax_kind(program: &Program, scan: &Scan, scoping: &Scoping) -> Option<ModuleKind> {
+/// types, `export interface`) are erased, and say nothing, unless the
+/// stripping keeps their module an ES module: then they decide first.
+fn syntax_kind(
+    program: &Program,
+    scan: &Scan,
+    scoping: &Scoping,
+    stripping: Stripping,
+) -> Option<ModuleKind> {
+    let declares = |statement: &Statement| {
+        statement
+            .as_module_declaration()
+            .is_some_and(|declaration| {
+                !matches!(
+                    declaration,
+                    ModuleDeclaration::TSExportAssignment(_)
+                        | ModuleDeclaration::TSNamespaceExportDeclaration(_)
+                )
+            })
+    };
+    if stripping == Stripping::KeepsModule && program.body.iter().any(declares) {
+        return Some(ModuleKind::Esm);
+    }
     if program.body.iter().any(is_commonjs_declaration) {
         return Some(ModuleKind::CommonJs);
     }
@@ -744,6 +795,42 @@ mod tests {
                 "{code}"
             );
         }
+    }
+
+    #[test]
+    fn a_stripping_that_keeps_modules_makes_type_only_syntax_decide() {
+        let bound = |code: &str, stripping| {
+            let transformed = transform(code, "/a.ts", Mode::Runtime).unwrap();
+            let assumed = Some(ModuleKind::Esm);
+            bind_runtime_with(
+                code,
+                "/a.ts",
+                transformed,
+                RUNTIME_MODULE,
+                assumed,
+                stripping,
+            )
+            .unwrap()
+            .text
+        };
+        for code in [
+            "'use tsover'; import type { T } from './t'; module.exports = a + b;",
+            "'use tsover'; import type { T } from './t'; const c: T = a + b; export = c;",
+            "'use tsover'; export interface I {} module.exports = a + b;",
+        ] {
+            assert!(
+                bound(code, Stripping::KeepsModule).contains("import {"),
+                "{code}"
+            );
+            assert!(
+                bound(code, Stripping::Erases).contains("= require("),
+                "{code}"
+            );
+        }
+        // Without any, the file's syntax decides as before.
+        assert!(
+            bound("'use tsover'; export = a + b;", Stripping::KeepsModule).contains("= require(")
+        );
     }
 
     #[test]
