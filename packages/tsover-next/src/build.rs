@@ -381,7 +381,9 @@ pub fn front_door(stock: &handover::Stock, args: &[String]) -> Handover {
     }
 }
 
-pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
+/// Runs a build command line the front door left to tsover; a watcher
+/// starts as `start` says.
+pub fn run(upstream: &Upstream, args: &[String], start: watch::Start) -> i32 {
     match route(args) {
         Route::Stock(args) => passthrough(upstream, &args),
         Route::Watch(line, flags) => watch::build(
@@ -390,6 +392,7 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
             &flags,
             line.rewrite_operators,
             &line.stock,
+            start,
         ),
         Route::Build(line, flags) => build_through_tsover(
             upstream,

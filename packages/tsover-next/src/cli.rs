@@ -322,6 +322,9 @@ fn response_file_words(text: &str) -> Result<Vec<String>, BadResponseFile> {
 /// compiler answers what does not need tsover before tsover prepares
 /// anything of its own ([`handover`]).
 pub fn main(args: &[String], locate: impl FnOnce() -> Result<Upstream, String>) -> i32 {
+    if args.first().map(String::as_str) == Some(watch::GUARD_FLAG) {
+        return watch::guard(&args[1..]);
+    }
     let stock = match handover::Stock::find() {
         Ok(stock) => stock,
         Err(error) => {
@@ -329,11 +332,13 @@ pub fn main(args: &[String], locate: impl FnOnce() -> Result<Upstream, String>) 
             return 1;
         }
     };
-    if let Handover::Answered(code) = front_door(&stock, args) {
-        return code;
-    }
+    let start = match front_door(&stock, args) {
+        Handover::Answered(code) => return code,
+        Handover::Takeover => watch::Start::Fresh,
+        Handover::Resumed { shown } => watch::Start::Resumed { shown },
+    };
     match locate() {
-        Ok(upstream) => run(&upstream, args),
+        Ok(upstream) => run(&upstream, args, start),
         Err(error) => {
             eprintln!("tsover: {error}");
             1
@@ -350,19 +355,21 @@ fn front_door(stock: &handover::Stock, args: &[String]) -> Handover {
     match route(args) {
         Route::Stock(args) => Handover::Answered(exec_stock(&stock.compiler, &args)),
         Route::Inspect(line) => Handover::Answered(build::inspect(&stock.compiler, &line)),
-        Route::Watch(_) => Handover::Takeover,
+        Route::Watch(line) => handover::watch(stock, &line),
         Route::Compile(line) => handover::compile(stock, &line),
     }
 }
 
-pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
+/// Runs a command line the front door left to tsover; a watcher starts as
+/// `start` says.
+fn run(upstream: &Upstream, args: &[String], start: watch::Start) -> i32 {
     if is_build(args) {
-        return build::run(upstream, &args[1..]);
+        return build::run(upstream, &args[1..], start);
     }
     match route(args) {
         Route::Stock(args) => passthrough(upstream, &args),
         Route::Inspect(line) => build::inspect(&stock_compiler(upstream), &line),
-        Route::Watch(line) => watch::compile(upstream, &line),
+        Route::Watch(line) => watch::compile(upstream, &line, start),
         Route::Compile(line) => compile_through_tsover(upstream, &line),
     }
 }
@@ -399,6 +406,7 @@ fn compile_through_tsover(upstream: &Upstream, line: &CommandLine) -> i32 {
             build::run(
                 upstream,
                 &incremental_build_args(&config, &options, rewrite_operators),
+                watch::Start::Fresh,
             )
         }
         Err(error) => {
@@ -1590,15 +1598,23 @@ pub enum Run {
     /// The first compilation of a watcher, which can still hand the whole
     /// watch over to the stock compiler or to build mode.
     WatchStart,
+    /// The first compilation of a watcher that takes over from the stock
+    /// compiler's, which can still hand the watch over to build mode.
+    WatchResumed,
     /// A later compilation of a watcher.
     Watching,
 }
 
 impl Run {
-    /// Whether the compilation may go elsewhere instead of being compiled
-    /// here: to the stock compiler, or to build mode.
+    /// Whether the compilation may go to build mode instead of being
+    /// compiled here.
     fn hands_over(self) -> bool {
         self != Run::Watching
+    }
+
+    /// Whether the compilation may go to the stock compiler.
+    fn hands_to_stock(self) -> bool {
+        matches!(self, Run::Once | Run::WatchStart)
     }
 }
 
@@ -1776,7 +1792,7 @@ pub fn compile(
     } else {
         None
     };
-    if run.hands_over()
+    if run.hands_to_stock()
         && !has_legacy_lib_entry(&config_errors, &mut session.files)
         && !needs_tsover(&mut session.files, &names)
     {

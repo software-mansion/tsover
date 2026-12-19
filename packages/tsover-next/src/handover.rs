@@ -65,7 +65,7 @@ impl Stock {
     }
 
     /// Files as the stock compiler names them.
-    fn files(&self) -> Files {
+    pub fn files(&self) -> Files {
         Files::new(self.lib_dir.clone())
     }
 }
@@ -76,6 +76,10 @@ pub enum Handover {
     Answered(i32),
     /// tsover compiles.
     Takeover,
+    /// tsover watches, after the stock compiler's watcher was stopped for a
+    /// program that came to need tsover. `shown` says whether any of its
+    /// compilations were shown.
+    Resumed { shown: bool },
 }
 
 // --- Configs, read without the compiler --------------------------------------
@@ -667,7 +671,7 @@ fn run_held(stock: &Stock, args: &[String], list: bool) -> io::Result<HeldRun> {
 
 /// Whether a line of output is a file `--listFiles` named: an absolute path
 /// of a file, alone on its line.
-fn is_listed_file(line: &str) -> bool {
+pub fn is_listed_file(line: &str) -> bool {
     let bytes = line.as_bytes();
     let absolute = bytes.first() == Some(&b'/')
         || (bytes.len() > 2 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":/");
@@ -750,6 +754,22 @@ pub fn compile(stock: &Stock, line: &CommandLine) -> Handover {
         verified.record_for(path);
     }
     Handover::Answered(run.print())
+}
+
+/// `tsc --watch` without `--build`: the stock compiler's watcher, under
+/// supervision, unless something cheap says that the program needs tsover.
+pub fn watch(stock: &Stock, line: &CommandLine) -> Handover {
+    if line.rewrite_operators {
+        return Handover::Takeover;
+    }
+    let config = compile_config(&line.words).and_then(|path| read_config(&path));
+    if config.is_some_and(|config| likely_needs_tsover(&config, &mut stock.files())) {
+        return Handover::Takeover;
+    }
+    match crate::watch::supervise(stock, &line.words, &line.stock) {
+        crate::watch::Supervised::Exited(code) => Handover::Answered(code),
+        crate::watch::Supervised::TakenOver { shown } => Handover::Resumed { shown },
+    }
 }
 
 /// Whether something cheap says that a program needs tsover.

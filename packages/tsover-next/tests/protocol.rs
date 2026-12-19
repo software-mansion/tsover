@@ -169,7 +169,8 @@ fn a_stalled_compiler_does_not_keep_a_watcher_alive() {
         let mut child = Command::new(BINARY)
             .arg("tsc")
             .args(args)
-            .current_dir(fixture("plain"))
+            // Its legacy lib entry has tsover watch, not the stock compiler.
+            .current_dir(fixture("operators"))
             .env("TSOVER_TSC", &exe)
             .env("TSOVER_CACHE_DIR", &cache)
             .stdin(Stdio::piped())
