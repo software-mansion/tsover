@@ -602,3 +602,82 @@ export const result = { xs, i };
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+/// Every kind of compound assignment target, with receivers and keys that
+/// log their evaluation, in every kind of statement position.
+const TARGETS: &str = "'use tsover';
+export const log: string[] = [];
+function note<T>(what: string, value: T): T { log.push(what); return value; }
+class Box {
+  #p = 1;
+  n = 1;
+  get g() { log.push('get g'); return this.n; }
+  set g(value: number) { log.push(`set g ${value}`); this.n = value; }
+  bump(other: () => Box) { other().#p += 2; this.#p *= 3; (other().#p) -= 1; other().#p! **= 2; return this.#p; }
+}
+const box = new Box();
+const boxes = { inner: box, get current() { log.push('current'); return box; } };
+const xs = [1, 2, 3];
+let i = 0;
+let n = 1;
+n += 1; (n) += 1; n! += 1; (n as number) += 1; (<number>n) += 1;
+box.n += 1; box.g += 1; (box).n -= 1; box['n'] += 1;
+boxes.current.n += 1; boxes.current.g *= 2;
+note('o', box).n += 1; note('o', box)['n'] -= 1; note('o', xs)[note('k', 0)] **= 2;
+(note('o', box).n) += 3; (note('o', box)['n']) += 3; (note('o', box)[note('k', 'n')]) += 3;
+((note('o', box)).n) += 1;
+note('o', box).n! += 2; (note('o', box).g as number) += 2; (note('o', box)['g'] satisfies number) %= 5; (<number>note('o', box).n) /= 2;
+note('o', boxes).current.g -= 1; note('o', { a: { b: box } }).a.b.n += 1;
+xs[i++] += 10; xs[(i++, 0)] += 1; xs[note('k', 1)] += 1; xs[i++, 2] += 7;
+class Base { get q() { log.push('super get'); return 2; } set q(value: number) { log.push(`super set ${value}`); } }
+class Derived extends Base { bump() { super.q += 1; super['q'] -= 1; super[note('k', 'q')] *= 3; } }
+new Derived().bump();
+if (n < 0) xs[i++] += 2; else xs[note('k', 2)] += 1;
+if (n < 0) note('o', box).n += 2;
+for (let j = 0; j < 1; j++) note('o', xs)[j] += 5;
+while (n < 0) xs[i++] += 1;
+do note('o', box).n -= 1; while (n < 0);
+label: xs[i++] += 0;
+xs[i] += 1
+;(note('o', box)).n += 1
+const used = (note('o', box).n += 100);
+const chained = note('o', box).n += note('o', box).n *= 2;
+export const result = { n, xs, i, box: box.n, used, chained, private: box.bump(() => note('o', box)) };
+";
+
+/// The runtime rewrite of a compound assignment evaluates each part of any
+/// target once, and inserts no statement, so that it runs like stock's emit.
+#[test]
+fn every_kind_of_compound_target_runs_like_stock() {
+    let options = options_with("");
+    let files = [
+        ("main.ts", TARGETS),
+        ("tsconfig.json", options.as_str()),
+        ("package.json", "{ \"type\": \"module\" }"),
+    ];
+    let ours = project("runtime-targets/ours", &files);
+    let stock = project("runtime-targets/stock", &files);
+    let output = tsover(&["-p", ".", "--rewriteOperators"], &ours);
+    assert_eq!(output.stdout, "");
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    let stock_output = run(&common::stock_tsc(), &["-p", "."], &stock);
+    assert_eq!(stock_output.stdout, "");
+    let javascript = fs::read_to_string(ours.join("out").join("main.js")).unwrap();
+    assert!(javascript.contains("__tsover_add"), "{javascript}");
+    let script = "import 'tsover-runtime'; const { log, result } = await import('./out/main.js'); console.log(JSON.stringify({ log, result }));";
+    let outcome = |directory: &Path| {
+        let run = Command::new("node")
+            .args(["--input-type=module", "-e", script])
+            .current_dir(directory)
+            .output()
+            .expect("node is available");
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&run.stdout).trim(),
+            String::from_utf8_lossy(&run.stderr)
+        )
+    };
+    let expected = outcome(&stock);
+    assert!(expected.starts_with("{\"log\""), "{expected}");
+    assert_eq!(outcome(&ours), expected, "{javascript}");
+}

@@ -12,9 +12,9 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget,
     BinaryExpression, BindingPattern, CallExpression, Directive, Expression, ExpressionStatement,
-    ForStatement, ForStatementInit, Function, LogicalExpression, Program, SequenceExpression,
-    TSEnumDeclaration, TSEnumMemberName, TSSatisfiesExpression, TSType, VariableDeclaration,
-    VariableDeclarationKind,
+    ForStatement, ForStatementInit, Function, LogicalExpression, MemberExpression, Program,
+    SequenceExpression, TSEnumDeclaration, TSEnumMemberName, TSSatisfiesExpression, TSType,
+    VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_ast::AstKind;
 use oxc_ast_visit::{walk, Visit};
@@ -382,17 +382,6 @@ fn is_reference(expression: &Expression<'_>) -> bool {
     )
 }
 
-/// Reads that yield the same value when evaluated twice in a row.
-fn is_stable_reference(expression: &Expression<'_>) -> bool {
-    match strip_parentheses(expression) {
-        Expression::Identifier(_) | Expression::ThisExpression(_) => true,
-        Expression::StaticMemberExpression(member) => {
-            !member.optional && is_stable_reference(&member.object)
-        }
-        _ => false,
-    }
-}
-
 /// `entityNameToString` of an operand, if it is an entity name expression:
 /// an identifier, or a property access chain on one.
 fn entity_name(expression: &Expression<'_>) -> Option<String> {
@@ -512,17 +501,38 @@ enum Twin {
 }
 
 /// How a compound assignment's target is evaluated once at runtime.
-enum TargetShape<'e, 'a> {
-    /// A variable, or a member of a value that can be read twice.
+enum TargetShape {
+    /// A variable, or a member of a variable, `this` or `super` by a key
+    /// that reads the same twice: the target is written out again.
     Repeatable,
-    /// `o.p` / `o.#p`: the `.` and the property name.
-    Property { dot: Range<u32>, name: Range<u32> },
-    /// `o[k]`, or `super[k]` without an object.
-    Element {
-        object: Option<&'e Expression<'a>>,
-        open: Range<u32>,
-        close: Range<u32>,
+    /// `o.p` / `o.#p` of any other object: where the object is, and `.p`.
+    Property {
+        object: Range<u32>,
+        property: String,
     },
+    /// `o[k]` with any other object or key, or `super[k]` (no object).
+    Element {
+        object: Option<Range<u32>>,
+        key: Range<u32>,
+    },
+}
+
+/// The member a compound assignment's target names under parentheses and
+/// type assertions, if it names one.
+fn target_member<'e, 'a>(target: &'e AssignmentTarget<'a>) -> Option<&'e MemberExpression<'a>> {
+    let inner = match target {
+        AssignmentTarget::TSAsExpression(it) => &it.expression,
+        AssignmentTarget::TSSatisfiesExpression(it) => &it.expression,
+        AssignmentTarget::TSNonNullExpression(it) => &it.expression,
+        AssignmentTarget::TSTypeAssertion(it) => &it.expression,
+        _ => return target.as_member_expression(),
+    };
+    strip_outer(inner).as_member_expression()
+}
+
+fn span_range(expression: &Expression<'_>) -> Range<u32> {
+    let span = expression.span();
+    span.start..span.end
 }
 
 const SIDE_EFFECT_FREE_COMMA: &str =
@@ -868,8 +878,11 @@ impl<'s> Collector<'s> {
             names: [name, entity_name(&expression.right)],
             syntactic,
         };
+        // A call in place of a statement that starts with the target would
+        // start with a parenthesis, which may continue the line before. A
+        // `void` in front cannot, and keeps the statement one statement.
         let guard = if self.statements.contains(&expression.span.start) {
-            ";"
+            "void "
         } else {
             ""
         };
@@ -919,16 +932,17 @@ impl<'s> Collector<'s> {
                     self.push(right.end, 0, EditKind::Suffix, EditText::text(")"));
                 }
             }
-            TargetShape::Property { dot, name } => {
+            TargetShape::Property { object, property } => {
                 // `o.p += v` becomes a call that evaluates `o`, reads the
                 // property, then evaluates `v`, like the operator does.
-                let property = format!(".{}", &self.source[name.start as usize..name.end as usize]);
+                // Parentheses and assertions around the target go away.
                 let head = format!(
                     "{guard}((__tsover_o, __tsover_r = __tsover_o{property}) => (__tsover_v) => __tsover_o{property} = "
                 );
+                let start = expression.span.start;
                 let sequence = self.push(
-                    expression.span.start,
-                    0,
+                    start,
+                    object.start - start,
                     EditKind::Prefix,
                     EditText::text(format!("{head}{helper}(__tsover_r, __tsover_v))(")),
                 );
@@ -938,36 +952,27 @@ impl<'s> Collector<'s> {
                     offset: head.len() as u32 + callee_offset,
                 };
                 self.collected.rewrites.push(pending);
-                self.replace(dot, "");
-                self.replace(name, "");
-                self.replace(token, ")(");
+                self.replace(object.end..token.end, ")(");
                 self.push(right.end, 0, EditKind::Suffix, EditText::text(")"));
             }
-            TargetShape::Element {
-                object,
-                open,
-                close,
-            } => {
-                let (params, object_name) = if object.is_some() {
-                    ("__tsover_o, __tsover_k", "__tsover_o")
-                } else {
-                    ("__tsover_k", "super")
+            TargetShape::Element { object, key } => {
+                // The key is passed in parentheses of its own: it may be a
+                // comma expression.
+                let (params, object_name, first) = match &object {
+                    Some(object) => ("__tsover_o, __tsover_k", "__tsover_o", object.start),
+                    // `super` itself is no value to pass: the call replaces it.
+                    None => ("__tsover_k", "super", key.start),
                 };
                 let head = format!(
                     "{guard}(({params}, __tsover_r = {object_name}[__tsover_k]) => (__tsover_v) => {object_name}[__tsover_k] = "
                 );
                 let start = expression.span.start;
-                // `super` itself is no value to pass: the call replaces it.
-                let replaced = if object.is_some() {
-                    0
-                } else {
-                    open.start - start
-                };
+                let open = if object.is_some() { "" } else { "(" };
                 let sequence = self.push(
                     start,
-                    replaced,
+                    first - start,
                     EditKind::Prefix,
-                    EditText::text(format!("{head}{helper}(__tsover_r, __tsover_v))(")),
+                    EditText::text(format!("{head}{helper}(__tsover_r, __tsover_v))({open}")),
                 );
                 pending.callee = Inserted {
                     sequence,
@@ -975,66 +980,59 @@ impl<'s> Collector<'s> {
                     offset: head.len() as u32 + callee_offset,
                 };
                 self.collected.rewrites.push(pending);
-                self.replace(open, if object.is_some() { ", " } else { "" });
-                self.replace(close, "");
-                self.replace(token, ")(");
+                if let Some(object) = object {
+                    self.replace(object.end..key.start, ", (");
+                }
+                self.replace(key.end..token.end, "))(");
                 self.push(right.end, 0, EditKind::Suffix, EditText::text(")"));
             }
         }
     }
 
     /// How a compound assignment's target can be evaluated once at runtime.
-    fn target_shape<'e, 'a>(&self, target: &'e AssignmentTarget<'a>) -> TargetShape<'e, 'a> {
-        match target {
-            AssignmentTarget::StaticMemberExpression(member)
-                if !is_stable_reference(&member.object)
-                    && !matches!(member.object, Expression::Super(_)) =>
-            {
-                let property = member.property.span;
-                match self.find_token(member.object.span().end, property.start, ".") {
-                    Some(dot) => TargetShape::Property {
-                        dot,
-                        name: property.start..property.end,
-                    },
-                    None => TargetShape::Repeatable,
-                }
-            }
-            AssignmentTarget::PrivateFieldExpression(member)
-                if !is_stable_reference(&member.object) =>
-            {
-                let field = member.field.span;
-                match self.find_token(member.object.span().end, field.start, ".") {
-                    Some(dot) => TargetShape::Property {
-                        dot,
-                        name: field.start..field.end,
-                    },
-                    None => TargetShape::Repeatable,
-                }
-            }
-            AssignmentTarget::ComputedMemberExpression(member) => {
+    /// Reading a variable has no effects, but reading any member may run a
+    /// getter, and calls or increments in a key must not run twice.
+    fn target_shape(&self, target: &AssignmentTarget<'_>) -> TargetShape {
+        let Some(member) = target_member(target) else {
+            return TargetShape::Repeatable;
+        };
+        let object = member.object();
+        let is_super = matches!(object, Expression::Super(_));
+        let stable = is_super
+            || matches!(
+                strip_outer(object),
+                Expression::Identifier(_) | Expression::ThisExpression(_)
+            );
+        let text = |span: Span| self.source[span.start as usize..span.end as usize].to_string();
+        match member {
+            MemberExpression::ComputedMemberExpression(member) => {
                 let key = &member.expression;
-                let simple_key = matches!(
-                    strip_parentheses(key),
+                let simple_key = match strip_parentheses(key) {
                     Expression::Identifier(_)
-                        | Expression::NumericLiteral(_)
-                        | Expression::StringLiteral(_)
-                );
-                let is_super = matches!(member.object, Expression::Super(_));
-                if !is_super && simple_key && is_stable_reference(&member.object) {
-                    return TargetShape::Repeatable;
-                }
-                let open = self.find_token(member.object.span().end, key.span().start, "[");
-                let close = self.find_token(key.span().end, member.span.end, "]");
-                match (open, close) {
-                    (Some(open), Some(close)) => TargetShape::Element {
-                        object: (!is_super).then_some(&member.object),
-                        open,
-                        close,
-                    },
-                    _ => TargetShape::Repeatable,
+                    | Expression::NumericLiteral(_)
+                    | Expression::StringLiteral(_)
+                    | Expression::BigIntLiteral(_) => true,
+                    Expression::TemplateLiteral(template) => template.expressions.is_empty(),
+                    _ => false,
+                };
+                if stable && simple_key {
+                    TargetShape::Repeatable
+                } else {
+                    TargetShape::Element {
+                        object: (!is_super).then(|| span_range(object)),
+                        key: span_range(key),
+                    }
                 }
             }
-            _ => TargetShape::Repeatable,
+            _ if stable => TargetShape::Repeatable,
+            MemberExpression::StaticMemberExpression(member) => TargetShape::Property {
+                object: span_range(object),
+                property: format!(".{}", text(member.property.span)),
+            },
+            MemberExpression::PrivateFieldExpression(member) => TargetShape::Property {
+                object: span_range(object),
+                property: format!(".{}", text(member.field.span)),
+            },
         }
     }
 
@@ -2149,11 +2147,16 @@ mod tests {
 
     #[test]
     fn super_element_targets_pass_only_the_key() {
-        // A statement that starts with a parenthesis gets a semicolon in
-        // front, which a statement without one before it would need.
+        // A statement that would start with a parenthesis starts with `void`
+        // instead, which no line before it can continue.
         assert_eq!(
             runtime("'use tsover';\nclass D extends B { m() { super[k()] -= 1; } }"),
-            "'use tsover';\nclass D extends B { m() { ;((__tsover_k, __tsover_r = super[__tsover_k]) => (__tsover_v) => super[__tsover_k] = __tsover_sub(__tsover_r, __tsover_v))(k() )( 1); } }"
+            "'use tsover';\nclass D extends B { m() { void ((__tsover_k, __tsover_r = super[__tsover_k]) => (__tsover_v) => super[__tsover_k] = __tsover_sub(__tsover_r, __tsover_v))((k()))( 1); } }"
+        );
+        // An inserted semicolon would be the whole body of the `if`.
+        assert_eq!(
+            runtime("'use tsover';\nif (c) o()[k] += 1;"),
+            "'use tsover';\nif (c) void ((__tsover_o, __tsover_k, __tsover_r = __tsover_o[__tsover_k]) => (__tsover_v) => __tsover_o[__tsover_k] = __tsover_add(__tsover_r, __tsover_v))(o(), (k))( 1);"
         );
     }
 
@@ -2169,7 +2172,13 @@ mod tests {
     fn computed_targets_are_evaluated_once() {
         assert_eq!(
             runtime("'use tsover';\nm[(a + b).x] -= (c);"),
-            "'use tsover';\n;((__tsover_o, __tsover_k, __tsover_r = __tsover_o[__tsover_k]) => (__tsover_v) => __tsover_o[__tsover_k] = __tsover_sub(__tsover_r, __tsover_v))(m, (__tsover_add(a , b)).x )( (c));"
+            "'use tsover';\nvoid ((__tsover_o, __tsover_k, __tsover_r = __tsover_o[__tsover_k]) => (__tsover_v) => __tsover_o[__tsover_k] = __tsover_sub(__tsover_r, __tsover_v))(m, ((__tsover_add(a , b)).x))( (c));"
+        );
+        // A getter may return another object each time; parentheses and
+        // assertions around the target are no part of either argument.
+        assert_eq!(
+            runtime("'use tsover';\nx = (o.p['n']!) += 3;"),
+            "'use tsover';\nx = ((__tsover_o, __tsover_k, __tsover_r = __tsover_o[__tsover_k]) => (__tsover_v) => __tsover_o[__tsover_k] = __tsover_add(__tsover_r, __tsover_v))(o.p, ('n'))( 3);"
         );
     }
 
