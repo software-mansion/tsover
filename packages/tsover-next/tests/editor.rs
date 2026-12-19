@@ -1905,3 +1905,34 @@ fn unchecked_javascript_answers_like_the_stock_server() {
     }
     pair.same("textDocument/documentSymbol", document);
 }
+
+#[test]
+fn string_operands_are_neither_renamed_nor_completed() {
+    // Rewritten, a string operand is an argument whose parameter type would
+    // suggest it and rename it as a string literal type.
+    let text = "'use tsover';\nlet a = 1; a + \"foo\"; let x = \"foo\"; a + ('foo'); x += `foo`;\n";
+    let mut pair = Pair::open(&fixture("editor"), "unsaved-strings.ts", text, json!({}));
+    let line = text.lines().nth(1).unwrap();
+    for character in 0..=line.len() as u32 {
+        let at = pair.at(1, character);
+        let mut rename = at.clone();
+        rename["newName"] = json!("bar");
+        for (method, params) in [
+            ("textDocument/prepareRename", at.clone()),
+            ("textDocument/rename", rename),
+        ] {
+            let (tsover, _) = pair.tsover.exchange(method, params.clone());
+            let (stock, _) = pair.stock.exchange(method, params);
+            assert_eq!(
+                (tsover.get("result"), tsover.get("error")),
+                (stock.get("result"), stock.get("error")),
+                "{method} at {character}"
+            );
+        }
+        // The lists elsewhere hold tsover's globals; inside a string there
+        // is none.
+        let (tsover, stock) = pair.ask("textDocument/completion", at);
+        assert_eq!(tsover.is_null(), stock.is_null(), "at {character}");
+        assert!(!tsover.to_string().contains("\"foo\""), "at {character}");
+    }
+}

@@ -2619,6 +2619,70 @@ fn operator_token_at(document: &Document, position: Position) -> Option<&transfo
         .rewrite_at_token(document.offset(position))
 }
 
+/// The string literal, quotes included, that an operand of a rewritten
+/// operator is, within any parentheses: `"foo"`, `'foo'` or a template
+/// without substitutions.
+fn string_operand(text: &str, operand: &std::ops::Range<u32>) -> Option<std::ops::Range<u32>> {
+    let mut literal = text.get(operand.start as usize..operand.end as usize)?;
+    let mut start = operand.start as usize;
+    loop {
+        let trimmed = literal.trim_start();
+        start += literal.len() - trimmed.len();
+        literal = trimmed.trim_end();
+        match literal
+            .strip_prefix('(')
+            .and_then(|inner| inner.strip_suffix(')'))
+        {
+            Some(inner) => {
+                start += 1;
+                literal = inner;
+            }
+            None => break,
+        }
+    }
+    let quote = literal.chars().next()?;
+    let closed = literal.len() >= 2 && literal.ends_with(quote);
+    let plain = match quote {
+        '"' | '\'' => true,
+        '`' => !literal.contains("${"),
+        _ => false,
+    };
+    (closed && plain).then(|| start as u32..(start + literal.len()) as u32)
+}
+
+/// What the stock server answers about a string literal the user wrote as
+/// an operand, which nothing gives a type: it cannot be renamed, and inside
+/// it nothing is completed. Rewritten, it is an argument of a helper call,
+/// whose parameter suggests and renames it as a string literal type.
+fn about_a_string_operand(
+    document: &Document,
+    method: &str,
+    position: Position,
+    id: &Value,
+) -> Option<Value> {
+    let output = document.transformed.as_ref()?;
+    let offset = document.offset(position);
+    let literal = output.rewrites.iter().find_map(|rewrite| {
+        [&rewrite.site.left, &rewrite.site.right]
+            .into_iter()
+            .filter_map(|operand| string_operand(&document.text, operand))
+            .find(|literal| literal.start <= offset && offset <= literal.end)
+    })?;
+    let nothing = json!({ "jsonrpc": "2.0", "id": id, "result": null });
+    match method {
+        "textDocument/prepareRename" => Some(error_with(
+            id.clone(),
+            REQUEST_FAILED,
+            "You cannot rename this element.",
+        )),
+        "textDocument/rename" => Some(nothing),
+        "textDocument/completion" if literal.start < offset && offset < literal.end => {
+            Some(nothing)
+        }
+        _ => None,
+    }
+}
+
 /// Handles one message from the editor. Returns what to send on.
 fn from_client(state: &mut State, mut message: Value) -> Routed {
     let mut routed = Routed::default();
@@ -2885,6 +2949,13 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
     };
     let document = key.as_ref().and_then(|key| state.document(key));
     let rewritten = document.filter(|document| document.transformed.is_some());
+    let position = message.pointer("/params/position").and_then(as_position);
+    if let (Some(document), Some(position), Some(id)) = (rewritten, position, &id) {
+        if let Some(reply) = about_a_string_operand(document, &method, position, id) {
+            routed.client.push(reply);
+            return routed;
+        }
+    }
 
     if let (
         "textDocument/formatting"
@@ -4481,6 +4552,60 @@ mod tests {
                 source.replace("a + b * c", expected),
                 "{replacement}"
             );
+        }
+    }
+
+    #[test]
+    fn an_operand_replaced_by_the_server_keeps_apart_from_a_compact_operator() {
+        // `a+++c` reads as `a++ + c`, and `a//foo/` starts a comment.
+        for (source, replacement, expected) in [
+            ("const x = a+b;", "++c", "const x = a+ ++c;"),
+            (
+                "const x = a/b;",
+                "/foo/.source.length",
+                "const x = a/ /foo/.source.length;",
+            ),
+            ("const x = a-b;", "-c", "const x = a- -c;"),
+            ("const x = a*b;", "c", "const x = a*c;"),
+        ] {
+            let source = format!("'use tsover';\n{source}");
+            let uri = "file:///p/a.ts";
+            let replace = |state: &mut State, copies: usize| {
+                let document = &state.documents[&document_key(uri)];
+                let text = document.server_text();
+                // The operand, and then its copy in its second view.
+                let edits: Vec<Value> = [text.find("b , ").unwrap(), text.find("b satisfies").unwrap()]
+                    [..copies]
+                    .iter()
+                    .map(|&start| {
+                        let start = start as u32;
+                        json!({
+                            "range": range_json(document.server_position(start), document.server_position(start + 1)),
+                            "newText": replacement,
+                        })
+                    })
+                    .collect();
+                from_server(
+                    state,
+                    json!({ "jsonrpc": "2.0", "id": "s1", "method": "workspace/applyEdit", "params": {
+                        "edit": { "changes": { uri: edits } },
+                    } }),
+                )
+            };
+            let mut state = state_with(uri, &source);
+            let routed = replace(&mut state, 2);
+            let edits = &routed.client[0]["params"]["edit"]["changes"][uri];
+            assert_eq!(
+                apply_lsp(&source, edits),
+                format!("'use tsover';\n{expected}"),
+                "{replacement}"
+            );
+            // The operand alone, its copy left as it was: no edit of the
+            // user's text says what the server meant.
+            let mut state = state_with(uri, &source);
+            let routed = replace(&mut state, 1);
+            assert!(routed.client.is_empty(), "{replacement}: {routed:?}");
+            assert_eq!(routed.server[0]["result"]["applied"], false);
         }
     }
 
