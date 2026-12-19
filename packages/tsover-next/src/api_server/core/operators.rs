@@ -120,15 +120,33 @@ impl FilePair {
                     return Some(read);
                 }
             }
-            // The checker's unknown signature, which no node of the rewrite
-            // is sure to answer (see `Core::unknown_signature_stand_in`).
-            Role::Signature if self.rewrite_of(index).is_some() => return None,
+            Role::Signature if self.has_unknown_signature(index) => return None,
             Role::Scope => return self.enclosing_counterpart(index),
             _ => {}
         }
         self.pairing
             .rewritten_of(index)
             .or_else(|| self.token_stand_in(index))
+    }
+
+    /// Whether the user's node at `index` is a binary expression the
+    /// rewrite made something else of: an operator expression, now a call,
+    /// or an assignment whose value it reads through one. The stock checker
+    /// answers the unknown signature for a binary expression, which no node
+    /// of the rewrite is sure to answer (see
+    /// `Core::unknown_signature_stand_in`).
+    pub(super) fn has_unknown_signature(&self, index: u32) -> bool {
+        let is_binary = |tree: &Decoded, index: u32| {
+            tree.nodes
+                .get(index as usize)
+                .is_some_and(|node| node.kind == KIND_BINARY_EXPRESSION)
+        };
+        is_binary(&self.user.tree, index)
+            && (self.rewrite_of(index).is_some()
+                || !self
+                    .pairing
+                    .rewritten_of(index)
+                    .is_some_and(|rewritten| is_binary(&self.rewritten, rewritten)))
     }
 
     /// The node that answers for an operator token the rewrite dropped: the

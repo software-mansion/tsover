@@ -1536,14 +1536,16 @@ const cases = {
 
   // The signature of an operator expression where the file has no binary
   // expression of the checker's unknown signature: none at all, or only the
-  // assignment of a plain assignment statement, whose rewrite has one of
-  // its own. The stock checker answers the unknown signature, as for any
-  // binary.
+  // assignments the rewrite makes of a plain assignment, as a statement and
+  // where its value is used. The stock checker answers the unknown
+  // signature for any binary expression: the operator's (described), and
+  // every other one's (whether it is the unknown signature).
   async 'lone-operator-signature'() {
     const seen = [];
     for (const text of [
       "'use tsover';\nlet y = 1;\nexport const z = y + 2;\n",
       "'use tsover';\nlet x = 0;\nlet a = 1;\nx = a + 1;\n",
+      "'use tsover';\nlet x = 0;\nlet a = 1;\nexport const used = (x = a - 1);\n",
     ]) {
       seen.push(
         await run(
@@ -1558,10 +1560,17 @@ const cases = {
                 signature.parameters.length,
                 await typeText(checker, await checker.getReturnTypeOfSignature(signature)),
               ];
+            const unknown = [];
+            for (const node of nodes(sourceFile, BINARY)) {
+              unknown.push(
+                await checker.isUnknownSignature(await checker.getResolvedSignature(node)),
+              );
+            }
             return [
               await describe(await checker.getResolvedSignature(binary)),
               await describe(await checker.getSignatureFromDeclaration(binary)),
               await typeText(checker, await checker.getContextualTypeForArgumentAtIndex(binary, 0)),
+              unknown,
             ];
           },
           { text },

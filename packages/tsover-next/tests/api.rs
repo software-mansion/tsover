@@ -1183,13 +1183,15 @@ fn operator_expressions_have_no_helper_signature() {
 }
 
 /// The same where the file has no binary expression of the unknown
-/// signature: none at all, or only the assignment a statement's rewrite
-/// makes.
+/// signature: none at all, or only the assignments the rewrite makes of a
+/// plain assignment; and every other binary expression has it too.
 #[test]
 fn lone_operator_expressions_have_the_unknown_signature() {
     let seen = same_as_stock("lone-operator-signature", &MODES);
     for file in seen.as_array().unwrap() {
         assert_eq!(file[0], json!([true, "(): any", null, 0, "any"]));
+        let unknown = file[3].as_array().unwrap();
+        assert!(unknown.iter().all(|is| *is == json!(true)), "{file}");
     }
 }
 

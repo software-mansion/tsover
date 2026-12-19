@@ -343,19 +343,16 @@ impl Core {
         if by_original.is_empty() {
             return Ok(());
         }
-        // The signature of an operator expression, which the helper file
-        // answers for.
+        // The unknown signature, which the helper file answers for.
         let signature = operators::role(method, "location");
-        let operator = params
+        let unknown = params
             .get("location")
             .and_then(Value::as_str)
             .and_then(parse_handle)
-            .and_then(|handle| by_original.get(&handle.file)?.rewrite_of(handle.index))
-            .is_some();
+            .and_then(|handle| Some((by_original.get(&handle.file)?, handle.index)))
+            .is_some_and(|(pair, index)| pair.has_unknown_signature(index));
         let stand_in = match signature {
-            Role::Signature if operator => {
-                Some(self.unknown_signature_stand_in(up, snap, project)?)
-            }
+            Role::Signature if unknown => Some(self.unknown_signature_stand_in(up, snap, project)?),
             _ => None,
         };
         fn counterpart(
@@ -380,7 +377,7 @@ impl Core {
                 return Ok(());
             };
             if let Some(stand_in) = stand_in
-                .filter(|_| role == Role::Signature && pair.rewrite_of(parsed.index).is_some())
+                .filter(|_| role == Role::Signature && pair.has_unknown_signature(parsed.index))
             {
                 *text = stand_in.to_string();
                 return Ok(());
