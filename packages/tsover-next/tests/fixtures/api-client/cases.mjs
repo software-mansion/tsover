@@ -160,6 +160,9 @@ function watch(api, see) {
 
 const isHelper = (symbolName) => symbolName.includes('tsover');
 
+/** The names of symbols, null for none. */
+const symbolNames = (found) => found.map((symbol) => symbol?.name ?? null);
+
 /** A file whose one operator is rewritten, with nothing to import. */
 const ROOTED = "'use tsover'; let a = 1; let x = 0; x = a + 1;\n";
 
@@ -1626,7 +1629,6 @@ const cases = {
           text.indexOf('after'),
         ];
         const types = async (found) => Promise.all(found.map((type) => typeText(checker, type)));
-        const symbols = (found) => found.map((symbol) => symbol?.name ?? null);
         return {
           one: [
             await typeText(checker, await checker.getTypeAtLocation(asked[0])),
@@ -1634,8 +1636,8 @@ const cases = {
           ],
           types: await types(await checker.getTypeAtLocation(asked)),
           atPositions: await types(await checker.getTypeAtPosition(file, positions)),
-          symbols: symbols(await checker.getSymbolAtLocation(asked)),
-          symbolsAt: symbols(await checker.getSymbolAtPosition(file, positions)),
+          symbols: symbolNames(await checker.getSymbolAtLocation(asked)),
+          symbolsAt: symbolNames(await checker.getSymbolAtPosition(file, positions)),
           diagnostics: (await program.getSemanticDiagnostics(file)).map((d) => [
             d.code,
             d.pos,
@@ -1657,16 +1659,16 @@ const cases = {
       seen.push(
         await run(
           async (snapshot, { languageService }) => {
-            const names = [];
+            const helpers = [];
             for (const includeSymbol of [false, true]) {
               const completions = await languageService.getCompletionsAtPosition(
                 file,
                 text.length,
                 { includeSymbol },
               );
-              names.push(completions.entries.map((e) => e.name).filter(isHelper));
+              helpers.push(completions.entries.map((e) => e.name).filter(isHelper));
             }
-            return names;
+            return helpers;
           },
           { text, extra: { prepareAutoImports: file } },
         ),

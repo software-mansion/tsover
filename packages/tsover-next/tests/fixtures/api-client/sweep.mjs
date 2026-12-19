@@ -807,6 +807,9 @@ const isOperatorType = (program, key, stock, tsover) =>
     /^\S+( \d)? (type|signature) /.test(key) ||
     key === 'getSemanticDiagnostics');
 
+/** Whether `list` has an item equal to `item`. */
+const has = (list, item) => list.some((known) => JSON.stringify(known) === JSON.stringify(item));
+
 /**
  * Whether, in the program whose operators work on views, the stock server
  * answers less than tsover only because an operator is an error there and
@@ -819,7 +822,6 @@ const knowsLess = (program, key, stock, tsover) => {
   if (!program.views) return false;
   if (stock === undefined || ['null', '[]', '[[],[]]'].includes(stock)) return true;
   if (key.startsWith('isValidPropertyAccess ')) return stock === 'true';
-  const has = (list, item) => list.some((known) => JSON.stringify(known) === JSON.stringify(item));
   if (key.startsWith('getReferencesToSymbolInFile ')) {
     const more = JSON.parse(tsover);
     return JSON.parse(stock).every((reference) => has(more, reference));
