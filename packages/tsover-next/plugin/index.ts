@@ -7,12 +7,7 @@ import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, extname, isAbsolute, join, parse, relative } from 'node:path';
 import { minimatch } from 'minimatch';
-import {
-  createUnplugin,
-  type UnpluginFactory,
-  type UnpluginInstance,
-  type UnpluginOptions,
-} from 'unplugin';
+import { createUnplugin, type UnpluginFactory, type UnpluginOptions } from 'unplugin';
 import { findBinary } from './binary.ts';
 import {
   TransformClient,
@@ -22,6 +17,8 @@ import {
   type SourceMap,
 } from './client.ts';
 import { compose } from './compose.ts';
+import { type ScriptBlock, svelteScripts } from './svelte.ts';
+import { sourceScripts, type VueCompiler, type VueParse, vueParser } from './vue.ts';
 import type { LoaderOptions } from './loader.ts';
 import type {
   EsbuildPlugin,
@@ -134,8 +131,11 @@ interface Rewritten {
   map: SourceMap;
 }
 
-/** How a bundler loads a module, in the transform server's terms. */
-type Loading = Pick<Request, 'moduleKind' | 'typeOnlyEsm'>;
+/**
+ * How a bundler loads a module, in the transform server's terms, and, for a
+ * component, which part of it is a script in which language.
+ */
+type Loading = Pick<Request, 'moduleKind' | 'typeOnlyEsm' | 'lang' | 'block' | 'bound'>;
 
 /** What every bundler's adapter shares. */
 interface Core {
@@ -155,6 +155,8 @@ interface Core {
   ): Promise<Rewritten | null>;
   /** Stops the transform server until the next rewrite. */
   close(): void;
+  /** Where the project is, which relative patterns are relative to. */
+  root: string;
 }
 
 function core(options: TsOverPluginOptions): Core {
@@ -215,20 +217,41 @@ function core(options: TsOverPluginOptions): Core {
     return { code: answer.code, map: answer.map };
   };
 
-  return { transformInclude, excluded, rewrite, close: () => client.close() };
+  return { transformInclude, excluded, rewrite, close: () => client.close(), root };
 }
 
 let instances = 0;
 
 /**
- * Factory function for creating the tsover unplugin. The esbuild plugin is
- * {@link esbuildPlugin}, not unplugin's.
+ * The plugin for each bundler unplugin has an adapter for. Declared here
+ * rather than as unplugin's `UnpluginInstance`, whose declarations take in
+ * those of every bundler unplugin supports, some of which no project has
+ * installed (`@farmfe/core`, `unloader`).
  */
-export const unpluginFactory: UnpluginFactory<TsOverPluginOptions | undefined> = (
+export interface TsOverUnplugin {
+  vite(options?: TsOverPluginOptions): RollupLikePlugin;
+  rollup(options?: TsOverPluginOptions): RollupLikePlugin;
+  rolldown(options?: TsOverPluginOptions): RollupLikePlugin;
+  webpack(options?: TsOverPluginOptions): WebpackLikePlugin;
+  rspack(options?: TsOverPluginOptions): WebpackLikePlugin;
+  /** unplugin's esbuild adapter. {@link esbuildPlugin} is tsover's. */
+  esbuild(options?: TsOverPluginOptions): EsbuildPlugin;
+}
+
+/**
+ * The factory `createUnplugin` takes, declared without unplugin's types
+ * for the same reason as {@link TsOverUnplugin}.
+ */
+export type TsOverUnpluginFactory = (
+  options: TsOverPluginOptions | undefined,
+  meta: { framework: string },
+) => { name: string; enforce?: 'pre' | 'post' };
+
+const factory: UnpluginFactory<TsOverPluginOptions | undefined> = (
   options = {},
   meta,
 ): UnpluginOptions => {
-  const { transformInclude, excluded, rewrite, close } = core(options);
+  const { transformInclude, excluded, rewrite, close, root } = core(options);
   const plugin: UnpluginOptions = {
     name: 'tsover',
     enforce: 'pre',
@@ -243,9 +266,12 @@ export const unpluginFactory: UnpluginFactory<TsOverPluginOptions | undefined> =
     // these bundlers get a loader that composes.
     const ident = `tsover-${++instances}`;
     const loader = loaderPath();
+    const component = vueLoaderComponents(components(rewrite, root));
     const loaderOptions: LoaderOptions = {
       async transform(code, id, map, moduleType, warn) {
-        const result = await rewrite(code, id, { moduleKind: webpackModuleKind(moduleType) }, warn);
+        const result = isComponent(fileOf(id))
+          ? await component(code, id, warn)
+          : await rewrite(code, id, { moduleKind: webpackModuleKind(moduleType) }, warn);
         return result && { code: result.code, map: compose(result.map, map) };
       },
     };
@@ -254,9 +280,9 @@ export const unpluginFactory: UnpluginFactory<TsOverPluginOptions | undefined> =
         enforce: 'pre',
         use(data: { resource?: string | null; resourceQuery?: string }) {
           const id = data.resource ? data.resource + (data.resourceQuery ?? '') : undefined;
-          return id !== undefined && transformInclude(id)
-            ? [{ loader, ident, options: loaderOptions }]
-            : [];
+          const included =
+            id !== undefined && (isComponent(fileOf(id)) ? !excluded(id) : transformInclude(id));
+          return included ? [{ loader, ident, options: loaderOptions }] : [];
         },
       });
     }) as never;
@@ -266,22 +292,35 @@ export const unpluginFactory: UnpluginFactory<TsOverPluginOptions | undefined> =
     // transform keeps one with only type-only imports an ES module.
     const loading: Loading = { moduleKind: 'esm', typeOnlyEsm: true };
     let serving = false;
+    const component = components(rewrite, root);
+    const report = onceEach();
+    const compiler = (): VueCompiler => (serving ? 'vite serve' : 'vite build');
     plugin.vite = {
       configResolved(config) {
         serving = config.command === 'serve';
       },
+      // plugin-vue tells what an edit changed by comparing the component as
+      // it compiled it, which is the rewrite, with the file as it reads it.
+      handleHotUpdate(context) {
+        if (!context.file.endsWith('.vue') || excluded(context.file)) {
+          return;
+        }
+        const read = context.read;
+        context.read = async () => {
+          const code = await read();
+          return (await component(code, context.file, compiler(), () => {}))?.code ?? code;
+        };
+      },
     };
-    // Components are read only to say when a scope in them is not rewritten.
     plugin.transformInclude = (id) => (isComponent(id) ? !excluded(id) : transformInclude(id));
     plugin.transform = async function (code: string, id: string) {
-      if (isComponent(id)) {
-        const reason = unseenScope(code, fileOf(id), serving);
-        if (reason) {
-          this.warn(`[tsover] ${id}: its 'use tsover' scope is not rewritten: ${reason}`);
-        }
-        return null;
-      }
-      return rewrite(code, id, loading, (message) => this.warn(message));
+      const warnings: string[] = [];
+      const warn = (message: string) => warnings.push(message);
+      const result = isComponent(id)
+        ? await component(code, id, compiler(), warn)
+        : await rewrite(code, id, loading, warn);
+      report(id, warnings, (message) => this.warn(message));
+      return result;
     };
   }
   return plugin;
@@ -297,38 +336,128 @@ function isComponent(id: string): boolean {
 }
 
 /**
- * Why the code of a `'use tsover'` scope in a component never reaches
- * tsover as a module of its own, if it does not: its framework's plugin
- * compiles it inside its own transform, which runs after tsover's. Vite and
- * plugin-vue make a module of a `<script lang="ts">` block in a build, which
- * tsover rewrites; the dev server compiles it into the component instead.
- * Svelte compiles every script into the component, and Astro its
- * frontmatter (its `<script>` tags become modules of their own).
+ * Rewrites the scripts of a component that its framework's plugin compiles
+ * from the component's source into the component's own module, where tsover
+ * would otherwise not see them: Vue's (see ./vue.ts) and Svelte's (see
+ * ./svelte.ts), in the component's source, which tsover sees first. Each
+ * script is rewritten as a module of its own. Astro's frontmatter it does
+ * not, and says so.
  */
-function unseenScope(code: string, file: string, serving: boolean): string | undefined {
-  if (!code.includes('use tsover')) {
-    return undefined;
-  }
-  if (file.endsWith('.astro')) {
-    const frontmatter = /^\s*---([\s\S]*?)---/.exec(code)?.[1] ?? '';
-    return frontmatter.includes('use tsover')
-      ? 'Astro compiles the frontmatter into the component. Move the code into a module of its own.'
-      : undefined;
-  }
-  const unseen = [...code.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)].some(
-    ([, attributes = '', body = '']) =>
-      body.includes('use tsover') &&
-      !/\bsrc=/.test(attributes) &&
-      !(file.endsWith('.vue') && !serving && /\blang=["']tsx?["']/.test(attributes)),
-  );
-  if (!unseen) {
-    return undefined;
-  }
-  return file.endsWith('.vue')
-    ? serving
-      ? 'the Vite dev server compiles a Vue script block into the component, so only a build rewrites it. Move the code into a module of its own to have it rewritten here too.'
-      : 'Vite compiles a Vue script block without `lang="ts"` into the component. Give it `lang="ts"`.'
-    : 'Svelte compiles its scripts into the component. Move the code into a module of its own.';
+function components(rewrite: Core['rewrite'], root: string) {
+  let parseVue: VueParse | undefined | null = null;
+  // Every script these frameworks compile is an ES module.
+  const loading: Loading = { moduleKind: 'esm' };
+  return async (
+    code: string,
+    id: string,
+    compiler: VueCompiler,
+    warn: (message: string) => void,
+  ): Promise<Rewritten | null> => {
+    if (!code.includes('use tsover')) {
+      return null;
+    }
+    const file = fileOf(id);
+    const unseen = (reason: string) =>
+      warn(`[tsover] ${id}: its 'use tsover' scope is not rewritten: ${reason}`);
+    let blocks: ScriptBlock[];
+    if (file.endsWith('.vue')) {
+      parseVue ??= vueParser(root);
+      if (!parseVue) {
+        unseen('vue/compiler-sfc, which reads Vue components, is not installed.');
+        return null;
+      }
+      blocks = sourceScripts(parseVue(code, { filename: file }).descriptor, compiler);
+    } else if (file.endsWith('.svelte')) {
+      blocks = svelteScripts(code);
+    } else {
+      const frontmatter = /^\s*---([\s\S]*?)---/.exec(code)?.[1] ?? '';
+      if (frontmatter.includes('use tsover')) {
+        unseen(
+          'Astro compiles the frontmatter into the component. Move the code into a module of its own.',
+        );
+      }
+      // Astro's `<script>` tags become modules of their own.
+      return null;
+    }
+    let current = code;
+    let map: SourceMap | undefined;
+    // Where the blocks after a rewritten one have moved to.
+    let shift = 0;
+    for (const block of blocks) {
+      const start = block.start + shift;
+      const end = block.end + shift;
+      let sent = current;
+      if (block.misplaced) {
+        warn(
+          `[tsover] ${id}: 'use tsover' at the top of <script> is not a directive once Vue adds <script setup> to its module, so the operators it was meant for were not rewritten. Put it at the start of \`<script setup>\` or of a function instead.`,
+        );
+        sent = blank(current, block.misplaced[0] + shift, block.misplaced[1] + shift);
+      }
+      // An earlier script's imports are in the same module.
+      const bound = [...new Set(current.match(/\b__tsover_(?:add|sub|mul|div|pow|mod)\b/g))];
+      const request = {
+        ...loading,
+        lang: block.lang,
+        block: [start, end] as [number, number],
+        bound,
+      };
+      const result = await rewrite(sent, id, request, warn);
+      if (result) {
+        result.map.sourcesContent = [current];
+        map = map ? (compose(result.map, map) as SourceMap) : result.map;
+        shift += result.code.length - sent.length;
+        current = result.code;
+      }
+    }
+    return map ? { code: current, map } : null;
+  };
+}
+
+/**
+ * {@link components} for vue-loader, which compiles each block of a
+ * component from the source that the block's own request is given: every
+ * request of the component gets the same rewrite, made once, so that the
+ * blocks agree (vue-loader derives the component's id from it), and its
+ * warnings go with the component's main request alone.
+ */
+function vueLoaderComponents(component: ReturnType<typeof components>) {
+  const made = new Map<string, { code: string; result: Promise<Rewritten | null> }>();
+  return (code: string, id: string, warn: (message: string) => void) => {
+    const file = fileOf(id);
+    let last = made.get(file);
+    if (last?.code !== code) {
+      const main = file === id;
+      last = { code, result: component(code, file, 'vue-loader', main ? warn : () => {}) };
+      made.set(file, last);
+    }
+    return last.result;
+  };
+}
+
+/** `text` with spaces from `start` to `end`. */
+function blank(text: string, start: number, end: number): string {
+  return text.slice(0, start) + ' '.repeat(end - start) + text.slice(end);
+}
+
+/**
+ * Passes on the warnings of each module once, until they change. A dev
+ * server transforms a module again on every edit and every new request.
+ */
+function onceEach() {
+  const last = new Map<string, string>();
+  return (id: string, warnings: string[], warn: (message: string) => void) => {
+    // Vite marks a module requested again after an edit with `t=`.
+    const key = id.replace(/([?&])t=\d+&?/, '$1').replace(/[?&]$/, '');
+    const text = warnings.join('\n');
+    if (last.get(key) !== text) {
+      warnings.forEach(warn);
+    }
+    if (text) {
+      last.set(key, text);
+    } else {
+      last.delete(key);
+    }
+  };
 }
 
 /**
@@ -351,8 +480,10 @@ function esbuildAdapter(options: TsOverPluginOptions = {}): EsbuildPlugin {
         }
         const code = await readFile(args.path, 'utf8');
         const warnings: Array<{ text: string }> = [];
-        // esbuild takes both module kinds.
-        const result = await rewrite(code, args.path, {}, (text) => warnings.push({ text }));
+        // esbuild takes both module kinds, but a `require` of a module it
+        // leaves out of an ES module bundle throws.
+        const loading = { moduleKind: esbuildModuleKind(build.initialOptions.format) };
+        const result = await rewrite(code, args.path, loading, (text) => warnings.push({ text }));
         if (!result) {
           // Contents left unset: the next plugin, or esbuild, loads it.
           return warnings.length > 0 ? { warnings } : undefined;
@@ -384,9 +515,20 @@ const esbuildLoaders: Record<string, string> = {
   '.jsx': 'jsx',
 };
 
+/**
+ * The module kind of what esbuild writes, which is what a module that does
+ * not say how it loads others is best bound as.
+ */
+function esbuildModuleKind(format: string | undefined): ModuleKind | undefined {
+  if (format === 'esm') {
+    return 'esm';
+  }
+  return format === 'cjs' ? 'commonjs' : undefined;
+}
+
 /** The part of esbuild's plugin build object the plugin uses. */
 interface EsbuildBuild {
-  initialOptions: { loader?: Record<string, string> };
+  initialOptions: { loader?: Record<string, string>; format?: string };
   onLoad(
     options: { filter: RegExp; namespace?: string },
     callback: (args: { path: string; suffix?: string }) => Promise<object | undefined>,
@@ -419,19 +561,18 @@ function loaderPath(): string {
 }
 
 /**
- * Create the unplugin instance
+ * Factory function for creating the tsover unplugin. The esbuild plugin is
+ * {@link esbuildPlugin}, not unplugin's.
  */
-export const unplugin: UnpluginInstance<TsOverPluginOptions | undefined, false> =
-  createUnplugin(unpluginFactory);
+export const unpluginFactory: TsOverUnpluginFactory = factory as never;
 
-export const vitePlugin: (options?: TsOverPluginOptions) => RollupLikePlugin =
-  unplugin.vite as never;
-export const rollupPlugin: (options?: TsOverPluginOptions) => RollupLikePlugin =
-  unplugin.rollup as never;
+/** The unplugin instance. */
+export const unplugin: TsOverUnplugin = createUnplugin(factory) as never;
+
+export const vitePlugin: (options?: TsOverPluginOptions) => RollupLikePlugin = unplugin.vite;
+export const rollupPlugin: (options?: TsOverPluginOptions) => RollupLikePlugin = unplugin.rollup;
 export const rolldownPlugin: (options?: TsOverPluginOptions) => RollupLikePlugin =
-  unplugin.rolldown as never;
+  unplugin.rolldown;
 export const esbuildPlugin: (options?: TsOverPluginOptions) => EsbuildPlugin = esbuildAdapter;
-export const webpackPlugin: (options?: TsOverPluginOptions) => WebpackLikePlugin =
-  unplugin.webpack as never;
-export const rspackPlugin: (options?: TsOverPluginOptions) => WebpackLikePlugin =
-  unplugin.rspack as never;
+export const webpackPlugin: (options?: TsOverPluginOptions) => WebpackLikePlugin = unplugin.webpack;
+export const rspackPlugin: (options?: TsOverPluginOptions) => WebpackLikePlugin = unplugin.rspack;

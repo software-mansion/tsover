@@ -17,7 +17,7 @@
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire, SourceMap } from 'node:module';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
 
@@ -81,6 +81,98 @@ ${exportResult}
 ${print}
 `;
 
+/** A module that only computes `result`, for `main.ts` to require. */
+const library = (exportResult) => operators(exportResult).replace(print, '');
+const requireLibrary = `const { result } = require('./lib');\n${print}\n`;
+
+/** \`operators\` with JSX in it, built by esbuild. */
+const withJsx = (head) => `'use tsover';
+${head}
+${vec}
+const sum = new Vec(1, 2) + new Vec(3, 4);
+const seven = 7;
+const result = { plain: <p>{seven + 2}</p>, overloaded: [sum.x, sum.y] };
+${print}
+`;
+
+const vueMain = `import { createSSRApp, h } from 'vue';
+import { renderToString } from 'vue/server-renderer';
+import Widget, { Vec, plain } from './Widget.vue';
+
+const html = await renderToString(
+  createSSRApp({ render: () => h(Widget, { a: new Vec(1, 2), b: new Vec(3, 4) }) }),
+);
+const [x, y] = html.replace(/<[^>]*>/g, '').split(',').map(Number);
+const result = { plain: plain(7), overloaded: [x, y] };
+${print}
+`;
+
+/** A Vue component in TypeScript or JavaScript, whose setup may await. */
+const widget = (lang, awaits) => {
+  const ts = lang === 'ts';
+  const type = (text) => (ts ? text : '');
+  return `<script${type(' lang="ts"')}>
+'use tsover';
+export class Vec {
+${type('  x: number;\n  y: number;\n')}  constructor(x${type(': number')}, y${type(': number')}) {
+    this.x = x;
+    this.y = y;
+  }
+  [Symbol.operatorPlus](a${type(': Vec')}, b${type(': Vec')}) {
+    return new Vec(a.x + b.x, a.y + b.y);
+  }
+}
+export function plain(seven${type(': number')}) {
+  'use tsover';
+  return seven + 2;
+}
+</script>
+
+<script setup${type(' lang="ts"')}>
+'use tsover';
+const props = ${ts ? 'defineProps<{ a: Vec; b: Vec }>()' : 'defineProps({ a: Object, b: Object })'};
+${awaits ? 'await Promise.resolve();\n' : ''}const sum = props.a + props.b;
+</script>
+
+<template><p>{{ sum.x }},{{ sum.y }}</p></template>
+`;
+};
+
+/** A Svelte component in TypeScript or JavaScript, and what renders it. */
+function svelteFiles(lang) {
+  const type = (text) => (lang === 'ts' ? text : '');
+  return {
+    'main.ts': `import { render } from 'svelte/server';
+import Widget, { plain } from './Widget.svelte';
+import { Vec } from './vec';
+
+const { body } = render(Widget, { props: { a: new Vec(1, 2), b: new Vec(3, 4) } });
+const [x, y] = body.replace(/<[^>]*>/g, '').split(',').map(Number);
+const result = { plain: plain(7), overloaded: [x, y] };
+${print}
+`,
+    'vec.ts': `import 'tsover-runtime';
+${vec}
+export { Vec };
+`,
+    'Widget.svelte': `<script module${type(' lang="ts"')}>
+'use tsover';
+export function plain(seven${type(': number')}) {
+  return seven + 2;
+}
+</script>
+
+<script${type(' lang="ts"')}>
+'use tsover';
+let { a, b } = $props();
+const sum = $derived(a + b);
+</script>
+
+<p>{sum.x},{sum.y}</p>
+`,
+  };
+}
+
 const legacy = (loadRuntime) => `${loadRuntime}
 ${vec}
 const sum = __tsover_add(new Vec(1, 2), new Vec(3, 4));
@@ -91,8 +183,9 @@ ${print}
 
 /**
  * Each program: its kinds (a directory in a package of the given module
- * type, its files, its entry, and the output format), which bundlers build
- * which kinds (`ssr` after a kind is Vite's SSR build of it), what it
+ * type, its files, its entry, the output `format` if not the package's, and
+ * esbuild options of its own), which bundlers build which kinds (`ssr`
+ * after a kind is Vite's SSR build of it), Vite options of its own, what it
  * prints, and the substrings tsover's warnings must have, one each.
  */
 const programs = {
@@ -163,6 +256,116 @@ ${print}
       rspack: ['esm'],
     },
     expected: { ...expected, local: 'local' },
+  },
+  // Any use of the `exports` object makes CommonJS, and so does
+  // `module.exports` behind an ambient declaration, which only types it, or
+  // after an import that stripping erases. In a package that does not say
+  // its module type, so only the file's syntax tells.
+  exports: {
+    kinds: {
+      computed: {
+        format: 'cjs',
+        files: { 'main.ts': requireLibrary, 'lib.ts': library("exports['result'] = result;") },
+      },
+      assign: {
+        format: 'cjs',
+        files: {
+          'main.ts': requireLibrary,
+          'lib.ts': library('Object.assign(exports, { result });'),
+        },
+      },
+      ambient: {
+        format: 'cjs',
+        files: {
+          'main.ts': requireLibrary,
+          'lib.ts': library(
+            'declare const module: { exports: unknown };\nmodule.exports = { result };',
+          ),
+        },
+      },
+      'empty-import': {
+        format: 'cjs',
+        files: {
+          'main.ts': requireLibrary,
+          'lib.ts': library("import {} from './types';\nmodule.exports = { result };"),
+          'types.ts': types(),
+        },
+      },
+    },
+    builds: {
+      rolldown: ['computed', 'assign', 'ambient', 'empty-import'],
+      esbuild: ['computed', 'assign', 'ambient', 'empty-import'],
+      webpack: ['computed', 'assign', 'ambient', 'empty-import'],
+      rspack: ['computed', 'assign', 'ambient', 'empty-import'],
+    },
+    expected,
+  },
+  // A `require` the file tests for first is not CommonJS: the module runs
+  // as an ES module, where there is no `require`.
+  guard: {
+    kinds: {
+      esm: {
+        type: 'module',
+        files: {
+          'main.ts': operators('').replace(
+            "'use tsover';\n",
+            "'use tsover';\nif (typeof require !== 'undefined') require('node:path');\n",
+          ),
+        },
+      },
+    },
+    builds: { vite: ['esm ssr'], rollup: ['esm'], webpack: ['esm'] },
+    // As when it is installed from the registry rather than linked.
+    vite: { ssr: { external: ['tsover-runtime'] } },
+    expected,
+  },
+  // esbuild writing an ES module from a CommonJS package, with the runtime
+  // left to be imported: a file without module syntax of its own takes the
+  // output's module kind, or `require` would be esbuild's shim, which throws.
+  'esm-output': {
+    kinds: {
+      plain: {
+        type: 'commonjs',
+        files: { 'main.ts': operators('') },
+        format: 'esm',
+        esbuild: { external: ['tsover-runtime'] },
+      },
+      'classic-jsx': {
+        type: 'commonjs',
+        files: {
+          'main.tsx': withJsx("import { h } from './factory';"),
+          'factory.ts':
+            'export const h = (tag: string, props: unknown, child: unknown) => child;\n',
+        },
+        format: 'esm',
+        esbuild: { external: ['tsover-runtime'], jsxFactory: 'h' },
+      },
+      'automatic-jsx': {
+        type: 'commonjs',
+        files: {
+          'main.tsx': withJsx(''),
+          'node_modules/jsx-demo/package.json': '{ "type": "module" }\n',
+          'node_modules/jsx-demo/jsx-runtime.js':
+            'export const jsx = (tag, props) => props.children;\n',
+        },
+        format: 'esm',
+        esbuild: {
+          external: ['tsover-runtime'],
+          jsx: 'automatic',
+          jsxImportSource: 'jsx-demo',
+        },
+      },
+      'await-using': {
+        type: 'commonjs',
+        files: {
+          'main.ts': operators('await using held = { async [Symbol.asyncDispose]() {} };'),
+        },
+        format: 'esm',
+        esbuild: { external: ['tsover-runtime'] },
+      },
+    },
+    builds: { esbuild: ['plain', 'classic-jsx', 'automatic-jsx', 'await-using'] },
+    expected,
   },
   // Code compiled by the older fork calls the helpers as globals, which
   // importing tsover-runtime for its side effects installs.
@@ -260,58 +463,49 @@ ${print}
     plugins: { esbuild: () => [rawPlugin()] },
     expected: { raw: true },
   },
-  // Script blocks of a Vue component, which plugin-vue loads as modules of
-  // their own (`Widget.vue?vue&type=script&setup=true&lang.ts`). The
-  // directive at the top of `<script>` ends up after plugin-vue's imports,
-  // where it is not one, and tsover says so.
+  // Script blocks of a Vue component. plugin-vue makes a module of
+  // TypeScript ones in a build (`Widget.vue?vue&type=script&setup=true&lang.ts`),
+  // which tsover rewrites, and compiles JavaScript ones into the component,
+  // which tsover rewrites in its source. Where Vue puts `<script setup>`
+  // in the same module, a directive at the top of `<script>` is not one,
+  // and tsover says so; a top-level `await` in `<script setup>` makes the
+  // compiler put code of its own in front of its directive, which still is.
   vue: {
     kinds: {
-      esm: {
+      ts: { type: 'module', files: { 'main.ts': vueMain, 'Widget.vue': widget('ts', false) } },
+      'ts-await': {
         type: 'module',
-        files: {
-          'main.ts': `import { createSSRApp, h } from 'vue';
-import { renderToString } from 'vue/server-renderer';
-import Widget, { Vec, plain } from './Widget.vue';
-
-const html = await renderToString(
-  createSSRApp({ render: () => h(Widget, { a: new Vec(1, 2), b: new Vec(3, 4) }) }),
-);
-const [x, y] = html.replace(/<[^>]*>/g, '').split(',').map(Number);
-const result = { plain: plain(7), overloaded: [x, y] };
-${print}
-`,
-          'Widget.vue': `<script lang="ts">
-'use tsover';
-export class Vec {
-  constructor(
-    public x: number,
-    public y: number,
-  ) {}
-  [Symbol.operatorPlus](a: Vec, b: Vec): Vec {
-    return new Vec(a.x + b.x, a.y + b.y);
-  }
-}
-export function plain(seven: number): number {
-  'use tsover';
-  return seven + 2;
-}
-</script>
-
-<script setup lang="ts">
-'use tsover';
-const props = defineProps<{ a: Vec; b: Vec }>();
-const sum: Vec = props.a + props.b;
-</script>
-
-<template><p>{{ sum.x }},{{ sum.y }}</p></template>
-`,
-        },
+        files: { 'main.ts': vueMain, 'Widget.vue': widget('ts', true) },
       },
+      js: { type: 'module', files: { 'main.ts': vueMain, 'Widget.vue': widget('js', true) } },
     },
-    builds: { vite: ['esm ssr'] },
-    plugins: { vite: async () => [(await load('@vitejs/plugin-vue')).default()] },
+    builds: {
+      vite: ['ts ssr', 'ts-await ssr', 'js ssr'],
+      webpack: ['ts', 'ts-await', 'js'],
+      rspack: ['ts', 'ts-await', 'js'],
+    },
+    plugins: {
+      vite: async () => [(await load('@vitejs/plugin-vue')).default()],
+      // webpack's minifier breaks Vue's server renderer, tsover or not.
+      webpack: () => ({
+        rules: [{ test: /\.vue$/, loader: 'vue-loader' }],
+        plugins: [new (require('vue-loader').VueLoaderPlugin)()],
+        optimization: { minimize: false },
+      }),
+    },
     expected,
-    warnings: ['not at the start of its file or function'],
+    warnings: ['at the start of `<script setup>` or of a function'],
+  },
+  // A Svelte component's scripts, which vite-plugin-svelte compiles into
+  // the component from its source: tsover rewrites them there.
+  svelte: {
+    kinds: {
+      ts: { type: 'module', files: svelteFiles('ts') },
+      js: { type: 'module', files: svelteFiles('js') },
+    },
+    builds: { vite: ['ts ssr', 'js ssr'] },
+    plugins: { vite: async () => [(await load('@sveltejs/vite-plugin-svelte')).svelte()] },
+    expected,
   },
 };
 
@@ -380,6 +574,7 @@ function writeSources() {
       mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, 'package.json'), JSON.stringify({ type }));
       for (const [file, code] of Object.entries(files)) {
+        mkdirSync(dirname(join(dir, file)), { recursive: true });
         writeFileSync(join(dir, file), code);
       }
     }
@@ -423,9 +618,11 @@ function entry(program, kind) {
   );
 }
 
-/** Whether a kind builds to CommonJS. */
-const isCommonJs = (program, kind) =>
-  programs[program].kinds[kind].type === 'commonjs' && !entry(program, kind).endsWith('.mts');
+/** Whether a kind builds to CommonJS: its `format`, or else its package's. */
+function isCommonJs(program, kind) {
+  const { format, type } = programs[program].kinds[kind];
+  return format ? format === 'cjs' : type === 'commonjs' && !entry(program, kind).endsWith('.mts');
+}
 
 /** A fresh output directory inside the project, so bare imports resolve. */
 function outDir(name) {
@@ -520,6 +717,7 @@ const bundlers = {
         root,
         logLevel: 'silent',
         plugins: [...before, plugin('vite')(), ...extra, ...after],
+        ...programs[program].vite,
         build: {
           ssr: ssr ? entry(program, kind) : false,
           sourcemap: Boolean(programs[program].sourceMap),
@@ -599,6 +797,7 @@ const bundlers = {
         outfile: file,
         logLevel: 'silent',
         plugins: [plugin('esbuild')(), ...(programs[program].plugins?.esbuild?.() ?? [])],
+        ...programs[program].kinds[kind].esbuild,
       });
       const warnings = result.warnings
         .filter((warning) => warning.pluginName === 'tsover')
@@ -620,6 +819,7 @@ const bundlers = {
 
 function webpackLike(compile, tsover, program, kind, dir) {
   const sourceMap = Boolean(programs[program].sourceMap);
+  const own = programs[program].plugins?.webpack?.();
   const scripts = /\.[cm]?ts$/;
   const config = {
     mode: 'production',
@@ -628,6 +828,7 @@ function webpackLike(compile, tsover, program, kind, dir) {
     entry: entry(program, kind),
     output: { path: dir, filename: 'bundle.cjs', library: { type: 'commonjs2' } },
     devtool: sourceMap ? 'source-map' : false,
+    optimization: own?.optimization,
     resolve: { extensions: ['.ts', '.js'] },
     module: {
       rules: [
@@ -637,9 +838,10 @@ function webpackLike(compile, tsover, program, kind, dir) {
           ? [{ test: scripts, enforce: 'pre', use: [join(root, 'shift-loader.cjs')] }]
           : []),
         { test: scripts, use: [join(root, 'strip-loader.cjs')] },
+        ...(own?.rules ?? []),
       ],
     },
-    plugins: [tsover()],
+    plugins: [tsover(), ...(own?.plugins ?? [])],
   };
   return new Promise((resolve, reject) => {
     compile(config, (error, stats) => {

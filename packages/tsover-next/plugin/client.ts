@@ -45,6 +45,16 @@ export interface Request {
    * `Widget.vue?vue&type=script&lang.ts`), as an extension.
    */
   lang?: string;
+  /**
+   * The part of `code` that is the script, `[start, end]` in UTF-16 code
+   * units, when `code` is a whole component. The rest is left as it is.
+   */
+  block?: [number, number];
+  /**
+   * Helpers the module the code ends up in imports already, as an earlier
+   * script of the same component does: the code gets no import of them.
+   */
+  bound?: string[];
   /** The module rewritten code imports the operator helpers from. */
   runtime: string;
   /**
