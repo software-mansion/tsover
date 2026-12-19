@@ -1601,6 +1601,112 @@ const cases = {
     );
   },
 
+  // A project that does not follow references (`noResolve`), so the
+  // rewritten file's reference to the helper file brings nothing in: the
+  // operator, diagnostics and emit, and what the client sees of the config
+  // and the project, also with an option error the program reports in the
+  // config.
+  async 'no-resolve'() {
+    const text = "'use tsover'; export const sum = Math.PI + 1;\n";
+    const ours = (name) => key(name).startsWith(key(cwd));
+    const located = (found) => found.map((d) => [d.code, d.fileName && base(d.fileName), d.pos]);
+    /** The type of the operator and the semantic diagnostics of a project. */
+    const operator = async ({ program, checker }) => {
+      const binary = nodes(await program.getSourceFile(file), BINARY)[0];
+      return [
+        await typeText(checker, await checker.getTypeAtLocation(binary)),
+        located(await program.getSemanticDiagnostics()),
+      ];
+    };
+    const seen = {};
+    for (const [label, options] of [
+      ['gated', { ...GATE, noResolve: true }],
+      ['options', { noResolve: true, mapRoot: 'maps' }],
+    ]) {
+      seen[label] = await run(
+        async (snapshot, { program, checker }, api, files) => {
+          const sourceFile = await program.getSourceFile(file);
+          const binary = nodes(sourceFile, BINARY)[0];
+          const emitted = await program.emitToString();
+          const project = await snapshot.getDefaultProjectForFile(file);
+          // An edit, then a config that follows references.
+          const edited = await snapshot.update({
+            ...layer({ [file]: text.replace('1;', '2;') }),
+            ensurePrograms: true,
+          });
+          const resolved = JSON.parse(files[config]);
+          resolved.compilerOptions.noResolve = false;
+          const resolving = await edited.update({
+            ...layer({ [config]: JSON.stringify(resolved) }),
+            ensurePrograms: true,
+          });
+          return {
+            type: await typeText(checker, await checker.getTypeAtLocation(binary)),
+            signature: await attempt(async () =>
+              checker.signatureToString(await checker.getResolvedSignature(binary)),
+            ),
+            semantic: located(await program.getSemanticDiagnostics()),
+            program: located(await program.getProgramDiagnostics()),
+            global: located(await program.getGlobalDiagnostics()),
+            config: located(await program.getConfigFileParsingDiagnostics()),
+            configFiles: (await program.getConfigFileNames()).map(base),
+            configText: (await program.getConfigSourceFile(config))?.text,
+            roots: project?.parsedCommandLine.fileNames.map(base),
+            names: (await program.getSourceFileNames()).filter(ours).map(base),
+            emit: [emitted.emitSkipped, names(emitted), emitted.diagnostics.map((d) => d.code)],
+            updates: [
+              await operator(edited.getProjects()[0]),
+              await operator(resolving.getProjects()[0]),
+            ],
+          };
+        },
+        { text, more: { [other]: 'export const b = 1 + 2;\n' }, options },
+      );
+    }
+    return seen;
+  },
+
+  // Synthetic programs that do not follow references: one an update of a
+  // snapshot with rewrites creates, the same once its file has no scope and
+  // once it has one again, and one the client creates on its own.
+  async 'no-resolve-programs'() {
+    const scoped = "'use tsover'; export const sum = Math.PI + 1;\n";
+    const unscoped = scoped.replace("'use tsover'; ", '');
+    const leak = 'export const leak = globalThis.__tsover_add;\n';
+    const created = [
+      { rootFiles: [other], compilerOptions: { noResolve: true, strict: true, target: 9 } },
+    ];
+    const describe = async (snapshot) => {
+      const { program, checker } = snapshot.getProjects().find((p) => !p.configFileName);
+      const binary = nodes(await program.getSourceFile(other), BINARY)[0];
+      return [
+        await typeText(checker, await checker.getTypeAtLocation(binary)),
+        (await program.getSemanticDiagnostics()).map((d) => [d.code, d.pos]),
+      ];
+    };
+    return run(async (snapshot, project, api) => {
+      const seen = [];
+      let current = await snapshot.update({
+        ...layer({ [other]: scoped + leak }),
+        createPrograms: created,
+      });
+      seen.push(await describe(current));
+      for (const text of [unscoped, scoped]) {
+        current = await current.update({
+          ...layer({ [other]: text + leak }),
+          ensurePrograms: true,
+        });
+        seen.push(await describe(current));
+      }
+      const own = await api.createSnapshot({
+        ...layer({ [other]: scoped + leak }),
+        createPrograms: created,
+      });
+      seen.push(await describe(own));
+      return seen;
+    });
+  },
+
   // Helper names written in a rewritten file and in an unscoped one beside
   // it, under ES5 libraries, where `SymbolConstructor` is one of them: the
   // diagnostics of one clean file, of the others and of the project, the

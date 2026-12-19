@@ -118,6 +118,16 @@ pub fn returns_source_file(method: &str) -> bool {
     )
 }
 
+/// Requests about a project's config or the project itself, which the
+/// plain snapshot answers: the checked one may have another config text (see
+/// [`HelperFile::config_listing`]).
+const ABOUT_PROJECTS: &[&str] = &[
+    "getConfigSourceFile",
+    "getConfigFileNames",
+    "getConfigFileParsingDiagnostics",
+    "getDefaultProjectForFile",
+];
+
 /// Requests that address a source file by its exact identity and do not
 /// involve a checker. The client only ever holds the identity of the file as
 /// the user wrote it, so these are answered with that file.
@@ -317,6 +327,12 @@ struct ProjectInfo {
     dirty: bool,
     /// The compiler options of its config (`parsedCommandLine.options`).
     options: Value,
+    /// Its config file, if it has one.
+    config: Option<String>,
+    /// Its root files (`parsedCommandLine.fileNames`), when it does not
+    /// follow references (`noResolve`): the checked program lists the helper
+    /// file with them.
+    unresolved_roots: Option<Vec<String>>,
 }
 
 impl ProjectInfo {
@@ -487,6 +503,12 @@ struct Snap {
     /// The user's files that have names of the helper file, once asked (see
     /// [`written::Written`]).
     written: Mutex<written::Written>,
+    /// The client's entry (of `createPrograms` or `reconfigurePrograms`) for
+    /// each synthetic program, by its ID.
+    programs: Arc<HashMap<String, Value>>,
+    /// The synthetic programs whose checked program lists the helper file
+    /// among its roots (see [`Core::list_helper_in_programs`]).
+    listed: HashSet<String>,
 }
 
 impl Snap {
@@ -1296,6 +1318,14 @@ impl Core {
         mut params: Value,
     ) -> Result<Plan, RpcError> {
         let snap = snap.clone();
+        if ABOUT_PROJECTS.contains(&method) {
+            params["snapshot"] = json!(snap.plain);
+            return Ok(Plan::Forward {
+                method: method.to_string(),
+                params,
+                fix: Fix::None,
+            });
+        }
         let project = params.get("project").cloned();
         if let Some(value) = self.operator_answer(up, &snap, project.as_ref(), method, &params)? {
             return Ok(Plan::Answer {

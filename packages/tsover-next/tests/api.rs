@@ -842,6 +842,31 @@ fn helper_names_the_user_writes_are_unknown() {
     assert_eq!(seen["all"], json!([[7017, 42], [2304, 73], [2304, 104]]));
 }
 
+/// A project that does not follow references (`noResolve`) still has the
+/// helpers, and its config and roots are the user's.
+#[test]
+fn projects_that_do_not_resolve_references_keep_the_operators() {
+    let seen = same_as_stock("no-resolve", &MODES);
+    let gated = &seen["gated"];
+    assert_eq!(gated["type"], json!("number"));
+    assert_eq!(gated["semantic"], json!([]));
+    assert_eq!(gated["emit"][0], json!(false));
+    assert_eq!(gated["roots"], json!(["a.ts", "b.ts"]));
+    assert_eq!(
+        seen["options"]["program"],
+        json!([[5069, "tsconfig.json", 162]])
+    );
+}
+
+/// Synthetic programs that do not follow references have the helpers while
+/// they have rewrites, and only then.
+#[test]
+fn synthetic_programs_that_do_not_resolve_references_keep_the_operators() {
+    let seen = same_as_stock("no-resolve-programs", &MODES);
+    assert_eq!(seen[0], json!(["number", [[7017, 77]]]));
+    assert_eq!(seen[1], json!(["number", [[7017, 63]]]));
+}
+
 /// Helper names written in any file of a project with rewrites are unknown
 /// as without tsover, diagnostics stay inside the files asked about, and
 /// noEmitOnError holds back emit for them.

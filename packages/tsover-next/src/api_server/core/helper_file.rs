@@ -8,9 +8,12 @@
 //! The stock server cannot be given a root file the client does not list,
 //! so the reference is what brings the file in: a directive tsover writes
 //! into the rewrite in front of the user's text, after a `#!` line, where the
-//! compiler reads directives. Nothing of the file reaches the client: answers
-//! lose its name, the handles of its nodes and its diagnostics, and the
-//! symbols only it declares (see [`super::helpers`]).
+//! compiler reads directives. A project that does not follow references
+//! (`noResolve`) lists the file among its roots instead: the checked layer
+//! has its config with the roots appended (see [`HelperFile::config_listing`]).
+//! Nothing of the file reaches the client: answers lose its name, the handles
+//! of its nodes and its diagnostics, and the symbols only it declares (see
+//! [`super::helpers`]).
 
 use super::*;
 use crate::upstream::GLOBALS;
@@ -56,6 +59,28 @@ impl HelperFile {
             .clone()
     }
 
+    /// A config's text with its root files set to `roots` and the helper
+    /// file: `files` and an empty `include` appended to its root object,
+    /// where they replace the config's own (the last of two keys wins), so
+    /// that everything else keeps its position. `None` when the text has no
+    /// root object.
+    pub(super) fn config_listing(&self, text: &str, roots: &[String]) -> Option<String> {
+        let (close, needs_comma) = root_object_end(text)?;
+        let files: Vec<&str> = roots
+            .iter()
+            .map(String::as_str)
+            .chain([self.name.as_str()])
+            .collect();
+        let comma = if needs_comma { ", " } else { " " };
+        let members = json!({ "files": files }).to_string();
+        let members = &members[1..members.len() - 1];
+        Some(format!(
+            "{}{comma}{members}, \"include\": [] {}",
+            &text[..close],
+            &text[close..]
+        ))
+    }
+
     /// `transformed`, the rewrite of `original`, with the reference to the
     /// file in front of the user's text.
     pub(super) fn referenced_by(&self, original: &str, transformed: Transformed) -> Transformed {
@@ -79,6 +104,56 @@ fn directives_start(text: &str) -> u32 {
         rest.chars().next().map_or(0, char::len_utf8)
     };
     (end + line_break) as u32
+}
+
+/// Where the root object of a JSON text with comments ends (the offset of
+/// its `}`), and whether a member added there needs a comma in front: not
+/// after `{` or after a trailing comma.
+fn root_object_end(text: &str) -> Option<(usize, bool)> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    // The last byte outside strings and comments that is not white space.
+    let mut last = 0u8;
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => {
+                at += 1;
+                while at < bytes.len() && bytes[at] != b'"' {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+                last = b'"';
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'/') => {
+                while at < bytes.len() && bytes[at] != b'\n' {
+                    at += 1;
+                }
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                at = text[at + 2..]
+                    .find("*/")
+                    .map_or(bytes.len(), |end| at + 2 + end + 1);
+            }
+            b'{' | b'[' => {
+                if depth == 0 && bytes[at] == b'[' {
+                    return None;
+                }
+                depth += 1;
+                last = bytes[at];
+            }
+            b'}' | b']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some((at, !matches!(last, b'{' | b',')));
+                }
+                last = bytes[at];
+            }
+            byte if byte.is_ascii_whitespace() => {}
+            byte => last = byte,
+        }
+        at += 1;
+    }
+    None
 }
 
 /// `transformed` with `text` inserted at the original offset `at`, ahead of
@@ -151,15 +226,18 @@ impl Core {
         let name = self.helpers.name();
         let mut request = json!({ "snapshot": snap.id, "project": project, "file": name });
         Self::to_checked(snap, &mut request);
+        // The errors do not name the file, which the client cannot open.
         let bytes = source_bytes(&up.call("getSourceFile", &request)?)?
-            .ok_or_else(|| RpcError::new(format!("tsover: the server has no tree for {name}")))?;
+            .ok_or_else(|| RpcError::new("tsover: the program has no helper declarations"))?;
         let tree = encoded::decode(&bytes)
-            .map_err(|error| RpcError::new(format!("tsover: {name}: {error}")))?;
+            .map_err(|error| RpcError::new(format!("tsover: the helper declarations: {error}")))?;
         let index = tree
             .nodes
             .iter()
             .position(|node| node.kind == encoded::KIND_BINARY_EXPRESSION)
-            .ok_or_else(|| RpcError::new(format!("tsover: {name} has no binary expression")))?;
+            .ok_or_else(|| {
+                RpcError::new("tsover: the helper declarations have no binary expression")
+            })?;
         let handle = format!("{index}.#{}", tree.node_id);
         lock(&snap.stand_ins).insert(key, handle.clone());
         Ok(handle)
@@ -289,6 +367,30 @@ mod tests {
         assert_eq!(directives_start("#!node\r\nx"), 8);
         assert_eq!(directives_start("#!node\u{2028}x"), 9);
         assert_eq!(directives_start("#!node"), 6);
+    }
+
+    #[test]
+    fn configs_list_the_roots_where_they_end() {
+        let helpers = HelperFile::new("/t");
+        let roots = ["/p/a.ts".to_string()];
+        let listed = |text: &str| helpers.config_listing(text, &roots);
+        let members = r#""files":["/p/a.ts","/t/tsover-helpers.d.ts"], "include": [] "#;
+        assert_eq!(listed("{}").unwrap(), format!("{{ {members}}}"));
+        assert_eq!(
+            listed("{ \"a\": { \"b\": \"}\" } }\n").unwrap(),
+            format!("{{ \"a\": {{ \"b\": \"}}\" }} , {members}}}\n")
+        );
+        // A trailing comma, and braces in comments and escaped quotes.
+        assert_eq!(
+            listed("{ \"a\": [1], /* } */ }// }").unwrap(),
+            format!("{{ \"a\": [1], /* }} */  {members}}}// }}")
+        );
+        assert_eq!(
+            listed("{ \"a\\\"}\": 1 // }\n}").unwrap(),
+            format!("{{ \"a\\\"}}\": 1 // }}\n, {members}}}")
+        );
+        assert_eq!(listed("[]"), None);
+        assert_eq!(listed("{ \"a\": 1"), None);
     }
 
     #[test]
