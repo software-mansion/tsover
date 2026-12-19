@@ -426,6 +426,12 @@ pub fn inode(_metadata: &fs::Metadata) -> u64 {
 fn changed_time(metadata: &fs::Metadata) -> Option<SystemTime> {
     use std::os::unix::fs::MetadataExt;
     let modified = metadata.modified().ok()?;
+    // Linking a file anew changes its status and nothing a read sees, and
+    // the libraries of every overlay are links to the stock compiler's: a
+    // file with more than one link goes by its modification time alone.
+    if metadata.nlink() > 1 {
+        return Some(modified);
+    }
     let status = SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::new(
         u64::try_from(metadata.ctime()).ok()?,
         u32::try_from(metadata.ctime_nsec()).ok()?,
@@ -480,6 +486,26 @@ pub fn compile_config(args: &[String]) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Another overlay linking the same library is no change to it.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_link_to_a_linked_file_is_no_change() {
+        let directory = std::env::temp_dir().join(format!("tsover-links-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("lib.d.ts");
+        fs::write(&file, "declare const a: number;\n").unwrap();
+        fs::hard_link(&file, directory.join("first")).unwrap();
+        let before = seen("readFile", &file);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::hard_link(&file, directory.join("second")).unwrap();
+        assert_eq!(seen("readFile", &file), before);
+        // What a read sees still is one.
+        fs::write(&file, "declare const a: string;\n").unwrap();
+        assert_ne!(seen("readFile", &file), before);
+        let _ = fs::remove_dir_all(&directory);
+    }
 
     #[test]
     fn every_look_sees_what_changes() {
