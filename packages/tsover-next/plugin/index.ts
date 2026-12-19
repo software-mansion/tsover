@@ -289,8 +289,9 @@ const factory: UnpluginFactory<TsOverPluginOptions | undefined> = (
     // once, so it only takes a map that still describes the rewrite.
     const afterOptions: LoaderOptions = {
       async transform(code, id, map) {
-        const made = await component.made(fileOf(id));
-        return made && describes(map, made.code) ? { code, map: beneath(map, made.map) } : null;
+        const described = soleContent(map);
+        const made = described === undefined ? null : component.madeOf(fileOf(id), described);
+        return made ? { code, map: beneath(map, made.map) } : null;
       },
     };
     plugin[meta.framework] = ((compiler: WebpackCompiler) => {
@@ -477,21 +478,43 @@ function components(rewrite: Core['rewrite'], root: string) {
  */
 function vueLoaderComponents(component: ReturnType<typeof components>) {
   const made = new Map<string, { code: string; result: Promise<Rewritten | null> }>();
+  // The last few rewrites of each component. vue-loader says which one a
+  // block's map describes by the code in it, whichever request of the
+  // component came last.
+  const kept = new Map<string, Rewritten[]>();
+  const keep = (file: string, rewritten: Rewritten | null) => {
+    if (!rewritten) {
+      return;
+    }
+    const rewrites = (kept.get(file) ?? []).filter((other) => other.code !== rewritten.code);
+    kept.set(file, [...rewrites, rewritten].slice(-keptRewrites));
+  };
   return {
     rewrite(code: string, id: string, warn: (message: string) => void) {
       const file = fileOf(id);
       let last = made.get(file);
       if (last?.code !== code) {
         const main = file === id;
-        last = { code, result: component(code, file, main ? warn : () => {}) };
+        const result = component(code, file, main ? warn : () => {});
+        // Before the loader that asked goes on, so before a later one asks
+        // what was made.
+        result.then(
+          (rewritten) => keep(file, rewritten),
+          () => {},
+        );
+        last = { code, result };
         made.set(file, last);
       }
       return last.result;
     },
-    /** The last rewrite of the component `file`, if it was rewritten. */
-    made: async (file: string) => (await made.get(file)?.result) ?? null,
+    /** The rewrite of the component `file` that made `code`, if one did. */
+    madeOf: (file: string, code: string): Rewritten | null =>
+      kept.get(file)?.find((rewritten) => rewritten.code === code) ?? null,
   };
 }
+
+/** How many rewrites of a component are kept for the maps of its blocks. */
+const keptRewrites = 4;
 
 /** `text` with spaces from `start` to `end`. */
 function blank(text: string, start: number, end: number): string {
@@ -651,12 +674,16 @@ function webpackModuleKind(type: string | undefined): ModuleKind | undefined {
   return type === 'javascript/dynamic' ? 'commonjs' : undefined;
 }
 
-/** Whether `map` (an object, or JSON text) is a map into `code`. */
-function describes(map: unknown, code: string): boolean {
+/** The code `map` (an object, or JSON text) is a map into, if it has one source. */
+function soleContent(map: unknown): string | undefined {
+  if (map === undefined || map === null || map === '') {
+    return undefined;
+  }
   const parsed = (typeof map === 'string' ? JSON.parse(map) : map) as {
     sourcesContent?: unknown[];
   } | null;
-  return parsed?.sourcesContent?.length === 1 && parsed.sourcesContent[0] === code;
+  const content = parsed?.sourcesContent?.length === 1 ? parsed.sourcesContent[0] : undefined;
+  return typeof content === 'string' ? content : undefined;
 }
 
 /** plugin-vue's `load` hook. */

@@ -18,9 +18,10 @@
 // lays one out.
 
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire, SourceMap } from 'node:module';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
 
@@ -1150,8 +1151,68 @@ const bundlers = {
   },
 };
 
+/**
+ * What tsover's loaders were given and gave back in the last webpack or
+ * Rspack build of a program with a source map, for the report of a map that
+ * leads to the wrong place.
+ */
+let loaderTrace = [];
+
+/** A text's length, a short digest of it, and whether it has a carriage return. */
+const digest = (text) =>
+  typeof text === 'string'
+    ? `${text.length}:${createHash('sha1').update(text).digest('hex').slice(0, 8)}${text.includes('\r') ? ':cr' : ''}`
+    : String(text);
+
+/** The sources of a map (an object, or JSON text) and digests of their contents. */
+function mapDigest(map) {
+  if (map === undefined || map === null || map === '') {
+    return null;
+  }
+  const { sources, sourcesContent } = typeof map === 'string' ? JSON.parse(map) : map;
+  return { sources, contents: sourcesContent?.map(digest) };
+}
+
+/**
+ * A plugin, to go after tsover's, that records every call of tsover's
+ * loaders in {@link loaderTrace}.
+ */
+function tracing() {
+  const traced = new Map();
+  const trace = (options, stage) => {
+    if (!traced.has(options)) {
+      traced.set(options, {
+        async transform(code, id, map, ...rest) {
+          const result = await options.transform(code, id, map, ...rest);
+          loaderTrace.push({
+            stage,
+            id: relative(root, id),
+            code: digest(code),
+            map: mapDigest(map),
+            made: result && { code: digest(result.code), map: mapDigest(result.map) },
+          });
+          return result;
+        },
+      });
+    }
+    return traced.get(options);
+  };
+  return {
+    apply(compiler) {
+      for (const rule of compiler.options.module.rules) {
+        if (typeof rule.use === 'function' && rule.enforce) {
+          const { use, enforce } = rule;
+          rule.use = (data) =>
+            use(data).map((entry) => ({ ...entry, options: trace(entry.options, enforce) }));
+        }
+      }
+    },
+  };
+}
+
 function webpackLike(compile, tsover, program, kind, dir) {
   const sourceMap = Boolean(programs[program].sourceMap);
+  loaderTrace = [];
   const own = programs[program].plugins?.webpack?.();
   const scripts = /\.[cm]?ts$/;
   const config = {
@@ -1174,7 +1235,7 @@ function webpackLike(compile, tsover, program, kind, dir) {
         ...(own?.rules ?? []),
       ],
     },
-    plugins: [tsover(), ...(own?.plugins ?? [])],
+    plugins: [tsover(), ...(sourceMap ? [tracing()] : []), ...(own?.plugins ?? [])],
   };
   return new Promise((resolve, reject) => {
     compile(config, (error, stats) => {
@@ -1230,7 +1291,13 @@ for (const [name, program] of Object.entries(programs)) {
           isDeepStrictEqual(result, program.expected) &&
           warnedAsExpected(warnings, program.warnings) &&
           (sourceMap === undefined || sourceMap === 'ok');
-        report.push({ case: label, ok, result, warnings, sourceMap });
+        const loaders =
+          sourceMap !== undefined &&
+          sourceMap !== 'ok' &&
+          ['webpack', 'rspack'].includes(bundlerName)
+            ? loaderTrace
+            : undefined;
+        report.push({ case: label, ok, result, warnings, sourceMap, loaders });
       } catch (error) {
         report.push({ case: label, error: String(error?.stack ?? error).slice(0, 2000) });
       }
