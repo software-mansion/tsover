@@ -1174,7 +1174,7 @@ impl<'s> Collector<'s> {
                 continue;
             }
             text.push_str(&self.copy(cursor, write.span.start));
-            let given = write.gives.clone()?;
+            let given = write.gives?;
             let inner = self.read_only_copy(given.start, given.end, writes)?;
             if write.parenthesize {
                 text.push('(');
