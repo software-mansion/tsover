@@ -1854,6 +1854,19 @@ fn a_statement_typed_after_an_assignment_stays_out_of_its_rewrite() {
 }
 
 #[test]
+fn strings_of_an_operands_text_are_found_like_the_stock_server() {
+    let text = "'use tsover';\nlet a = 1;\na + \"foo\";\nlet x = \"foo\";\na + 'foo';\n";
+    let mut pair = Pair::open(&fixture("editor"), "unsaved-strings.ts", text, json!({}));
+    for (line, character) in [(2, 5), (4, 5)] {
+        let mut references = pair.at(line, character);
+        references["context"] = json!({ "includeDeclaration": true });
+        let found = pair.same("textDocument/references", references);
+        assert_eq!(found.as_array().map(Vec::len), Some(3), "{found}");
+        pair.same("textDocument/documentHighlight", pair.at(line, character));
+    }
+}
+
+#[test]
 fn a_target_in_parentheses_is_reported_whole() {
     for target in ["(arr[i++] as number)", "(o.x)", "((o).x)", "( o.x )", "o.x"] {
         let text =

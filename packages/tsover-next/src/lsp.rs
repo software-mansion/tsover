@@ -3409,6 +3409,73 @@ fn string_operand(text: &str, operand: &std::ops::Range<u32>) -> Option<std::ops
     (closed && plain).then(|| start as u32..(start + literal.len()) as u32)
 }
 
+/// The string literal an operand of a rewritten operator is, quotes
+/// included, that `offset` is in or next to.
+fn string_operand_at(document: &Document, offset: u32) -> Option<std::ops::Range<u32>> {
+    let output = document.transformed.as_ref()?;
+    output.rewrites.iter().find_map(|rewrite| {
+        [&rewrite.site.left, &rewrite.site.right]
+            .into_iter()
+            .filter_map(|operand| string_operand(&document.text, operand))
+            .find(|literal| literal.start <= offset && offset <= literal.end)
+    })
+}
+
+/// Where to ask the server for what refers to the string operand at
+/// `position`: at a string of the same text that nothing gives a type
+/// either, an unannotated variable's value, outside the rewrites. The
+/// stock server finds every string of that text for one, the server too;
+/// for the operand, which is an argument of a helper call, the server only
+/// finds the strings its parameter gives the same type.
+fn untyped_twin(document: &Document, position: Position) -> Option<Position> {
+    use oxc_ast::ast::{BindingPattern, Expression, VariableDeclarator};
+    use oxc_ast_visit::{walk, Visit};
+
+    struct Twins<'t> {
+        value: &'t str,
+        found: Vec<u32>,
+    }
+    impl<'a> Visit<'a> for Twins<'_> {
+        fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
+            let annotated = match &declarator.id {
+                BindingPattern::BindingIdentifier(_) => declarator.type_annotation.is_some(),
+                _ => true,
+            };
+            if let Some(Expression::StringLiteral(literal)) = declarator
+                .init
+                .as_ref()
+                .map(Expression::without_parentheses)
+            {
+                if !annotated && literal.value.as_str() == Some(self.value) {
+                    self.found.push(literal.span.start);
+                }
+            }
+            walk::walk_variable_declarator(self, declarator);
+        }
+    }
+
+    let output = document.transformed.as_ref()?;
+    let operand = string_operand_at(document, document.offset(position))?;
+    let quoted = &document.text[operand.start as usize..operand.end as usize];
+    let value = &quoted[1..quoted.len() - 1];
+    let source_type = oxc_span::SourceType::from_path(document.file_name()).ok()?;
+    let allocator = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&allocator, &document.text, source_type).parse();
+    let mut twins = Twins {
+        value,
+        found: Vec::new(),
+    };
+    twins.visit_program(&parsed.program);
+    let rewritten = |offset: u32| {
+        output.rewrites.iter().any(|rewrite| {
+            let expression = &rewrite.site.expression;
+            expression.start <= offset && offset < expression.end
+        })
+    };
+    let twin = twins.found.into_iter().find(|start| !rewritten(*start))?;
+    Some(document.position(twin + 1))
+}
+
 /// What the stock server answers about a string literal the user wrote as
 /// an operand, which nothing gives a type: it cannot be renamed, and inside
 /// it nothing is completed. Rewritten, it is an argument of a helper call,
@@ -3419,14 +3486,8 @@ fn about_a_string_operand(
     position: Position,
     id: &Value,
 ) -> Option<Value> {
-    let output = document.transformed.as_ref()?;
     let offset = document.offset(position);
-    let literal = output.rewrites.iter().find_map(|rewrite| {
-        [&rewrite.site.left, &rewrite.site.right]
-            .into_iter()
-            .filter_map(|operand| string_operand(&document.text, operand))
-            .find(|literal| literal.start <= offset && offset <= literal.end)
-    })?;
+    let literal = string_operand_at(document, offset)?;
     let nothing = json!({ "jsonrpc": "2.0", "id": id, "result": null });
     match method {
         "textDocument/prepareRename" => Some(error_with(
@@ -3747,6 +3808,17 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
         if let Some(reply) = about_a_string_operand(document, &method, position, id) {
             routed.client.push(reply);
             return routed;
+        }
+    }
+    let references = matches!(
+        method.as_str(),
+        "textDocument/references" | "textDocument/documentHighlight"
+    );
+    if let (Some(document), Some(position), true) = (rewritten, position, references) {
+        if let Some(twin) = untyped_twin(document, position) {
+            if let Some(params) = message.get_mut("params") {
+                set_member(params, "position", position_json(twin));
+            }
         }
     }
 
