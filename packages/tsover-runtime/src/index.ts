@@ -91,10 +91,9 @@ function binOp<T extends symbol>(
 // The helpers below are what tsover rewrites operators into: inside a
 // `'use tsover'` scope, `a + b` becomes `__tsover_add(a, b)`, and the rewritten
 // file imports the helpers it calls by name (or requires them, in CommonJS).
-// Binding them by import keeps them in production bundles, which tree-shake
-// the side effects of `Operator` away when nothing reads it. The same
-// functions are also installed as globals of these names when `Operator` is
-// initialized, for code rewritten by tools that do not import them.
+// The same functions are also installed as globals of these names, for code
+// rewritten by older tools, which call them without importing them: see the
+// end of this file.
 
 const normalAdd = (a: number, b: number) => a + b;
 
@@ -213,13 +212,6 @@ export const Operator = /* @__PURE__ */ (() => {
   polyfillSymbol('operatorPostMinusMinus');
   polyfillSymbol('operatorPreMinus');
 
-  (globalThis as any).__tsover_add = __tsover_add;
-  (globalThis as any).__tsover_sub = __tsover_sub;
-  (globalThis as any).__tsover_mul = __tsover_mul;
-  (globalThis as any).__tsover_div = __tsover_div;
-  (globalThis as any).__tsover_pow = __tsover_pow;
-  (globalThis as any).__tsover_mod = __tsover_mod;
-
   return {
     deferOperation: Symbol.deferOperation,
     plus: Symbol.operatorPlus,
@@ -237,3 +229,15 @@ export const Operator = /* @__PURE__ */ (() => {
     preMinus: Symbol.operatorPreMinus,
   } as const;
 })();
+
+// Installed by a statement of the module rather than by the initializer of
+// `Operator`, which is marked pure: a bundler removes a pure initializer
+// whose value nothing reads, and code compiled by older tools reaches the
+// helpers only through these globals, after importing this package for its
+// side effects alone.
+(globalThis as any).__tsover_add = __tsover_add;
+(globalThis as any).__tsover_sub = __tsover_sub;
+(globalThis as any).__tsover_mul = __tsover_mul;
+(globalThis as any).__tsover_div = __tsover_div;
+(globalThis as any).__tsover_pow = __tsover_pow;
+(globalThis as any).__tsover_mod = __tsover_mod;

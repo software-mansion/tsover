@@ -503,6 +503,16 @@ console.log(JSON.stringify({
   exclude: [excluded.transformInclude(cwd + '/src/probe.ts'), excluded.transformInclude(cwd + '/lib/probe.ts')],
   named: [named.transformInclude(cwd + '/deep/a.mts'), named.transformInclude(cwd + '/deep/a.ts')],
   query: included.transformInclude(cwd + '/src/probe.ts?v=1'),
+  // A component's script block is a module of its language.
+  blocks: [
+    defaults.transformInclude(cwd + '/src/W.vue?vue&type=script&setup=true&lang.ts'),
+    defaults.transformInclude(cwd + '/src/W.vue?vue&type=script&lang=tsx'),
+    defaults.transformInclude(cwd + '/src/W.vue?vue&type=style&index=0&lang.css'),
+    // Read only to warn of scopes it cannot rewrite.
+    defaults.transformInclude(cwd + '/src/W.vue'),
+    vite({ exclude: '**/*.vue' }).transformInclude(cwd + '/src/W.vue?vue&type=script&lang.ts'),
+    vite({ include: '**/*.js' }).transformInclude(cwd + '/src/W.vue?vue&type=script&lang.js'),
+  ],
   defaults: [
     defaults.transformInclude(cwd + '/src/a.ts'),
     defaults.transformInclude(resolve(cwd, '../elsewhere/a.ts')),
@@ -520,6 +530,11 @@ console.log(JSON.stringify({
         assert_eq!(report["exclude"], serde_json::json!([false, true]), "{at}");
         assert_eq!(report["named"], serde_json::json!([true, false]), "{at}");
         assert_eq!(report["query"], true, "{at}");
+        assert_eq!(
+            report["blocks"],
+            serde_json::json!([true, true, false, true, false, true]),
+            "{at}"
+        );
         assert_eq!(
             report["defaults"],
             serde_json::json!([true, true, false, false]),
@@ -845,37 +860,133 @@ console.log(JSON.stringify(results));
     }
 }
 
-/// The program in `tests/fixtures/bundlers/matrix.mjs`, built by every
-/// bundler tsover has a plugin for, as an ES module and as CommonJS where
-/// the bundler takes CommonJS, with production settings, and run under
-/// Node. The bundlers are this package's dev dependencies, so nothing is
+/// Links dev dependencies of this package, such as bundlers, into a project.
+fn link_dev_dependencies(dir: &Path, dependencies: &[&str]) {
+    let tsover_modules = fs::canonicalize(Path::new(ROOT).join("node_modules")).unwrap();
+    for dependency in dependencies {
+        let installed = fs::canonicalize(tsover_modules.join(dependency))
+            .unwrap_or_else(|_| panic!("{dependency} is a dev dependency: run pnpm install"));
+        link_dir(&installed, &dir.join("node_modules").join(dependency));
+    }
+}
+
+/// A `'use tsover'` scope in a component that tsover never sees as a module
+/// of its own gets a warning instead of being left alone silently: in
+/// Svelte, in Astro's frontmatter, and in Vue under the dev server.
+#[test]
+fn vite_warns_of_component_scopes_it_cannot_rewrite() {
+    let dir = project("packaging-components");
+    link_dev_dependencies(&dir, &["vite", "@vitejs/plugin-vue", "vue"]);
+    fs::write(
+        dir.join("src/Widget.vue"),
+        "<script setup lang=\"ts\">\n'use tsover';\nconst n: number = a + b;\n</script>\n<template><p>{{ n }}</p></template>\n",
+    )
+    .unwrap();
+    let report = node_json(
+        &dir,
+        "components.mjs",
+        r#"import { readFileSync } from 'node:fs';
+const { default: vite } = await import('tsover/plugin/vite');
+const cwd = process.cwd();
+const warned = async (id, code, command = 'build') => {
+  const plugin = vite();
+  plugin.configResolved?.({ command });
+  if (!plugin.transformInclude(id)) return 'excluded';
+  const warnings = [];
+  const result = await plugin.transform.call({ warn: (message) => warnings.push(message) }, code, id);
+  plugin.buildEnd();
+  return result === null ? warnings : 'rewritten';
+};
+const vue = readFileSync('src/Widget.vue', 'utf8');
+const results = {
+  svelte: await warned(cwd + '/src/C.svelte', "<script lang=\"ts\">\n'use tsover';\nlet n = a + b;\n</script>"),
+  astro: await warned(cwd + '/src/A.astro', "---\n'use tsover';\nconst n = a + b;\n---\n<p>{n}</p>"),
+  astroScript: await warned(cwd + '/src/A.astro', "---\nconst n = 1;\n---\n<script>\n'use tsover';\nx = a + b;\n</script>"),
+  vueBuild: await warned(cwd + '/src/Widget.vue', vue),
+  vueServe: await warned(cwd + '/src/Widget.vue', vue, 'serve'),
+  vueWithoutLang: await warned(cwd + '/src/Widget.vue', vue.replace(' lang="ts"', '')),
+  none: await warned(cwd + '/src/C.svelte', '<script>let n = a + b;</script>'),
+  excluded: await warned(cwd + '/node_modules/x/C.svelte', "<script>'use tsover';</script>"),
+};
+// And the real dev server, with plugin-vue.
+const { createServer } = await import('vite');
+const { default: pluginVue } = await import('@vitejs/plugin-vue');
+const logged = [];
+const logger = {
+  info() {}, warn: (message) => logged.push(message), warnOnce: (message) => logged.push(message),
+  error: (message) => logged.push(message), clearScreen() {}, hasErrorLogged: () => false, hasWarned: false,
+};
+const server = await createServer({
+  configFile: false, root: cwd, logLevel: 'warn', customLogger: logger, appType: 'custom',
+  server: { middlewareMode: true, hmr: false, ws: false }, plugins: [vite(), pluginVue()],
+});
+const served = await server.transformRequest('/src/Widget.vue');
+results.devServer = { rewritten: served.code.includes('__tsover_add('), logged };
+console.log(JSON.stringify(results));
+// Closing a middleware-mode server without a WebSocket server never settles.
+process.exit(0);
+"#,
+        &[],
+    );
+    let warning = |name: &str, text: &str| {
+        let warnings = report[name]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name}: {report}"));
+        assert_eq!(warnings.len(), 1, "{name}: {warnings:?}");
+        let warning = warnings[0].as_str().unwrap();
+        assert!(
+            warning.contains("is not rewritten") && warning.contains(text),
+            "{name}: {warning}"
+        );
+    };
+    warning("svelte", "Svelte compiles");
+    warning("astro", "frontmatter");
+    warning("vueServe", "dev server");
+    warning("vueWithoutLang", "lang=\"ts\"");
+    for quiet in ["astroScript", "vueBuild", "none"] {
+        assert_eq!(report[quiet], serde_json::json!([]), "{quiet}");
+    }
+    assert_eq!(report["excluded"], "excluded");
+    let dev = &report["devServer"];
+    assert_eq!(dev["rewritten"], false);
+    let logged = dev["logged"].as_array().unwrap();
+    assert!(
+        logged
+            .iter()
+            .any(|message| message.as_str().unwrap().contains("dev server")),
+        "{logged:?}"
+    );
+}
+
+/// The programs in `tests/fixtures/bundlers/matrix.mjs`, built by every
+/// bundler tsover has a plugin for, as ES modules and as CommonJS where the
+/// bundler takes CommonJS, with production settings, and run under Node.
+/// The bundlers are this package's dev dependencies, so nothing is
 /// downloaded. Rollup, and Vite's build with it, take CommonJS only through
-/// `@rollup/plugin-commonjs`, so they build the ES module alone.
+/// `@rollup/plugin-commonjs`, so they build ES modules alone.
 #[test]
 fn bundled_output_runs_under_every_bundler() {
     let dir = project("packaging-bundlers");
-    let tsover_modules = fs::canonicalize(Path::new(ROOT).join("node_modules")).unwrap();
-    let bundlers = [
-        "vite",
-        "rollup",
-        "rolldown",
-        "esbuild",
-        "webpack",
-        "@rspack/core",
-    ];
-    for bundler in bundlers {
-        let installed = fs::canonicalize(tsover_modules.join(bundler))
-            .unwrap_or_else(|_| panic!("{bundler} is a dev dependency: run pnpm install"));
-        link_dir(&installed, &dir.join("node_modules").join(bundler));
-    }
+    link_dev_dependencies(
+        &dir,
+        &[
+            "vite",
+            "rollup",
+            "rolldown",
+            "esbuild",
+            "webpack",
+            "@rspack/core",
+            "@vitejs/plugin-vue",
+            "vue",
+        ],
+    );
     let script =
         fs::read_to_string(Path::new(ROOT).join("tests/fixtures/bundlers/matrix.mjs")).unwrap();
     let report = node_json(&dir, "matrix.mjs", &script, &[]);
-    let expected = serde_json::json!({ "plain": 9, "overloaded": [4, 6] });
     let cases = report.as_array().unwrap();
     let failed: Vec<String> = cases
         .iter()
-        .filter(|case| case["result"] != expected)
+        .filter(|case| case["ok"] != true)
         .map(|case| format!("{}: {}", case["case"], case))
         .collect();
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
@@ -886,23 +997,109 @@ fn bundled_output_runs_under_every_bundler() {
     assert_eq!(
         names,
         [
-            "vite client",
-            "vite ssr",
-            "rollup esm",
-            "rolldown esm",
-            "rolldown cjs",
-            "rolldown cts",
-            "esbuild esm",
-            "esbuild cjs",
-            "esbuild cts",
-            "webpack esm",
-            "webpack cjs",
-            "webpack cts",
-            "rspack esm",
-            "rspack cjs",
-            "rspack cts",
+            "operators: vite esm",
+            "operators: vite esm ssr",
+            "operators: vite mts",
+            "operators: rollup esm",
+            "operators: rollup mts",
+            "operators: rolldown esm",
+            "operators: rolldown cjs",
+            "operators: rolldown cts",
+            "operators: rolldown mts",
+            "operators: esbuild esm",
+            "operators: esbuild cjs",
+            "operators: esbuild cts",
+            "operators: esbuild mts",
+            "operators: webpack esm",
+            "operators: webpack cjs",
+            "operators: webpack cts",
+            "operators: webpack mts",
+            "operators: rspack esm",
+            "operators: rspack cjs",
+            "operators: rspack cts",
+            "operators: rspack mts",
+            "type-only: rolldown cjs",
+            "type-only: rolldown export=",
+            "type-only: esbuild cjs",
+            "type-only: esbuild export=",
+            "type-only: webpack cjs",
+            "type-only: webpack export=",
+            "type-only: rspack cjs",
+            "type-only: rspack export=",
+            "locals: vite esm",
+            "locals: vite esm ssr",
+            "locals: rollup esm",
+            "locals: rolldown esm",
+            "locals: esbuild esm",
+            "locals: webpack esm",
+            "locals: rspack esm",
+            "legacy: vite esm",
+            "legacy: rollup esm",
+            "legacy: rolldown esm",
+            "legacy: rolldown cjs",
+            "legacy: esbuild esm",
+            "legacy: esbuild cjs",
+            "legacy: webpack esm",
+            "legacy: webpack cjs",
+            "legacy: rspack esm",
+            "legacy: rspack cjs",
+            "compound: vite esm",
+            "compound: vite esm ssr",
+            "compound: rollup esm",
+            "compound: rolldown esm",
+            "compound: rolldown cjs",
+            "compound: esbuild esm",
+            "compound: esbuild cjs",
+            "compound: webpack esm",
+            "compound: webpack cjs",
+            "compound: rspack esm",
+            "compound: rspack cjs",
+            "bom: vite esm",
+            "bom: rollup esm",
+            "bom: webpack esm",
+            "bom: rspack esm",
+            "stray: vite esm",
+            "stray: rollup esm",
+            "stray: rolldown esm",
+            "stray: esbuild esm",
+            "stray: webpack esm",
+            "stray: rspack esm",
+            "raw: vite esm",
+            "raw: esbuild esm",
+            "vue: vite esm ssr",
         ]
     );
+}
+
+/// `tsover transform FILE` prints the rewrite for reading. Its helpers are
+/// not bound, which it says, on stderr so the code stays as it is.
+#[test]
+fn transform_command_says_its_output_does_not_run_alone() {
+    let dir = project("packaging-transform");
+    let launcher = dir.join("node_modules/tsover/bin/tsover.js");
+    let rewritten = run(
+        &node(),
+        &[launcher.to_str().unwrap(), "transform", "src/main.ts"],
+        &dir,
+    );
+    assert_eq!(rewritten.code, 0, "{}", rewritten.stderr);
+    assert!(
+        rewritten.stdout.contains("__tsover_add("),
+        "{}",
+        rewritten.stdout
+    );
+    assert!(!rewritten.stdout.contains("tsover-runtime\";"));
+    assert!(
+        rewritten.stderr.contains("without importing them"),
+        "{}",
+        rewritten.stderr
+    );
+    let untouched = run(
+        &node(),
+        &[launcher.to_str().unwrap(), "transform", "src/vec.ts"],
+        &dir,
+    );
+    assert_eq!(untouched.stderr, "");
 }
 
 /// Node 18 has no `String.prototype.isWellFormed`, and the plugin supports it.

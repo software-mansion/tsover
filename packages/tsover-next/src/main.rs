@@ -119,6 +119,14 @@ fn transform_command(args: &[String]) -> ExitCode {
         }
     });
     let output = match transform::transform(&source, &file_name, mode) {
+        Some(output) if mode == transform::Mode::Runtime => {
+            // Printed for reading: binding the helpers is a bundler's job.
+            eprintln!(
+                "tsover: the output calls tsover-runtime's helpers (__tsover_add and the others) \
+                 without importing them, so it does not run on its own"
+            );
+            output.text
+        }
         Some(output) => output.text,
         None => source,
     };

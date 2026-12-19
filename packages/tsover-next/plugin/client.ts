@@ -40,6 +40,11 @@ export interface Request {
   file: string;
   code: string;
   mode: Mode;
+  /**
+   * The language of a module whose file name does not end in it (`ts` for
+   * `Widget.vue?vue&type=script&lang.ts`), as an extension.
+   */
+  lang?: string;
   /** The module rewritten code imports the operator helpers from. */
   runtime: string;
   /**
@@ -47,6 +52,12 @@ export interface Request {
    * say. The server then binds the helpers with an `import` or a `require`.
    */
   moduleKind?: ModuleKind;
+  /**
+   * Whether the bundler's TypeScript transform keeps a file whose imports
+   * and exports are all type-only an ES module, as Rolldown's does. Then
+   * they make the file an ES module, where by default they say nothing.
+   */
+  typeOnlyEsm?: boolean;
 }
 
 /**
