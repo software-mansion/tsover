@@ -38,16 +38,19 @@
 //! end in its extension: `ts`, `tsx`, `mts`, `cts`, `js`, `jsx`, `mjs` or
 //! `cjs`, as for the `<script lang="ts">` block of a Vue component
 //! (`Widget.vue?vue&type=script&lang.ts`). `file` stays the module's name,
-//! and the source map's. `block`, `[start, end]` in UTF-16 code units,
-//! says that only that part of `code` is the script, when `code` is a
-//! whole component (a Vue component whose compiler puts its `<script>` into
-//! the component's own module); the rest is left as it is. Such a block of
-//! a component is compiled before
-//! tsover sees it, and the compiler may put statements of its own in front
-//! of a directive the block had: `<script setup>` becomes a `setup()`
-//! function that starts with `__expose()`, and with `let __temp, __restore`
-//! for a top-level `await`. A `'use tsover'` that only those keep from the
-//! start of its function is taken for that function's directive.
+//! and the source map's. Such a block is compiled before tsover sees it,
+//! and the compiler may put statements of its own in front of a directive
+//! the block had: `<script setup>` becomes a `setup()` function that starts
+//! with `__expose()`, and with `let __temp, __restore` for a top-level
+//! `await`. A `'use tsover'` that only those keep from the start of its
+//! function is taken for that function's directive.
+//!
+//! `block`, `[start, end]` in UTF-16 code units, says that only that part
+//! of `code` is the script, when `code` is a whole component whose compiler
+//! takes its scripts from its source (a Svelte component, say); the rest is
+//! left as it is. `bound` lists helpers (`__tsover_add`) that the module
+//! the code ends up in imports already, as a component's earlier script
+//! does for its later ones: the code then gets no import of them.
 //!
 //! An answer carries a `warning` too when a `'use tsover'` cannot take
 //! effect, so that the operators it was meant for are not left alone
@@ -208,6 +211,22 @@ pub fn handle(request: &Value) -> Value {
         },
     };
     let script = &code[block.clone()];
+    let bound: Vec<&str> = match request.get("bound") {
+        None => Vec::new(),
+        Some(value) => match value
+            .as_array()
+            .and_then(|names| names.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+        {
+            Some(names) => names,
+            None => {
+                answer.insert(
+                    "error".into(),
+                    "`bound` must be an array of helper names".into(),
+                );
+                return Value::Object(answer);
+            }
+        },
+    };
     let first_line = LineIndex::new(code).position(code, block.start as u32).line;
     let displaced = request
         .get("lang")
@@ -236,7 +255,10 @@ pub fn handle(request: &Value) -> Value {
             };
             let rewritten = match runtime {
                 Some(module) => {
-                    match bind::bind_runtime(script, &name, rewritten, module, assumed, stripping) {
+                    let bound = &bound;
+                    match bind::bind_runtime(
+                        script, &name, rewritten, module, assumed, stripping, bound,
+                    ) {
                         Ok(bound) => bound,
                         Err(error) => {
                             answer.insert("error".into(), error.into());
@@ -1048,6 +1070,16 @@ mod tests {
         );
         assert_eq!(lookup(&answer, 3, "b", 0), (3, 14));
         assert_eq!(lookup(&answer, 0, "b", 0), (0, 20));
+        // A helper an earlier script imports is not imported again.
+        let answer = handle(&json!({
+            "id": 7, "file": "/src/W.vue", "lang": "ts", "code": component,
+            "runtime": "tsover-runtime", "block": [start, end], "bound": ["__tsover_add"],
+        }));
+        let code = answer["code"].as_str().unwrap();
+        assert!(
+            code.contains("__tsover_add(a , b)") && !code.contains("import"),
+            "{code}"
+        );
         assert_eq!(lookup(&answer, 4, "script", 0), (4, 2));
         // A warning gives the line in the component.
         let stray = component.replace("'use tsover';\nconst", "const k = 1;\n'use tsover';\nconst");

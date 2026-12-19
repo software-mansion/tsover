@@ -105,7 +105,8 @@ pub enum Stripping {
 /// helper it calls: the rewritten call would reach the file's own binding,
 /// or the two bindings would clash. A file that already imports a helper
 /// from `module` under its own name keeps that import, and is not given a
-/// second one.
+/// second one; nor is a helper named in `bound`, which the module the code
+/// ends up in binds elsewhere (an earlier script of the same component).
 pub fn bind_runtime(
     original: &str,
     file: &str,
@@ -113,12 +114,14 @@ pub fn bind_runtime(
     module: &str,
     assumed: Option<ModuleKind>,
     stripping: Stripping,
+    bound: &[&str],
 ) -> Result<Transformed, String> {
     bind_with(
         original,
         file,
         transformed,
         module,
+        bound,
         |program, scan, scoping| {
             extension_kind(file)
                 .or_else(|| syntax_kind(program, scan, scoping, stripping))
@@ -138,7 +141,7 @@ pub fn bind_runtime_as(
     module: &str,
     kind: ModuleKind,
 ) -> Result<Transformed, String> {
-    bind_with(original, file, transformed, module, |_, _, _| kind)
+    bind_with(original, file, transformed, module, &[], |_, _, _| kind)
 }
 
 fn bind_with(
@@ -146,6 +149,7 @@ fn bind_with(
     file: &str,
     transformed: Transformed,
     module: &str,
+    bound: &[&str],
     kind: impl FnOnce(&Program, &Scan, &Scoping) -> ModuleKind,
 ) -> Result<Transformed, String> {
     let used: Vec<Operator> = OPERATORS
@@ -188,10 +192,10 @@ fn bind_with(
                 operator.token()
             ));
         }
-        if !imported
+        let imports = imported
             .iter()
-            .any(|start| scan.helper_bindings.contains(&(name.to_string(), *start)))
-        {
+            .any(|start| scan.helper_bindings.contains(&(name.to_string(), *start)));
+        if !imports && !bound.contains(&name) {
             missing.push(name);
         }
     }
@@ -698,6 +702,7 @@ mod tests {
             RUNTIME_MODULE,
             assumed,
             Stripping::Erases,
+            &[],
         )?;
         assert!(result.map.describes(code, &result.text), "{}", result.text);
         Ok(result.text)
@@ -883,6 +888,7 @@ mod tests {
                 RUNTIME_MODULE,
                 assumed,
                 stripping,
+                &[],
             )
             .unwrap()
             .text
@@ -1126,6 +1132,7 @@ mod tests {
             RUNTIME_MODULE,
             None,
             Stripping::Erases,
+            &[],
         )
         .unwrap();
         let callee = &result.rewrites[0].callee;
