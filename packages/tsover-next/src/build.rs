@@ -3157,6 +3157,14 @@ impl Builder {
         // compiler leaves it, but no longer describes the outputs.
         for (path, text) in latest(staged) {
             let text = text.map(|text| self.mark_of_outputs(&path, text));
+            let roots = self
+                .project_of(&path)
+                .map(Project::output_roots)
+                .unwrap_or_default();
+            let outputs = text
+                .as_deref()
+                .map(|text| writers::outputs_of(&path, text, &roots, &written))
+                .unwrap_or_default();
             let committed = match text.filter(|_| complete) {
                 Some(text) => {
                     commit_build_info(&path, &text).map_err(|error| diagnostics.push(error))
@@ -3164,8 +3172,10 @@ impl Builder {
                 None => Err(()),
             };
             match (committed, self.project_of(&path)) {
+                // A note that cannot be written leaves the build info
+                // untrusted, and the project is built again next time.
                 (Ok(()), Some(project)) => {
-                    writers::committed(&project.output_roots(), &path, &project.root_files())
+                    let _ = writers::committed(&roots, &path, &project.root_files(), &outputs);
                 }
                 (Err(()), Some(project)) => {
                     if let Err(error) = writers::unfinished(&project.output_roots(), &path) {

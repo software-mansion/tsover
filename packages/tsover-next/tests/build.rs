@@ -2322,3 +2322,130 @@ fn an_error_a_directive_hid_from_the_compiler_stops_the_emit() {
         }
     }
 }
+
+/// What `-b y --rewriteOperators` writes for `a.ts` in the projects of
+/// [`shared_outputs_rewritten_by_another_writer_are_built_again`].
+fn shared_javascript(directory: &Path) -> String {
+    let text = fs::read_to_string(directory.join("out/src/a.js")).unwrap();
+    text.lines().last().unwrap_or_default().to_string()
+}
+
+/// Two projects that emit the same file into one place: one with runtime
+/// dispatch, one natively. Once the other writes it, by a build of its own
+/// that imports it or names it, with another cache, by the stock compiler
+/// or in a build that fails, the first is built again.
+#[test]
+fn shared_outputs_rewritten_by_another_writer_are_built_again() {
+    for case in ["transitive", "named", "other-cache", "stock", "failed"] {
+        let name = format!("shared-outputs-{case}");
+        let directory = scratch(&name);
+        let cache = scratch(&format!("{name}-cache"));
+        let other_cache = scratch(&format!("{name}-other-cache"));
+        for project in ["x", "y"] {
+            let root = match case {
+                "transitive" => format!("{project}.ts"),
+                _ => "../src/a.ts".to_string(),
+            };
+            write_files(
+                &directory.join(project),
+                &[(
+                    "tsconfig.json",
+                    &format!(
+                        r#"{{ "compilerOptions": {{ "types": [], "skipLibCheck": true, "lib": ["ES2022"], "module": "esnext", "moduleResolution": "bundler", "incremental": true, "rootDir": "..", "outDir": "../out", "tsBuildInfoFile": "../out/{project}.tsbuildinfo" }}, "files": ["{root}"] }}"#
+                    ),
+                )],
+            );
+            if case == "transitive" {
+                write_files(
+                    &directory.join(project),
+                    &[(&format!("{project}.ts"), "export {x} from '../src/a';\n")],
+                );
+            }
+        }
+        write_files(&directory, &[("src/a.ts", OVERLOADED)]);
+        let tsover_in = |cache: &Path, args: &[&str]| {
+            let output = Command::new(BINARY)
+                .arg("tsc")
+                .args(args)
+                .current_dir(&directory)
+                .env("TSOVER_CACHE_DIR", cache)
+                .output()
+                .unwrap();
+            output.status.code()
+        };
+        let y = ["-b", "y", "--rewriteOperators"];
+        assert_eq!(tsover_in(&cache, &y), Some(0), "{name}");
+        assert!(
+            shared_javascript(&directory).contains("__tsover_add"),
+            "{name}"
+        );
+        if case == "failed" {
+            fs::create_dir(directory.join("out/x.tsbuildinfo")).unwrap();
+        }
+        match case {
+            "other-cache" => assert_eq!(tsover_in(&other_cache, &["-b", "x", "--force"]), Some(0)),
+            "stock" => {
+                let status = Command::new(stock_tsc())
+                    .args(["-b", "x", "--force"])
+                    .current_dir(&directory)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "{name}");
+            }
+            _ => {
+                tsover_in(&cache, &["-b", "x", "--force"]);
+            }
+        }
+        assert!(
+            !shared_javascript(&directory).contains("__tsover_add"),
+            "{name}"
+        );
+        assert_eq!(tsover_in(&cache, &y), Some(0), "{name}");
+        assert!(
+            shared_javascript(&directory).contains("__tsover_add"),
+            "{name}: {}",
+            shared_javascript(&directory)
+        );
+    }
+}
+
+/// An incremental compilation of a source replaced by a file with an older
+/// modification time, which the compiler takes for unchanged, checks it
+/// again, as the fork does, and rejects it.
+#[test]
+fn a_source_replaced_by_an_older_file_is_compiled_again() {
+    let directory = project(
+        "replaced-by-older",
+        &[
+            (
+                "tsconfig.json",
+                &options_with(
+                    r#", "incremental": true, "declaration": true, "noEmitOnError": true"#,
+                ),
+            ),
+            ("a.ts", OVERLOADED),
+        ],
+    );
+    expect_success(&tsover(&["-p", "."], &directory));
+    let replacement = directory.join("replacement");
+    let failing = format!("{} export const y:number=x;\n", OVERLOADED.trim_end());
+    fs::write(&replacement, failing).unwrap();
+    let older = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    fs::File::options()
+        .write(true)
+        .open(&replacement)
+        .unwrap()
+        .set_modified(older)
+        .unwrap();
+    fs::rename(&replacement, directory.join("a.ts")).unwrap();
+    for _ in 0..2 {
+        let run = tsover(&["-p", ".", "--pretty", "false"], &directory);
+        assert!(
+            run.stdout.contains("a.ts(1,164): error TS2322"),
+            "{}{}",
+            run.stdout,
+            run.stderr
+        );
+        assert_eq!(run.code, 1);
+    }
+}
