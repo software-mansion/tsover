@@ -460,28 +460,36 @@ pub fn needs_tsover(files: &mut Files, names: &[String]) -> bool {
 fn mentioning_scopes<'a>(files: &Files, names: &'a [String]) -> Vec<&'a String> {
     let sources: Vec<&String> = names
         .iter()
-        .filter(|name| files.is_user_source(name))
+        .filter(|name| files.is_user_source(name) && !files.without_scopes.contains(*name))
         .collect();
-    let mentions = |name: &&String| {
+    let mentions = in_parallel(&sources, |name| {
         report::read_source(name).is_ok_and(|text| transform::may_contain_scope(&text))
-    };
+    });
+    sources
+        .into_iter()
+        .zip(mentions)
+        .filter_map(|(name, mentions)| mentions.then_some(name))
+        .collect()
+}
+
+/// `work` done for each of `items`, on several threads when there are
+/// enough of them to be worth it.
+pub fn in_parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let threads = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(8);
-    if sources.len() < 64 || threads < 2 {
-        return sources.into_iter().filter(mentions).collect();
+    if items.len() < 64 || threads < 2 {
+        return items.iter().map(work).collect();
     }
-    let chunk = sources.len().div_ceil(threads);
+    let work = &work;
     std::thread::scope(|scope| {
-        let workers: Vec<_> = sources
-            .chunks(chunk)
-            .map(|part| {
-                scope.spawn(move || part.iter().copied().filter(mentions).collect::<Vec<_>>())
-            })
+        let workers: Vec<_> = items
+            .chunks(items.len().div_ceil(threads))
+            .map(|part| scope.spawn(move || part.iter().map(work).collect::<Vec<R>>()))
             .collect();
         workers
             .into_iter()
-            .flat_map(|worker| worker.join().unwrap_or_default())
+            .flat_map(|worker| worker.join().expect("a reading thread panicked"))
             .collect()
     })
 }

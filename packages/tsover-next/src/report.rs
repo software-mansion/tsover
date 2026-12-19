@@ -2,7 +2,7 @@
 //! answers back into the user's coordinates, and formatting them, status lines
 //! and summaries the way stock `tsc` does.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 
@@ -189,6 +189,8 @@ pub struct Files {
     pub lib_dir: String,
     pub disabled: bool,
     cache: HashMap<String, Option<SourceFile>>,
+    /// Sources whose text was already found to mention no scope.
+    pub without_scopes: HashSet<String>,
 }
 
 impl Files {
@@ -197,6 +199,7 @@ impl Files {
             lib_dir,
             disabled: false,
             cache: HashMap::new(),
+            without_scopes: HashSet::new(),
         }
     }
 
@@ -219,6 +222,7 @@ impl Files {
     /// Forgets everything read so far, for the next compilation in watch mode.
     pub fn clear(&mut self) {
         self.cache.clear();
+        self.without_scopes.clear();
         self.disabled = false;
     }
 }
