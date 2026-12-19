@@ -22,6 +22,7 @@ import {
   type SourceMap,
 } from './client.ts';
 import { compose } from './compose.ts';
+import { inlineScripts, leadingDirective, vueParser } from './vue.ts';
 import type { LoaderOptions } from './loader.ts';
 import type {
   EsbuildPlugin,
@@ -134,8 +135,11 @@ interface Rewritten {
   map: SourceMap;
 }
 
-/** How a bundler loads a module, in the transform server's terms. */
-type Loading = Pick<Request, 'moduleKind' | 'typeOnlyEsm'>;
+/**
+ * How a bundler loads a module, in the transform server's terms, and, for a
+ * component, which part of it is a script in which language.
+ */
+type Loading = Pick<Request, 'moduleKind' | 'typeOnlyEsm' | 'lang' | 'block'>;
 
 /** What every bundler's adapter shares. */
 interface Core {
@@ -155,6 +159,8 @@ interface Core {
   ): Promise<Rewritten | null>;
   /** Stops the transform server until the next rewrite. */
   close(): void;
+  /** Where the project is, which relative patterns are relative to. */
+  root: string;
 }
 
 function core(options: TsOverPluginOptions): Core {
@@ -215,7 +221,7 @@ function core(options: TsOverPluginOptions): Core {
     return { code: answer.code, map: answer.map };
   };
 
-  return { transformInclude, excluded, rewrite, close: () => client.close() };
+  return { transformInclude, excluded, rewrite, close: () => client.close(), root };
 }
 
 let instances = 0;
@@ -228,7 +234,7 @@ export const unpluginFactory: UnpluginFactory<TsOverPluginOptions | undefined> =
   options = {},
   meta,
 ): UnpluginOptions => {
-  const { transformInclude, excluded, rewrite, close } = core(options);
+  const { transformInclude, excluded, rewrite, close, root } = core(options);
   const plugin: UnpluginOptions = {
     name: 'tsover',
     enforce: 'pre',
@@ -266,22 +272,34 @@ export const unpluginFactory: UnpluginFactory<TsOverPluginOptions | undefined> =
     // transform keeps one with only type-only imports an ES module.
     const loading: Loading = { moduleKind: 'esm', typeOnlyEsm: true };
     let serving = false;
+    const component = components(rewrite, loading, root);
+    const report = onceEach();
     plugin.vite = {
       configResolved(config) {
         serving = config.command === 'serve';
       },
+      // plugin-vue tells what an edit changed by comparing the component as
+      // it compiled it, which is the rewrite, with the file as it reads it.
+      handleHotUpdate(context) {
+        if (!context.file.endsWith('.vue') || excluded(context.file)) {
+          return;
+        }
+        const read = context.read;
+        context.read = async () => {
+          const code = await read();
+          return (await component(code, context.file, serving, () => {}))?.code ?? code;
+        };
+      },
     };
-    // Components are read only to say when a scope in them is not rewritten.
     plugin.transformInclude = (id) => (isComponent(id) ? !excluded(id) : transformInclude(id));
     plugin.transform = async function (code: string, id: string) {
-      if (isComponent(id)) {
-        const reason = unseenScope(code, fileOf(id), serving);
-        if (reason) {
-          this.warn(`[tsover] ${id}: its 'use tsover' scope is not rewritten: ${reason}`);
-        }
-        return null;
-      }
-      return rewrite(code, id, loading, (message) => this.warn(message));
+      const warnings: string[] = [];
+      const warn = (message: string) => warnings.push(message);
+      const result = isComponent(id)
+        ? await component(code, id, serving, warn)
+        : await rewrite(code, id, loading, warn);
+      report(id, warnings, (message) => this.warn(message));
+      return result;
     };
   }
   return plugin;
@@ -297,18 +315,84 @@ function isComponent(id: string): boolean {
 }
 
 /**
- * Why the code of a `'use tsover'` scope in a component never reaches
- * tsover as a module of its own, if it does not: its framework's plugin
- * compiles it inside its own transform, which runs after tsover's. Vite and
- * plugin-vue make a module of a `<script lang="ts">` block in a build, which
- * tsover rewrites; the dev server compiles it into the component instead.
- * Svelte compiles every script into the component, and Astro its
- * frontmatter (its `<script>` tags become modules of their own).
+ * Rewrites the scripts of a component that its framework's plugin compiles
+ * into the component's own module, where tsover, whose transform runs
+ * first, would otherwise not see them: Vue's, in the component's source
+ * (see ./vue.ts). Svelte's and Astro's it cannot, and says so.
  */
-function unseenScope(code: string, file: string, serving: boolean): string | undefined {
-  if (!code.includes('use tsover')) {
-    return undefined;
-  }
+function components(rewrite: Core['rewrite'], loading: Loading, root: string) {
+  let parseVue: ReturnType<typeof vueParser> | null = null;
+  return async (
+    code: string,
+    id: string,
+    serving: boolean,
+    warn: (message: string) => void,
+  ): Promise<Rewritten | null> => {
+    if (!code.includes('use tsover')) {
+      return null;
+    }
+    const file = fileOf(id);
+    const unseen = (reason: string) =>
+      warn(`[tsover] ${id}: its 'use tsover' scope is not rewritten: ${reason}`);
+    if (!file.endsWith('.vue')) {
+      const reason = unseenScope(code, file);
+      if (reason) {
+        unseen(reason);
+      }
+      return null;
+    }
+    parseVue ??= vueParser(root);
+    if (!parseVue) {
+      unseen('vue/compiler-sfc, which reads Vue components, is not installed.');
+      return null;
+    }
+    const { descriptor } = parseVue(code, { filename: file });
+    let current = code;
+    let map: SourceMap | undefined;
+    // Where the blocks after a rewritten one have moved to.
+    let shift = 0;
+    for (const block of inlineScripts(descriptor, serving)) {
+      const start = block.loc.start.offset + shift;
+      const end = block.loc.end.offset + shift;
+      let sent = current;
+      const directive = leadingDirective(block.content);
+      if (!block.setup && descriptor.scriptSetup && directive) {
+        // Vue puts `<script setup>` in the same module, behind it, so a
+        // directive here would take in what `<script setup>` says too; and
+        // where plugin-vue makes a module of the two, imports go in front
+        // of it and it is none. It is left out as it is there.
+        warn(
+          `[tsover] ${id}: 'use tsover' at the top of <script> is not a directive once Vue adds <script setup> to its module, so the operators it was meant for were not rewritten. Put it at the start of \`<script setup>\` or of a function instead.`,
+        );
+        sent = blank(current, start + directive[0], start + directive[1]);
+      }
+      const lang = block.lang || 'js';
+      const result = await rewrite(sent, id, { ...loading, lang, block: [start, end] }, warn);
+      if (result) {
+        result.map.sourcesContent = [current];
+        map = map ? (compose(result.map, map) as SourceMap) : result.map;
+        shift += result.code.length - sent.length;
+        current = result.code;
+      }
+    }
+    return map ? { code: current, map } : null;
+  };
+}
+
+/** `text` with spaces from `start` to `end`. */
+function blank(text: string, start: number, end: number): string {
+  return text.slice(0, start) + ' '.repeat(end - start) + text.slice(end);
+}
+
+/**
+ * Why the code of a `'use tsover'` scope in a Svelte or Astro component
+ * never reaches tsover as a script, if it does not: its framework's plugin
+ * compiles it inside its own transform, which runs after tsover's, from
+ * the component's source. Svelte compiles every script into the component,
+ * and Astro its frontmatter (its `<script>` tags become modules of their
+ * own).
+ */
+function unseenScope(code: string, file: string): string | undefined {
   if (file.endsWith('.astro')) {
     const frontmatter = /^\s*---([\s\S]*?)---/.exec(code)?.[1] ?? '';
     return frontmatter.includes('use tsover')
@@ -316,19 +400,32 @@ function unseenScope(code: string, file: string, serving: boolean): string | und
       : undefined;
   }
   const unseen = [...code.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)].some(
-    ([, attributes = '', body = '']) =>
-      body.includes('use tsover') &&
-      !/\bsrc=/.test(attributes) &&
-      !(file.endsWith('.vue') && !serving && /\blang=["']tsx?["']/.test(attributes)),
+    ([, attributes = '', body = '']) => body.includes('use tsover') && !/\bsrc=/.test(attributes),
   );
-  if (!unseen) {
-    return undefined;
-  }
-  return file.endsWith('.vue')
-    ? serving
-      ? 'the Vite dev server compiles a Vue script block into the component, so only a build rewrites it. Move the code into a module of its own to have it rewritten here too.'
-      : 'Vite compiles a Vue script block without `lang="ts"` into the component. Give it `lang="ts"`.'
-    : 'Svelte compiles its scripts into the component. Move the code into a module of its own.';
+  return unseen
+    ? 'Svelte compiles its scripts into the component. Move the code into a module of its own.'
+    : undefined;
+}
+
+/**
+ * Passes on the warnings of each module once, until they change. A dev
+ * server transforms a module again on every edit and every new request.
+ */
+function onceEach() {
+  const last = new Map<string, string>();
+  return (id: string, warnings: string[], warn: (message: string) => void) => {
+    // Vite marks a module requested again after an edit with `t=`.
+    const key = id.replace(/([?&])t=\d+&?/, '$1').replace(/[?&]$/, '');
+    const text = warnings.join('\n');
+    if (last.get(key) !== text) {
+      warnings.forEach(warn);
+    }
+    if (text) {
+      last.set(key, text);
+    } else {
+      last.delete(key);
+    }
+  };
 }
 
 /**

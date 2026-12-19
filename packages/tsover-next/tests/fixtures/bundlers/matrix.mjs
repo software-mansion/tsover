@@ -95,6 +95,49 @@ const result = { plain: <p>{seven + 2}</p>, overloaded: [sum.x, sum.y] };
 ${print}
 `;
 
+const vueMain = `import { createSSRApp, h } from 'vue';
+import { renderToString } from 'vue/server-renderer';
+import Widget, { Vec, plain } from './Widget.vue';
+
+const html = await renderToString(
+  createSSRApp({ render: () => h(Widget, { a: new Vec(1, 2), b: new Vec(3, 4) }) }),
+);
+const [x, y] = html.replace(/<[^>]*>/g, '').split(',').map(Number);
+const result = { plain: plain(7), overloaded: [x, y] };
+${print}
+`;
+
+/** A Vue component in TypeScript or JavaScript, whose setup may await. */
+const widget = (lang, awaits) => {
+  const ts = lang === 'ts';
+  const type = (text) => (ts ? text : '');
+  return `<script${type(' lang="ts"')}>
+'use tsover';
+export class Vec {
+${type('  x: number;\n  y: number;\n')}  constructor(x${type(': number')}, y${type(': number')}) {
+    this.x = x;
+    this.y = y;
+  }
+  [Symbol.operatorPlus](a${type(': Vec')}, b${type(': Vec')}) {
+    return new Vec(a.x + b.x, a.y + b.y);
+  }
+}
+export function plain(seven${type(': number')}) {
+  'use tsover';
+  return seven + 2;
+}
+</script>
+
+<script setup${type(' lang="ts"')}>
+'use tsover';
+const props = ${ts ? 'defineProps<{ a: Vec; b: Vec }>()' : 'defineProps({ a: Object, b: Object })'};
+${awaits ? 'await Promise.resolve();\n' : ''}const sum = props.a + props.b;
+</script>
+
+<template><p>{{ sum.x }},{{ sum.y }}</p></template>
+`;
+};
+
 const legacy = (loadRuntime) => `${loadRuntime}
 ${vec}
 const sum = __tsover_add(new Vec(1, 2), new Vec(3, 4));
@@ -191,7 +234,10 @@ ${print}
       },
       assign: {
         format: 'cjs',
-        files: { 'main.ts': requireLibrary, 'lib.ts': library('Object.assign(exports, { result });') },
+        files: {
+          'main.ts': requireLibrary,
+          'lib.ts': library('Object.assign(exports, { result });'),
+        },
       },
       ambient: {
         format: 'cjs',
@@ -253,7 +299,8 @@ ${print}
         type: 'commonjs',
         files: {
           'main.tsx': withJsx("import { h } from './factory';"),
-          'factory.ts': 'export const h = (tag: string, props: unknown, child: unknown) => child;\n',
+          'factory.ts':
+            'export const h = (tag: string, props: unknown, child: unknown) => child;\n',
         },
         format: 'esm',
         esbuild: { external: ['tsover-runtime'], jsxFactory: 'h' },
@@ -381,58 +428,26 @@ ${print}
     plugins: { esbuild: () => [rawPlugin()] },
     expected: { raw: true },
   },
-  // Script blocks of a Vue component, which plugin-vue loads as modules of
-  // their own (`Widget.vue?vue&type=script&setup=true&lang.ts`). The
-  // directive at the top of `<script>` ends up after plugin-vue's imports,
-  // where it is not one, and tsover says so.
+  // Script blocks of a Vue component. plugin-vue makes a module of
+  // TypeScript ones in a build (`Widget.vue?vue&type=script&setup=true&lang.ts`),
+  // which tsover rewrites, and compiles JavaScript ones into the component,
+  // which tsover rewrites in its source. Where Vue puts `<script setup>`
+  // in the same module, a directive at the top of `<script>` is not one,
+  // and tsover says so; a top-level `await` in `<script setup>` makes the
+  // compiler put code of its own in front of its directive, which still is.
   vue: {
     kinds: {
-      esm: {
+      ts: { type: 'module', files: { 'main.ts': vueMain, 'Widget.vue': widget('ts', false) } },
+      'ts-await': {
         type: 'module',
-        files: {
-          'main.ts': `import { createSSRApp, h } from 'vue';
-import { renderToString } from 'vue/server-renderer';
-import Widget, { Vec, plain } from './Widget.vue';
-
-const html = await renderToString(
-  createSSRApp({ render: () => h(Widget, { a: new Vec(1, 2), b: new Vec(3, 4) }) }),
-);
-const [x, y] = html.replace(/<[^>]*>/g, '').split(',').map(Number);
-const result = { plain: plain(7), overloaded: [x, y] };
-${print}
-`,
-          'Widget.vue': `<script lang="ts">
-'use tsover';
-export class Vec {
-  constructor(
-    public x: number,
-    public y: number,
-  ) {}
-  [Symbol.operatorPlus](a: Vec, b: Vec): Vec {
-    return new Vec(a.x + b.x, a.y + b.y);
-  }
-}
-export function plain(seven: number): number {
-  'use tsover';
-  return seven + 2;
-}
-</script>
-
-<script setup lang="ts">
-'use tsover';
-const props = defineProps<{ a: Vec; b: Vec }>();
-const sum: Vec = props.a + props.b;
-</script>
-
-<template><p>{{ sum.x }},{{ sum.y }}</p></template>
-`,
-        },
+        files: { 'main.ts': vueMain, 'Widget.vue': widget('ts', true) },
       },
+      js: { type: 'module', files: { 'main.ts': vueMain, 'Widget.vue': widget('js', true) } },
     },
-    builds: { vite: ['esm ssr'] },
+    builds: { vite: ['ts ssr', 'ts-await ssr', 'js ssr'] },
     plugins: { vite: async () => [(await load('@vitejs/plugin-vue')).default()] },
     expected,
-    warnings: ['not at the start of its file or function'],
+    warnings: ['at the start of `<script setup>` or of a function'],
   },
 };
 

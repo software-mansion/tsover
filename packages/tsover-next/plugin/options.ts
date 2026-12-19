@@ -28,8 +28,9 @@ export interface TsOverPluginOptions {
    * files, which takes in a component's TypeScript script blocks that a
    * framework's plugin loads as modules of their own
    * (`Widget.vue?vue&type=script&lang.ts` is matched as `Widget.vue.ts`).
-   * JavaScript files are rewritten too when included. Relative patterns are
-   * resolved against the working directory.
+   * JavaScript files are rewritten too when included. Components
+   * (`Widget.vue`) are read unless excluded. Relative patterns are resolved
+   * against the working directory.
    */
   include?: string | string[];
 
