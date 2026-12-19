@@ -610,11 +610,14 @@ const id = process.cwd() + '/src/main.ts';
 const results = {};
 for (const framework of ['webpack', 'rspack']) {
   const plugin = unpluginFactory({}, { framework });
-  // The plugin adds its own rule, not unplugin's transform loader.
+  // The plugin adds its own rules, not unplugin's transform loader: one
+  // for modules and Vue components, and one after vue-loader, which takes
+  // a component's blocks and nothing else.
   const rules = [];
   plugin[framework]({ options: { module: { rules } } });
-  const [rule] = rules;
+  const [rule, after] = rules;
   const [use] = rule.use({ resource: id, resourceQuery: '' });
+  const block = { resource: process.cwd() + '/src/W.vue', resourceQuery: '?vue&type=script&lang.ts' };
   const loader = require(use.loader);
   const run = (code, map, meta) =>
     new Promise((resolve, reject) => {
@@ -664,7 +667,8 @@ for (const framework of ['webpack', 'rspack']) {
     composed,
     untouched: untouched.map === earlier && untouched.meta === meta,
     meta: rewritten.meta,
-    rules: rules.length,
+    rules: rules.map((added) => added.enforce),
+    after: [after.use({ resource: id, resourceQuery: '' }).length, after.use(block).length],
   };
 }
 console.log(JSON.stringify(results));
@@ -673,7 +677,8 @@ console.log(JSON.stringify(results));
     );
     for framework in ["webpack", "rspack"] {
         let result = &report[framework];
-        assert_eq!(result["rules"], 1);
+        assert_eq!(result["rules"], serde_json::json!(["pre", "post"]));
+        assert_eq!(result["after"], serde_json::json!([0, 1]));
         assert_eq!(result["alone"], serde_json::json!(["main.ts", 1, 14]));
         assert_eq!(
             result["composed"],
