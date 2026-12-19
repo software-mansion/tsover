@@ -230,8 +230,21 @@ struct Pair {
 
 impl Pair {
     fn open(workspace: &Path, name: &str, text: &str, capabilities: Value) -> Self {
+        Self::open_in(workspace, name, text, capabilities, &[])
+    }
+
+    /// Like `open`, with tsover's environment variables.
+    fn open_in(
+        workspace: &Path,
+        name: &str,
+        text: &str,
+        capabilities: Value,
+        environment: &[(&str, &std::ffi::OsStr)],
+    ) -> Self {
         let path = workspace.join(name);
-        let mut tsover = Editor::start_with(workspace, capabilities.clone());
+        let mut tsover =
+            Editor::launch(Path::new(common::BINARY), &["lsp"], workspace, environment);
+        tsover.initialize(workspace, capabilities.clone());
         let mut stock = Editor::start_program(
             &Editor::stock_compiler(),
             &["--lsp", "--stdio"],
@@ -1849,6 +1862,217 @@ fn every_rewritten_shape_answers_like_the_stock_server() {
                 );
             }
         }
+    }
+}
+
+/// Operators outside scopes, some with operands that have overloads: the
+/// source `tests/parity.rs` compares with the fork.
+const OUTSIDE: &str = "import 'tsover-runtime';
+interface V { x: number; [Symbol.operatorPlus](a: V, b: V): V; [Symbol.operatorStar](a: V | number, b: V | number): V }
+declare const v: V;
+declare const w: V;
+declare function mk(): V;
+declare const n: number;
+let u = v;
+export const a = v + w;
+export const b = v + 'x';
+u += w;
+export const c = v * 2;
+export const d = n * 2;
+export const e = ({}) * 2;
+export const f = mk() * 2;
+export const g = v * w * 2;
+export const h = 2 * mk();
+export function k<T extends V>(t: T) { return t * 2; }
+export function m<T extends V | number>(t: T) { return t * 2; }
+export const p = (v + w, 1);
+export const q = (v + w) ?? 1;
+export const r = 'a' + 1;
+export const s = n + n;
+export function t() { 'use tsover'; return v * 2; }
+export const y = v *
+  w;
+export const z = [v].map((x) => x * x);
+";
+
+#[test]
+fn probed_operators_outside_scopes_warn_and_answer_like_the_stock_server() {
+    let probing = [("TSOVER_PROBE_OUTSIDE", std::ffi::OsStr::new("1"))];
+    let mut pair = Pair::open_in(
+        &fixture("editor"),
+        "unsaved-outside.ts",
+        OUTSIDE,
+        semantic_token_capabilities(),
+        &probing,
+    );
+    for editor in [&mut pair.tsover, &mut pair.stock] {
+        editor.configure(json!({ "inlayHints": {
+            "parameterNames": { "enabled": "all" },
+            "variableTypes": { "enabled": true },
+            "functionLikeReturnTypes": { "enabled": true },
+        } }));
+    }
+    let document = json!({ "textDocument": text_document(&pair.path) });
+    // What the stock server reports, and a warning where the fork warned:
+    // an operand has an overload that only applies inside a scope.
+    let (ours, stock) = pair.ask("textDocument/diagnostic", document.clone());
+    let mut warned: Vec<u64> = ours["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["code"] == 95198)
+        .map(|item| item["range"]["start"]["line"].as_u64().unwrap() + 1)
+        .collect();
+    warned.sort_unstable();
+    assert_eq!(
+        warned,
+        [8, 9, 10, 11, 14, 15, 16, 17, 18, 19, 20, 24, 26],
+        "{ours}"
+    );
+    // Inside the scope, `v * 2` has its overload: the line is tsover's own.
+    const SCOPE: u32 = 22;
+    // Where one diagnostic
+    // stands for what the probe hid, it comes after those on the same range.
+    let sorted = |items: &Value| {
+        let mut items: Vec<String> = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["code"] != 95198 && item["range"]["start"]["line"] != SCOPE)
+            .map(|item| {
+                let fields: std::collections::BTreeMap<String, Value> =
+                    serde_json::from_value(item.clone()).unwrap();
+                serde_json::to_string(&fields).unwrap()
+            })
+            .collect();
+        items.sort();
+        items
+    };
+    assert_eq!(sorted(&ours["items"]), sorted(&stock["items"]));
+
+    // Typed a character at a time, through text that does not parse, then
+    // renamed: the probes come along and are found where they were.
+    let lines = OUTSIDE.lines().count() as u32;
+    let typed = "export const x = (v + mk()) * w;";
+    for (index, _) in typed.char_indices() {
+        let character = index as u32;
+        let change = json!([{ "range": range((lines, character), (lines, character)), "text": &typed[index..=index] }]);
+        for editor in [&mut pair.tsover, &mut pair.stock] {
+            editor.change(&pair.path, 2 + index as i64, change.clone());
+        }
+        let (ours, stock) = pair.ask("textDocument/diagnostic", document.clone());
+        assert_eq!(
+            sorted(&ours["items"]),
+            sorted(&stock["items"]),
+            "{}",
+            &typed[..=index]
+        );
+    }
+    let (ours, _) = pair.ask("textDocument/diagnostic", document.clone());
+    let typed_warnings = ours["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["code"] == 95198 && item["range"]["start"]["line"] == lines)
+        .count();
+    assert_eq!(typed_warnings, 2, "{ours}");
+    let mut rename = pair.at(lines, typed.find("mk").unwrap() as u32);
+    rename["newName"] = json!("make");
+    pair.same("textDocument/rename", rename);
+
+    for (line, character) in name_starts(OUTSIDE) {
+        if line == SCOPE {
+            continue;
+        }
+        let at = pair.at(line, character);
+        let mut references = at.clone();
+        references["context"] = json!({ "includeDeclaration": true });
+        pair.same("textDocument/references", references);
+        pair.same("textDocument/definition", at.clone());
+        pair.same("textDocument/hover", at.clone());
+        let mut rename = at.clone();
+        rename["newName"] = json!("zz");
+        pair.same("textDocument/rename", rename);
+    }
+    // Every operator token, and right after it.
+    for (line, content) in OUTSIDE.lines().enumerate() {
+        if line as u32 == SCOPE {
+            continue;
+        }
+        for (column, _) in content.match_indices(['+', '*']) {
+            for character in [column, column + 1] {
+                let at = pair.at(line as u32, character as u32);
+                pair.same("textDocument/hover", at.clone());
+                // Where an operand is typed. In the blank in front of an
+                // operator, the previous token is the probe's parenthesis,
+                // and auto-imports are offered where stock offers none.
+                if character == column {
+                    continue;
+                }
+                // Where to resolve an item is the server's own business.
+                let (mut ours, mut stock) = pair.ask("textDocument/completion", at);
+                let resolved = |editor: &mut Editor, list: &Value| {
+                    let mut item =
+                        editor.request("completionItem/resolve", list["items"][0].clone());
+                    item.as_object_mut().unwrap().remove("data");
+                    item
+                };
+                assert_eq!(
+                    resolved(&mut pair.tsover, &ours),
+                    resolved(&mut pair.stock, &stock)
+                );
+                // The stock server's lib has tsover's globals, which tsover
+                // does not offer.
+                if let Some(items) = stock["items"].as_array_mut() {
+                    items.retain(|item| !item["label"].as_str().unwrap().starts_with("__tsover"));
+                }
+                // Editors order items by their sort text and label; among
+                // equals, auto-imports come in whatever order the server
+                // found the modules in.
+                for list in [&mut ours, &mut stock] {
+                    let items = list["items"].as_array_mut().unwrap();
+                    for item in items.iter_mut() {
+                        item.as_object_mut().unwrap().remove("data");
+                    }
+                    items.sort_by_key(|item| {
+                        (item["sortText"].to_string(), item["label"].to_string())
+                    });
+                }
+                assert_eq!(ours, stock, "{line}:{character}");
+            }
+        }
+    }
+    for method in [
+        "textDocument/semanticTokens/full",
+        "textDocument/documentSymbol",
+        "textDocument/foldingRange",
+    ] {
+        pair.same(method, document.clone());
+    }
+    let lines = OUTSIDE.lines().count() as u32;
+    let mut hints = document.clone();
+    hints["range"] = range((0, 0), (lines, 0));
+    let (mut ours, mut stock) = pair.ask("textDocument/inlayHint", hints);
+    for hints in [&mut ours, &mut stock] {
+        hints
+            .as_array_mut()
+            .unwrap()
+            .retain(|hint| hint["position"]["line"] != SCOPE);
+    }
+    assert_eq!(ours, stock);
+    for (line, content) in OUTSIDE.lines().enumerate() {
+        let line = line as u32;
+        // Inside the arguments of a call that is an operand.
+        for (column, _) in content.match_indices("mk(") {
+            pair.same(
+                "textDocument/signatureHelp",
+                pair.at(line, column as u32 + 3),
+            );
+        }
+        let mut actions = document.clone();
+        actions["range"] = range((line, 0), (line, content.len() as u32));
+        actions["context"] = json!({ "diagnostics": [] });
+        pair.same("textDocument/codeAction", actions);
     }
 }
 

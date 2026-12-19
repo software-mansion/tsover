@@ -166,7 +166,8 @@ pub struct Rewrite {
     pub outside: bool,
     /// Where the second views of the left and the right operand ended up in
     /// the virtual text, for an operand that has one that copies it:
-    /// `a satisfies unknown`, or `/** @satisfies {unknown} */ (a)`.
+    /// `a satisfies unknown`, or `/** @satisfies {unknown} */ (a)`. For a
+    /// probe, where the copy of the operand in its view did, `a` of either.
     pub views: [Option<Range<u32>>; 2],
     /// Where the text the rewrite wrote for the operator expression ends in
     /// the virtual text: after the result read's arguments, or the closing
@@ -211,12 +212,11 @@ impl Transformed {
 
     /// Every copy the rewrites made of the user's text: the targets of
     /// compound assignments read and written again, the operands passed
-    /// again as second views, and the variables plain assignment statements
-    /// write once more. Probes of operators outside scopes copy operands too,
-    /// and are not listed.
+    /// again as second views or taken by probes, and the variables plain
+    /// assignment statements write once more.
     pub fn copies(&self) -> Vec<Copied> {
         let mut copies = Vec::new();
-        for rewrite in self.rewrites.iter().filter(|rewrite| !rewrite.outside) {
+        for rewrite in &self.rewrites {
             let site = &rewrite.site;
             // A compound assignment's target is copied from the start of the
             // expression, so with any parentheses around it.
@@ -235,6 +235,7 @@ impl Transformed {
             for (start, view) in [left, site.right.start].into_iter().zip(&rewrite.views) {
                 let Some(view) = view else { continue };
                 let copy = match self.text.get(view.start as usize..view.end as usize) {
+                    _ if rewrite.outside => view.clone(),
                     Some(text) if text.starts_with(JS_OPERAND_ANNOTATION) => {
                         // `/** @satisfies {unknown} */ (a)`
                         view.start + JS_OPERAND_ANNOTATION.len() as u32 + 2..view.end - 1
@@ -347,6 +348,15 @@ pub struct Syntactic {
     /// Where it belongs in the original text.
     pub range: Range<u32>,
     pub message: &'static str,
+}
+
+/// What a probe of an operator outside scopes takes for an operand, in
+/// pieces: what goes in front of the copy of the operand, the copy or what
+/// stands in for the operand, and what goes after it.
+struct ProbeView {
+    pieces: [String; 3],
+    /// The middle piece copies the operand.
+    copies: bool,
 }
 
 /// Where [`Collector::close_call`] put what the rewrite records.
@@ -1076,13 +1086,13 @@ impl<'s> Collector<'s> {
     /// operand no copy may stand for, and one that is the result of an
     /// operator. The builtin operators give primitives, which have no
     /// overloads, and `skip` stands for one.
-    fn probe_view(&self, operand: &Expression<'_>) -> String {
-        let skip = || self.sentinel("skip");
+    fn probe_view(&self, operand: &Expression<'_>) -> ProbeView {
+        let skip = || self.probe_twin(self.sentinel("skip"));
         let span = operand.span();
         let cast = self.cast_before(span.start);
         if cast.is_none() {
             if let Some(twin) = self.twin(operand) {
-                return twin;
+                return self.probe_twin(twin);
             }
         }
         match strip_parentheses(operand) {
@@ -1098,14 +1108,53 @@ impl<'s> Collector<'s> {
         if contents.writes || contents.yields || contents.unique {
             return skip();
         }
-        let copy = self.copy(span.start, span.end);
-        match cast {
-            Some(cast) => {
-                let comment = self.source[cast.start as usize..cast.end as usize]
-                    .replace(['\n', '\r', '\u{2028}', '\u{2029}'], " ");
-                format!("{comment} {copy}")
-            }
-            None => copy,
+        let front = cast.map_or_else(String::new, |cast| {
+            let comment = self.source[cast.start as usize..cast.end as usize]
+                .replace(['\n', '\r', '\u{2028}', '\u{2029}'], " ");
+            format!("{comment} ")
+        });
+        ProbeView {
+            pieces: [front, self.copy(span.start, span.end), String::new()],
+            copies: true,
+        }
+    }
+
+    /// A second view, or what stands in for an operand, as a probe takes
+    /// it: a view is taken apart around the copy of its operand.
+    fn probe_twin(&self, twin: String) -> ProbeView {
+        let copy = if !self.is_view(&twin) {
+            None
+        } else if self.javascript {
+            twin.strip_prefix(JS_OPERAND_ANNOTATION)
+                .and_then(|rest| rest.strip_prefix(" ("))
+                .and_then(|rest| rest.strip_suffix(')'))
+                .map(|copy| {
+                    [
+                        format!("{JS_OPERAND_ANNOTATION} ("),
+                        copy.to_string(),
+                        ")".to_string(),
+                    ]
+                })
+        } else {
+            twin.strip_suffix(OPERAND_ANNOTATION)
+                .and_then(|rest| rest.strip_suffix(' '))
+                .map(|copy| {
+                    [
+                        String::new(),
+                        copy.to_string(),
+                        format!(" {OPERAND_ANNOTATION}"),
+                    ]
+                })
+        };
+        match copy {
+            Some(pieces) => ProbeView {
+                pieces,
+                copies: true,
+            },
+            None => ProbeView {
+                pieces: [String::new(), twin, String::new()],
+                copies: false,
+            },
         }
     }
 
@@ -1137,7 +1186,7 @@ impl<'s> Collector<'s> {
         &mut self,
         site: OperatorSite,
         span: Span,
-        views: [String; 2],
+        views: [ProbeView; 2],
         names: [Option<String>; 2],
     ) {
         if self.sentinels == Sentinels::Asserted || self.constant_depth > 0 {
@@ -1147,16 +1196,26 @@ impl<'s> Collector<'s> {
         let namespace = self.sentinel("outside");
         let namespace = namespace.strip_suffix(".outside").unwrap_or(&namespace);
         let offset = namespace.len() - SCAFFOLDING_PREFIX.len();
-        let [left, right] = views;
-        let pieces = vec![
-            format!(
-                "{namespace}.outside('{}', {left}, {right}).",
-                site.operator.token()
-            ),
-            PROBE_METHOD.to_string(),
-            "(".to_string(),
-        ];
+        let mut pieces = vec![format!("{namespace}.outside('{}', ", site.operator.token())];
+        // Where the copy of each operand is, if its view has one.
+        let mut copies = [None, None];
+        for (side, view) in views.into_iter().enumerate() {
+            if side == 1 {
+                pieces.push(", ".to_string());
+            }
+            copies[side] = view.copies.then_some(pieces.len() + 1);
+            pieces.extend(view.pieces);
+        }
+        pieces.push(").".to_string());
+        let member = pieces.len();
+        pieces.push(PROBE_METHOD.to_string());
+        pieces.push("(".to_string());
         let sequence = self.push(self.front(span.start), 0, EditKind::Prefix, pieces);
+        let at = |piece: usize| Inserted {
+            sequence,
+            piece,
+            offset: 0,
+        };
         let close = if syntactic.is_empty() { ")" } else { ", 4)" };
         let end = self.push(span.end, 0, EditKind::Suffix, vec![close.to_string()]);
         self.collected.rewrites.push(PendingRewrite {
@@ -1166,15 +1225,11 @@ impl<'s> Collector<'s> {
                 piece: 0,
                 offset: offset as u32,
             },
-            member: Some(Inserted {
-                sequence,
-                piece: 1,
-                offset: 0,
-            }),
+            member: Some(at(member)),
             read: None,
             check: None,
             right_report: None,
-            views: [None, None],
+            views: copies.map(|copy| copy.map(at)),
             end: Some(Inserted {
                 sequence: end,
                 piece: 0,
@@ -1434,7 +1489,7 @@ impl<'s> Collector<'s> {
                 let target = (!contents.writes)
                     .then(|| self.view(&self.copy(expression.span.start, target_end)));
                 let views = [
-                    target.unwrap_or_else(|| self.sentinel("skip")),
+                    self.probe_twin(target.unwrap_or_else(|| self.sentinel("skip"))),
                     self.probe_view(&expression.right),
                 ];
                 let names = [name, entity_name(&expression.right)];
@@ -2579,6 +2634,16 @@ struct Recovered {
     compound: bool,
 }
 
+/// A probe of an operator outside scopes the rewrite made, read apart.
+struct Probe<'c, 'a> {
+    operator: Operator,
+    /// The name of the method the operator expression is passed to.
+    method: Span,
+    expression: &'c Expression<'a>,
+    /// The copies of the left and the right operand the views hold.
+    views: [Option<Span>; 2],
+}
+
 /// What a parent requires of a child expression, so an operator put in the
 /// place of a call keeps its meaning.
 #[derive(Clone, Copy)]
@@ -2672,6 +2737,19 @@ fn helper_of(call: &CallExpression<'_>) -> Option<(Operator, u32)> {
                 .map(|operator| (operator, member.span.start))
         }
         _ => None,
+    }
+}
+
+/// `__tsover`, or `globalThis.__tsover`: the namespace the rewrite reads
+/// its stand-ins and probes from.
+fn is_namespace(expression: &Expression<'_>) -> bool {
+    match expression {
+        Expression::Identifier(identifier) => identifier.name == SCAFFOLDING_PREFIX,
+        Expression::StaticMemberExpression(member) => {
+            member.property.name == SCAFFOLDING_PREFIX
+                && matches!(&member.object, Expression::Identifier(object) if object.name == "globalThis")
+        }
+        _ => false,
     }
 }
 
@@ -3086,6 +3164,119 @@ impl Untransformer<'_> {
         true
     }
 
+    /// `__tsover.outside('+', a', b').__tsover_outside(a + b)` is how check
+    /// mode probes an operator outside scopes: the operator expression is
+    /// where it was, and the probe around it goes with the views it takes.
+    fn probe(&mut self, call: &CallExpression<'_>) -> bool {
+        let Some(probe) = self.probe_of(call) else {
+            return false;
+        };
+        let expression = probe.expression;
+        let operands = match expression {
+            Expression::BinaryExpression(binary) => Operator::from_binary(binary.operator)
+                .map(|operator| (operator, binary.left.span(), binary.right.span())),
+            // The view of a compound assignment's target copies it from the
+            // start of the expression, with any parentheses around it.
+            Expression::AssignmentExpression(write) => Operator::from_assignment(write.operator)
+                .map(|operator| {
+                    let right = write.right.span();
+                    let token = self.source[..right.start as usize]
+                        .rfind(&format!("{}=", operator.token()))
+                        .map_or(right.start, |at| at as u32);
+                    (operator, Span::new(expression.span().start, token), right)
+                }),
+            _ => None,
+        };
+        let Some((operator, left, right)) = operands else {
+            return false;
+        };
+        if probe.operator != operator {
+            return false;
+        }
+        let agree = [left, right]
+            .into_iter()
+            .zip(probe.views)
+            .all(|(operand, view)| view.is_none_or(|view| self.agree(&[operand, view])));
+        if !agree {
+            // The probe would take a change to a copy with it.
+            self.failed = true;
+            return false;
+        }
+        let close = &self.source[expression.span().end as usize..call.span.end as usize];
+        if close.contains('/') {
+            // A comment there would go with the probe.
+            return false;
+        }
+        let slot = self.context.get(&key(call.span)).copied();
+        let wrap = needs_parentheses(self.binding(expression, false), false, slot);
+        let (open, close) = if wrap { ("(", ")") } else { ("", "") };
+        let opened = self.after_open(probe.method.end, expression.span().start);
+        let kind = if wrap {
+            EditKind::Replace
+        } else {
+            EditKind::Prefix
+        };
+        self.push(call.span.start..opened, open, kind);
+        self.visit_expression(expression);
+        self.push(
+            expression.span().end..call.span.end,
+            close,
+            EditKind::Suffix,
+        );
+        true
+    }
+
+    /// The probe `call` is, if the rewrite made it: its namespace and the
+    /// method it passes the operator expression to are the rewrite's own
+    /// text, or were written by the compiler.
+    fn probe_of<'c, 'a>(&self, call: &'c CallExpression<'a>) -> Option<Probe<'c, 'a>> {
+        let Expression::StaticMemberExpression(member) = &call.callee else {
+            return None;
+        };
+        let Expression::CallExpression(inner) = &member.object else {
+            return None;
+        };
+        let Expression::StaticMemberExpression(outside) = &inner.callee else {
+            return None;
+        };
+        if member.property.name.as_str() != PROBE_METHOD
+            || outside.property.name.as_str() != "outside"
+            || member.optional
+            || inner.optional
+            || !is_namespace(&outside.object)
+            || !self.is_ours_call(outside.span.start)
+            || !self.is_ours_call(member.property.span.start)
+        {
+            return None;
+        }
+        let expression = match call.arguments.as_slice() {
+            [expression] => expression.as_expression()?,
+            [expression, mode] => {
+                let Some(Expression::NumericLiteral(_)) = mode.as_expression() else {
+                    return None;
+                };
+                expression.as_expression()?
+            }
+            _ => return None,
+        };
+        let [operator, left, right] = inner.arguments.as_slice() else {
+            return None;
+        };
+        let Some(Expression::StringLiteral(operator)) = operator.as_expression() else {
+            return None;
+        };
+        let view = |view: &Expression<'_>| match view {
+            Expression::StaticMemberExpression(stand_in) if is_namespace(&stand_in.object) => None,
+            _ => Some(self.view_copy(view).unwrap_or(view.span())),
+        };
+        Some(Probe {
+            operator: Operator::from_token(operator.value.as_str()?)?,
+            method: member.property.span,
+            expression,
+            views: [view(left.as_expression()?), view(right.as_expression()?)],
+        })
+    }
+
     /// `__tsover_add((t += __tsover.any, t) , x, ...).__tsover_add(1, ...)` is
     /// how check mode writes `t += x`, and `t -= x` likewise: the target is
     /// where it was, and the operator token was replaced.
@@ -3209,7 +3400,7 @@ impl<'a> Visit<'a> for Untransformer<'_> {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if !self.helper_call(call) {
+        if !self.helper_call(call) && !self.probe(call) {
             walk::walk_call_expression(self, call);
         }
     }
@@ -4079,6 +4270,61 @@ mod tests {
                 .iter()
                 .all(|rewrite| rewrite.views.iter().any(Option::is_some)));
         }
+    }
+
+    #[test]
+    fn untransform_takes_probes_away() {
+        let probing = Options {
+            outside: true,
+            ..Options::default()
+        };
+        let cases = [
+            ("const c = v + w;\nx += v;\ny = f() * 2 - g(a + b);", "file.ts"),
+            ("z = (a.b * c[0]) - f();\no[i++] + g(j = 1);\n(x) += 1;", "file.ts"),
+            ("const c = (a + b, 0);\nconst d = (-(a * b)) ** 2;", "file.ts"),
+            ("x = a /* plus */ +\n  // the other one\n  b;\nfunction f() { 'use tsover'; return a * b + c; }", "file.ts"),
+            ("const c = /** @type {V} */ (z) * 2;\nt += /** @type {V} */ (u);", "file.js"),
+            ("let __tsover = 1;\nconst c = a + b;", "file.ts"),
+        ];
+        for (source, file) in cases {
+            let output = transform_with(source, file, Mode::Check, &probing).unwrap();
+            assert!(
+                output.rewrites.iter().any(|rewrite| rewrite.outside),
+                "{source}"
+            );
+            let scaffold = output.map.inserted_ranges();
+            for scaffold in [Some(scaffold.as_slice()), None] {
+                let inverse = super::untransform(&output.text, file, &[], scaffold, true)
+                    .unwrap_or_else(|| panic!("{}", output.text));
+                assert_eq!(inverse.text, source);
+            }
+            // Each copy a probe's views hold reads like what it copies.
+            for copy in output.copies() {
+                let text = |text: &str, range: &Range<u32>| {
+                    without_trivia(&text[range.start as usize..range.end as usize])
+                };
+                assert_eq!(text(source, &copy.original), text(&output.text, &copy.copy));
+            }
+        }
+
+        // A probe the compiler moved keeps the meaning of what it probed.
+        let probe = "__tsover.outside('+', a satisfies unknown, b satisfies unknown).__tsover_outside(a + b)";
+        assert_eq!(
+            untransformed(&format!("{probe}.toFixed()")),
+            "(a + b).toFixed()"
+        );
+        assert_eq!(untransformed(&format!("x * {probe}")), "x * (a + b)");
+        assert_eq!(untransformed(&format!("x - {probe}")), "x - (a + b)");
+        assert_eq!(untransformed(&format!("{probe} * x")), "(a + b) * x");
+        assert_eq!(
+            untransformed(&format!("const v = {probe};")),
+            "const v = a + b;"
+        );
+        // A copy edited apart from its operand would take the edit with it.
+        let stale = "__tsover.outside('+', c satisfies unknown, b satisfies unknown).__tsover_outside(a + b)";
+        let everything = 0..stale.len() as u32;
+        let fresh = std::slice::from_ref(&everything);
+        assert!(super::untransform(stale, "file.ts", fresh, None, true).is_none());
     }
 
     #[test]
