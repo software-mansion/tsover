@@ -1235,7 +1235,7 @@ function tracing() {
         if (typeof rule.use === 'function' && rule.enforce) {
           const { use, enforce } = rule;
           rule.use = (data) =>
-            use(data).map((entry) => ({ ...entry, options: trace(entry.options, enforce) }));
+            use(data).map((used) => ({ ...used, options: trace(used.options, enforce) }));
         }
       }
     },
