@@ -14,34 +14,41 @@
 //! (`"overload"`), so it keeps the helper; so do operands typed by a type
 //! parameter, whose type is printed as its name, and `any`.
 //!
-//! Not wired into the command line yet. `tsc --rewriteOperators` would call
-//! [`native_sites`] for each file of its check program (the program it
-//! creates with the check-mode layer, see `cli.rs`), and pass the sites to
+//! Those types are the operands' types where the operator is, narrowed by
+//! control flow, which trusts that nothing reassigned a variable behind its
+//! back: `let x: number | V = 2` reads as `number` until assigned again,
+//! though a call may have stored a `V` in it. So an operand read from a
+//! variable or a property also needs a primitive declared type, and one
+//! read by element access, whose declared type is not asked for, keeps the
+//! helper.
+//!
+//! `tsc --rewriteOperators` calls [`native_sites`] for each file of its
+//! check program (see `cli.rs`) and passes the sites to
 //! [`transform_with`](crate::transform::transform_with) where it rewrites the
 //! file for run time.
 
-#![allow(dead_code)]
-
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use serde_json::{json, Value};
 
 use crate::api::{self, Api};
 use crate::diagnostics::split_top_level;
-use crate::transform::Transformed;
+use crate::transform::{Rewrite, Transformed};
 
 /// `TypeFormatFlags.NoTruncation`.
 const NO_TRUNCATION: u64 = 1;
 
 /// The rewritten operators of `file` the builtin operator applies to, by the
 /// start of their token in the original text. `transformed` is the
-/// check-mode rewrite of the file, and the program (`snapshot`, `project`)
-/// holds its text.
+/// check-mode rewrite of `original`, the file's text, and the program
+/// (`snapshot`, `project`) holds its text.
 pub fn native_sites(
     api: &mut Api,
     snapshot: &Value,
     project: &Value,
     file: &str,
+    original: &str,
     transformed: &Transformed,
 ) -> Result<HashSet<u32>, String> {
     let rewrites: Vec<_> = transformed
@@ -67,30 +74,205 @@ pub fn native_sites(
     if types.len() != rewrites.len() {
         return Err(api::malformed(method));
     }
-    // Instantiations are cached, so operators of the same types share one.
-    let mut printed: HashMap<u64, bool> = HashMap::new();
-    let mut native = HashSet::new();
+    let mut program = Program {
+        snapshot,
+        project,
+        printed: HashMap::new(),
+    };
+    let mut candidates = Vec::new();
     for (rewrite, ty) in rewrites.iter().zip(&types) {
         let Some(id) = ty.get("id").and_then(Value::as_u64) else {
             continue;
         };
-        let builtin = match printed.get(&id) {
-            Some(&builtin) => builtin,
-            None => {
-                let text = api.request(
-                    "typeToString",
-                    json!({ "snapshot": snapshot, "project": project, "type": id, "flags": NO_TRUNCATION }),
-                )?;
-                let builtin = text.as_str().is_some_and(resolves_to_builtin);
-                printed.insert(id, builtin);
-                builtin
-            }
-        };
-        if builtin {
-            native.insert(rewrite.site.token.start);
+        if program.prints(api, id, resolves_to_builtin)? {
+            candidates.push(*rewrite);
         }
     }
-    Ok(native)
+    program.declared_primitive(api, file, original, transformed, candidates)
+}
+
+/// A program asked about types, with what it printed so far.
+struct Program<'a> {
+    snapshot: &'a Value,
+    project: &'a Value,
+    /// Whether each type printed so far passed the test it was printed for.
+    /// Instantiations are cached, so operators of the same types share one.
+    printed: HashMap<u64, bool>,
+}
+
+impl Program<'_> {
+    /// Whether the type `id`, printed, passes `test`.
+    fn prints(&mut self, api: &mut Api, id: u64, test: fn(&str) -> bool) -> Result<bool, String> {
+        if let Some(&passes) = self.printed.get(&id) {
+            return Ok(passes);
+        }
+        let text = api.request(
+            "typeToString",
+            json!({ "snapshot": self.snapshot, "project": self.project, "type": id, "flags": NO_TRUNCATION }),
+        )?;
+        let passes = text.as_str().is_some_and(test);
+        self.printed.insert(id, passes);
+        Ok(passes)
+    }
+
+    /// The tokens of those of `candidates` whose operands read from
+    /// variables and properties are declared primitive.
+    fn declared_primitive(
+        &mut self,
+        api: &mut Api,
+        file: &str,
+        original: &str,
+        transformed: &Transformed,
+        candidates: Vec<&Rewrite>,
+    ) -> Result<HashSet<u32>, String> {
+        let mut names = Vec::new();
+        let mut kept = Vec::new();
+        for rewrite in candidates {
+            let operands = [&rewrite.site.left, &rewrite.site.right];
+            let read: Option<Vec<u32>> = operands
+                .iter()
+                .filter_map(|operand| match read_from(original, operand) {
+                    Read::Value => None,
+                    Read::Name(start) => Some(Some(start)),
+                    Read::Element => Some(None),
+                })
+                .collect();
+            let Some(read) = read else {
+                continue;
+            };
+            kept.push((
+                rewrite.site.token.start,
+                names.len()..names.len() + read.len(),
+            ));
+            names.extend(read.into_iter().map(|start| {
+                utf16_offset(&transformed.text, transformed.map.to_virtual_token(start))
+            }));
+        }
+        let declared = self.declared_types(api, file, &names)?;
+        let mut native = HashSet::new();
+        for (token, range) in kept {
+            let mut primitive = true;
+            for id in &declared[range] {
+                primitive &= match id {
+                    Some(id) => self.prints(api, *id, is_primitive)?,
+                    None => false,
+                };
+            }
+            if primitive {
+                native.insert(token);
+            }
+        }
+        Ok(native)
+    }
+
+    /// The declared type of the variable or property named at each of
+    /// `positions` of `file`, where one is named there.
+    fn declared_types(
+        &mut self,
+        api: &mut Api,
+        file: &str,
+        positions: &[u32],
+    ) -> Result<Vec<Option<u64>>, String> {
+        if positions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let program = json!({ "snapshot": self.snapshot, "project": self.project });
+        let method = "getSymbolsAtPositions";
+        let mut params = program.clone();
+        params["file"] = json!(file);
+        params["positions"] = json!(positions);
+        let symbols = api::list(method, api.request(method, params)?)?;
+        let references: Vec<&Value> = symbols
+            .iter()
+            .filter_map(|symbol| symbol.get("reference"))
+            .collect();
+        let method = "getTypesOfSymbols";
+        let mut params = program;
+        params["symbols"] = json!(references);
+        let types = match references.is_empty() {
+            true => Vec::new(),
+            false => api::list(method, api.request(method, params)?)?,
+        };
+        let mut types = types.iter();
+        Ok(symbols
+            .iter()
+            .map(|symbol| {
+                symbol.get("reference")?;
+                types.next()?.get("id").and_then(Value::as_u64)
+            })
+            .collect())
+    }
+}
+
+/// How an operand gets its value, as far as narrowing goes.
+#[derive(Debug, PartialEq, Eq)]
+enum Read {
+    /// Not from a variable or a property: its type is its declared one.
+    Value,
+    /// From the variable or property whose name starts here.
+    Name(u32),
+    /// By element access.
+    Element,
+}
+
+/// How the operand at `range` of `text` gets its value: from a name, last
+/// in a chain like `a.b?.c`, possibly in parentheses or with `!`.
+fn read_from(text: &str, range: &Range<u32>) -> Read {
+    let mut start = range.start as usize;
+    let mut end = range.end as usize;
+    loop {
+        let inner = text[start..end].trim();
+        start += text[start..end].len() - text[start..end].trim_start().len();
+        end = start + inner.len();
+        if let Some(stripped) = inner.strip_suffix('!') {
+            end = start + stripped.len();
+        } else if inner.starts_with('(') && closes_at_end(inner) {
+            start += 1;
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    let inner = &text[start..end];
+    if inner.ends_with(']') {
+        return Read::Element;
+    }
+    let name_start = inner
+        .char_indices()
+        .rev()
+        .take_while(|(_, ch)| ch.is_alphanumeric() || matches!(ch, '_' | '$'))
+        .last()
+        .map(|(index, _)| index);
+    let Some(name_start) = name_start else {
+        return Read::Value;
+    };
+    let name = &inner[name_start..];
+    let before = inner[..name_start].trim_end();
+    let first = name.chars().next().unwrap_or('0');
+    let chained = before.ends_with('.') || before.ends_with('#');
+    let alone = before.is_empty() && !matches!(name, "true" | "false" | "null" | "undefined");
+    if first.is_ascii_digit() || !(chained || alone) {
+        return Read::Value;
+    }
+    Read::Name((start + name_start - usize::from(before.ends_with('#'))) as u32)
+}
+
+/// Whether the `(` that `text` starts with is closed by its last character.
+fn closes_at_end(text: &str) -> bool {
+    let mut depth = 0usize;
+    for (index, byte) in text.bytes().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return index == text.len() - 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The UTF-16 offset of a byte offset into `text`: positions on the wire.
@@ -215,6 +397,26 @@ mod tests {
     }
 
     #[test]
+    fn tells_reads_of_names_from_other_values() {
+        let read = |text: &str| read_from(text, &(0..text.len() as u32));
+        assert_eq!(read("x"), Read::Name(0));
+        assert_eq!(read(" (a.b?.c)! "), Read::Name(7));
+        assert_eq!(read("this.#p"), Read::Name(5));
+        assert_eq!(read("a[0]"), Read::Element);
+        for value in [
+            "1n",
+            "'s'",
+            "f(x)",
+            "x as number",
+            "-x",
+            "true",
+            "(a) + (b)",
+        ] {
+            assert_eq!(read(value), Read::Value, "{value}");
+        }
+    }
+
+    #[test]
     fn leaves_builtin_operators_native() {
         // Needs the compiler: `upstream::locate` finds it as the binary does.
         let Ok(upstream) = upstream::locate() else {
@@ -251,6 +453,13 @@ export const x5 = a * 2;
 export function f<T extends number>(t: T) { return t * 2; }
 export let x6 = 1;
 x6 += n;
+let fake: number | V = 2;
+export function change() { fake = v; }
+export const x7 = fake * 2;
+export const x8 = (fake)! + n;
+declare const o: { p: number; q: number | V; r: number[] };
+export const x9 = o.p * (o?.p) + o.r[0];
+if (typeof o.q === 'number') { o.q * 2; }
 ";
         let file = directory.join("x.ts");
         std::fs::write(&file, source).unwrap();
@@ -283,7 +492,7 @@ x6 += n;
             .unwrap();
         let snapshot = response["snapshot"].clone();
         let project = response["projects"][0]["handle"].clone();
-        let native = native_sites(&mut api, &snapshot, &project, &file, &checked).unwrap();
+        let native = native_sites(&mut api, &snapshot, &project, &file, source, &checked).unwrap();
 
         let mut tokens: Vec<&str> = native
             .iter()
@@ -301,6 +510,7 @@ x6 += n;
             at("2 + n"),
             at("s + n"),
             source.find("+= n").unwrap() as u32,
+            at("p * (o"),
         ]
         .into_iter()
         .collect();

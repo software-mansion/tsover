@@ -688,3 +688,40 @@ fn synthesized_errors_are_elaborated() {
         "x.ts(2,45): error TS2322: Type 'bigint' is not assignable to type 'bigint & { tag: 1; }'.\n  Type 'bigint' is not assignable to type '{ tag: 1; }'.\n"
     );
 }
+
+/// An operand whose type control flow narrowed to a primitive keeps its
+/// runtime dispatch where its declared type may hold an overload: a call
+/// can store one in the variable behind the checker's back.
+#[test]
+fn narrowed_operands_keep_runtime_dispatch() {
+    let source = "'use tsover';\n\
+        import { Operator, __tsover_add as refAdd } from 'tsover-runtime';\n\
+        class V {\n  [Operator.plus](x: V, y: number): number { return 100; }\n  valueOf() { return 2; }\n}\n\
+        const v = new V();\n\
+        let fake: number | V = 2;\n\
+        function change() { fake = v; }\n\
+        change();\n\
+        export const lie = fake + 1;\n\
+        export const control = refAdd(fake, 1);\n\
+        export const result = [lie, control];\n";
+    for args in [&["-p", "."][..], &["-b", "--force"]] {
+        let directory = common::project(
+            &format!("narrowed-dispatch{}", args[0]),
+            &[
+                ("tsconfig.json", &common::options_with("")),
+                ("package.json", r#"{ "type": "module" }"#),
+                ("a.ts", source),
+            ],
+        );
+        let mut args = args.to_vec();
+        args.push("--rewriteOperators");
+        let output = common::tsover(&args, &directory);
+        assert_eq!((output.code, output.stdout.as_str()), (0, ""), "{args:?}");
+        let printed = node(
+            &directory,
+            "--input-type=module",
+            "import('./out/a.js').then((m) => console.log(JSON.stringify(m.result)))",
+        );
+        assert_eq!(printed, "[100,100]", "{args:?}");
+    }
+}

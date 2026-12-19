@@ -1198,11 +1198,12 @@ impl Rewritten {
         natives: &mut Natives,
     ) -> Result<(), String> {
         for name in names {
-            let Some((_, transformed)) = self.files.get(name) else {
+            let Some((original, transformed)) = self.files.get(name) else {
                 continue;
             };
             if !natives.contains_key(name) {
-                let sites = builtins::native_sites(api, snapshot, project, name, transformed)?;
+                let sites =
+                    builtins::native_sites(api, snapshot, project, name, original, transformed)?;
                 natives.insert(name.clone(), sites);
             }
         }
