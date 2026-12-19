@@ -10,6 +10,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { SourceMap } from 'node:module';
+import { pathToFileURL } from 'node:url';
 
 const [mode, exe, caseName, cwd] = process.argv.slice(2);
 const { API, SymbolFlags } = await import(`typescript-native/${mode}`);
@@ -96,7 +97,7 @@ const typeText = async (checker, type) => (type ? await checker.typeToString(typ
 function nodes(sourceFile, kind) {
   const found = [];
   sourceFile.forEachChild(function visit(node) {
-    if (node.kind === kind) found.push(node);
+    if (kind === undefined || node.kind === kind) found.push(node);
     node.forEachChild(visit);
   });
   return found;
@@ -116,6 +117,37 @@ async function sum(project) {
 }
 
 const BINARY = 227;
+
+/** A file with one rewritten operator, and a declaration after it. */
+const PLAIN = "'use tsover'; export const sum = 1 + 2; export const after = 42;\n";
+
+/** A value as JSON, without the scratch directory in it. */
+function scrub(value) {
+  const json = JSON.stringify(value);
+  const forward = cwd.split(path.sep).join('/');
+  return JSON.parse(json.split(JSON.stringify(cwd).slice(1, -1)).join('<dir>').split(forward).join('<dir>'));
+}
+
+/** How many requests the server has answered. */
+async function requestCount(api) {
+  const timing =
+    mode === 'async'
+      ? await api.client.fetchServerTiming()
+      : JSON.parse(api.client.channel.requestSync('getServerTiming', ''));
+  return timing.totals.requestCount;
+}
+
+/** Calls `see` with every answer the client receives. */
+function watch(api, see) {
+  const client = api.client;
+  const request = client.apiRequest.bind(client);
+  client.apiRequest = (method, params) => {
+    const result = request(method, params);
+    if (result instanceof Promise) return result.then((value) => (see(method, value), value));
+    see(method, result);
+    return result;
+  };
+}
 
 const isHelper = (symbolName) => symbolName.includes('tsover');
 
@@ -536,18 +568,412 @@ const cases = {
     }
     return result;
   },
+
+  // isolatedDeclarations skips the declarations of a file with operators
+  // (TS9010) but still emits its JavaScript: the user's, not the rewrite.
+  async 'partial-emit'() {
+    const writes = {};
+    const javascript = (files) =>
+      Object.entries(files)
+        .filter(([name]) => /\.js(\.map)?$/.test(name))
+        .map(([name, text]) => [base(name), text.includes('__tsover')])
+        .sort();
+    return run(
+      async (snapshot, { program }) => {
+        const text = await program.emitToString();
+        const emitted = await program.emit();
+        const outputs = Object.fromEntries([...text.outputFiles].map(([n, f]) => [n, f.text]));
+        return {
+          emitSkipped: [text.emitSkipped, emitted.emitSkipped],
+          codes: text.diagnostics.map((d) => d.code),
+          text: javascript(outputs),
+          written: javascript(writes),
+        };
+      },
+      {
+        text: PLAIN,
+        options: { declaration: true, isolatedDeclarations: true, sourceMap: true, inlineSources: true },
+        api: { fs: callbacks({ writeFile: (name, text) => void (writes[name] = text) }) },
+      },
+    );
+  },
+
+  // One file in two projects that parse it differently (module options).
+  async 'parse-options'() {
+    return run(
+      async (snapshot, project, api, files) => {
+        const options = { module: 'nodenext', moduleResolution: 'nodenext' };
+        const both = await api.createSnapshot({
+          openProjects: [config, second],
+          ...layer({ ...files, [second]: JSON.stringify({ extends: './tsconfig.json', compilerOptions: options }) }),
+        });
+        const seen = [];
+        for (const { program, checker } of both.getProjects()) {
+          const sourceFile = await program.getSourceFile(file);
+          const symbol = await checker.getSymbolAtPosition(file, PLAIN.indexOf('after'));
+          const declaration = await attempt(async () => (await symbol.declarations[0].resolve({ program })).pos);
+          seen.push({
+            node: sourceFile.nodeId,
+            type: await attempt(async () =>
+              typeText(checker, await checker.getTypeAtLocation(nodes(sourceFile, BINARY)[0])),
+            ),
+            declaration,
+          });
+        }
+        return {
+          types: seen.map((s) => s.type),
+          declarations: seen.map((s) => s.declaration),
+          distinct: seen[0].node !== seen[1].node,
+        };
+      },
+      { text: PLAIN },
+    );
+  },
+
+  // Document identifiers given as file URIs, in the spellings the server accepts.
+  async uris() {
+    return run(
+      async (snapshot, { program, checker }) => {
+        const href = pathToFileURL(file).href;
+        const seen = [];
+        for (const [label, uri] of [
+          ['plain', href],
+          ['query', `${href}?v=1`],
+          ['fragment', `${href}#ref`],
+          ['scheme', href.replace('file:', 'FILE:')],
+          ['localhost', href.replace('file:///', 'file://localhost/')],
+        ]) {
+          const id = { uri };
+          seen.push([
+            label,
+            await attempt(async () => (await program.getSourceFile(id))?.text === PLAIN),
+            await attempt(async () => (await checker.getSymbolAtPosition(id, PLAIN.indexOf('after')))?.name ?? null),
+          ]);
+        }
+        return seen;
+      },
+      { text: PLAIN },
+    );
+  },
+
+  // The client goes away while the server waits for its answer to a callback.
+  async 'eof-callback'() {
+    fs.writeFileSync(config, JSON.stringify({ files: ['a.ts'] }));
+    fs.writeFileSync(file, SRC);
+    const server = rpc(['--callbacks', 'readFile']);
+    server.write(1, 'createSnapshot', { openProjects: [config] });
+    const [callback] = await server.take(1);
+    server.end();
+    const exit = await Promise.race([
+      server.closed.then(() => server.exitCode()),
+      new Promise((resolve) => setTimeout(() => resolve('still open'), 15000).unref()),
+    ]);
+    if (exit === 'still open') server.kill();
+    return { callback: callback?.method, exit };
+  },
+
+  // A write that fails is reported (TS5033), and the other outputs are still written.
+  async 'write-errors'() {
+    const written = [];
+    return run(
+      async (snapshot, { program }) => {
+        const result = await attempt(() => program.emit());
+        return { result: scrub(result), written };
+      },
+      {
+        options: { declaration: true, sourceMap: true },
+        api: {
+          fs: callbacks({
+            writeFile: (name) => {
+              written.push(base(name));
+              if (name.endsWith('.js')) throw new Error('test failure');
+            },
+          }),
+        },
+      },
+    );
+  },
+
+  async 'write-errors-disk'() {
+    fs.writeFileSync(path.join(cwd, 'blocked'), 'a file, not a directory');
+    return run(
+      async (snapshot, { program }) => {
+        const result = await attempt(() => program.emit());
+        return {
+          emitSkipped: result.emitSkipped,
+          codes: (result.diagnostics ?? []).map((d) => d.code),
+          error: result.error,
+        };
+      },
+      { options: { outDir: 'blocked', declaration: true } },
+    );
+  },
+
+  // Positions in an operator expression outside its operands: the
+  // operator is a token, the space and comments around it the expression.
+  async between() {
+    const text = "'use tsover'; export const sum = 1 + /* c */ 2;\nexport const n = 3 ** 2 * 4;\n";
+    return run(
+      async (snapshot, { program, checker }) => {
+        const positions = Array.from({ length: text.length }, (_, i) => i);
+        const types = await checker.getTypeAtPosition(file, positions);
+        const symbols = await checker.getSymbolAtPosition(file, positions);
+        const single = [];
+        for (const needle of ['+', ' /*', '**', '* 4']) {
+          const position = text.indexOf(needle);
+          single.push([
+            await typeText(checker, await checker.getTypeAtPosition(file, position)),
+            (await checker.getSymbolAtPosition(file, position))?.name ?? null,
+          ]);
+        }
+        return scrub({
+          types: await Promise.all(types.map((type) => typeText(checker, type))),
+          symbols: symbols.map((symbol) => symbol?.name ?? null),
+          single,
+        });
+      },
+      { text },
+    );
+  },
+
+  // Files on disk in UTF-16 (either byte order) and UTF-8 with a byte order mark.
+  async encodings() {
+    const little = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(SRC, 'utf16le')]);
+    const big = Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(SRC, 'utf16le').swap16()]);
+    const bom = Buffer.from(`﻿${SRC}`);
+    return run(
+      async (snapshot) => {
+        const seen = {};
+        for (const [label, bytes] of [['utf16le', little], ['utf16be', big], ['utf8bom', bom]]) {
+          fs.writeFileSync(file, bytes);
+          const next = await snapshot.update({ fileNotifications: { changed: [file] }, ensurePrograms: true });
+          seen[label] = await sum(next.getProjects()[0]);
+        }
+        return seen;
+      },
+      { disk: true },
+    );
+  },
+
+  // A list of nodes with an operator token the rewrite replaced.
+  async 'token-list'() {
+    return run(
+      async (snapshot, { program, checker }) => {
+        const node = nodes(await program.getSourceFile(file), BINARY)[0];
+        const list = [node.left, node.operatorToken, node.right];
+        return {
+          types: await attempt(async () =>
+            Promise.all((await checker.getTypeAtLocation(list)).map((type) => typeText(checker, type))),
+          ),
+          symbols: await attempt(async () =>
+            (await checker.getSymbolAtLocation(list)).map((symbol) => symbol?.name ?? null),
+          ),
+          token: await attempt(async () =>
+            typeText(checker, await checker.getTypeAtLocation(node.operatorToken)),
+          ),
+        };
+      },
+      { text: PLAIN },
+    );
+  },
+
+  // Server requests for a cold symbol lookup after an edit, in projects of
+  // a few and of many rewritten files: only the files the answer names are
+  // paired.
+  async 'cold-lookup'() {
+    const counts = {};
+    for (const count of [2, 30]) {
+      const more = Object.fromEntries(
+        Array.from({ length: count }, (_, i) => [path.join(cwd, `m${i}.ts`), PLAIN]),
+      );
+      counts[count] = await run(
+        async (snapshot, project, api) => {
+          const next = await snapshot.update({ ...layer({ [file]: `${PLAIN}//x\n` }), ensurePrograms: true });
+          const before = await requestCount(api);
+          await next.getProjects()[0].checker.getSymbolAtPosition(file, PLAIN.indexOf('after'));
+          return (await requestCount(api)) - before;
+        },
+        { text: PLAIN, more, api: { collectTiming: true } },
+      );
+    }
+    return counts;
+  },
+
+  // Names that start like a helper's are the user's.
+  async 'helpers-user'() {
+    const text = 'export const __tsoverUser = 42;\n__ts';
+    return run(
+      async (snapshot, project) => {
+        const completions = await project.languageService.getCompletionsAtPosition(file, text.length);
+        const scope = await project.checker.getSymbolsInScope(
+          { document: file, position: text.length },
+          SymbolFlags.Value,
+        );
+        return {
+          completions: completions.entries.map((e) => e.name).filter(isHelper),
+          scope: scope.map((s) => s.name).filter(isHelper),
+        };
+      },
+      { text },
+    );
+  },
+
+  // Global names asked for directly: the helpers are not there.
+  async 'helpers-global'() {
+    const text = 'export const g = globalThis.Array;\n';
+    return run(
+      async (snapshot, { program, checker }) => {
+        const sourceFile = await program.getSourceFile(file);
+        const all = nodes(sourceFile);
+        const textOf = (node) => sourceFile.text.slice(node.pos, node.end).trim();
+        const access = all.find((node) => textOf(node) === 'globalThis.Array');
+        const global = all.find((node) => textOf(node) === 'globalThis');
+        const type = await checker.getTypeAtLocation(global);
+        const symbol = await checker.resolveName('globalThis', SymbolFlags.Value);
+        const names = [];
+        for (const name of ['__tsover_add', '__tsover', '__tsover__enabled', 'Array']) {
+          names.push([
+            name,
+            (await checker.resolveName(name, 0xffffffff))?.name ?? null,
+            await checker.isValidPropertyAccess(access, name),
+            (await checker.getTypeOfPropertyOfType(type, name)) ? 'type' : null,
+            (await checker.getPropertyOfType(type, name))?.name ?? null,
+          ]);
+        }
+        return {
+          names,
+          exports: (await checker.getExportsOfModule(symbol)).map((s) => s.name).filter(isHelper),
+          properties: (await checker.getPropertiesOfType(type)).map((s) => s.name).filter(isHelper),
+        };
+      },
+      { text },
+    );
+  },
+
+  // Every answer to a walk over programs that never name a helper, in
+  // which `__tsover` appears.
+  async 'helpers-walk'() {
+    const programs = [
+      "export function add<T>(a: T, b: T) { 'use tsover'; const s = a + b; return s; }\n" +
+        "export const n = add(1, 2); let x = 1; x += 2; export const m = 2 ** 3 % 4;\n",
+      `${V}export function g<T extends V>(a: T, b: V) { 'use tsover'; let c = a + b; c += a; return [c, b + 1]; }\n`,
+    ];
+    const leaks = [];
+    for (const text of programs) {
+      await run(
+        async (snapshot, { checker, program, languageService }, api) => {
+          watch(api, (method, result) => {
+            const json = method === 'getSourceFile' ? undefined : JSON.stringify(result);
+            if (json?.includes('__tsover')) leaks.push([method, json.slice(0, 200)]);
+          });
+          const sourceFile = await program.getSourceFile(file);
+          for (const node of nodes(sourceFile)) {
+            const type = await attempt(() => checker.getTypeAtLocation(node));
+            if (type && !type.error) {
+              await attempt(() => checker.typeToString(type));
+              for (const signature of (await attempt(() => checker.getSignaturesOfType(type, 0))) ?? [])
+                await attempt(() => checker.signatureToString(signature));
+            }
+            const symbol = await attempt(() => checker.getSymbolAtLocation(node));
+            if (symbol && !symbol.error) {
+              await attempt(() => checker.symbolToString(symbol));
+              const own = await attempt(() => checker.getTypeOfSymbol(symbol));
+              if (own && !own.error) await attempt(() => checker.typeToString(own));
+            }
+            const contextual = await attempt(() => checker.getContextualType(node));
+            if (contextual && !contextual.error) await attempt(() => checker.typeToString(contextual));
+          }
+          const positions = Array.from({ length: text.length }, (_, i) => i);
+          for (const type of await checker.getTypeAtPosition(file, positions))
+            if (type) await checker.typeToString(type);
+          await checker.getSymbolAtPosition(file, positions);
+          for (const position of [0, text.indexOf('return'), text.length]) {
+            await checker.getSymbolsInScope({ document: file, position }, 0xffffffff);
+            await languageService.getCompletionsAtPosition(file, position);
+          }
+          const global = await checker.resolveName('globalThis', SymbolFlags.Value);
+          await checker.getExportsOfModule(global);
+          await program.getSemanticDiagnostics();
+          await program.getSuggestionDiagnostics();
+          await program.emitToString();
+        },
+        { text, options: { declaration: true } },
+      );
+    }
+    return leaks;
+  },
+
+  // Files whose names differ only in case where the stock server's case
+  // folding keeps them apart: `İ` and `i̇`.
+  async 'case-folding'() {
+    const dotted = path.join(cwd, 'İ.ts');
+    const combining = path.join(cwd, 'i̇.ts');
+    return run(
+      async (snapshot) => {
+        const next = await snapshot.update({ ...layer({ [combining]: `${PLAIN} ` }), ensurePrograms: true });
+        return (await next.getProjects()[0].program.getSourceFile(dotted))?.text === PLAIN;
+      },
+      { text: PLAIN, more: { [dotted]: PLAIN } },
+    );
+  },
+
+  // The libraries as the client sees them: where the stock server keeps them.
+  async 'lib-paths'() {
+    return run(async (snapshot, project) => {
+      const { program, checker } = project;
+      const libs = (await program.getSourceFileNames()).filter((name) => /lib\.[^/\\]*\.d\.ts$/.test(name));
+      const es5 = libs.find((name) => name.endsWith('lib.es5.d.ts'));
+      const array = await checker.resolveName('Array', SymbolFlags.Value);
+      const declaration = await array.declarations[0].resolve(project);
+      return {
+        libs,
+        found: Boolean(await program.getSourceFile(es5)),
+        declaration: [declaration.kind, declaration.pos],
+      };
+    });
+  },
+
+  // Frames, ids and keys the client libraries never send, on the async protocol.
+  async frames() {
+    fs.writeFileSync(config, JSON.stringify({ files: ['a.ts'] }));
+    fs.writeFileSync(file, SRC);
+    const initialize = (id) => frame({ jsonrpc: '2.0', id, method: 'initialize', params: {} });
+    const result = {};
+    for (const [label, bytes] of [
+      ['length', Buffer.from('Content-Length: abc\r\n\r\n{}')],
+      ['truncated', initialize(1).subarray(0, -5)],
+      ...[true, {}, [], 3.5, '', -1].map((id) => [`id ${JSON.stringify(id)}`, initialize(id)]),
+    ]) {
+      const server = rpc();
+      server.end(bytes);
+      const replies = await server.closed;
+      result[label] = [server.exitCode(), replies.map((m) => [m.id, m.error ? 'error' : 'result'])];
+    }
+    // A key spelled with an escape still routes the request.
+    const server = rpc();
+    const opened = await server.send(1, 'createSnapshot', { openProjects: [config] });
+    const { snapshot, projects } = opened.result;
+    const params = { snapshot, project: projects[0].handle, file };
+    const body = JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'getSourceFile', params });
+    server.raw(frame(body.replace('"method"', '"m\\u0065thod"')));
+    const [tree] = await server.take(1);
+    result.escaped = Buffer.from(tree?.result?.data ?? '', 'base64').includes('__tsover_add');
+    await server.close();
+    return result;
+  },
 };
 
 function frame(message) {
-  const body = JSON.stringify(message);
+  const body = typeof message === 'string' ? message : JSON.stringify(message);
   return Buffer.from(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
 }
 
 /** A raw async server, read frame by frame. */
-function rpc() {
-  const child = spawn(exe, ['--api', '--async', '--cwd', cwd], {
+function rpc(args = []) {
+  const child = spawn(exe, ['--api', '--async', '--cwd', cwd, ...args], {
     stdio: ['pipe', 'pipe', 'inherit'],
   });
+  child.stdin.on('error', () => {});
   let buffer = Buffer.alloc(0);
   const received = [];
   let waiting;
@@ -563,7 +989,13 @@ function rpc() {
     }
     waiting?.();
   });
-  const closed = new Promise((resolve) => child.on('close', () => resolve(received)));
+  let exitCode;
+  const closed = new Promise((resolve) =>
+    child.on('close', (code) => {
+      exitCode = code;
+      resolve(received);
+    }),
+  );
   async function take(count) {
     const deadline = Date.now() + 20000;
     while (received.length < count && Date.now() < deadline) {
@@ -577,6 +1009,11 @@ function rpc() {
   const request = (id, method, params = {}) => frame({ jsonrpc: '2.0', id, method, params });
   return {
     closed,
+    take,
+    exitCode: () => exitCode,
+    kill: () => child.kill(),
+    raw: (bytes) => child.stdin.write(bytes),
+    write: (id, method, params) => child.stdin.write(request(id, method, params)),
     end: (bytes) => child.stdin.end(bytes),
     async send(id, method, params) {
       child.stdin.write(request(id, method, params));
