@@ -1067,6 +1067,8 @@ struct Host<'a> {
     own_emit: bool,
     /// Outputs other than held JavaScript, until tsover decides.
     deferred: &'a mut Vec<Output>,
+    /// The operators the runtime rewrite leaves to the builtin operator.
+    natives: &'a cli::Natives,
 }
 
 /// The parts of a [`Host`] that only matter while building.
@@ -1088,6 +1090,7 @@ struct Scratch {
     /// waits for the request's diagnostics.
     own_emit: bool,
     deferred: Vec<Output>,
+    natives: cli::Natives,
 }
 
 impl Host<'_> {
@@ -1143,7 +1146,7 @@ impl Host<'_> {
             let Ok(text) = report::read_source(path) else {
                 return use_os();
             };
-            return match cli::runtime_rewrite(&text, path, self.options) {
+            return match cli::runtime_rewrite(&text, path, self.options, self.natives.get(path)) {
                 Some(Ok(output)) => {
                     let rewritten = output.text.clone();
                     self.runtime.insert(path, text, output);
@@ -1171,7 +1174,7 @@ impl Host<'_> {
         if self.rewrite_operators && emitted {
             let original = file.original.clone();
             let options = self.file_options.get(path).cloned().unwrap_or_default();
-            if let Some(Err(why)) = cli::runtime_rewrite(&original, path, &options) {
+            if let Some(Err(why)) = cli::runtime_rewrite(&original, path, &options, None) {
                 // The compiler reports it, so it counts like any error.
                 self.files.binding_errors.insert(path.to_string(), why);
                 text.push_str(&format!("\n;{};", report::BINDING_MARKER));
@@ -2771,6 +2774,7 @@ impl Builder {
                 forced: &scratch.forced,
                 own_emit: scratch.own_emit,
                 deferred: &mut scratch.deferred,
+                natives: &scratch.natives,
             },
         )
     }
@@ -2811,6 +2815,28 @@ impl Builder {
             .and_then(|project| project.get("handle"))
             .cloned();
         Ok((snapshot, handle))
+    }
+
+    /// Finds which operators of the rewritten files of the program of
+    /// `definition` the builtin operator applies to
+    /// ([`cli::Rewritten::find_natives`]), from a program of their
+    /// check-mode rewrite.
+    fn find_natives(
+        &mut self,
+        definition: &Value,
+        natives: &mut cli::Natives,
+    ) -> Result<(), String> {
+        let mut scratch = Scratch::default();
+        let (snapshot, handle) = self.snapshot(definition, Phase::Build, &mut scratch)?;
+        let result = handle.map_or(Ok(()), |handle| {
+            let api = &mut self.session.api;
+            let names = source_file_names(api, &snapshot, &handle)?;
+            scratch
+                .checked
+                .find_natives(api, &snapshot, &handle, &names, natives)
+        });
+        self.release(snapshot);
+        result
     }
 
     fn release(&mut self, snapshot: Value) {
@@ -3052,20 +3078,33 @@ impl Builder {
         } else {
             Phase::Plain
         };
+        let mut natives = cli::Natives::new();
         // The project a request is for comes last, and is the likeliest to
         // have been built.
         for project in self.scope(request).into_iter().rev() {
             if pending.is_empty() {
                 break;
             }
-            let Some(mut definition) = project.definition else {
+            let Some(mut definition) = project.definition.clone() else {
                 continue;
             };
             // The checked program decided whether there are errors; the
             // original operators are no reason to hold JavaScript back.
             definition["compilerOptions"]["noEmitOnError"] = json!(false);
-            let mut scratch = Scratch::default();
-            let (snapshot, handle) = self.snapshot(&definition, phase, &mut scratch)?;
+            let unknown = project
+                .root_files()
+                .iter()
+                .any(|root| checked.contains(root) && !natives.contains_key(root));
+            if self.rewrite_operators && unknown {
+                self.find_natives(&definition, &mut natives)?;
+            }
+            let mut scratch = Scratch {
+                natives: std::mem::take(&mut natives),
+                ..Scratch::default()
+            };
+            let snapshot = self.snapshot(&definition, phase, &mut scratch);
+            natives = std::mem::take(&mut scratch.natives);
+            let (snapshot, handle) = snapshot?;
             let runtime = scratch.runtime;
             for error in scratch.binding_errors {
                 let Some(location) = &error.location else {

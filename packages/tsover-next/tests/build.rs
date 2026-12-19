@@ -128,7 +128,7 @@ fn tsover_does_not_take_a_stock_build_for_its_own() {
     );
 }
 
-const DEFAULT_SOURCE: &str = "'use tsover';\nconst one = 1;\nexport const x = one + 2;\n";
+const DEFAULT_SOURCE: &str = "'use tsover';\nconst one: any = 1;\nexport const x = one + 2;\n";
 
 /// What `tsover tsc -p` emits for `a.ts` in a copy of `files`, without
 /// build mode.
@@ -1300,7 +1300,7 @@ fn a_scope_found_only_by_compiling_is_never_reported_by_the_stock_compiler() {
 
 #[test]
 fn a_scope_added_to_a_plain_project_is_taken_over() {
-    let plain = "const one = 1;\nexport const x = one + 2;\n";
+    let plain = "const one: any = 1;\nexport const x = one + 2;\n";
     for (name, args) in [
         ("front-door-added-compile", &["-p", "."][..]),
         ("front-door-added-build", &["-b"]),
@@ -1367,7 +1367,7 @@ fn a_plain_program_handed_to_the_stock_compiler_invalidates_tsovers_build_info()
             "{name}: {javascript}"
         );
         let declarations = fs::read_to_string(directory.join("out/a.d.ts")).unwrap();
-        assert!(declarations.contains("number"), "{name}: {declarations}");
+        assert!(declarations.contains("x: any"), "{name}: {declarations}");
     }
 }
 
@@ -1377,7 +1377,7 @@ fn a_response_file_starting_with_build_is_not_build_mode() {
         ("tsconfig.json", options_with(r#", "incremental": true"#)),
         (
             "a.ts",
-            "const one = 1;\nexport const x = one + 2;\n".to_string(),
+            "const one: any = 1;\nexport const x = one + 2;\n".to_string(),
         ),
         ("args", "-b --clean\n".to_string()),
     ];
@@ -1437,7 +1437,7 @@ fn a_build_without_javascript_keeps_the_mode_of_the_javascript_there() {
 
 #[test]
 fn helpers_that_cannot_be_bound_are_errors_before_anything_is_written() {
-    let source = "'use tsover';\nexport const __tsover_add = 1;\nconst one = 1;\nexport const x = one + 2;\n";
+    let source = "'use tsover';\nexport const __tsover_add = 1;\nconst one: any = 1;\nexport const x = one + 2;\n";
     for (name, extra, args) in [
         (
             "binding-compile-no-emit-on-error",
@@ -1905,7 +1905,7 @@ fn errors_stop_the_emit_of_their_own_project() {
     let output = tsover(&["-b", "--pretty", "false"], &directory);
     assert_eq!((output.code, output.stdout.as_str()), (0, ""));
 
-    let broken = format!("{DEFAULT_SOURCE}export const y: string = x;\n");
+    let broken = format!("{DEFAULT_SOURCE}export const y: string = 1;\n");
     fs::write(directory.join("a/a.ts"), &broken).unwrap();
     fs::write(directory.join("b/b.ts"), DEFAULT_SOURCE.replace("2", "3")).unwrap();
     let output = tsover(&["-b", "--pretty", "false"], &directory);

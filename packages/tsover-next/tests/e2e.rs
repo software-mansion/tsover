@@ -134,10 +134,9 @@ fn emit_can_rewrite_operators_into_runtime_calls() {
     assert_eq!(output.code, 0);
 
     let javascript = fs::read_to_string(out.join("emit").join("main.js")).unwrap();
+    // `1 - t` subtracts numbers: the builtin operator stays.
     assert!(
-        javascript.contains(
-            "return __tsover_add(__tsover_mul(a, (__tsover_sub(1, t))), __tsover_mul(b, t));"
-        ),
+        javascript.contains("return __tsover_add(__tsover_mul(a, (1 - t)), __tsover_mul(b, t));"),
         "{javascript}"
     );
     // 'use gpu' functions are left for TypeGPU's own tooling.
@@ -146,9 +145,7 @@ fn emit_can_rewrite_operators_into_runtime_calls() {
 
     // The helpers come from tsover-runtime by name...
     assert!(
-        javascript.contains(
-            "import { __tsover_add, __tsover_sub, __tsover_mul } from \"tsover-runtime\";"
-        ),
+        javascript.contains("import { __tsover_add, __tsover_mul } from \"tsover-runtime\";"),
         "{javascript}"
     );
     // ...and declarations know nothing of them.
@@ -209,7 +206,7 @@ fn rewritten_scripts_stay_scripts() {
     .unwrap();
     fs::write(
         directory.join("script.ts"),
-        "'use tsover';\nconst one = 1;\nconst sum = one + 2;\n",
+        "'use tsover';\nconst one: any = 1;\nconst sum = one + 2;\n",
     )
     .unwrap();
     let output = tsc(directory.to_str().unwrap(), &["--rewriteOperators"]);
@@ -492,7 +489,7 @@ fn rewritten_files_run_wherever_the_stock_compilers_do() {
                     for (kind, body) in bodies {
                         let id = format!("{extension}_{kind}");
                         let text = format!(
-                            "'use tsover';\nconst one = 1;\n{}",
+                            "'use tsover';\nconst one: any = 1;\n{}",
                             body.replace("{id}", &id)
                         );
                         fs::write(directory.join(format!("{id}.{extension}")), text).unwrap();

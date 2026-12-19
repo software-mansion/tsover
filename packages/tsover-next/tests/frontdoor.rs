@@ -15,7 +15,7 @@ const B: &str = "'use tsover'; import {Operator} from 'tsover-runtime'; type N=n
 const A: &str = "'use tsover'; import {Operator} from 'tsover-runtime'; type N=number & {[Operator.plus](a:N,b:number):string}; declare const a:N; export const x=a+1;\n";
 /// tsover's error for `B`.
 const B_ERROR: &str = "a.ts(1,164): error TS2322";
-const SCOPED_SUM: &str = "'use tsover'; export const x = Number(1) + 2;\n";
+const SCOPED_SUM: &str = "'use tsover'; export const x = (Number(1) as any) + 2;\n";
 const PLAIN_SUM: &str = "export const x = Number(1) + 2;\n";
 
 /// A project that starts plain, with `x` 42, and turns to `A` or `B`.

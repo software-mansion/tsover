@@ -175,7 +175,7 @@ fn output_flags_match_the_stock_compiler() {
 fn line_separators_count_like_the_stock_compiler() {
     for separator in ["\u{2028}", "\u{2029}"] {
         let source = format!(
-            "'use tsover';\nconst one = 1; export const x = one + 2;\nconst a: string = 1;{separator}const b: number = 'abc';\n"
+            "'use tsover';\nconst one: any = 1; export const x = one + 2;\nconst a: string = 1;{separator}const b: number = 'abc';\n"
         );
         same_as_stock_everywhere("flags-separators", &plain_project("", &source), &[]);
     }
@@ -183,7 +183,7 @@ fn line_separators_count_like_the_stock_compiler() {
 
 #[test]
 fn utf16_sources_are_rewritten() {
-    let source = "'use tsover';\nconst one = 1;\nexport const x = one + 2;\n";
+    let source = "'use tsover';\nconst one: any = 1;\nexport const x = one + 2;\n";
     let mut bytes = vec![0xFF, 0xFE];
     bytes.extend(source.encode_utf16().flat_map(u16::to_le_bytes));
     for (name, args) in [
@@ -243,7 +243,7 @@ fn referenced_projects_are_read_from_their_outputs() {
 
 /// A source with an operator scope that stock `tsc` compiles the same way,
 /// so tsover's checked path can be compared with it.
-const SCOPED: &str = "'use tsover';\nconst one = 1; export const x = one + 2;\n";
+const SCOPED: &str = "'use tsover';\nconst one: any = 1; export const x = one + 2;\n";
 
 #[test]
 fn options_that_imply_inputs_and_outputs_find_the_same_files() {
@@ -514,7 +514,7 @@ fn a_flag_given_as_false_is_not_asked_for() {
 fn inspecting_a_config_takes_the_legacy_lib_entry() {
     let config =
         |lib: &str| options_with("").replace(r#""lib": ["ES2022"]"#, &format!(r#""lib": [{lib}]"#));
-    const SOURCE: &str = "'use tsover';\nconst one = 1;\nexport const x = one + 2;\n";
+    const SOURCE: &str = "'use tsover';\nconst one: any = 1;\nexport const x = one + 2;\n";
     let directory = project(
         "inspect-legacy-lib",
         &[

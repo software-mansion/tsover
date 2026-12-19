@@ -18,6 +18,7 @@ use serde_json::{json, Map, Value};
 
 use crate::api::{self, Api};
 use crate::bind;
+use crate::builtins;
 use crate::report::{self, Diagnostic, Files, Printer};
 use crate::sourcemap::{self, TextMapping};
 use crate::transform::{self, Mode};
@@ -933,6 +934,11 @@ pub fn normalize_path(path: &Path) -> String {
     }
 }
 
+/// The rewritten operators of each file that the builtin operator applies
+/// to, by the start of their token in the original text: the runtime
+/// rewrite leaves them as they are (see [`builtins`]).
+pub type Natives = HashMap<String, HashSet<u32>>;
+
 /// Rewritten sources, keyed by file name, for remapping source maps.
 pub struct Rewritten {
     files: HashMap<String, (String, transform::Transformed)>,
@@ -986,6 +992,30 @@ impl Rewritten {
         (rewritten, layer)
     }
 
+    /// Finds which operators of the files of `names` rewritten here the
+    /// builtin operator applies to, asking the program (`snapshot`,
+    /// `project`) that holds their check-mode rewrite. Files in `natives`
+    /// already are not asked about again.
+    pub fn find_natives(
+        &self,
+        api: &mut Api,
+        snapshot: &Value,
+        project: &Value,
+        names: &[String],
+        natives: &mut Natives,
+    ) -> Result<(), String> {
+        for name in names {
+            let Some((_, transformed)) = self.files.get(name) else {
+                continue;
+            };
+            if !natives.contains_key(name) {
+                let sites = builtins::native_sites(api, snapshot, project, name, transformed)?;
+                natives.insert(name.clone(), sites);
+            }
+        }
+        Ok(())
+    }
+
     /// Rewrites `names` for running ([`runtime_rewrite`]), keeping the
     /// rewritten text for a layer. Files whose helpers cannot be bound are
     /// reported in `errors` and left out.
@@ -993,6 +1023,7 @@ impl Rewritten {
         names: &[String],
         files: &Files,
         options: &Map<String, Value>,
+        natives: &Natives,
         errors: &mut Vec<Diagnostic>,
     ) -> (Self, Map<String, Value>) {
         let mut rewritten = Self::new();
@@ -1004,7 +1035,7 @@ impl Rewritten {
             let Ok(text) = report::read_source(name) else {
                 continue;
             };
-            match runtime_rewrite(&text, name, options) {
+            match runtime_rewrite(&text, name, options, natives.get(name)) {
                 Some(Ok(output)) => {
                     layer.insert(name.clone(), Value::String(output.text.clone()));
                     rewritten.insert(name, text, output);
@@ -1077,12 +1108,20 @@ const RUNTIME_MODULE: &str = "tsover-runtime";
 /// `import` would make it a module, and a `require` may not exist where it
 /// runs. It calls the helpers `tsover-runtime` installs as globals, so the
 /// runtime has to be loaded before it.
+///
+/// The operators in `native` stay as they are; a file where every operator
+/// does needs no rewrite, and gets no helpers.
 pub fn runtime_rewrite(
     original: &str,
     file: &str,
     options: &Map<String, Value>,
+    native: Option<&HashSet<u32>>,
 ) -> Option<Result<transform::Transformed, String>> {
-    let output = transform::transform(original, file, Mode::Runtime)?;
+    let rewrite = transform::Options {
+        native: native.cloned().unwrap_or_default(),
+        ..transform::Options::default()
+    };
+    let output = transform::transform_with(original, file, Mode::Runtime, &rewrite)?;
     let kind = match emitted_format(original, file, options) {
         Format::Script => return Some(Ok(output)),
         Format::CommonJs => bind::ModuleKind::CommonJs,
@@ -2022,8 +2061,28 @@ pub fn compile(
         );
         // Helpers that cannot be bound are errors like the checker's, found
         // before anything is written.
-        let mut runtime = (rewrite_operators && checked.is_some() && !no_emit && !declaration_only)
-            .then(|| Rewritten::collect_runtime(&names, &session.files, &options, &mut all));
+        let mut runtime = None;
+        if let Some(checked) = checked
+            .as_ref()
+            .filter(|_| rewrite_operators && !no_emit && !declaration_only)
+        {
+            let mut natives = Natives::new();
+            let Program { snapshot, project } = checked;
+            checked_files.find_natives(
+                &mut session.api,
+                snapshot,
+                project,
+                &names,
+                &mut natives,
+            )?;
+            runtime = Some(Rewritten::collect_runtime(
+                &names,
+                &session.files,
+                &options,
+                &natives,
+                &mut all,
+            ));
+        }
         let has_errors = all.iter().any(Diagnostic::is_error);
         let project_directory = config_file
             .as_deref()
