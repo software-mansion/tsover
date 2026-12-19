@@ -6,6 +6,7 @@
 //! recursively: a request is forwarded, then server messages are relayed
 //! until the response with the request's method arrives.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::io::{self, BufReader, Read, Write};
 use std::process::ChildStdin;
@@ -111,16 +112,23 @@ impl Proxy {
 
     /// Answers one client request.
     fn serve(&self, request: Tuple) -> io::Result<()> {
-        let params: Option<Value> = serde_json::from_slice(&request.payload).ok();
+        let payload = self.core.server_view(&request.payload);
+        let params: Option<Value> = serde_json::from_slice(&payload).ok();
         let route = match &params {
             Some(params) => self.core.route(&request.method, params),
             None => Route::Pass,
         };
         match route {
             Route::Pass => {
-                self.write_server(MSG_REQUEST, &request.method, &request.payload)?;
+                self.write_server(MSG_REQUEST, &request.method, &payload)?;
                 let response = self.await_response(&request.method)?;
-                self.write_client(response.kind, &response.method, &response.payload)
+                let answer = match response.kind {
+                    MSG_RESPONSE if !returns_source_file(&request.method) => {
+                        self.core.client_view(&response.payload)
+                    }
+                    _ => Cow::Borrowed(response.payload.as_slice()),
+                };
+                self.write_client(response.kind, &response.method, &answer)
             }
             Route::Handle => {
                 let result = self
@@ -144,7 +152,8 @@ impl Proxy {
                                     .unwrap_or_default(),
                             }
                         } else {
-                            serde_json::to_vec(&value).expect("JSON values serialize")
+                            let bytes = serde_json::to_vec(&value).expect("JSON values serialize");
+                            self.core.client_view(&bytes).into_owned()
                         };
                         self.write_client(MSG_RESPONSE, &request.method, &bytes)
                     }

@@ -19,7 +19,10 @@ const NODE_LIST: u32 = u32::MAX;
 /// SyntaxKind values of TypeScript 7.1 (`typescript/enums/syntaxKind`).
 pub const KIND_CALL_EXPRESSION: u32 = 214;
 pub const KIND_BINARY_EXPRESSION: u32 = 227;
+const KIND_END_OF_FILE: u32 = 1;
 const KIND_JSX_TEXT: u32 = 12;
+/// `FirstPunctuation` to `LastPunctuation`: `{` to `^=`, the operators among them.
+const PUNCTUATION: std::ops::RangeInclusive<u32> = 18..=78;
 const FIRST_JSDOC_NODE: u32 = 308;
 const LAST_JSDOC_NODE: u32 = 343;
 
@@ -38,6 +41,11 @@ impl Node {
     }
 }
 
+/// Whether nodes of a kind are punctuation tokens, such as an operator.
+pub fn is_token(kind: u32) -> bool {
+    PUNCTUATION.contains(&kind)
+}
+
 /// The parts of an encoded source file tsover needs.
 #[derive(Clone, Debug)]
 pub struct Decoded {
@@ -48,6 +56,27 @@ pub struct Decoded {
     pub text: String,
     /// Index 0 is the nil sentinel, index 1 the source file.
     pub nodes: Vec<Node>,
+}
+
+impl Decoded {
+    /// The source file's end-of-file token.
+    pub fn end_of_file(&self) -> Option<u32> {
+        self.nodes
+            .iter()
+            .rposition(|node| node.kind == KIND_END_OF_FILE && node.parent == 1)
+            .map(|index| index as u32)
+    }
+
+    /// The node of a kind whose text is the UTF-8 range `start..end` of the
+    /// file, without leading trivia.
+    pub fn find(&self, offsets: &Offsets, start: u32, end: u32, kind: u32) -> Option<u32> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, node)| node.kind == kind && span(node, &self.text, offsets) == (start, end))
+            .map(|(index, _)| index as u32)
+    }
 }
 
 fn le32(data: &[u8], at: usize) -> Option<u32> {

@@ -146,8 +146,12 @@ impl Core {
             files: HashMap::new(),
             disabled: HashSet::new(),
             pins: HashMap::new(),
+            used: Mutex::new(Vec::new()),
         };
-        let (files, disabled) = self.find_rewrites(up, &snap).map_err(release_plain)?;
+        let previous = base.as_ref().map(|(base, _)| &***base);
+        let (files, disabled) = self
+            .find_rewrites(up, &snap, previous)
+            .map_err(release_plain)?;
         snap.files = files;
         snap.disabled = disabled;
         if let Some((base, _)) = &base {
@@ -182,11 +186,14 @@ impl Core {
 
     /// The rewritten files of every project the server built for `snap`
     /// (dirty ones keep their base's), and the projects that disable tsover.
+    /// Files whose text is the same as in `base`, the snapshot `snap`
+    /// updates, keep their rewrite.
     #[allow(clippy::type_complexity)]
     pub(super) fn find_rewrites(
         &self,
         up: &dyn Upstream,
         snap: &Snap,
+        base: Option<&Snap>,
     ) -> Result<(HashMap<String, ProjectFiles>, HashSet<String>), RpcError> {
         let mut files: HashMap<String, ProjectFiles> = HashMap::new();
         // Clean projects of one snapshot see the same text for a path.
@@ -218,7 +225,7 @@ impl Core {
                 let file = match by_key.get(&key) {
                     Some(file) => file.clone(),
                     None => {
-                        let file = self.rewrite(snap, &key, name);
+                        let file = self.rewrite(snap, base, &key, name);
                         by_key.insert(key.clone(), file.clone());
                         file
                     }
@@ -234,11 +241,24 @@ impl Core {
         Ok((files, disabled))
     }
 
-    /// The rewrite of one file, if it has an operator scope.
-    fn rewrite(&self, snap: &Snap, key: &str, name: &str) -> Option<Arc<PairedFile>> {
+    /// The rewrite of one file, if it has an operator scope: `base`'s, if it
+    /// rewrote the same text under the same name.
+    fn rewrite(
+        &self,
+        snap: &Snap,
+        base: Option<&Snap>,
+        key: &str,
+        name: &str,
+    ) -> Option<Arc<PairedFile>> {
         let text = self.text_of(&snap.fs, &snap.host, key, name)?;
         if !transform::may_contain_scope(&text) {
             return None;
+        }
+        let unchanged = base
+            .and_then(|base| base.file(None, key))
+            .filter(|file| file.original == *text && file.file_name == name);
+        if let Some(file) = unchanged {
+            return Some(file.clone());
         }
         let transformed = transform::transform(&text, name, Mode::Check)?;
         Some(Arc::new(PairedFile {
@@ -247,8 +267,6 @@ impl Core {
             virtual_offsets: Offsets::new(&transformed.text),
             original: text.to_string(),
             transformed,
-            original_tree: Mutex::new(None),
-            pair: Mutex::new(None),
         }))
     }
 
@@ -519,12 +537,19 @@ impl Core {
             if snap.is_paired() {
                 state.paired -= 1;
             }
-            state.known_trees.retain(|_, owners| {
-                owners.retain(|owner| *owner != id);
-                !owners.is_empty()
+            state.trees.retain(|_, entry| {
+                entry.owners.retain(|owner| *owner != id);
+                !entry.owners.is_empty()
             });
             Some(snap)
         });
+        if let Some(snap) = &snap {
+            // Pairs only this snapshot used go with it.
+            lock(&snap.used).clear();
+            lock(&self.state)
+                .pairs
+                .retain(|_, pair| pair.strong_count() > 0);
+        }
         let result = up.call("release", &params)?;
         if let Some(snap) = snap {
             if snap.plain != snap.id {

@@ -29,8 +29,7 @@ impl Core {
     }
 
     /// What the client's `readFile` callback last answered, or the file on
-    /// disk without its byte order mark, which the compiler drops from what
-    /// it reads there.
+    /// disk as the compiler decodes it (see [`decode_file`]).
     fn read_host(&self, key: &str, path: &str) -> Option<Arc<str>> {
         let mut state = lock(&self.state);
         if let Some(entry) = state.callback_files.get(key) {
@@ -43,9 +42,7 @@ impl Core {
                 return entry.text.clone();
             }
         }
-        let text: Option<Arc<str>> = fs::read_to_string(path)
-            .ok()
-            .map(|text| Arc::from(without_bom(&text)));
+        let text: Option<Arc<str>> = fs::read(path).ok().and_then(decode_file).map(Arc::from);
         state.disk.insert(
             key.to_string(),
             DiskEntry {
@@ -156,8 +153,8 @@ impl Core {
         };
         let canonical = |path: &str| {
             fs::canonicalize(path)
-                .map(|path| path.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|_| path.replace('\\', "/"))
+                .map(|path| paths::without_verbatim_prefix(&path.to_string_lossy()))
+                .unwrap_or_else(|_| path.to_string())
         };
         let state = lock(&self.state);
         Self::key_in(&state, &canonical(path)) == Self::key_in(&state, &canonical(stock))
@@ -246,15 +243,31 @@ impl Core {
     /// is relative to the link's directory.
     fn link_target(state: &State, name: &str, target: &str) -> String {
         let normalized = target.replace('\\', "/");
-        let bytes = normalized.as_bytes();
-        let absolute = normalized.starts_with('/')
-            || (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic());
-        if absolute {
+        if paths::root_length(&normalized) > 0 {
             return Self::key_in(state, target);
         }
         let link = Self::key_in(state, name);
         let directory = link.rsplit_once('/').map_or("", |(directory, _)| directory);
         Self::key_in(state, &format!("{directory}/{normalized}"))
+    }
+}
+
+/// The text of a file read from disk, as the compiler decodes it: UTF-16
+/// in either byte order after its byte order mark, UTF-8 otherwise, without
+/// the mark. `None` for bytes that are not text tsover can rewrite.
+fn decode_file(bytes: Vec<u8>) -> Option<String> {
+    let utf16 = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|pair| unit([pair[0], pair[1]]))
+            .collect();
+        Some(String::from_utf16_lossy(&units))
+    };
+    match bytes.as_slice() {
+        [0xff, 0xfe, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xfe, 0xff, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xef, 0xbb, 0xbf, rest @ ..] => std::str::from_utf8(rest).ok().map(str::to_string),
+        _ => String::from_utf8(bytes).ok(),
     }
 }
 
@@ -275,5 +288,29 @@ impl ClientFs {
             self.files.remove(key);
             self.links.insert(key.clone(), link.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_are_decoded_by_their_byte_order_mark() {
+        let text = "'use tsover'; π";
+        let utf16 = |unit: fn(u16) -> [u8; 2], mark: [u8; 2]| {
+            let mut bytes = mark.to_vec();
+            bytes.extend(text.encode_utf16().flat_map(unit));
+            bytes
+        };
+        for bytes in [
+            text.as_bytes().to_vec(),
+            [&[0xef, 0xbb, 0xbf], text.as_bytes()].concat(),
+            utf16(u16::to_le_bytes, [0xff, 0xfe]),
+            utf16(u16::to_be_bytes, [0xfe, 0xff]),
+        ] {
+            assert_eq!(decode_file(bytes).as_deref(), Some(text));
+        }
+        assert_eq!(decode_file(vec![0xc3]), None);
     }
 }

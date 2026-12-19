@@ -14,22 +14,27 @@
 //! translated between the two on the way in and out. A snapshot without
 //! rewritten files is not paired, and requests about it pass through untouched.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::SystemTime;
 
 use serde_json::{json, Map, Value};
 
 use super::encoded::{self, Decoded, Offsets, Pairing};
+use super::lib_paths::LibPaths;
 use super::wire;
 
 mod files;
+mod helpers;
 mod nodes;
 mod output;
+mod paths;
 mod snapshots;
 use crate::diagnostics::{self, FileContext, Severity};
-use crate::transform::{self, Mode, Transformed};
+use crate::transform::{self, Mode, Rewrite, Transformed};
+use helpers::SEES_GLOBALS;
 
 /// A result as the server produced it: JSON, or an encoded source file (the
 /// synchronous protocol sends those as raw bytes).
@@ -129,9 +134,6 @@ const DIAGNOSTIC_METHODS: &[&str] = &[
     "getConfigFileParsingDiagnostics",
 ];
 
-/// Methods whose answers list global names, which include tsover's helpers.
-const LISTS_GLOBALS: &[&str] = &["getCompletionsAtPosition", "getSymbolsInScope"];
-
 /// Keys under which requests carry node handles (`getNodeRequestHandle` in
 /// the client). Other strings are the user's data, even when they look like
 /// a handle.
@@ -166,6 +168,16 @@ fn response_handle_keys(method: &str) -> (&'static [&'static str], bool) {
         _ => (&[], false),
     }
 }
+
+/// Queries about positions, and the queries about nodes that answer them for
+/// positions that have no place in the rewrite (see
+/// [`PairedFile::inside_operator`]).
+const POSITION_QUERIES: &[(&str, &str)] = &[
+    ("getTypeAtPosition", "getTypeAtLocation"),
+    ("getSymbolAtPosition", "getSymbolAtLocation"),
+    ("getTypesAtPositions", "getTypeAtLocations"),
+    ("getSymbolsAtPositions", "getSymbolsAtLocations"),
+];
 
 /// Continuation tokens of batches tsover pages itself start with this.
 const PAGE_TOKEN_PREFIX: &str = "tsover:";
@@ -300,7 +312,10 @@ struct ProjectInfo {
     dirty: bool,
 }
 
-/// One file the checked snapshot sees rewritten.
+/// One file the checked snapshot sees rewritten: its text and the rewrite,
+/// shared by every project and snapshot that sees this text. The trees each
+/// project parses from it are paired separately ([`FilePair`]), because
+/// projects with different parse options parse the same text differently.
 ///
 /// Every position on the wire is a UTF-16 offset into the text the server
 /// holds. The server drops a leading byte order mark from files it reads from
@@ -313,15 +328,31 @@ struct PairedFile {
     transformed: Transformed,
     original_offsets: Offsets,
     virtual_offsets: Offsets,
-    /// The user's tree, once the client has asked for it.
-    original_tree: Mutex<Option<Arc<Decoded>>>,
-    pair: Mutex<Option<Arc<FilePair>>>,
 }
 
+/// The tree of a rewritten file as the user wrote it, as one project
+/// parsed it.
+struct UserTree {
+    tree: Decoded,
+    file: Arc<PairedFile>,
+    /// The handle of the project it was parsed for, as the client knows it.
+    project: Value,
+}
+
+/// Both trees of a rewritten file as one project parsed them, with their
+/// nodes paired.
 struct FilePair {
-    original: Arc<Decoded>,
+    user: Arc<UserTree>,
     rewritten: Decoded,
     pairing: Pairing,
+}
+
+/// A user tree the client holds, and the snapshots it holds it from.
+/// Identical text parses to the same tree, so one tree can belong to
+/// several snapshots.
+struct TreeEntry {
+    user: Arc<UserTree>,
+    owners: Vec<u64>,
 }
 
 /// The text without a leading byte order mark.
@@ -359,6 +390,39 @@ impl PairedFile {
     fn original_utf16(&self, offset: u32) -> u32 {
         self.original_offsets.to_utf16(offset)
     }
+
+    /// Where a UTF-16 position in the user's text falls in a rewritten
+    /// operator expression, if it is not inside one of its operands. Those
+    /// positions have no place in the rewrite that answers like the
+    /// user's text: the stock checker reads the space and comments around
+    /// the operator as the whole expression, and the operator as a token.
+    /// A position where the left operand ends still touches that operand.
+    fn inside_operator(&self, position: u32) -> Option<Inside<'_>> {
+        let at = self.original_offsets.to_utf8(position);
+        let rewrite = self
+            .transformed
+            .rewrites
+            .iter()
+            .filter(|rewrite| rewrite.site.expression.contains(&at))
+            .min_by_key(|rewrite| rewrite.site.expression.len())?;
+        let site = &rewrite.site;
+        if at <= site.left.end || at >= site.right.start {
+            return None;
+        }
+        Some(if site.token.contains(&at) {
+            Inside::Token
+        } else {
+            Inside::Between(rewrite)
+        })
+    }
+}
+
+/// A position in a rewritten operator expression that is in neither operand.
+enum Inside<'a> {
+    /// On the operator.
+    Token,
+    /// In the space or comments around it.
+    Between(&'a Rewrite),
 }
 
 /// The rewritten files of one project, by path key.
@@ -386,6 +450,9 @@ struct Snap {
     /// Every file the checked snapshot's file system overrides, by path key:
     /// its name and the text it holds there (`None`: removed).
     pins: HashMap<String, (String, Option<Arc<str>>)>,
+    /// The paired trees requests about this snapshot used, kept alive as
+    /// long as it is (see [`State::pairs`]).
+    used: Mutex<Vec<Arc<FilePair>>>,
 }
 
 impl Snap {
@@ -438,10 +505,13 @@ struct State {
     case_sensitive: bool,
     snapshots: HashMap<u64, Arc<Snap>>,
     paired: usize,
-    /// Node IDs of user trees handed to the client, with the paired
-    /// snapshots they belong to. Identical text parses to the same tree, so
-    /// one tree can belong to several snapshots.
-    known_trees: HashMap<u64, Vec<u64>>,
+    /// User trees handed to the client, by node ID.
+    trees: HashMap<u64, TreeEntry>,
+    /// Paired trees, by the node IDs of both trees. The server keeps a tree
+    /// while its file's text and parse options stay the same, so a pair
+    /// stays valid in the snapshots that follow, and is only fetched again
+    /// for files that changed. Live snapshots keep the pairs alive.
+    pairs: HashMap<u64, Weak<FilePair>>,
     disk: HashMap<String, DiskEntry>,
     /// Contents the client supplied through its `readFile` callback.
     callback_files: HashMap<String, Option<Arc<str>>>,
@@ -456,7 +526,8 @@ impl State {
             case_sensitive,
             snapshots: HashMap::new(),
             paired: 0,
-            known_trees: HashMap::new(),
+            trees: HashMap::new(),
+            pairs: HashMap::new(),
             disk: HashMap::new(),
             callback_files: HashMap::new(),
             pages: HashMap::new(),
@@ -471,6 +542,8 @@ pub struct Core {
     /// The lib directory of the compiler the overlay was made from, which is
     /// the one clients know.
     stock_lib_dir: Option<String>,
+    /// Between the two lib directories, in messages.
+    lib_paths: Option<LibPaths>,
     writer: Writer,
     state: Mutex<State>,
 }
@@ -644,33 +717,11 @@ fn json_result(payload: Payload) -> Value {
     payload.into_json()
 }
 
-/// Whether a global name is one of tsover's helpers (`__tsover_add`, the
-/// `__tsover` namespace, `__tsover__enabled`). Symbols carry escaped names,
-/// where a leading `__` gains a third underscore.
-fn is_helper_name(name: &str) -> bool {
-    name.starts_with("__tsover") || name.starts_with("___tsover")
-}
-
-/// Drops tsover's helpers from completions and symbol lists: they are in
-/// every program's globals, but no client should see them.
-fn hide_helpers(value: &mut Value) {
-    let named = |item: &Value| {
-        item.get("name")
-            .and_then(Value::as_str)
-            .is_some_and(is_helper_name)
-    };
-    if let Some(entries) = value.get_mut("entries").and_then(Value::as_array_mut) {
-        entries.retain(|entry| !named(entry));
-    }
-    if let Value::Array(items) = value {
-        items.retain(|item| !named(item));
-    }
-}
-
 enum Fix {
     None,
-    /// Translate node handles and file identities of rewritten files.
-    Walk(Arc<Snap>),
+    /// Translate node handles and file identities of rewritten files, as
+    /// the project the request names (if any) sees them.
+    Walk(Arc<Snap>, Option<Value>),
     /// Map and rewrite a list of diagnostics, then walk.
     Diagnostics(Arc<Snap>, Option<Value>),
     /// Map text edits made to a rewritten file.
@@ -685,7 +736,7 @@ impl Fix {
     fn snap(&self) -> Option<&Arc<Snap>> {
         match self {
             Fix::None => None,
-            Fix::Walk(snap) | Fix::Diagnostics(snap, _) | Fix::Edits(snap, _) => Some(snap),
+            Fix::Walk(snap, _) | Fix::Diagnostics(snap, _) | Fix::Edits(snap, _) => Some(snap),
         }
     }
 }
@@ -702,6 +753,8 @@ enum Plan {
         params: Value,
         snap: Arc<Snap>,
     },
+    /// Already answered.
+    Answer { method: String, value: Value },
 }
 
 impl Core {
@@ -712,50 +765,53 @@ impl Core {
         case_sensitive: bool,
         writer: Writer,
     ) -> Self {
+        let lib_paths = stock_lib_dir
+            .as_deref()
+            .and_then(|stock| LibPaths::new(&lib_dir, stock));
         Self {
             lib_dir,
             stock_lib_dir,
+            lib_paths,
             writer,
             state: Mutex::new(State::new(cwd, case_sensitive)),
         }
     }
 
+    /// A message of the server's (an answer, not a callback) as the client
+    /// sees it: with the stock lib directory (see [`LibPaths`]).
+    pub fn client_view<'a>(&self, json: &'a [u8]) -> Cow<'a, [u8]> {
+        match &self.lib_paths {
+            Some(paths) => paths.to_client(json),
+            None => Cow::Borrowed(json),
+        }
+    }
+
+    /// A request of the client's as the server sees it: with tsover's lib
+    /// directory.
+    pub fn server_view<'a>(&self, json: &'a [u8]) -> Cow<'a, [u8]> {
+        match &self.lib_paths {
+            Some(paths) => paths.to_server(json),
+            None => Cow::Borrowed(json),
+        }
+    }
+
     // --- Paths ------------------------------------------------------------------
 
-    /// The identity of a file name: absolute, with forward slashes, `.` and
-    /// `..` resolved, and lower case where file names are case-insensitive.
-    /// Drive letters are compared without case everywhere, and a UNC path
-    /// keeps its leading `//`.
+    /// The identity of a file name, formed like the compiler's path keys:
+    /// absolute (a relative name, `c:foo` among them, is in the current
+    /// directory), with forward slashes, `.` and `..` resolved below the root
+    /// (`/`, `c:/`, or a UNC path's `//server/`), and folded to lower case
+    /// where file names are case-insensitive. Drive letters are compared
+    /// without case everywhere.
     fn key_in(state: &State, name: &str) -> String {
-        let mut path = name.replace('\\', "/");
-        let bytes = path.as_bytes();
-        let drive = bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic();
-        if !path.starts_with('/') && !drive {
-            path = format!("{}/{}", state.cwd.trim_end_matches('/'), path);
-        }
-        let unc = path.starts_with("//") && !path.starts_with("///");
-        let mut parts: Vec<&str> = Vec::new();
-        for (index, part) in path.split('/').enumerate() {
-            match part {
-                "" if index > 0 => {}
-                "." => {}
-                ".." => {
-                    if parts.len() > 1 {
-                        parts.pop();
-                    }
-                }
-                other => parts.push(other),
-            }
-        }
-        let mut key = parts.join("/");
-        if unc {
-            key.insert(0, '/');
-        }
-        if key.is_empty() {
-            key.push('/');
-        }
+        let path = name.replace('\\', "/");
+        let mut key = if paths::root_length(&path) == 0 {
+            paths::normalize(&format!("{}/{path}", state.cwd.trim_end_matches('/')))
+        } else {
+            paths::normalize(&path)
+        };
         if !state.case_sensitive {
-            return key.to_lowercase();
+            return paths::fold_case(&key);
         }
         if key.as_bytes().get(1) == Some(&b':') {
             key[..1].make_ascii_lowercase();
@@ -763,31 +819,12 @@ impl Core {
         key
     }
 
+    /// The key of a document identifier: a file name, or `{ uri }`.
     fn document_key(state: &State, document: &Value) -> Option<String> {
         match document {
             Value::String(name) => Some(Self::key_in(state, name)),
             Value::Object(object) => {
-                let uri = object.get("uri")?.as_str()?;
-                let path = uri.strip_prefix("file://")?;
-                let mut decoded = Vec::with_capacity(path.len());
-                let bytes = path.as_bytes();
-                let mut index = 0;
-                while index < bytes.len() {
-                    if bytes[index] == b'%' && index + 2 < bytes.len() {
-                        if let Ok(byte) = u8::from_str_radix(&path[index + 1..index + 3], 16) {
-                            decoded.push(byte);
-                            index += 3;
-                            continue;
-                        }
-                    }
-                    decoded.push(bytes[index]);
-                    index += 1;
-                }
-                let mut path = String::from_utf8_lossy(&decoded).into_owned();
-                // file:///C:/x is C:/x
-                if path.len() > 3 && path.as_bytes()[2] == b':' && path.starts_with('/') {
-                    path.remove(0);
-                }
+                let path = paths::file_uri_path(object.get("uri")?.as_str()?)?;
                 Some(Self::key_in(state, &path))
             }
             _ => None,
@@ -800,11 +837,15 @@ impl Core {
 
     /// Whether a file is one of the compiler's libs or in `node_modules`.
     fn is_lib_or_package(&self, name: &str) -> bool {
+        self.is_lib(name) || name.replace('\\', "/").contains("/node_modules/")
+    }
+
+    /// Whether a file is in the compiler's lib directory (tsover's overlay).
+    fn is_lib(&self, name: &str) -> bool {
         let name = name.replace('\\', "/");
-        let lib = name
-            .get(..self.lib_dir.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(&self.lib_dir));
-        lib || name.contains("/node_modules/")
+        name.get(..self.lib_dir.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(&self.lib_dir))
+            && name[self.lib_dir.len()..].starts_with('/')
     }
 
     // --- Routing ----------------------------------------------------------------
@@ -837,7 +878,8 @@ impl Core {
                     });
                 return if any { Route::Handle } else { Route::Pass };
             }
-            _ if LISTS_GLOBALS.contains(&method) => return Route::Handle,
+            _ if SEES_GLOBALS.contains(&method) => return Route::Handle,
+            _ if helpers::asked_helper(method, params).is_some() => return Route::Handle,
             _ => {}
         }
         let state = lock(&self.state);
@@ -867,8 +909,8 @@ impl Core {
     fn references_paired(state: &State, params: &Value) -> bool {
         let mut found = false;
         visit_handles(params, HandleKeys::REQUEST, &mut |text| {
-            found |= parse_handle(text)
-                .is_some_and(|handle| state.known_trees.contains_key(&handle.file));
+            found |=
+                parse_handle(text).is_some_and(|handle| state.trees.contains_key(&handle.file));
         });
         found || Self::names_paired(state, params)
     }
@@ -884,7 +926,7 @@ impl Core {
                         .get("nodeId")
                         .and_then(Value::as_str)
                         .and_then(|id| id.parse().ok())
-                        .is_some_and(|id| state.known_trees.contains_key(&id));
+                        .is_some_and(|id| state.trees.contains_key(&id));
                 paired
                     || known_tree
                     || object
@@ -941,7 +983,7 @@ impl Core {
                 fix,
             } => match up.call(&method, &params)? {
                 Payload::Json(value)
-                    if !fix.is_none() || LISTS_GLOBALS.contains(&method.as_str()) =>
+                    if !fix.is_none() || SEES_GLOBALS.contains(&method.as_str()) =>
                 {
                     Ok(Payload::Json(self.finish(up, &method, &fix, value)?))
                 }
@@ -952,6 +994,7 @@ impl Core {
                 params,
                 snap,
             } => self.custom(up, &method, params, &snap),
+            Plan::Answer { value, .. } => Ok(Payload::Json(value)),
         }
     }
 
@@ -1001,7 +1044,7 @@ impl Core {
                     .get("error")
                     .and_then(Value::as_str)
                     .is_some_and(|error| !error.is_empty());
-                let fixed = !fix.is_none() || LISTS_GLOBALS.contains(&method.as_str());
+                let fixed = !fix.is_none() || SEES_GLOBALS.contains(&method.as_str());
                 if !failed && fixed {
                     let value = result
                         .get_mut("result")
@@ -1057,6 +1100,10 @@ impl Core {
                         Ok(result) => json!({ "method": method, "result": result.into_json() }),
                         Err(error) => error_response(&method, error),
                     });
+                }
+                Ok(Plan::Answer { method, value }) => {
+                    flush(&mut run, &mut responses)?;
+                    responses.push(json!({ "method": method, "result": value }));
                 }
                 Err(error) => {
                     flush(&mut run, &mut responses)?;
@@ -1143,9 +1190,9 @@ impl Core {
         Self::visit_tree_ids(params, &mut |id| {
             if found.is_none() {
                 found = state
-                    .known_trees
+                    .trees
                     .get(&id)
-                    .and_then(|owners| owners.iter().find_map(|owner| paired(Some(*owner))));
+                    .and_then(|entry| entry.owners.iter().find_map(|owner| paired(Some(*owner))));
             }
         });
         found
@@ -1241,6 +1288,12 @@ impl Core {
     }
 
     fn plan(&self, up: &dyn Upstream, method: &str, mut params: Value) -> Result<Plan, RpcError> {
+        if let Some(value) = self.hidden_property(up, method, &params)? {
+            return Ok(Plan::Answer {
+                method: method.to_string(),
+                value,
+            });
+        }
         let Some(snap) = self.context(method, &params) else {
             return Ok(Plan::Forward {
                 method: method.to_string(),
@@ -1258,25 +1311,29 @@ impl Core {
             }
         };
         let file = self.paired_file(&snap, project.as_ref(), params.get("file"));
-        match method {
-            "getSourceFile" => {
-                return Ok(match file {
-                    Some(_) => Plan::Custom {
-                        method: method.to_string(),
-                        params,
-                        snap,
-                    },
-                    None => forward(params, Fix::None),
+        let custom = match method {
+            "getSourceFile" => file.is_some(),
+            "emit" | "emitToString" | "getJavaScriptEmit" | "getDeclarationEmit" => true,
+            // Positions in a rewritten operator expression outside its
+            // operands, which are answered through nodes.
+            _ if POSITION_QUERIES.iter().any(|(name, _)| *name == method) => {
+                file.as_ref().is_some_and(|file| {
+                    Self::positions_of(&params)
+                        .iter()
+                        .any(|position| file.inside_operator(*position).is_some())
                 })
             }
-            "emit" | "emitToString" | "getJavaScriptEmit" | "getDeclarationEmit" => {
-                return Ok(Plan::Custom {
-                    method: method.to_string(),
-                    params,
-                    snap,
-                })
-            }
-            _ => {}
+            _ => false,
+        };
+        if custom {
+            return Ok(Plan::Custom {
+                method: method.to_string(),
+                params,
+                snap,
+            });
+        }
+        if method == "getSourceFile" {
+            return Ok(forward(params, Fix::None));
         }
 
         // Positions in a rewritten file.
@@ -1293,7 +1350,6 @@ impl Core {
             }
         }
         if mentions_files(&params, HandleKeys::REQUEST) {
-            self.ensure_all(up, &snap)?;
             if method == "getReferencedSymbolsForNode" {
                 // The position is in the node's file.
                 let node_file = params
@@ -1301,13 +1357,18 @@ impl Core {
                     .and_then(Value::as_str)
                     .and_then(parse_handle)
                     .map(|handle| handle.file);
-                if let Some(file) = node_file.and_then(|id| self.file_with_tree(&snap, id)) {
+                let pair = match node_file {
+                    Some(id) => self.pair_of_user_tree(up, &snap, id, project.as_ref())?,
+                    None => None,
+                };
+                if let Some(pair) = pair {
                     if let Some(position) = params.get("position").and_then(Value::as_u64) {
-                        params["position"] = json!(file.virtual_position(position as u32));
+                        params["position"] =
+                            json!(pair.user.file.virtual_position(position as u32));
                     }
                 }
             }
-            self.translate_request(&snap, &mut params)?;
+            self.translate_request(up, &snap, project.as_ref(), &mut params)?;
         }
 
         let fix = if DIAGNOSTIC_METHODS.contains(&method) {
@@ -1315,12 +1376,27 @@ impl Core {
         } else if method == "getImportAdderEdits" {
             match file {
                 Some(file) => Fix::Edits(snap.clone(), file),
-                None => Fix::Walk(snap.clone()),
+                None => Fix::Walk(snap.clone(), project),
             }
         } else {
-            Fix::Walk(snap.clone())
+            Fix::Walk(snap.clone(), project)
         };
         Ok(forward(params, fix))
+    }
+
+    /// The positions a position query asks about.
+    fn positions_of(params: &Value) -> Vec<u32> {
+        match params.get("positions").and_then(Value::as_array) {
+            Some(positions) => positions
+                .iter()
+                .filter_map(|position| Some(position.as_u64()? as u32))
+                .collect(),
+            None => params
+                .get("position")
+                .and_then(Value::as_u64)
+                .map(|position| vec![position as u32])
+                .unwrap_or_default(),
+        }
     }
 
     fn finish(
@@ -1332,11 +1408,10 @@ impl Core {
     ) -> Result<Value, RpcError> {
         let mut value = match fix {
             Fix::None => value,
-            Fix::Walk(snap) => {
+            Fix::Walk(snap, project) => {
                 let mut value = value;
                 if mentions_files(&value, HandleKeys::response(method)) {
-                    self.ensure_all(up, snap)?;
-                    self.translate_response(snap, method, &mut value);
+                    self.translate_response(up, snap, project.as_ref(), method, &mut value)?;
                 }
                 value
             }
@@ -1345,8 +1420,7 @@ impl Core {
                     let mut value =
                         Value::Array(self.rewrite_diagnostics(snap, project.as_ref(), items));
                     if mentions_files(&value, HandleKeys::response(method)) {
-                        self.ensure_all(up, snap)?;
-                        self.translate_response(snap, method, &mut value);
+                        self.translate_response(up, snap, project.as_ref(), method, &mut value)?;
                     }
                     value
                 }
@@ -1380,9 +1454,7 @@ impl Core {
         if let Some(snap) = fix.snap() {
             Self::from_checked(snap, &mut value);
         }
-        if LISTS_GLOBALS.contains(&method) {
-            hide_helpers(&mut value);
-        }
+        self.hide_helpers(method, &mut value);
         Ok(value)
     }
 }
@@ -1437,6 +1509,21 @@ mod tests {
             Core::key_in(&state, r"\\server\share\a.ts"),
             "//server/share/a.ts"
         );
+        // `..` stops at a UNC server, and a drive-relative name is relative.
+        assert_eq!(
+            Core::key_in(&state, "//server/share/../../a.ts"),
+            "//server/a.ts"
+        );
+        assert_eq!(Core::key_in(&state, "C:a.ts"), "/work/project/c:a.ts");
+        assert_eq!(
+            Core::document_key(&state, &json!({ "uri": "file://Server/Share/a.ts?v=1" })).unwrap(),
+            "//server/share/a.ts"
+        );
+        // Case folds per code point, like the compiler's.
+        assert_ne!(
+            Core::key_in(&state, "/İ.ts"),
+            Core::key_in(&state, "/i\u{307}.ts")
+        );
         // Drive letters have no case even where file names do.
         let sensitive = State::new("C:/Work".into(), true);
         assert_eq!(Core::key_in(&sensitive, "Src/A.ts"), "c:/Work/Src/A.ts");
@@ -1467,17 +1554,39 @@ mod tests {
 
     #[test]
     fn helpers_are_hidden_from_lists_of_names() {
-        let mut completions = json!({ "entries": [{ "name": "__tsover_add" }, { "name": "x" }] });
-        hide_helpers(&mut completions);
-        assert_eq!(completions, json!({ "entries": [{ "name": "x" }] }));
+        let core = Core::new("/lib".into(), None, "/w".into(), true, Writer::Disk);
+        let mut completions = json!({ "entries": [
+            { "name": "__tsover_add" },
+            { "name": "__tsoverUser" },
+            { "name": "x" },
+        ] });
+        core.hide_helpers("getCompletionsAtPosition", &mut completions);
+        assert_eq!(
+            completions,
+            json!({ "entries": [{ "name": "__tsoverUser" }, { "name": "x" }] })
+        );
+        let lib = json!({ "file": { "fileName": "/lib/lib.es5.d.ts" } });
+        let user = json!({ "file": { "fileName": "/w/a.ts" } });
         let mut symbols = json!([
-            { "name": "___tsover_add" },
-            { "name": "___tsover__enabled" },
-            { "name": "__tsover" },
-            { "name": "y" },
+            { "name": "___tsover_add", "reference": lib },
+            { "name": "___tsover__enabled", "reference": lib },
+            { "name": "__tsover", "reference": lib },
+            { "name": "___tsover_add", "reference": user },
+            { "name": "___tsoverUser", "reference": lib },
+            { "name": "y", "reference": lib },
         ]);
-        hide_helpers(&mut symbols);
-        assert_eq!(symbols, json!([{ "name": "y" }]));
+        core.hide_helpers("getExportsOfSymbol", &mut symbols);
+        assert_eq!(
+            symbols,
+            json!([
+                { "name": "___tsover_add", "reference": user },
+                { "name": "___tsoverUser", "reference": lib },
+                { "name": "y", "reference": lib },
+            ])
+        );
+        let mut single = json!({ "name": "___tsover_mod", "reference": lib });
+        core.hide_helpers("resolveName", &mut single);
+        assert_eq!(single, Value::Null);
     }
 
     #[test]

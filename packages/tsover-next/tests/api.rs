@@ -249,13 +249,9 @@ fn type_queries_see_overloaded_operators() {
             "{mode}"
         );
         assert_eq!(types["references"], stock["references"], "{mode}");
-        // Nodes the rewrite does not keep are refused, not guessed.
-        let refused = types["operatorToken"]["error"].as_str().unwrap_or_default();
-        assert!(
-            refused.contains("has no counterpart"),
-            "{mode}: {}",
-            types["operatorToken"]
-        );
+        // The operator token the rewrite replaced answers like any token.
+        assert_eq!(types["operatorToken"], json!({ "type": "any" }), "{mode}");
+        assert_eq!(types["operatorToken"], stock["operatorToken"], "{mode}");
     }
     // The stock compiler does not know about the overloads.
     assert_eq!(stock["binary"][0]["type"], "any");
@@ -670,6 +666,131 @@ fn raw_async_traffic_is_answered_like_the_stock_server() {
     ] {
         assert_eq!(stock["closing"][method], json!([[7, "result"]]), "{method}");
     }
+}
+
+/// Cases whose answers are the stock server's, on both protocols.
+fn same_as_stock(name: &str, modes: &[&str]) -> Value {
+    let mut last = Value::Null;
+    for mode in modes {
+        let tsover = case(mode, name);
+        assert_eq!(tsover, case_with(mode, stock(), name), "{name} ({mode})");
+        last = tsover;
+    }
+    last
+}
+
+#[test]
+fn partial_emit_keeps_the_users_javascript() {
+    let seen = same_as_stock("partial-emit", &MODES);
+    // Declarations are skipped (TS9010), JavaScript is not.
+    assert_eq!(seen["codes"], json!([9010]));
+    assert_eq!(
+        seen["written"],
+        json!([["a.js", false], ["a.js.map", false]])
+    );
+}
+
+#[test]
+fn projects_that_parse_a_file_differently_get_their_own_trees() {
+    let seen = same_as_stock("parse-options", &MODES);
+    assert_eq!(seen["types"], json!(["number", "number"]));
+}
+
+#[test]
+fn file_uris_with_queries_fragments_and_any_case_scheme_are_translated() {
+    let seen = same_as_stock("uris", &MODES);
+    assert_eq!(seen[1], json!(["query", true, "after"]));
+}
+
+#[test]
+fn failed_writes_are_reported_and_the_rest_written() {
+    // A callback that throws ends the synchronous client, on both servers.
+    let seen = same_as_stock("write-errors", &["async"]);
+    assert_eq!(seen["result"]["diagnostics"][0]["code"], json!(5033));
+    assert_eq!(seen["written"], json!(["a.js.map", "a.js", "a.d.ts"]));
+    let seen = same_as_stock("write-errors-disk", &MODES);
+    assert_eq!(seen["codes"], json!([5033, 5033]));
+}
+
+#[test]
+fn positions_between_operands_answer_like_the_stock_server() {
+    let seen = same_as_stock("between", &MODES);
+    assert!(!seen.to_string().contains("Add<"), "{seen}");
+}
+
+#[test]
+fn utf16_files_keep_their_overloads() {
+    for mode in MODES {
+        assert_eq!(
+            case(mode, "encodings"),
+            json!({ "utf16le": overloaded(), "utf16be": overloaded(), "utf8bom": overloaded() }),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn operator_tokens_in_node_lists_answer_like_any_token() {
+    let seen = same_as_stock("token-list", &MODES);
+    assert_eq!(seen["types"], json!(["number", "any", "2"]));
+}
+
+#[test]
+fn a_cold_lookup_pairs_only_the_files_it_needs() {
+    for mode in MODES {
+        let stock = case_with(mode, stock(), "cold-lookup");
+        let tsover = case(mode, "cold-lookup");
+        // As many requests with 30 rewritten files as with 2, and at most
+        // the two trees of the file the answer names on top of the stock
+        // server's.
+        assert_eq!(tsover["2"], tsover["30"], "{mode}: {tsover}");
+        let extra = tsover["30"].as_i64().unwrap() - stock["30"].as_i64().unwrap();
+        assert!(extra <= 2, "{mode}: {tsover} against {stock}");
+    }
+}
+
+#[test]
+fn helpers_are_hidden_by_their_exact_names() {
+    let seen = same_as_stock("helpers-user", &MODES);
+    assert_eq!(
+        seen,
+        json!({ "completions": ["__tsoverUser"], "scope": ["__tsoverUser"] })
+    );
+    let seen = same_as_stock("helpers-global", &MODES);
+    assert_eq!(seen["exports"], json!([]));
+}
+
+#[test]
+fn no_answer_names_a_helper_the_program_does_not() {
+    for mode in MODES {
+        assert_eq!(case(mode, "helpers-walk"), json!([]), "{mode}");
+    }
+}
+
+#[test]
+fn file_names_fold_case_like_the_stock_server() {
+    assert_eq!(same_as_stock("case-folding", &MODES), json!(true));
+}
+
+#[test]
+fn libraries_are_where_the_stock_server_keeps_them() {
+    let seen = same_as_stock("lib-paths", &MODES);
+    assert_eq!(seen["found"], json!(true));
+}
+
+#[test]
+fn shutdown_with_a_callback_in_flight_ends_the_server() {
+    let seen = same_as_stock("eof-callback", &["async"]);
+    assert_eq!(seen["callback"], json!("readFile"));
+}
+
+#[test]
+fn invalid_frames_and_ids_end_the_server_like_the_stock_one() {
+    let seen = same_as_stock("frames", &["async"]);
+    for label in ["length", "truncated", "id true", "id {}", "id []", "id 3.5"] {
+        assert_eq!(seen[label], json!([1, []]), "{label}");
+    }
+    assert_eq!(seen["escaped"], json!(false));
 }
 
 #[test]
