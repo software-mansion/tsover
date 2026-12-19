@@ -450,6 +450,18 @@ fn known_difference(
     ]) {
         return Some("union-constrained type parameter");
     }
+    // In a scope the patched checker applies the builtin operator to each
+    // pair of members of a union operand, and accepts what the stock checker
+    // rejects of the union as a whole where it accepts every pair. Only a
+    // compound assignment's value may then not fit its target.
+    let cannot_apply = |reported: &[Reported]| reported.iter().any(|r| r.code == 2365);
+    if case.involves(&["number | string", "number | bigint"])
+        && cannot_apply(stock)
+        && tsover.iter().all(|r| r.code == 2322)
+        && (case.compound || tsover.is_empty())
+    {
+        return Some("union accepted pair by pair");
+    }
     let same_after = |normalize: &dyn Fn(&str) -> String| {
         let normalized = |reported: &[Reported]| -> Vec<Reported> {
             reported

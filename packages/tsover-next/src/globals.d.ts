@@ -1028,7 +1028,7 @@ declare namespace __tsover {
       ? [Overloaded<P>] extends [never]
         ? PairWise<O, LS, RS, P> extends true
           ? Mixed<O, L, R, P, LG, 'builtin'>
-          : Builtin<O, L, R, LS, RS, LG, RG, []>
+          : WithoutOverload<O, L, R, LS, RS, LG, RG, P>
         : Mixed<O, L, R, P, LG, 'overload'>
       : never;
 
@@ -1038,7 +1038,7 @@ declare namespace __tsover {
       ? [Overloaded<P>] extends [never]
         ? PairWise<O, S, S, P> extends true
           ? Mixed<O, T, T, P, true, 'builtin'>
-          : Builtin<O, T, T, S, S, true, true, []>
+          : WithoutOverload<O, T, T, S, S, true, true, P>
         : Mixed<O, T, T, P, true, 'overload'>
       : never;
 
@@ -1049,6 +1049,26 @@ declare namespace __tsover {
   type PairWise<O extends Op, L, R, P> =
     HasOverload<L, R, Operators[O]> extends true ? (true extends IsUnion<P> ? true : false) : false;
   type IsUnion<T, All = T> = T extends unknown ? ([All] extends [T] ? false : true) : never;
+
+  /**
+   * No operand has an overload: the builtin operator on the operands. In a
+   * scope the patched checker applies it to each pair of members of a
+   * union, and only where a pair fails to the union as a whole: what it
+   * rejects of a union, it accepts where it accepts every pair, as the union
+   * of what they give. `(number | string) + 1` is `string | number`.
+   */
+  type WithoutOverload<O extends Op, L, R, LS, RS, LG, RG, P> =
+    Stock<O, L, R, LS, RS, LG, RG> extends [infer T, infer D extends unknown[]]
+      ? D extends []
+        ? Done<O, L, R, T, never, 'builtin', Assignee<O, L, R, LS, RS>, LG>
+        : (true extends IsUnion<P> ? PairOutcome<O, P> : never) extends infer X
+          ? [X] extends [never]
+            ? Done<O, L, R, T, D[number], 'builtin', Assignee<O, L, R, LS, RS>, LG>
+            : [EntriesOf<X>] extends [never]
+              ? Done<O, L, R, ResultOf<X>, never, 'builtin', Assignee<O, L, R, LS, RS>, LG>
+              : Done<O, L, R, T, D[number], 'builtin', Assignee<O, L, R, LS, RS>, LG>
+          : never
+      : never;
 
   type Builtin<O extends Op, L, R, LS, RS, LG, RG, Extra extends unknown[]> =
     Stock<O, L, R, LS, RS, LG, RG> extends [infer T, infer D extends unknown[]]

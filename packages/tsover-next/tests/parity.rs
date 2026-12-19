@@ -1690,6 +1690,40 @@ export enum J { A=k+1, B }
 }
 
 #[test]
+fn unions_every_pair_of_which_adds_add_like_the_fork() {
+    // The stock checker rejects `(number | string) + 1`. In a scope the fork
+    // tries each pair of members, and accepts the union where it accepts
+    // every pair, as the union of their results.
+    forked_files(
+        "parity-union-pairs",
+        &declaring(""),
+        &[Recorded {
+            case: Case {
+                name: "pairs",
+                source: "'use tsover';
+import 'tsover-runtime';
+export function f(x:number|string){return x+=1;}
+export function g(x:number|string){return x+1;}
+export function h(a:number,b:number|string){return a+b;}
+export function k(a:1|'x',b:2){return a*b;}
+enum NumE { A = 1, B = 2 }
+export function m(a:NumE,b:number|string){return a+b;}
+",
+            },
+            diagnostics: &[
+                "(6,39): error TS2362: The left-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
+            ],
+            declarations: &[
+                "export declare function f(x: number | string): string | number;",
+                "export declare function g(x: number | string): string | number;",
+                "export declare function h(a: number, b: number | string): string | number;",
+                "export declare function m(a: NumE, b: number | string): string | number;",
+            ],
+        }],
+    );
+}
+
+#[test]
 fn grouped_values_of_literal_variables_check_like_the_fork() {
     // The value of `x = (x + y) * 2` starts at a parenthesis, after a
     // comment, or inside parentheses: wherever it does, it is compared with
