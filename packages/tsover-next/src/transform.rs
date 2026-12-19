@@ -27,7 +27,7 @@ use oxc_syntax::precedence::{GetPrecedence, Precedence};
 use oxc_syntax::scope::ScopeFlags;
 use oxc_syntax::symbol::{SymbolFlags, SymbolId};
 
-use crate::mapping::{shift_offset, EditKind, Inverse, Segment, SpanMap};
+use crate::mapping::{shift_offset, Copied, EditKind, Inverse, Segment, SpanMap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -152,10 +152,10 @@ pub struct Rewrite {
     /// variable, `x = a + b`, which the checker calls compound-like: it
     /// compares the value with the base type of the variable's type.
     pub assigned: bool,
-    /// Where, in the original text, the variable of such an assignment sits
-    /// when check mode writes it once more after the statement, `x +=
-    /// __tsover.any`: an edit of it has to change that copy too.
-    pub target: Option<Range<u32>>,
+    /// The variable of such an assignment, and its copy where check mode
+    /// writes it once more after the statement, `x += __tsover.any`: an
+    /// edit of it has to change that copy too.
+    pub target: Option<Copied>,
     /// What the stock checker reports on the syntax of the operator
     /// expression, which the rewritten call does not have.
     pub syntactic: Vec<Syntactic>,
@@ -207,6 +207,46 @@ impl Transformed {
                 && rewrite.site.token.start <= original
                 && original < rewrite.site.token.end
         })
+    }
+
+    /// Every copy the rewrites made of the user's text: the targets of
+    /// compound assignments read and written again, the operands passed
+    /// again as second views, and the variables plain assignment statements
+    /// write once more. Probes of operators outside scopes copy operands too,
+    /// and are not listed.
+    pub fn copies(&self) -> Vec<Copied> {
+        let mut copies = Vec::new();
+        for rewrite in self.rewrites.iter().filter(|rewrite| !rewrite.outside) {
+            let site = &rewrite.site;
+            // A compound assignment's target is copied from the start of the
+            // expression, so with any parentheses around it.
+            let left = if site.compound {
+                site.expression.start
+            } else {
+                site.left.start
+            };
+            let copied = |start: u32, copy: Range<u32>| Copied {
+                original: start..start + (copy.end - copy.start),
+                copy,
+            };
+            for copy in [&rewrite.read, &rewrite.check].into_iter().flatten() {
+                copies.push(copied(left, copy.clone()));
+            }
+            for (start, view) in [left, site.right.start].into_iter().zip(&rewrite.views) {
+                let Some(view) = view else { continue };
+                let copy = match self.text.get(view.start as usize..view.end as usize) {
+                    Some(text) if text.starts_with(JS_OPERAND_ANNOTATION) => {
+                        // `/** @satisfies {unknown} */ (a)`
+                        view.start + JS_OPERAND_ANNOTATION.len() as u32 + 2..view.end - 1
+                    }
+                    // `a satisfies unknown`
+                    _ => view.start..view.end - OPERAND_ANNOTATION.len() as u32 - 1,
+                };
+                copies.push(copied(start, copy));
+            }
+            copies.extend(rewrite.target.clone());
+        }
+        copies
     }
 
     /// The innermost rewrite whose right operand starts at `original`.
@@ -333,7 +373,8 @@ struct PendingRewrite {
     names: [Option<String>; 2],
     syntactic: Vec<Syntactic>,
     assigned: bool,
-    target: Option<Range<u32>>,
+    /// The variable, and its copy.
+    target: Option<(Range<u32>, Inserted)>,
     outside: bool,
 }
 
@@ -1712,15 +1753,22 @@ impl<'s> Collector<'s> {
         rewrite.assigned = true;
         if self.mode == Some(Mode::Check) && self.unused.contains(&key(expression.span)) {
             let left = expression.left.span();
-            rewrite.target = Some(left.start..left.end);
             let target = self.copy(left.start, left.end);
             let any = self.sentinel("any");
-            self.push(
+            let sequence = self.push(
                 expression.span.end,
                 0,
                 EditKind::Suffix,
-                vec![format!(", {target} += {any}")],
+                vec![", ".to_string(), target, format!(" += {any}")],
             );
+            let copy = Inserted {
+                sequence,
+                piece: 1,
+                offset: 0,
+            };
+            if let Some(rewrite) = self.collected.rewrites.last_mut() {
+                rewrite.target = Some((left.start..left.end, copy));
+            }
         }
     }
 
@@ -2150,7 +2198,10 @@ fn apply(source: &str, collected: Collected) -> Transformed {
                 names: pending.names,
                 syntactic: pending.syntactic,
                 assigned: pending.assigned,
-                target: pending.target,
+                target: pending.target.map(|(original, copy)| Copied {
+                    original,
+                    copy: piece(copy),
+                }),
                 outside: pending.outside,
                 site: pending.site,
             }
@@ -2250,10 +2301,10 @@ impl Transformed {
                 end: shift_offset(rewrite.end, &virtual_range, new_len),
                 names: rewrite.names.clone(),
                 assigned: rewrite.assigned,
-                target: rewrite
-                    .target
-                    .as_ref()
-                    .map(|target| shift(target, &original)),
+                target: rewrite.target.as_ref().map(|target| Copied {
+                    original: shift(&target.original, &original),
+                    copy: shift(&target.copy, &virtual_range),
+                }),
                 outside: rewrite.outside,
                 syntactic: rewrite
                     .syntactic
@@ -3934,6 +3985,29 @@ mod tests {
                 Some(format!("'use tsover';\n{expected}").as_str()),
                 "{source}"
             );
+        }
+    }
+
+    #[test]
+    fn every_copy_is_listed_with_what_it_copies() {
+        let source = "'use tsover';\n// @ts-ignore\nlet t = 0, x = 3, a = 1, b = 2;\nconst o = { v: 1 };\nt +=\n  x;\nconst r = (t /* c */ -=\n  x);\n(t) *= a;\nx = a * b;\no.v **= o.v + a;\n";
+        for file_name in ["a.ts", "a.js"] {
+            let Outcome::Rewritten(output) = try_transform(source, file_name, Mode::Check) else {
+                panic!("{file_name}");
+            };
+            let copies = output.copies();
+            // Two copies of each target, one of each operand that is a
+            // reference, and the assigned variable.
+            assert_eq!(copies.len(), 20, "{file_name}: {copies:?}");
+            for copied in &copies {
+                let copy = &output.text[copied.copy.start as usize..copied.copy.end as usize];
+                let original =
+                    &source[copied.original.start as usize..copied.original.end as usize];
+                let blanked = original.replace("/* c */", "       ").replace('\n', " ");
+                assert_eq!(copy, blanked, "{file_name}");
+            }
+            assert!(copies.iter().any(|copied| copied.original
+                == (source.find("x = a").unwrap() as u32..source.find(" = a").unwrap() as u32)));
         }
     }
 

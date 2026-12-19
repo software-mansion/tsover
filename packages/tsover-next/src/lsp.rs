@@ -400,7 +400,10 @@ fn edits_a_copy(output: &Transformed, edit: std::ops::Range<u32>) -> bool {
     output.rewrites.iter().any(|rewrite| {
         let site = &rewrite.site;
         (site.compound && inside(&site.left))
-            || rewrite.target.as_ref().is_some_and(inside)
+            || rewrite
+                .target
+                .as_ref()
+                .is_some_and(|target| inside(&target.original))
             || [&site.left, &site.right]
                 .into_iter()
                 .zip(&rewrite.views)
@@ -459,6 +462,13 @@ impl Inverter for DocumentInverter<'_> {
         !outside
             .iter()
             .any(|site| operators.binary_search(&site.token.start).is_ok())
+    }
+
+    fn copies(&self) -> Vec<mapping::Copied> {
+        self.document
+            .transformed
+            .as_ref()
+            .map_or_else(Vec::new, Transformed::copies)
     }
 }
 
@@ -4701,8 +4711,28 @@ mod tests {
     /// What renaming `from` to `to` at its first use does to `source`, with
     /// the server renaming every whole-word occurrence in the text it has.
     fn renamed(source: &str, from: &str, to: &str) -> Result<String, Value> {
+        renamed_with(source, "", from, to)
+    }
+
+    /// [`renamed`], after `typed` was added at the end of `source`.
+    fn renamed_with(source: &str, typed: &str, from: &str, to: &str) -> Result<String, Value> {
         let uri = "file:///p/r.ts";
         let mut state = state_with(uri, source);
+        if !typed.is_empty() {
+            let end = state
+                .document(&document_key(uri))
+                .unwrap()
+                .position(source.len() as u32);
+            from_client(
+                &mut state,
+                change(
+                    uri,
+                    2,
+                    json!([{ "range": range_json(end, end), "text": typed }]),
+                ),
+            );
+        }
+        let source = &format!("{source}{typed}");
         let document = state.document(&document_key(uri)).unwrap();
         let first = source.find(from).unwrap() as u32;
         let position = document.position(first);
@@ -4742,6 +4772,89 @@ mod tests {
             return Err(reply);
         }
         Ok(apply_rename(source, &reply))
+    }
+
+    #[test]
+    fn a_rename_goes_through_while_another_line_is_unfinished() {
+        // Turning the edited text back needs it to parse; a rename needs no
+        // more than every copy agreeing with what it copies.
+        for (source, from, to) in [
+            (
+                "'use tsover';\nlet alpha=1,b=2;\nalpha + b;\n",
+                "alpha",
+                "other",
+            ),
+            ("'use tsover';\nlet t=1,b=2;\nt += b;\n", "t", "u"),
+            ("'use tsover';\nlet t=1,b=2;\n(t) += b;\n", "t", "u"),
+            (
+                "'use tsover';\nlet t=1,b=2;\nconst r = (t -=\n  b);\n",
+                "t",
+                "u",
+            ),
+            ("'use tsover';\nlet x=1,a=2,b=3;\nx = a * b;\n", "x", "y"),
+            ("'use tsover';\nconst o={v:1};\no.v **= 2;\n", "o", "p"),
+            ("'use tsover';\nconst o={v:1};\no.v **= o.v;\n", "v", "w"),
+        ] {
+            let typed = "const bad =";
+            let expected = renamed(source, from, to).unwrap() + typed;
+            assert_eq!(
+                renamed_with(source, typed, from, to),
+                Ok(expected),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rename_that_leaves_a_copy_behind_is_refused_while_unfinished() {
+        let source = "'use tsover';\nlet t=1,b=2;\nt += b;\nconst bad =";
+        let uri = "file:///p/r.ts";
+        let mut state = state_with(uri, "'use tsover';\nlet t=1,b=2;\nt += b;\n");
+        let end = at(3, 0);
+        from_client(
+            &mut state,
+            change(
+                uri,
+                2,
+                json!([{ "range": range_json(end, end), "text": "const bad =" }]),
+            ),
+        );
+        let document = state.document(&document_key(uri)).unwrap();
+        assert_eq!(document.text, source);
+        let text = document.server_text().to_string();
+        // Every `t` but the copy in the function that writes it again.
+        let skipped = text.find("=> t =").unwrap() + 3;
+        let edits: Vec<Value> = text
+            .match_indices('t')
+            .map(|(at, _)| at)
+            .filter(|&at| {
+                at != skipped
+                    && !text[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                    && !text[at + 1..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            })
+            .map(|at| {
+                let at = at as u32;
+                json!({
+                    "range": range_json(document.server_position(at), document.server_position(at + 1)),
+                    "newText": "u",
+                })
+            })
+            .collect();
+        let id = ask(
+            &mut state,
+            request(
+                json!(1),
+                "textDocument/rename",
+                json!({ "textDocument": { "uri": uri }, "position": position_json(at(2, 0)), "newName": "u" }),
+            ),
+        );
+        let reply = from_server(
+            &mut state,
+            json!({ "jsonrpc": "2.0", "id": id, "result": { "changes": { uri: edits } } }),
+        )
+        .client
+        .remove(0);
+        assert!(reply.get("error").is_some(), "{reply}");
     }
 
     #[test]

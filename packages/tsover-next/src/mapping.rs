@@ -10,6 +10,7 @@
 //! original one, which is how anything the compiler *writes* (code fixes,
 //! renames, completions) reaches the user's file.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 /// How an inserted piece of virtual text relates to the original offset it was
@@ -496,6 +497,15 @@ pub fn diff(from: &str, to: &str) -> Option<TextEdit> {
     })
 }
 
+/// Text the virtual side copied from the original one: `copy` in the
+/// virtual text holds `original` of the original text, with comments and
+/// line breaks blanked, so each offset in it is that of the original.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Copied {
+    pub original: Range<u32>,
+    pub copy: Range<u32>,
+}
+
 /// The original text recovered from an edited virtual text, with the map
 /// between the two (original side: the recovered text).
 pub struct Inverse {
@@ -530,6 +540,11 @@ pub trait Inverter {
     /// the helper calls they were did: they are not outside the scopes that
     /// overload them, where code moved to another place can end up.
     fn overloads(&self, text: &str, operators: &[u32]) -> bool;
+    /// The copies the virtual text holds of the original one, by where the
+    /// copy is.
+    fn copies(&self) -> Vec<Copied> {
+        Vec::new()
+    }
 }
 
 /// Where `ranges` of a text end up after `edits` (sorted, not overlapping):
@@ -650,10 +665,12 @@ pub fn map_edits(
     }
 
     // The user's text must survive a round trip untouched, or the comparison
-    // below would attribute the difference to the edits.
+    // below would attribute the difference to the edits. Turning text back
+    // needs it to parse; while it does not, only names can be put in place
+    // of names.
     let scaffold = map.inserted_ranges();
     if !inverter.round_trips(original, virtual_text, &scaffold) {
-        return None;
+        return map_substitutions(original, virtual_text, map, edits, inverter);
     }
     let sorted: Vec<&TextEdit> = order.iter().map(|&index| &edits[index]).collect();
     let inverse = inverter.invert(&edited, &fresh, &carry_ranges(&scaffold, &sorted))?;
@@ -696,6 +713,110 @@ pub fn map_edits(
             .into_iter()
             .collect(),
     )
+}
+
+/// Carries edits that each put a name in place of a name over, checking
+/// every copy the virtual text holds against what it copies: an edit of a
+/// copy must be the edit of the user's text there, and an edit of the
+/// user's text inside something copied must be made in each copy too. A
+/// rename is that, and needs no parse to be checked.
+fn map_substitutions(
+    original: &str,
+    virtual_text: &str,
+    map: &SpanMap,
+    edits: &[TextEdit],
+    inverter: &dyn Inverter,
+) -> Option<Vec<MappedEdit>> {
+    let mut copies = inverter.copies();
+    copies.sort_unstable_by_key(|copied| copied.copy.start);
+    // The user's own text, and the copies, as each edit changes them.
+    let mut own: Vec<(Range<u32>, usize)> = Vec::new();
+    let mut copied: Vec<(Range<u32>, &str)> = Vec::new();
+    for (index, edit) in edits.iter().enumerate() {
+        let (start, end) = (edit.range.start, edit.range.end);
+        let old = virtual_text.get(start as usize..end as usize)?;
+        if !is_name(old)
+            || !is_name(&edit.text)
+            || !is_whole_name(virtual_text, start, end)
+            || inverter.scaffolding(&edit.text) > 0
+        {
+            return None;
+        }
+        if map.is_clean(start, end) && !map.touches_from_outside(start, end) {
+            let (from, to) = map.to_original_range(start, end);
+            own.push((from..to, index));
+            continue;
+        }
+        let holder = copies.partition_point(|copied| copied.copy.start <= start);
+        let copy = copies[..holder]
+            .last()
+            .filter(|copied| end <= copied.copy.end)?;
+        let at = copy.original.start + (start - copy.copy.start);
+        let range = at..at + (end - start);
+        if original.get(range.start as usize..range.end as usize) != Some(old) {
+            return None;
+        }
+        copied.push((range, &edit.text));
+    }
+    let by_original: HashMap<(u32, u32), &str> = own
+        .iter()
+        .map(|(range, index)| ((range.start, range.end), edits[*index].text.as_str()))
+        .collect();
+    if copied
+        .iter()
+        .any(|(range, text)| by_original.get(&(range.start, range.end)) != Some(text))
+    {
+        return None;
+    }
+    let by_virtual: HashMap<(u32, u32), &str> = edits
+        .iter()
+        .map(|edit| ((edit.range.start, edit.range.end), edit.text.as_str()))
+        .collect();
+    own.sort_unstable_by_key(|(range, _)| range.start);
+    for copy in &copies {
+        let first = own.partition_point(|(range, _)| range.end <= copy.original.start);
+        for (range, index) in own[first..]
+            .iter()
+            .take_while(|(range, _)| range.start < copy.original.end)
+        {
+            if range.start < copy.original.start || copy.original.end < range.end {
+                return None;
+            }
+            let at = copy.copy.start + (range.start - copy.original.start);
+            let expected = by_virtual.get(&(at, at + (range.end - range.start)));
+            if expected != Some(&edits[*index].text.as_str()) {
+                return None;
+            }
+        }
+    }
+    Some(
+        own.into_iter()
+            .map(|(range, index)| MappedEdit {
+                source: Some(index),
+                edit: TextEdit {
+                    range,
+                    text: edits[index].text.clone(),
+                },
+            })
+            .collect(),
+    )
+}
+
+fn is_name_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '$'
+}
+
+fn is_name(text: &str) -> bool {
+    !text.is_empty()
+        && !text.starts_with(|ch: char| ch.is_ascii_digit())
+        && text.chars().all(is_name_char)
+}
+
+/// Whether `start..end` of `text` is no part of a longer name.
+fn is_whole_name(text: &str, start: u32, end: u32) -> bool {
+    let before = text[..start as usize].chars().next_back();
+    let after = text[end as usize..].chars().next();
+    !before.is_some_and(is_name_char) && !after.is_some_and(is_name_char)
 }
 
 /// How LSP positions count columns.
