@@ -341,7 +341,8 @@ fn status(out: &mut impl Write, message: &str, pretty: bool, clear: bool) {
 }
 
 /// `tsc --watch`.
-pub fn compile(upstream: &Upstream, args: &[String], rewrite_operators: bool) -> i32 {
+pub fn compile(upstream: &Upstream, line: &cli::CommandLine) -> i32 {
+    let (args, rewrite_operators) = (&line.words, line.rewrite_operators);
     install_signal_handlers();
     watch_stdin();
     let mut session = match Session::start_with(upstream, &[], stop_compiler_on_stop, stopped) {
@@ -370,7 +371,7 @@ pub fn compile(upstream: &Upstream, args: &[String], rewrite_operators: bool) ->
             // its build info.
             Ok(Compilation::Stock) => {
                 drop(session);
-                return cli::passthrough(upstream, args);
+                return cli::passthrough(upstream, &line.stock);
             }
             Ok(Compilation::Incremental(config, options)) => {
                 drop(session);

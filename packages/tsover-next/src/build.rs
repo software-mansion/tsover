@@ -37,10 +37,10 @@ use std::time::SystemTime;
 use serde_json::{json, Map, Value};
 
 use crate::api::{self, Callbacks};
+use crate::cli::handover::{self, Handover};
 use crate::cli::{
-    self, expand_response_files, normalized_flag, outputs_of, passthrough, reject_response_files,
-    source_file_names, take_rewrite_flag, without_flag, Output, Parsed, Rewritten, Session,
-    SourceDirs,
+    self, normalized_flag, outputs_of, passthrough, source_file_names, without_flag, CommandLine,
+    Output, Parsed, Rewritten, Session, SourceDirs,
 };
 use crate::report::{self, Diagnostic, Files, Printer};
 use crate::transform;
@@ -263,26 +263,73 @@ impl Flags {
     }
 }
 
-pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
+/// What a `tsc --build` command line asks for.
+enum Route {
+    /// The stock compiler's to answer, with this command line.
+    Stock(Vec<String>),
+    Watch(CommandLine, Flags),
+    Build(CommandLine, Flags),
+}
+
+fn route(args: &[String]) -> Route {
     // The compiler reads response files itself, but tsover has to know what
     // is in them too: which projects to build, and its own flag.
-    let mut stock = vec!["--build".to_string()];
-    let Ok(args) = expand_response_files(args) else {
-        stock.extend(args.iter().cloned());
-        return reject_response_files(upstream, &stock);
+    let line = match CommandLine::parse(&["--build"], args) {
+        Ok(line) => line,
+        Err(stock) => return Route::Stock(stock),
     };
-    let (args, rewrite_operators) = take_rewrite_flag(&args);
-    let flags = Flags::parse(&args);
-    stock.extend(args.iter().cloned());
+    let flags = Flags::parse(&line.words);
     // Unknown flags and help are the stock compiler's to report. `--clean`
     // only deletes outputs.
     if flags.unknown || flags.has("--help") || flags.has("--clean") {
-        return passthrough(upstream, &stock);
+        return Route::Stock(line.stock);
     }
     if flags.has("--watch") {
-        return watch::build(upstream, &args, &flags, rewrite_operators, &stock);
+        return Route::Watch(line, flags);
     }
-    let mut builder = match Builder::start(upstream, &args, flags, rewrite_operators) {
+    Route::Build(line, flags)
+}
+
+/// What the stock compiler answers of a build, and what it leaves to tsover
+/// ([`handover::build`]).
+pub fn front_door(stock: &handover::Stock, args: &[String]) -> Handover {
+    match route(args) {
+        Route::Stock(args) => Handover::Answered(cli::exec_stock(&stock.compiler, &args)),
+        Route::Watch(..) => Handover::Takeover,
+        Route::Build(line, flags) => handover::build(stock, &line, &flags),
+    }
+}
+
+pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
+    match route(args) {
+        Route::Stock(args) => passthrough(upstream, &args),
+        Route::Watch(line, flags) => watch::build(
+            upstream,
+            &line.words,
+            &flags,
+            line.rewrite_operators,
+            &line.stock,
+        ),
+        Route::Build(line, flags) => build_through_tsover(
+            upstream,
+            &line.words,
+            flags,
+            line.rewrite_operators,
+            &line.stock,
+        ),
+    }
+}
+
+/// Builds with tsover's own build, which answers what only the stock
+/// compiler can (`--dry`, programs without scopes) through it.
+fn build_through_tsover(
+    upstream: &Upstream,
+    args: &[String],
+    flags: Flags,
+    rewrite_operators: bool,
+    stock: &[String],
+) -> i32 {
+    let mut builder = match Builder::start(upstream, args, flags, rewrite_operators) {
         Ok(builder) => builder,
         Err(error) => {
             eprintln!("tsover: {error}");
@@ -292,7 +339,7 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
     match builder.stock_answers() {
         Ok(true) => {
             drop(builder);
-            return passthrough(upstream, &stock);
+            return passthrough(upstream, stock);
         }
         Ok(false) => {}
         Err(error) => {
@@ -301,7 +348,7 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
         }
     }
     if builder.flags.has("--dry") {
-        return dry_run(builder, &stock);
+        return dry_run(builder, stock);
     }
     if let Err(error) = builder.start_profile() {
         eprintln!("tsover: {error}");

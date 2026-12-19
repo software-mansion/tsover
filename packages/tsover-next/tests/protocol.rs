@@ -31,7 +31,8 @@ fn tsover_with(exe: &Path, cache: &Path, args: &[&str], skip_check: bool) -> Run
     command
         .arg("tsc")
         .args(args)
-        .current_dir(fixture("plain"))
+        // A program that needs tsover, so that the API is asked.
+        .current_dir(fixture("operators"))
         .env("TSOVER_TSC", exe)
         .env("TSOVER_CACHE_DIR", cache)
         .env_remove("TSOVER_SKIP_VERSION_CHECK");

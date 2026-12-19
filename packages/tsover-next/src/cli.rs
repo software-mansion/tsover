@@ -24,6 +24,10 @@ use crate::transform::{self, Mode};
 use crate::upstream::{self, Upstream};
 use crate::{build, watch};
 
+#[path = "handover.rs"]
+pub mod handover;
+use handover::Handover;
+
 /// Flags the stock compiler answers on its own, without building a program.
 const PASSTHROUGH_FLAGS: &[&str] = &[
     "--help",
@@ -61,13 +65,17 @@ pub fn stock_compiler(upstream: &Upstream) -> PathBuf {
 
 /// Hands the command line to the stock compiler, which then prints and
 /// writes exactly what it would have on its own.
+pub fn passthrough(upstream: &Upstream, args: &[String]) -> i32 {
+    exec_stock(&stock_compiler(upstream), args)
+}
+
+/// Runs `compiler` with `args` in tsover's place.
 ///
 /// On Unix the process becomes the compiler, so that signals and the end of
 /// the process are the compiler's own: a watcher handed over goes when
 /// tsover is stopped. Elsewhere tsover waits for the compiler.
-pub fn passthrough(upstream: &Upstream, args: &[String]) -> i32 {
-    let compiler = stock_compiler(upstream);
-    let mut command = Command::new(&compiler);
+pub fn exec_stock(compiler: &Path, args: &[String]) -> i32 {
+    let mut command = Command::new(compiler);
     command.args(args);
     let _ = io::stdout().flush();
     #[cfg(unix)]
@@ -81,6 +89,76 @@ pub fn passthrough(upstream: &Upstream, args: &[String]) -> i32 {
         eprintln!("tsover: cannot run {}: {error}", compiler.display());
         1
     })
+}
+
+/// A command line as tsover reads it and as the stock compiler gets it.
+#[derive(Clone)]
+pub struct CommandLine {
+    /// The words, with response files expanded and tsover's flag taken out.
+    pub words: Vec<String>,
+    /// What the stock compiler gets: the command line as it was given, but
+    /// for tsover's flag, so that a response file is still one (its first
+    /// word is not the first of the command line).
+    pub stock: Vec<String>,
+    pub rewrite_operators: bool,
+}
+
+impl CommandLine {
+    /// `args` after `prefix` (`--build` in build mode, which the stock
+    /// command line starts with).
+    pub fn parse(prefix: &[&str], args: &[String]) -> Result<Self, Vec<String>> {
+        let mut stock: Vec<String> = prefix.iter().map(|word| word.to_string()).collect();
+        stock.extend(without_flag(args, &[REWRITE_FLAG]));
+        let Ok(expanded) = expand_response_files(args) else {
+            return Err(stock);
+        };
+        let (words, rewrite_operators) = take_rewrite_flag(&expanded);
+        // tsover's flag inside a response file would be an unknown option
+        // to the stock compiler, which gets the expanded words instead.
+        if has_flag(&expanded, &[REWRITE_FLAG]) && !has_flag(args, &[REWRITE_FLAG]) {
+            stock.truncate(prefix.len());
+            stock.extend(words.iter().cloned());
+        }
+        Ok(Self {
+            words,
+            stock,
+            rewrite_operators,
+        })
+    }
+}
+
+/// What a `tsc` command line without `--build` asks for.
+enum Route {
+    /// The stock compiler's to answer, with this command line.
+    Stock(Vec<String>),
+    Watch(CommandLine),
+    Compile(CommandLine),
+}
+
+fn route(args: &[String]) -> Route {
+    let line = match CommandLine::parse(&[], args) {
+        Ok(line) => line,
+        // A response file tsover cannot expand: the stock compiler says
+        // what is wrong with it.
+        Err(stock) => return Route::Stock(stock),
+    };
+    if has_flag(&line.words, PASSTHROUGH_FLAGS) {
+        return Route::Stock(line.stock);
+    }
+    // `--watch false` is not watching, and the compiler's own parser takes it
+    // the same way.
+    if flag_value(&line.words, &["--watch", "-w"]) == Some(true) {
+        return Route::Watch(line);
+    }
+    Route::Compile(line)
+}
+
+/// Whether a command line is build mode, which needs `--build` first, like
+/// stock `tsc`. Its flags differ (`-v` is `--verbose` there), so it is told
+/// apart first.
+fn is_build(args: &[String]) -> bool {
+    args.first()
+        .is_some_and(|first| matches!(normalized_flag(first).as_str(), "--build" | "-b"))
 }
 
 /// Splits off tsover's own flags, with an explicit `true` or `false` after
@@ -174,35 +252,57 @@ fn response_file_words(text: &str) -> Result<Vec<String>, BadResponseFile> {
     Ok(words)
 }
 
-/// Hands a command line with a response file tsover cannot expand to the
-/// stock compiler, which says what is wrong with it.
-pub fn reject_response_files(upstream: &Upstream, args: &[String]) -> i32 {
-    passthrough(upstream, &without_flag(args, &[REWRITE_FLAG]))
+/// `tsover tsc`, for neither the language server nor the API. The stock
+/// compiler answers what does not need tsover before tsover prepares
+/// anything of its own ([`handover`]).
+pub fn main(args: &[String], locate: impl FnOnce() -> Result<Upstream, String>) -> i32 {
+    let stock = match handover::Stock::find() {
+        Ok(stock) => stock,
+        Err(error) => {
+            eprintln!("tsover: {error}");
+            return 1;
+        }
+    };
+    if let Handover::Answered(code) = front_door(&stock, args) {
+        return code;
+    }
+    match locate() {
+        Ok(upstream) => run(&upstream, args),
+        Err(error) => {
+            eprintln!("tsover: {error}");
+            1
+        }
+    }
+}
+
+/// What the stock compiler answers of a command line, and what it leaves
+/// to tsover.
+fn front_door(stock: &handover::Stock, args: &[String]) -> Handover {
+    if is_build(args) {
+        return build::front_door(stock, &args[1..]);
+    }
+    match route(args) {
+        Route::Stock(args) => Handover::Answered(exec_stock(&stock.compiler, &args)),
+        Route::Watch(_) => Handover::Takeover,
+        Route::Compile(line) => handover::compile(stock, &line),
+    }
 }
 
 pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
-    // Like stock `tsc`, build mode needs `--build` to come first. Its flags
-    // differ (`-v` is `--verbose` there), so it is told apart first.
-    if args
-        .first()
-        .is_some_and(|first| matches!(normalized_flag(first).as_str(), "--build" | "-b"))
-    {
+    if is_build(args) {
         return build::run(upstream, &args[1..]);
     }
-    let Ok(args) = expand_response_files(args) else {
-        return reject_response_files(upstream, args);
-    };
-    // tsover's own flag means nothing to the stock compiler.
-    let (args, rewrite_operators) = take_rewrite_flag(&args);
-    if has_flag(&args, PASSTHROUGH_FLAGS) {
-        return passthrough(upstream, &args);
+    match route(args) {
+        Route::Stock(args) => passthrough(upstream, &args),
+        Route::Watch(line) => watch::compile(upstream, &line),
+        Route::Compile(line) => compile_through_tsover(upstream, &line),
     }
-    if flag_value(&args, &["--watch", "-w"]) == Some(true) {
-        return watch::compile(upstream, &args, rewrite_operators);
-    }
-    // `--watch false` is not watching, and the compiler's own parser takes it
-    // the same way.
+}
 
+/// Compiles with tsover, which hands what turns out not to need it to the
+/// stock compiler, and incremental projects to its own build.
+fn compile_through_tsover(upstream: &Upstream, line: &CommandLine) -> i32 {
+    let (args, rewrite_operators) = (&line.words, line.rewrite_operators);
     let mut session = match Session::start(upstream, &[], api::never) {
         Ok(session) => session,
         Err(error) => {
@@ -210,7 +310,7 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
             return 1;
         }
     };
-    match compile(&mut session, &args, rewrite_operators, Run::Once) {
+    match compile(&mut session, args, rewrite_operators, Run::Once) {
         Ok(Compilation::Compiled(compiled)) => {
             let stdout = io::stdout();
             let mut out = stdout.lock();
@@ -224,7 +324,7 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
         }
         Ok(Compilation::Stock) => {
             drop(session);
-            passthrough(upstream, &args)
+            passthrough(upstream, &line.stock)
         }
         Ok(Compilation::Incremental(config, options)) => {
             drop(session);
@@ -341,14 +441,86 @@ impl Session {
 /// place that decides it, and the rule may change, so nothing else may
 /// depend on what it is.
 pub fn needs_tsover(files: &mut Files, names: &[String]) -> bool {
-    names.iter().any(|name| {
-        name.contains("/tsover-runtime/")
-            || (files.is_user_source(name)
-                && report::read_source(name).is_ok_and(|text| transform::may_contain_scope(&text))
-                && files
-                    .get(name)
-                    .is_some_and(|file| file.transformed.is_some()))
+    let mut packages = HashMap::new();
+    if names
+        .iter()
+        .any(|name| is_runtime_declaration(name, &mut packages))
+    {
+        return true;
+    }
+    mentioning_scopes(files, names).into_iter().any(|name| {
+        files
+            .get(name)
+            .is_some_and(|file| file.transformed.is_some())
     })
+}
+
+/// The user sources among `names` whose text mentions a scope, read in
+/// parallel: reading is most of the time a decision takes.
+fn mentioning_scopes<'a>(files: &Files, names: &'a [String]) -> Vec<&'a String> {
+    let sources: Vec<&String> = names
+        .iter()
+        .filter(|name| files.is_user_source(name))
+        .collect();
+    let mentions = |name: &&String| {
+        report::read_source(name).is_ok_and(|text| transform::may_contain_scope(&text))
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8);
+    if sources.len() < 64 || threads < 2 {
+        return sources.into_iter().filter(mentions).collect();
+    }
+    let chunk = sources.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = sources
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || part.iter().copied().filter(mentions).collect::<Vec<_>>())
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap_or_default())
+            .collect()
+    })
+}
+
+/// Whether `name` is a declaration file of the `tsover-runtime` package, as
+/// the `package.json` nearest to it says, wherever the package is (a
+/// workspace package is listed by its real path). `packages` remembers the
+/// name found for each directory.
+fn is_runtime_declaration(name: &str, packages: &mut HashMap<PathBuf, bool>) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if ![".d.ts", ".d.mts", ".d.cts"]
+        .iter()
+        .any(|extension| lower.ends_with(extension))
+    {
+        return false;
+    }
+    let mut visited = Vec::new();
+    let mut found = false;
+    for directory in Path::new(name).ancestors().skip(1) {
+        if let Some(&known) = packages.get(directory) {
+            found = known;
+            break;
+        }
+        visited.push(directory.to_path_buf());
+        // A `package.json` without a name (one that only sets `type` for a
+        // directory) does not end a package.
+        let package_name = fs::read_to_string(directory.join("package.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|package| Some(package.get("name")?.as_str()?.to_string()));
+        if let Some(package_name) = package_name {
+            found = package_name == RUNTIME_MODULE;
+            break;
+        }
+    }
+    for directory in visited {
+        packages.insert(directory, found);
+    }
+    found
 }
 
 pub fn find_config(start: &Path) -> Option<PathBuf> {
