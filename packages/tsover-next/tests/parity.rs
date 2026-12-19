@@ -1053,6 +1053,10 @@ export const elem = ar[i++] * 2;
 export const assigned = (held = w) * 2;
 export const right = 2 * ar[i++];
 export function* gen(): Generator<number, number, V> { return (yield 1) * 2; }
+type Meters = number & { [Symbol.operatorStar](a: Meters, b: Meters | string): Meters };
+declare const mt: Meters, st: string;
+export const branded = mt * st;
+export const unbranded = mt * 2;
 ";
 
 const OUTSIDE_DISABLED: &str = "import 'tsover-runtime';
@@ -1133,6 +1137,9 @@ fn outside_probes_warn_like_the_fork() {
                 (30, "TS95198"),
                 (31, "TS2362"),
                 (31, "TS95198"),
+                // A primitive may have an overload too.
+                (34, "TS2363"),
+                (34, "TS95198"),
             ],
         ),
         (

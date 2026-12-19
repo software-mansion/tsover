@@ -1155,7 +1155,19 @@ declare namespace __tsover {
           ? Probe<OutsideOf<O, A, B>> & Untail
           : never
         : never;
-  /** Probes an operator outside scopes. */
+  /** No overload of any operator, on a primitive, which may be branded. */
+  type NoOverloads = { readonly [K in Operators[Op] & symbol]?: never };
+  /** An operand no probe warns about, told apart without inferring anything. */
+  type Plain =
+    | ((number | string | bigint | boolean | symbol) & NoOverloads)
+    | null
+    | undefined
+    | Skip;
+  /**
+   * Probes an operator outside scopes. Most operands are primitives, which
+   * the first signature takes without the inference the second needs.
+   */
+  function outside(operator: Op, lhs: Plain, rhs: Plain): Probe<never> & Untail;
   function outside<O extends Op, L, R>(operator: O, lhs: L, rhs: R): ProbeOf<O, L, R>;
 
   // ---- The method the rewritten code calls ----------------------------------
