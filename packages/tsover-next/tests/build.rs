@@ -738,8 +738,10 @@ fn response_files_with_byte_order_marks_name_projects() {
     assert!(text.contains("1 + 2"), "{text}");
 }
 
+/// Output only the stock command line writes is an error for a build with
+/// operator scopes, never left out.
 #[test]
-fn build_statistics_are_printed_for_projects_with_operator_scopes() {
+fn reporting_flags_tsover_cannot_honour_fail_for_operator_scopes() {
     let directory = project(
         "build-diagnostics",
         &[
@@ -747,13 +749,40 @@ fn build_statistics_are_printed_for_projects_with_operator_scopes() {
             ("a.ts", DEFAULT_SOURCE),
         ],
     );
-    let output = tsover(&["-b", "--diagnostics"], &directory);
-    assert_eq!(output.code, 0, "{}", output.stdout);
-    for line in [
-        "Projects in scope:",
-        "Projects built:",
-        "Timestamps only updates:",
+    for (flags, option) in [
+        (&["--diagnostics"][..], "--diagnostics"),
+        (&["--extendedDiagnostics"], "--extendedDiagnostics"),
+        (&["--traceResolution"], "--traceResolution"),
+        (&["--generateTrace", "trace"], "--generateTrace"),
     ] {
-        assert!(output.stdout.contains(line), "{}", output.stdout);
+        let mut args = vec!["-b"];
+        args.extend_from_slice(flags);
+        let output = tsover(&args, &directory);
+        assert_eq!(output.code, 1, "{args:?}: {}", output.stdout);
+        assert!(
+            output.stderr.contains(&format!("{option} is not available")),
+            "{args:?}: {}",
+            output.stderr
+        );
+        assert!(!directory.join("out").exists(), "{args:?}");
     }
+}
+
+/// A build without operator scopes is the stock compiler's: reporting flags
+/// change nothing about what is current.
+#[test]
+fn reporting_flags_keep_a_plain_build_current() {
+    let directory = project(
+        "build-plain-diagnostics",
+        &[
+            ("tsconfig.json", &options_with(r#", "incremental": true"#)),
+            ("a.ts", "export const a = 1;\n"),
+        ],
+    );
+    assert_eq!(tsover(&["-b"], &directory).code, 0);
+    let output = tsover(&["-b", "--diagnostics", "--listEmittedFiles"], &directory);
+    assert_eq!(output.code, 0, "{}", output.stdout);
+    assert!(!output.stdout.contains("TSFILE"), "{}", output.stdout);
+    let output = tsover(&["-b", "--listEmittedFiles"], &directory);
+    assert_eq!((output.code, output.stdout.as_str()), (0, ""));
 }

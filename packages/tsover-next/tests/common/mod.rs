@@ -458,8 +458,18 @@ pub fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// The stock compiler tsover drives, as `tsover where` reports it.
+/// The stock compiler itself, with its own lib files: the one the overlay
+/// `tsover where` reports was made from, as the overlay's marker records it.
 pub fn stock_tsc() -> PathBuf {
+    let overlay = overlay_tsc();
+    let marker = fs::read_to_string(overlay.parent().unwrap().join(".tsover-overlay"))
+        .expect("the overlay has a marker");
+    PathBuf::from(marker.lines().nth(1).expect("the marker names the compiler"))
+}
+
+/// The stock compiler tsover drives, in its lib overlay, as `tsover where`
+/// reports it.
+pub fn overlay_tsc() -> PathBuf {
     let output = Command::new(BINARY)
         .arg("where")
         .output()

@@ -43,7 +43,7 @@ use crate::cli::{
     SourceDirs,
 };
 use crate::report::{self, Diagnostic, Files, Printer};
-use crate::transform::{self, Mode};
+use crate::transform;
 use crate::upstream::Upstream;
 use crate::watch;
 
@@ -108,6 +108,26 @@ const VALUE_FLAGS: &[&str] = &[
     "--checkers",
     "--builders",
 ];
+
+/// Of those, the ones that ask for profiles and traces of the compiler
+/// process. The orchestrator is not given them: it writes none of them, and
+/// takes a relative path for a reason to panic. tsover writes what it can
+/// itself, and fails for the rest.
+const PROFILE_FLAGS: &[&str] = &["--generatecpuprofile", "--generatetrace", "--pprofdir"];
+
+/// `args` without the flags `names` and their values.
+fn without_value_flags(args: &[String], names: &[&str]) -> Vec<String> {
+    let mut rest = Vec::new();
+    let mut arguments = args.iter();
+    while let Some(argument) = arguments.next() {
+        if names.contains(&normalized_flag(argument).as_str()) {
+            arguments.next();
+        } else {
+            rest.push(argument.clone());
+        }
+    }
+    rest
+}
 
 /// Of those, the ones whose value is a number.
 const NUMBER_FLAGS: &[&str] = &["--checkers", "--builders"];
@@ -283,11 +303,19 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
     if builder.flags.has("--dry") {
         return dry_run(builder, &stock);
     }
+    if let Err(error) = builder.start_profile() {
+        eprintln!("tsover: {error}");
+        return 1;
+    }
     let stdout = io::stdout();
     let mut out = stdout.lock();
     match builder.build(&mut out) {
         Ok(outcome) => {
             let _ = builder.print_summary(&outcome, &mut out);
+            if let Err(error) = builder.finish_profile(&mut out) {
+                eprintln!("tsover: {error}");
+                return 1;
+            }
             outcome.status
         }
         Err(error) => {
@@ -359,6 +387,13 @@ fn run_stock(
         stdout: text(&output.stdout),
         stderr: text(&output.stderr),
     })
+}
+
+/// A file's name without its directory and its extension: what a source
+/// and the JavaScript emitted from it have in common.
+fn base_stem(path: &str) -> &str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.split('.').next().unwrap_or(name)
 }
 
 /// Puts emitted files in the order stock `tsc` emits them: source by source in
@@ -711,6 +746,11 @@ struct Host<'a> {
     /// Everything read outside the compiler's libs, for watch mode.
     reads: &'a mut Vec<String>,
     rewrite_operators: bool,
+    /// The compiler options of the program being made, for the runtime
+    /// rewrite's bindings.
+    options: &'a Map<String, Value>,
+    /// Files whose runtime helpers could not be bound.
+    binding_errors: &'a mut Vec<Diagnostic>,
 }
 
 /// The parts of a [`Host`] that only matter while building.
@@ -722,6 +762,8 @@ struct Scratch {
     staged: Vec<(String, Option<String>)>,
     written: Vec<String>,
     reads: Vec<String>,
+    options: Map<String, Value>,
+    binding_errors: Vec<Diagnostic>,
 }
 
 impl Host<'_> {
@@ -762,11 +804,15 @@ impl Host<'_> {
             let Ok(text) = report::read_source(path) else {
                 return use_os();
             };
-            return match transform::transform(&text, path, Mode::Runtime) {
-                Some(output) => {
+            return match cli::runtime_rewrite(&text, path, self.options) {
+                Some(Ok(output)) => {
                     let rewritten = output.text.clone();
                     self.runtime.insert(path, text, output);
                     value(rewritten)
+                }
+                Some(Err(message)) => {
+                    self.binding_errors.push(cli::binding_error(path, message));
+                    use_os()
                 }
                 None => use_os(),
             };
@@ -1288,7 +1334,10 @@ impl Builder {
         // projects are built one request at a time, each request would force
         // a rebuild of everything upstream again, so forcing is done here too.
         let force_each = flags.per_project() && flags.has("--force");
-        let mut args = without_flag(args, &["--watch", "-w"]);
+        let mut args = without_value_flags(
+            &without_flag(args, &["--watch", "-w"]),
+            PROFILE_FLAGS,
+        );
         if force_each {
             args = without_flag(&args, &["--force", "-f"]);
         }
@@ -1332,10 +1381,53 @@ impl Builder {
         if self.rejects_locale()? || !self.needs_tsover()? {
             return Ok(true);
         }
-        match self.flags.unavailable {
+        // Watching has no end to write profiles at.
+        let watched_profile = (self.flags.has("--watch") && self.flags.profile_dir.is_some())
+            .then_some("pprofDir");
+        match self.flags.unavailable.or(watched_profile) {
             Some(option) => Err(cli::unavailable(option)),
             None => Ok(false),
         }
+    }
+
+    /// The directory `--pprofDir` names, absolute.
+    fn profile_dir(&self) -> Option<String> {
+        let dir = self.flags.profile_dir.as_ref()?;
+        Some(cli::normalize_path(&Path::new(self.cwd()).join(dir)))
+    }
+
+    /// Starts the compiler's CPU profile for `--pprofDir`, which the API
+    /// takes the way the command line does.
+    pub fn start_profile(&mut self) -> Result<(), String> {
+        if let Some(dir) = self.profile_dir() {
+            self.session
+                .api
+                .request("startCPUProfile", json!({ "dir": dir }))?;
+        }
+        Ok(())
+    }
+
+    /// Writes the profiles `--pprofDir` asked for and says where, like the
+    /// compiler does.
+    pub fn finish_profile(&mut self, out: &mut impl Write) -> Result<(), String> {
+        let Some(dir) = self.profile_dir() else {
+            return Ok(());
+        };
+        let file = |method: &str, answer: Value| {
+            answer
+                .get("file")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| api::malformed(method))
+        };
+        let memory = self
+            .session
+            .api
+            .request("saveHeapProfile", json!({ "dir": dir }))?;
+        let memory = file("saveHeapProfile", memory)?;
+        let cpu = self.session.api.request("stopCPUProfile", Value::Null)?;
+        let cpu = file("stopCPUProfile", cpu)?;
+        writeln!(out, "Memory profile: {memory}\nCPU profile: {cpu}").map_err(|error| error.to_string())
     }
 
     pub fn cwd(&self) -> &str {
@@ -1361,7 +1453,9 @@ impl Builder {
     pub fn needs_tsover(&mut self) -> Result<bool, String> {
         let (order, _) = self.build_order()?;
         self.prepare(&order)?;
-        if self.legacy_lib {
+        // Root files decide most builds without making any program.
+        let roots: Vec<String> = order.iter().flat_map(Project::root_files).collect();
+        if self.legacy_lib || cli::needs_tsover(&mut self.session.files, &roots) {
             return Ok(true);
         }
         let definitions: Vec<Value> = order
@@ -1807,6 +1901,8 @@ impl Builder {
                 written: &mut scratch.written,
                 reads: &mut scratch.reads,
                 rewrite_operators,
+                options: &scratch.options,
+                binding_errors: &mut scratch.binding_errors,
             },
         )
     }
@@ -1819,6 +1915,11 @@ impl Builder {
         phase: Phase,
         scratch: &mut Scratch,
     ) -> Result<(Value, Option<Value>), String> {
+        scratch.options = definition
+            .get("compilerOptions")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
         let (api, mut host) = Self::host(
             &mut self.session,
             phase,
@@ -1936,19 +2037,33 @@ impl Builder {
             ..
         } = scratch;
 
-        let maps = if checked.is_empty() || held.is_empty() {
-            Ok(Vec::new())
+        let replaced = if checked.is_empty() || held.is_empty() {
+            Ok(Replaced::default())
         } else {
             self.replace_javascript(project, &checked, &mut held)
         };
-        let maps = match maps {
-            Ok(maps) => maps,
+        let Replaced {
+            maps,
+            unwritten,
+            errors,
+        } = match replaced {
+            Ok(replaced) => replaced,
             Err(error) => {
                 forget_staged(&staged);
                 return Err(error);
             }
         };
-        let mut complete = true;
+        // JavaScript that is not what the user's program means is never
+        // written, and neither is build info that would call it current.
+        let mut complete = unwritten.is_empty() && errors.is_empty();
+        diagnostics.extend(errors);
+        for index in unwritten.iter().rev() {
+            let output = held.remove(*index);
+            diagnostics.push(cli::write_error(format!(
+                "Could not write file '{}': tsover could not tell which program it was emitted for.",
+                output.file
+            )));
+        }
         for output in held.iter().chain(&maps) {
             match cli::write_output(output) {
                 Ok(()) if !written.contains(&output.file) => written.push(output.file.clone()),
@@ -1996,22 +2111,25 @@ impl Builder {
     /// Replaces JavaScript the orchestrator emitted from checked rewrites
     /// with what the compiler emits for the original text, or for the
     /// runtime rewrite with `--rewriteOperators`. Outputs are told apart by
-    /// the source they come from: the compiler names the outputs of each
-    /// rewritten source. Returns the source maps of replaced files, which
-    /// replace the ones written while building.
+    /// their file: every project of the request that has a rewritten source
+    /// emits it again, so that a source two projects compile into different
+    /// places is replaced in each. Held JavaScript that no project replaced
+    /// and that carries the checker's scaffolding is reported back, never
+    /// written.
     fn replace_javascript(
         &mut self,
         request: Option<&str>,
         checked: &Rewritten,
         held: &mut [Output],
-    ) -> Result<Vec<Output>, String> {
+    ) -> Result<Replaced, String> {
         let mut pending: HashMap<String, usize> = held
             .iter()
             .enumerate()
             .map(|(index, output)| (output.file.clone(), index))
             .collect();
-        let mut remaining: HashSet<String> = checked.names().cloned().collect();
-        let mut maps = Vec::new();
+        let mut replaced = Replaced::default();
+        // Sources whose runtime helpers could not be bound get no JavaScript.
+        let mut unbound: HashSet<String> = HashSet::new();
         let phase = if self.rewrite_operators {
             Phase::Runtime
         } else {
@@ -2020,7 +2138,7 @@ impl Builder {
         // The project a request is for comes last, and is the likeliest to
         // have been built.
         for project in self.scope(request).into_iter().rev() {
-            if remaining.is_empty() {
+            if pending.is_empty() {
                 break;
             }
             let Some(mut definition) = project.definition else {
@@ -2032,15 +2150,21 @@ impl Builder {
             let mut scratch = Scratch::default();
             let (snapshot, handle) = self.snapshot(&definition, phase, &mut scratch)?;
             let runtime = scratch.runtime;
+            for error in scratch.binding_errors {
+                if let Some(location) = &error.location {
+                    unbound.insert(location.file.clone());
+                }
+                if !replaced.errors.contains(&error) {
+                    replaced.errors.push(error);
+                }
+            }
             let result = (|| -> Result<(), String> {
                 let Some(handle) = handle else {
                     return Ok(());
                 };
                 let names = source_file_names(&mut self.session.api, &snapshot, &handle)?;
-                let rewritten: Vec<&String> = names
-                    .iter()
-                    .filter(|name| remaining.remove(*name))
-                    .collect();
+                let rewritten: Vec<&String> =
+                    names.iter().filter(|name| checked.contains(name)).collect();
                 if rewritten.is_empty() {
                     return Ok(());
                 }
@@ -2055,15 +2179,24 @@ impl Builder {
                     .map(|output| output.file.clone())
                     .collect();
                 for mut output in outputs {
+                    let unbound = output
+                        .source
+                        .as_ref()
+                        .is_some_and(|source| unbound.contains(source));
                     runtime.remap(&mut output, &self.sources);
                     if let Some(index) = pending.remove(&output.file) {
-                        held[index].text = output.text;
-                    } else if output
-                        .file
-                        .strip_suffix(".map")
-                        .is_some_and(|javascript| replacing.contains(javascript))
+                        if unbound {
+                            replaced.unwritten.push(index);
+                        } else {
+                            held[index].text = output.text;
+                        }
+                    } else if !unbound
+                        && output
+                            .file
+                            .strip_suffix(".map")
+                            .is_some_and(|javascript| replacing.contains(javascript))
                     {
-                        maps.push(output);
+                        replaced.maps.push(output);
                     }
                 }
                 Ok(())
@@ -2071,7 +2204,15 @@ impl Builder {
             self.release(snapshot);
             result?;
         }
-        Ok(maps)
+        // What is left came from sources that were not rewritten, unless it
+        // is named like one that was and carries the checker's scaffolding.
+        let rewritten: HashSet<&str> = checked.names().map(|name| base_stem(name)).collect();
+        replaced.unwritten.extend(pending.into_values().filter(|index| {
+            let output = &held[*index];
+            rewritten.contains(base_stem(&output.file)) && transform::scaffolding(&output.text) > 0
+        }));
+        replaced.unwritten.sort_unstable();
+        Ok(replaced)
     }
 
     /// The `--verbose` status lines for one project.
@@ -2214,6 +2355,18 @@ pub struct Inputs {
     pub directories: Vec<String>,
     /// Output directories among those, where they cannot.
     pub outputs: Vec<String>,
+}
+
+/// What [`Builder::replace_javascript`] did with held JavaScript.
+#[derive(Default)]
+struct Replaced {
+    /// Source maps of replaced files, which replace the ones written while
+    /// building.
+    maps: Vec<Output>,
+    /// Indices of held files that must not be written, in order.
+    unwritten: Vec<usize>,
+    /// Why some could not be replaced.
+    errors: Vec<Diagnostic>,
 }
 
 struct Step {

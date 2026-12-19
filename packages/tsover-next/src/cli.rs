@@ -17,6 +17,7 @@ use std::time::Instant;
 use serde_json::{json, Map, Value};
 
 use crate::api::{self, Api};
+use crate::bind;
 use crate::report::{self, Diagnostic, Files, Printer};
 use crate::sourcemap::{self, TextMapping};
 use crate::transform::{self, Mode};
@@ -322,19 +323,20 @@ impl Session {
 /// that what it prints and writes, build info included, is the stock
 /// compiler's by construction.
 ///
-/// Today a program needs tsover when one of its sources has an operator
-/// scope (`'use tsover'` or `'use gpu'`) with an operator to rewrite. This is
-/// the one place that decides it: the rule will widen (a program that
-/// includes the `tsover-runtime` declarations will count as well, so that
-/// operators outside scopes can be diagnosed), so nothing else may depend on
-/// what it is.
+/// A program needs tsover when one of its sources has an operator scope
+/// (`'use tsover'` or `'use gpu'`) with an operator to rewrite, or when it
+/// includes the `tsover-runtime` declarations: its operators outside scopes
+/// are explained, and `tsover-runtime/disable` is honoured. This is the one
+/// place that decides it, and the rule may change, so nothing else may
+/// depend on what it is.
 pub fn needs_tsover(files: &mut Files, names: &[String]) -> bool {
     names.iter().any(|name| {
-        files.is_user_source(name)
-            && report::read_source(name).is_ok_and(|text| transform::may_contain_scope(&text))
-            && files
-                .get(name)
-                .is_some_and(|file| file.transformed.is_some())
+        name.contains("/tsover-runtime/")
+            || (files.is_user_source(name)
+                && report::read_source(name).is_ok_and(|text| transform::may_contain_scope(&text))
+                && files
+                    .get(name)
+                    .is_some_and(|file| file.transformed.is_some()))
     })
 }
 
@@ -558,8 +560,9 @@ impl Rewritten {
         self.files.insert(file.to_string(), (original, transformed));
     }
 
-    /// Rewrites `names` in `mode`, keeping the rewritten text for a layer.
-    pub fn collect(names: &[String], files: &Files, mode: Mode) -> (Self, Map<String, Value>) {
+    /// Rewrites `names` for the checker, keeping the rewritten text for a
+    /// layer.
+    pub fn collect(names: &[String], files: &Files) -> (Self, Map<String, Value>) {
         let mut rewritten = Self::new();
         let mut layer = Map::new();
         for name in names {
@@ -569,9 +572,39 @@ impl Rewritten {
             let Ok(text) = report::read_source(name) else {
                 continue;
             };
-            if let Some(output) = transform::transform(&text, name, mode) {
+            if let Some(output) = transform::transform(&text, name, Mode::Check) {
                 layer.insert(name.clone(), Value::String(output.text.clone()));
                 rewritten.insert(name, text, output);
+            }
+        }
+        (rewritten, layer)
+    }
+
+    /// Rewrites `names` for running ([`runtime_rewrite`]), keeping the
+    /// rewritten text for a layer. Files whose helpers cannot be bound are
+    /// reported in `errors` and left out.
+    pub fn collect_runtime(
+        names: &[String],
+        files: &Files,
+        options: &Map<String, Value>,
+        errors: &mut Vec<Diagnostic>,
+    ) -> (Self, Map<String, Value>) {
+        let mut rewritten = Self::new();
+        let mut layer = Map::new();
+        for name in names {
+            if !files.is_user_source(name) {
+                continue;
+            }
+            let Ok(text) = report::read_source(name) else {
+                continue;
+            };
+            match runtime_rewrite(&text, name, options) {
+                Some(Ok(output)) => {
+                    layer.insert(name.clone(), Value::String(output.text.clone()));
+                    rewritten.insert(name, text, output);
+                }
+                Some(Err(message)) => errors.push(binding_error(name, message)),
+                None => {}
             }
         }
         (rewritten, layer)
@@ -624,6 +657,105 @@ impl Default for Rewritten {
         Self::new()
     }
 }
+
+/// The module `--rewriteOperators` output takes its helpers from.
+const RUNTIME_MODULE: &str = "tsover-runtime";
+
+/// The runtime rewrite of `original` (the file `file`, compiled with
+/// `options`), with the helpers it calls bound (`bind::bind_runtime`): an
+/// `import`, which the compiler then turns into whatever `module` asks for,
+/// or a `require` in a CommonJS file. `None` when there is nothing to
+/// rewrite, and an error for the user when the helpers cannot be bound.
+///
+/// A script (a file the compiler does not take for a module) stays one: an
+/// `import` would make it a module and change what its top-level
+/// declarations mean. It calls the helpers `tsover-runtime` installs as
+/// globals once it is loaded, as rewritten scripts always did.
+pub fn runtime_rewrite(
+    original: &str,
+    file: &str,
+    options: &Map<String, Value>,
+) -> Option<Result<transform::Transformed, String>> {
+    let output = transform::transform(original, file, Mode::Runtime)?;
+    if !is_script(original, file, options) {
+        return Some(bind::bind_runtime(original, file, output, RUNTIME_MODULE, None));
+    }
+    let import = format!("from {};", serde_json::to_string(RUNTIME_MODULE).unwrap_or_default());
+    Some(
+        match bind::bind_runtime(original, file, output.clone(), RUNTIME_MODULE, None) {
+            Ok(bound) if bound.text.contains(&import) => Ok(output),
+            bound => bound,
+        },
+    )
+}
+
+/// `moduleDetection` and `jsx` as the compiler's options carry them.
+const MODULE_DETECTION_FORCE: u64 = 3;
+const MODULE_DETECTION_LEGACY: u64 = 2;
+const JSX_REACT_JSX: [u64; 2] = [4, 5];
+/// `module` from `node16` to `nodenext`, where `package.json` decides.
+const NODE_MODULES: std::ops::RangeInclusive<u64> = 100..=199;
+
+/// Whether the compiler takes `file` for a script rather than a module: a
+/// `.ts` or `.tsx` file without `import`, `export` or `import.meta`, unless
+/// `moduleDetection` forces modules, or (when it is `auto`) the nearest
+/// `package.json` makes it an ES module under a Node `module` setting, or
+/// it is a `.tsx` file with the automatic JSX runtime.
+fn is_script(text: &str, file: &str, options: &Map<String, Value>) -> bool {
+    use oxc_ast::ast::{ModuleDeclaration, Statement, TSModuleReference};
+    let lower = file.to_ascii_lowercase();
+    if !(lower.ends_with(".ts") || lower.ends_with(".tsx")) || text.contains("import.meta") {
+        return false;
+    }
+    let number = |key: &str| options.get(key).and_then(Value::as_u64);
+    let detection = number("moduleDetection").unwrap_or(1);
+    if detection == MODULE_DETECTION_FORCE {
+        return false;
+    }
+    if detection != MODULE_DETECTION_LEGACY {
+        let node_esm = number("module").is_some_and(|module| NODE_MODULES.contains(&module))
+            && bind::package_type(Path::new(file)) == Some(bind::ModuleKind::Esm);
+        let jsx = lower.ends_with(".tsx")
+            && number("jsx").is_some_and(|jsx| JSX_REACT_JSX.contains(&jsx));
+        if node_esm || jsx {
+            return false;
+        }
+    }
+    let allocator = oxc_allocator::Allocator::default();
+    let source_type = oxc_span::SourceType::from_path(file).unwrap_or_default();
+    let parsed = oxc_parser::Parser::new(&allocator, text, source_type).parse();
+    parsed.program.body.iter().all(|statement| {
+        let module = matches!(
+            statement.as_module_declaration(),
+            Some(declaration) if !matches!(declaration, ModuleDeclaration::TSNamespaceExportDeclaration(_))
+        );
+        let required = matches!(
+            statement,
+            Statement::TSImportEqualsDeclaration(declaration)
+                if matches!(declaration.module_reference, TSModuleReference::ExternalModuleReference(_))
+        );
+        !module && !required
+    })
+}
+
+/// The error for a file whose helpers cannot be bound, at its start.
+pub fn binding_error(file: &str, message: String) -> Diagnostic {
+    Diagnostic {
+        location: Some(report::Location {
+            file: file.to_string(),
+            start: 0,
+            end: 0,
+        }),
+        severity: crate::diagnostics::Severity::Error,
+        code: BINDING_ERROR,
+        message,
+        chain: Vec::new(),
+        related: Vec::new(),
+    }
+}
+
+/// tsover's code for a file whose runtime helpers cannot be bound.
+const BINDING_ERROR: i64 = 95197;
 
 /// Where an emitted file comes among the outputs of its source, in the
 /// order the compiler writes them: JavaScript, then declarations, each
@@ -1223,7 +1355,7 @@ pub fn compile(
             .iter()
             .any(|name| name.contains("tsover-runtime") && name.ends_with("/disable.d.ts"));
 
-        let (checked_files, check_layer) = Rewritten::collect(&names, &session.files, Mode::Check);
+        let (checked_files, check_layer) = Rewritten::collect(&names, &session.files);
         let checked = if check_layer.is_empty() {
             None
         } else {
@@ -1313,7 +1445,12 @@ pub fn compile(
                             let mut javascript = definition.clone();
                             javascript["compilerOptions"]["noEmitOnError"] = json!(false);
                             let (runtime_files, runtime_layer) = if rewrite_operators {
-                                Rewritten::collect(&names, &session.files, Mode::Runtime)
+                                Rewritten::collect_runtime(
+                                    &names,
+                                    &session.files,
+                                    &options,
+                                    &mut all,
+                                )
                             } else {
                                 (Rewritten::new(), Map::new())
                             };
@@ -1328,7 +1465,18 @@ pub fn compile(
                                 program.as_ref().unwrap_or(&plain),
                                 EMIT_ONLY_JS,
                             )?;
+                            // A file whose helpers cannot be bound gets no
+                            // JavaScript rather than JavaScript that is not
+                            // rewritten.
+                            let unbound: Vec<String> = all
+                                .iter()
+                                .filter(|error| error.code == BINDING_ERROR)
+                                .filter_map(|error| Some(error.location.as_ref()?.file.clone()))
+                                .collect();
                             for mut output in outputs_of("emitToString", &response)? {
+                                if output.source.as_ref().is_some_and(|source| unbound.contains(source)) {
+                                    continue;
+                                }
                                 runtime_files.remap(&mut output, &sources);
                                 outputs.push(output);
                             }

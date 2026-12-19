@@ -277,14 +277,17 @@ fn watch_resolves_an_import_once_its_file_appears() {
         &[
             (
                 "tsconfig.json",
-                &options_with("").replace(" }", r#" }, "files": ["a.ts"]"#),
+                &options_with("").replace(" } }", r#" }, "files": ["a.ts"] }"#),
             ),
-            ("a.ts", "import { b } from './b.js';\nexport const a = b;\n"),
+            (
+                "a.ts",
+                "'use tsover';\nimport { b } from './b.js';\nexport const a = b + 1;\n",
+            ),
         ],
     );
     let mut watcher = Watcher::start(&["--watch"], &directory);
     let first = settle(&mut watcher);
-    expect_line(&first, "a.ts(1,19): error TS2307");
+    expect_line(&first, "a.ts(2,19): error TS2307");
     save(&directory.join("b.ts"), "export const b = 1;\n");
     let lines = watcher.wait_for("Watching for file changes.");
     assert!(
@@ -296,13 +299,17 @@ fn watch_resolves_an_import_once_its_file_appears() {
     );
 }
 
+/// A source with an operator scope: a program without one is the stock
+/// compiler's to watch.
+const SCOPED: &str = "'use tsover';\nexport const a = 1 + 1;\n";
+
 #[test]
 fn watch_finds_files_in_new_directories() {
     let directory = project(
         "watch-new-directory",
         &[
             ("tsconfig.json", &options_with("")),
-            ("a.ts", "export const a = 1;\n"),
+            ("a.ts", SCOPED),
         ],
     );
     let mut watcher = Watcher::start(&["--watch"], &directory);
@@ -328,7 +335,7 @@ fn watch_finds_new_files_included_from_outside_the_project() {
             &root,
             &[
                 ("app/tsconfig.json", &config),
-                ("app/a.ts", "export const a = 1;\n"),
+                ("app/a.ts", SCOPED),
             ],
         );
         fs::create_dir_all(root.join("shared")).unwrap();

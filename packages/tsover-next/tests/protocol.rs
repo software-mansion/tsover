@@ -125,11 +125,21 @@ done"#
     )
 }
 
+/// The answers that make a build of one project with an operator scope,
+/// which tsover builds itself rather than handing to the stock compiler.
+fn scoped_project() -> String {
+    let source = fixture("emit").join("main.ts");
+    format!(
+        r#"    createBuildOrchestrator) result='{{"buildOrchestratorID":1}}' ;;
+    parseConfigFile) result='{{"options":{{}},"fileNames":["{}"],"errors":[]}}' ;;
+    getTsBuildInfoEmitOutputFilePath) result='null' ;;"#,
+        source.display()
+    )
+}
+
 #[test]
 fn malformed_answers_fail_the_build() {
-    let project = r#"    createBuildOrchestrator) result='{"buildOrchestratorID":1}' ;;
-    parseConfigFile) result='{"options":{},"fileNames":[],"errors":[]}' ;;
-    getTsBuildInfoEmitOutputFilePath) result='null' ;;"#;
+    let project = scoped_project();
     for (name, build) in [
         ("status", r#"'{"status":"done"}'"#),
         ("missing-status", r#"'{}'"#),
@@ -207,9 +217,7 @@ fn a_stalled_compiler_does_not_keep_a_watcher_alive() {
 
 #[test]
 fn a_failed_build_stays_failed() {
-    let project = r#"    createBuildOrchestrator) result='{"buildOrchestratorID":1}' ;;
-    parseConfigFile) result='{"options":{},"fileNames":[],"errors":[]}' ;;
-    getTsBuildInfoEmitOutputFilePath) result='null' ;;"#;
+    let project = scoped_project();
     // Without a diagnostic to say why, or with outputs skipped.
     for (name, build, code) in [
         ("errors", r#"'{"status":2,"diagnostics":[]}'"#, 2),
