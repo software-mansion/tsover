@@ -97,6 +97,17 @@ pub(super) fn place_diagnostic(
     diagnostic.insert("sourceLines".into(), Value::Array(source_lines));
 }
 
+/// The diagnostic the stock server reports for an output it could not write.
+fn write_failure(name: &str, reason: &str) -> Value {
+    json!({
+        "pos": -1,
+        "end": -1,
+        "code": 5033,
+        "category": 1,
+        "text": format!("Could not write file '{name}': {reason}."),
+    })
+}
+
 pub(super) fn full_message(diagnostic: &Value) -> String {
     fn flatten(chain: Option<&Value>, out: &mut String) {
         for item in chain.and_then(Value::as_array).into_iter().flatten() {
@@ -136,10 +147,13 @@ impl Core {
                 let payload = up.call(method, &redirected)?;
                 if let Some(bytes) = source_bytes(&payload)? {
                     let tree = self.check_tree(&bytes, &file.original, &file.file_name)?;
-                    self.remember_tree(tree.node_id, snap.id);
-                    *lock(&file.original_tree) = Some(Arc::new(tree));
+                    let project = project.unwrap_or(Value::Null);
+                    self.remember_tree(tree, &file, &project, snap.id);
                 }
                 Ok(payload)
+            }
+            _ if POSITION_QUERIES.iter().any(|(name, _)| *name == method) => {
+                self.positions(up, method, params, snap)
             }
             "emit" | "emitToString" => self.emit(up, method, params, snap),
             "getJavaScriptEmit" => {
@@ -159,6 +173,94 @@ impl Core {
         }
     }
 
+    /// A position query about a rewritten file with positions in an
+    /// operator expression outside its operands (see
+    /// [`PairedFile::inside_operator`]). Those positions are asked about as
+    /// the nodes that answer for them, the others as positions in the
+    /// rewrite; a list is split into the two queries and merged back.
+    fn positions(
+        &self,
+        up: &dyn Upstream,
+        method: &str,
+        params: Value,
+        snap: &Arc<Snap>,
+    ) -> Result<Payload, RpcError> {
+        let project = params.get("project").cloned().unwrap_or(Value::Null);
+        let Some(file) = self.paired_file(snap, Some(&project), params.get("file")) else {
+            return up.call(method, &params);
+        };
+        let pair = self.pair_of_file(up, snap, &project, &file)?;
+        let location_method = POSITION_QUERIES
+            .iter()
+            .find(|(name, _)| *name == method)
+            .map_or(method, |(_, location)| location);
+        // Each position as a node handle of the rewritten tree, or as a
+        // position in the rewrite.
+        let targets: Vec<Result<String, u32>> = Self::positions_of(&params)
+            .into_iter()
+            .map(|position| {
+                file.inside_operator(position)
+                    .and_then(|inside| Self::node_for_position(&pair, &inside))
+                    .ok_or_else(|| file.virtual_position(position))
+            })
+            .collect();
+        let checked = snap.checked_handle(&project).clone();
+        let answer = if params.get("positions").is_none() {
+            match targets.into_iter().next() {
+                Some(Ok(location)) => json_result(up.call(
+                    location_method,
+                    &json!({ "snapshot": snap.id, "project": checked, "location": location }),
+                )?),
+                _ => return up.call(method, &params),
+            }
+        } else {
+            let locations: Vec<&String> = targets.iter().filter_map(|t| t.as_ref().ok()).collect();
+            let positions: Vec<u32> = targets
+                .iter()
+                .filter_map(|t| t.as_ref().err().copied())
+                .collect();
+            let base = json!({ "snapshot": snap.id, "project": checked });
+            let mut by_location =
+                Self::list_query(up, location_method, &base, "locations", &locations)?.into_iter();
+            let mut at_positions = base.clone();
+            at_positions["file"] = params["file"].clone();
+            let mut by_position =
+                Self::list_query(up, method, &at_positions, "positions", &positions)?.into_iter();
+            let merged = targets.iter().map(|target| {
+                let next = match target {
+                    Ok(_) => by_location.next(),
+                    Err(_) => by_position.next(),
+                };
+                next.unwrap_or(Value::Null)
+            });
+            Value::Array(merged.collect())
+        };
+        let fix = Fix::Walk(snap.clone(), Some(project));
+        Ok(Payload::Json(self.finish(up, method, &fix, answer)?))
+    }
+
+    /// The answers to a query about a list (of positions or nodes), in
+    /// order; none for an empty list.
+    fn list_query(
+        up: &dyn Upstream,
+        method: &str,
+        base: &Value,
+        key: &str,
+        items: &[impl serde::Serialize],
+    ) -> Result<Vec<Value>, RpcError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut params = base.clone();
+        params[key] = json!(items);
+        match json_result(up.call(method, &params)?) {
+            Value::Array(answers) => Ok(answers),
+            _ => Err(RpcError::new(format!(
+                "tsover: the server answered {method} with no list"
+            ))),
+        }
+    }
+
     pub(super) fn fix_emit_diagnostics(
         &self,
         up: &dyn Upstream,
@@ -169,7 +271,8 @@ impl Core {
         if let Some(diagnostics) = result.get_mut("diagnostics") {
             let items = std::mem::take(diagnostics.as_array_mut().unwrap_or(&mut Vec::new()));
             let fixed = Value::Array(self.rewrite_diagnostics(snap, project, items));
-            *diagnostics = self.finish(up, "", &Fix::Walk(snap.clone()), fixed)?;
+            let fix = Fix::Walk(snap.clone(), project.cloned());
+            *diagnostics = self.finish(up, "", &fix, fixed)?;
         }
         Ok(())
     }
@@ -178,8 +281,11 @@ impl Core {
     /// holds it back, and which files it writes, are the compiler's answer
     /// for the program the user meant. JavaScript of rewritten files comes
     /// from the plain program, and declaration maps point into the user's
-    /// text. `emit` then writes what `emitToString` returns, through the
-    /// writer the client configured.
+    /// text, also when the compiler skipped some outputs (`emitSkipped`
+    /// with the rest still returned). `emit` then writes what `emitToString`
+    /// returns, through the writer the client configured; like the stock
+    /// server, a file it cannot write is reported (TS5033) and the others
+    /// are still written.
     pub(super) fn emit(
         &self,
         up: &dyn Upstream,
@@ -196,20 +302,23 @@ impl Core {
             .get("emitSkipped")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if !skipped {
-            self.restore_javascript(up, snap, project.as_ref(), &mut output)?;
-            self.remap_declaration_maps(snap, project.as_ref(), &mut output);
-        }
+        self.restore_javascript(up, snap, project.as_ref(), &mut output)?;
+        self.remap_declaration_maps(snap, project.as_ref(), &mut output);
         if method == "emitToString" {
             return Ok(Payload::Json(output));
         }
-        let files = output
+        let mut files = output
             .get("outputFiles")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        self.order_writes(up, snap, project.as_ref(), &mut files)?;
         let mut names = Vec::with_capacity(files.len());
         let mut contents = Vec::new();
+        let mut diagnostics = match output.get_mut("diagnostics").map(Value::take) {
+            Some(Value::Array(diagnostics)) => diagnostics,
+            _ => Vec::new(),
+        };
         for file in &files {
             let (Some(name), Some(text)) = (
                 file.get("fileName").and_then(Value::as_str),
@@ -220,17 +329,66 @@ impl Core {
             if snap.fs.full {
                 // The server answers with the contents instead of writing.
                 contents.push(json!(text));
-            } else {
-                self.write_output(up, name, text)?;
+            } else if let Err(reason) = self.write_output(up, name, text) {
+                diagnostics.push(write_failure(name, &reason));
+                continue;
             }
             names.push(json!(name));
         }
         Ok(Payload::Json(json!({
             "emitSkipped": skipped,
-            "diagnostics": output.get("diagnostics").cloned().unwrap_or_else(|| json!([])),
+            "diagnostics": diagnostics,
             "emittedFiles": names,
             "emittedFilesContents": contents,
         })))
+    }
+
+    /// Puts outputs in the order the stock server writes them: by source
+    /// file in program order, and for each, the JavaScript's map, the
+    /// JavaScript, the declarations' map, the declarations. `emitToString`
+    /// lists them by name instead.
+    fn order_writes(
+        &self,
+        up: &dyn Upstream,
+        snap: &Snap,
+        project: Option<&Value>,
+        files: &mut [Value],
+    ) -> Result<(), RpcError> {
+        if files.len() < 2 {
+            return Ok(());
+        }
+        let names = json_result(up.call(
+            "getSourceFileNames",
+            &json!({ "snapshot": snap.plain, "project": project }),
+        )?);
+        let state = lock(&self.state);
+        let order: HashMap<String, usize> = names
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .enumerate()
+            .map(|(index, name)| (Self::key_in(&state, name), index))
+            .collect();
+        let rank = |file: &Value| {
+            let source = file
+                .get("sourceFileName")
+                .and_then(Value::as_str)
+                .and_then(|source| order.get(&Self::key_in(&state, source)).copied())
+                .unwrap_or(usize::MAX);
+            let name = file
+                .get("fileName")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let declaration = [".d.ts", ".d.mts", ".d.cts"]
+                .iter()
+                .any(|extension| name.trim_end_matches(".map").ends_with(extension));
+            let kind = 2 * usize::from(declaration) + usize::from(!name.ends_with(".map"));
+            (source, kind)
+        };
+        files.sort_by_cached_key(rank);
+        Ok(())
     }
 
     /// The outputs of a rewritten file the checked program emitted as
@@ -342,19 +500,20 @@ impl Core {
         }
     }
 
-    /// Writes one emitted file the way the server would have.
-    fn write_output(&self, up: &dyn Upstream, name: &str, text: &str) -> Result<(), RpcError> {
-        let refused = || {
-            RpcError::new(format!(
-                "tsover: cannot write {name}: writeFile is configured with serverFS.error"
-            ))
-        };
+    /// Writes one emitted file the way the server would have, or says why
+    /// it could not.
+    fn write_output(&self, up: &dyn Upstream, name: &str, text: &str) -> Result<(), String> {
+        let refused = || "writeFile is configured with serverFS.error".to_string();
         match self.writer {
             Writer::Noop => return Ok(()),
             Writer::Refuse => return Err(refused()),
             Writer::Disk => {}
             Writer::Callback => {
-                let answer = up.call_client("writeFile", &json!({ "path": name, "data": text }))?;
+                let answer = up
+                    .call_client("writeFile", &json!({ "path": name, "data": text }))
+                    .map_err(|error| {
+                        format!("ipc: remote error [{}]: {}", error.code, error.message)
+                    })?;
                 match answer.get("kind").and_then(Value::as_str) {
                     Some("useOS") => {}
                     Some("error") => return Err(refused()),
@@ -367,7 +526,7 @@ impl Core {
             .parent()
             .map_or(Ok(()), fs::create_dir_all)
             .and_then(|()| fs::write(path, text));
-        written.map_err(|error| RpcError::new(format!("tsover: cannot write {name}: {error}")))
+        written.map_err(|error| error.to_string())
     }
 
     pub(super) fn rewrite_diagnostics(

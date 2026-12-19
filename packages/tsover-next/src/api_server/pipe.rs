@@ -185,9 +185,11 @@ mod windows {
                 length,
                 &mut length,
             );
+            // Read the failure before CloseHandle can overwrite it.
+            let failure = (ok == 0).then(io::Error::last_os_error);
             CloseHandle(token);
-            if ok == 0 {
-                return Err(io::Error::last_os_error());
+            if let Some(error) = failure {
+                return Err(error);
             }
             // TOKEN_USER starts with SID_AND_ATTRIBUTES, which starts with the SID pointer.
             let sid = *(buffer.as_ptr() as *const *mut c_void);
@@ -326,11 +328,13 @@ mod windows {
                 &mut attributes,
             )
         };
+        // Read the failure before LocalFree can overwrite it.
+        let failure = invalid(handle).then(io::Error::last_os_error);
         unsafe {
             LocalFree(descriptor);
         }
-        if invalid(handle) {
-            return Err(io::Error::last_os_error());
+        if let Some(error) = failure {
+            return Err(error);
         }
         let pipe = Arc::new(Pipe { handle });
         match pipe.complete(|overlapped| unsafe { ConnectNamedPipe(handle, overlapped) }) {

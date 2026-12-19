@@ -249,13 +249,9 @@ fn type_queries_see_overloaded_operators() {
             "{mode}"
         );
         assert_eq!(types["references"], stock["references"], "{mode}");
-        // Nodes the rewrite does not keep are refused, not guessed.
-        let refused = types["operatorToken"]["error"].as_str().unwrap_or_default();
-        assert!(
-            refused.contains("has no counterpart"),
-            "{mode}: {}",
-            types["operatorToken"]
-        );
+        // The operator token the rewrite replaced answers like any token.
+        assert_eq!(types["operatorToken"], json!({ "type": "any" }), "{mode}");
+        assert_eq!(types["operatorToken"], stock["operatorToken"], "{mode}");
     }
     // The stock compiler does not know about the overloads.
     assert_eq!(stock["binary"][0]["type"], "any");

@@ -1,7 +1,69 @@
 //! Syntax trees of rewritten files: fetching both versions, pairing their
 //! nodes, and translating node handles and file identities between them.
+//!
+//! Trees are paired lazily, only for files a request or an answer names, and
+//! a pair is reused for as long as the server keeps both trees (see
+//! [`State::pairs`]).
 
 use super::*;
+
+/// The file IDs a request names: in node handles, and in source file
+/// descriptors.
+fn named_tree_ids(params: &Value) -> Vec<u64> {
+    let mut ids = Vec::new();
+    Core::visit_tree_ids(params, &mut |id| {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    });
+    ids
+}
+
+/// The rewritten trees an answer names, with a file name where the answer
+/// gives one: handles carry the path of their file, descriptors its name.
+/// Compact symbol references carry only an ID.
+fn answered_tree_ids(value: &Value, keys: HandleKeys) -> Vec<(u64, Option<String>)> {
+    let mut found: Vec<(u64, Option<String>)> = Vec::new();
+    let mut add = |id: u64, name: Option<&str>| match found.iter_mut().find(|(seen, _)| *seen == id)
+    {
+        Some((_, known)) => {
+            if known.is_none() {
+                *known = name.map(str::to_string);
+            }
+        }
+        None => found.push((id, name.map(str::to_string))),
+    };
+    visit_handles(value, keys, &mut |text| {
+        if let Some(handle) = parse_handle(text) {
+            add(handle.file, handle.path);
+        }
+    });
+    fn walk(value: &Value, add: &mut impl FnMut(u64, Option<&str>)) {
+        match value {
+            Value::Array(items) => items.iter().for_each(|item| walk(item, add)),
+            Value::Object(object) => {
+                let id = |key: &str| {
+                    object
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .and_then(|id| id.parse::<u64>().ok())
+                };
+                if is_descriptor(object) {
+                    if let Some(id) = id("nodeId") {
+                        add(id, object.get("fileName").and_then(Value::as_str));
+                    }
+                }
+                if let Some(id) = id("file") {
+                    add(id, None);
+                }
+                object.values().for_each(|item| walk(item, add));
+            }
+            _ => {}
+        }
+    }
+    walk(value, &mut add);
+    found
+}
 
 impl Core {
     pub(super) fn check_tree(
@@ -21,7 +83,7 @@ impl Core {
         Ok(tree)
     }
 
-    pub(super) fn fetch_tree(
+    fn fetch_tree(
         &self,
         up: &dyn Upstream,
         snapshot: u64,
@@ -42,84 +104,239 @@ impl Core {
         self.check_tree(&bytes, expected, &file.file_name)
     }
 
-    pub(super) fn remember_tree(&self, node_id: u64, snapshot: u64) {
+    /// Records that the client holds a user tree from `snapshot`, and
+    /// returns the one record of it.
+    pub(super) fn remember_tree(
+        &self,
+        tree: Decoded,
+        file: &Arc<PairedFile>,
+        project: &Value,
+        snapshot: u64,
+    ) -> Arc<UserTree> {
         let mut state = lock(&self.state);
-        let owners = state.known_trees.entry(node_id).or_default();
-        if !owners.contains(&snapshot) {
-            owners.push(snapshot);
+        let entry = state
+            .trees
+            .entry(tree.node_id)
+            .or_insert_with(|| TreeEntry {
+                user: Arc::new(UserTree {
+                    tree,
+                    file: file.clone(),
+                    project: project.clone(),
+                }),
+                owners: Vec::new(),
+            });
+        if !entry.owners.contains(&snapshot) {
+            entry.owners.push(snapshot);
+        }
+        entry.user.clone()
+    }
+
+    /// Makes a pair findable by both of its trees, and keeps it alive for as
+    /// long as `snap` is. The client receives its user tree in answers about
+    /// `snap`.
+    fn adopt(&self, snap: &Snap, pair: &Arc<FilePair>) {
+        {
+            let mut used = lock(&snap.used);
+            if !used.iter().any(|known| Arc::ptr_eq(known, pair)) {
+                used.push(pair.clone());
+            }
+        }
+        let mut state = lock(&self.state);
+        for id in [pair.user.tree.node_id, pair.rewritten.node_id] {
+            state.pairs.insert(id, Arc::downgrade(pair));
+        }
+        let entry = state
+            .trees
+            .entry(pair.user.tree.node_id)
+            .or_insert_with(|| TreeEntry {
+                user: pair.user.clone(),
+                owners: Vec::new(),
+            });
+        if !entry.owners.contains(&snap.id) {
+            entry.owners.push(snap.id);
         }
     }
 
-    /// Both trees of a file, paired, fetched from `project`, a project whose
-    /// program has this version of the file.
-    pub(super) fn ensure_pair(
+    /// A live pair one of whose trees has this ID.
+    fn cached_pair(&self, id: u64) -> Option<Arc<FilePair>> {
+        lock(&self.state).pairs.get(&id)?.upgrade()
+    }
+
+    /// Fetches both trees of `file` as `project` parsed them for `snap`, and
+    /// pairs them.
+    fn fetch_pair(
         &self,
         up: &dyn Upstream,
         snap: &Snap,
         project: &Value,
-        file: &PairedFile,
+        file: &Arc<PairedFile>,
     ) -> Result<Arc<FilePair>, RpcError> {
-        if let Some(pair) = lock(&file.pair).clone() {
-            return Ok(pair);
-        }
-        let original = match lock(&file.original_tree).clone() {
-            Some(tree) => tree,
-            None => Arc::new(self.fetch_tree(up, snap.plain, project, file, &file.original)?),
+        let original = self.fetch_tree(up, snap.plain, project, file, &file.original)?;
+        let user = match self.cached_pair(original.node_id) {
+            Some(pair) if pair.user.tree.node_id == original.node_id => pair.user.clone(),
+            _ => self.remember_tree(original, file, project, snap.id),
         };
-        let checked = snap.checked_handle(project);
-        let rewritten = self.fetch_tree(up, snap.id, checked, file, file.virtual_text())?;
-        let pairing = Pairing::new(&original, &rewritten, &file.transformed.map);
+        self.pair_user_tree(up, snap, project, user)
+    }
+
+    /// Fetches the rewritten counterpart of a user tree in `snap`, and pairs
+    /// the two.
+    fn pair_user_tree(
+        &self,
+        up: &dyn Upstream,
+        snap: &Snap,
+        project: &Value,
+        user: Arc<UserTree>,
+    ) -> Result<Arc<FilePair>, RpcError> {
+        let file = &user.file;
+        let rewritten = self.fetch_tree(
+            up,
+            snap.id,
+            snap.checked_handle(project),
+            file,
+            file.virtual_text(),
+        )?;
+        let pairing = Pairing::new(&user.tree, &rewritten, &file.transformed.map);
         let pair = Arc::new(FilePair {
-            original,
+            user,
             rewritten,
             pairing,
         });
-        self.remember_tree(pair.original.node_id, snap.id);
-        *lock(&file.pair) = Some(pair.clone());
+        self.adopt(snap, &pair);
         Ok(pair)
     }
 
-    pub(super) fn ensure_all(&self, up: &dyn Upstream, snap: &Snap) -> Result<(), RpcError> {
-        for (project, file) in snap.unique_files() {
-            self.ensure_pair(up, snap, &project, &file)?;
+    /// The pair of a user tree a request about `snap` names, if the tree is
+    /// one of a rewritten file `snap` still has.
+    pub(super) fn pair_of_user_tree(
+        &self,
+        up: &dyn Upstream,
+        snap: &Snap,
+        id: u64,
+        project: Option<&Value>,
+    ) -> Result<Option<Arc<FilePair>>, RpcError> {
+        if let Some(pair) = self.cached_pair(id) {
+            if pair.user.tree.node_id == id {
+                self.adopt(snap, &pair);
+                return Ok(Some(pair));
+            }
         }
-        Ok(())
+        let Some(user) = lock(&self.state)
+            .trees
+            .get(&id)
+            .map(|entry| entry.user.clone())
+        else {
+            return Ok(None);
+        };
+        let project = project.unwrap_or(&user.project).clone();
+        let key = Self::key_in(&lock(&self.state), &user.file.file_name);
+        // A tree of text the snapshot no longer has is stale there, as it is
+        // on the stock server: its handles stay untranslated, and fail.
+        let current = snap
+            .file(Some(&project), &key)
+            .is_some_and(|file| file.original == user.file.original);
+        if !current {
+            return Ok(None);
+        }
+        self.pair_user_tree(up, snap, &project, user).map(Some)
     }
 
-    pub(super) fn pairs(snap: &Snap) -> Vec<(Arc<PairedFile>, Arc<FilePair>)> {
-        snap.unique_files()
-            .into_iter()
-            .filter_map(|(_, file)| {
-                let pair = lock(&file.pair).clone()?;
-                Some((file, pair))
-            })
-            .collect()
+    /// The pair of a rewritten tree an answer about `snap` names, found by
+    /// the name of its file.
+    fn pair_of_rewritten(
+        &self,
+        up: &dyn Upstream,
+        snap: &Snap,
+        id: u64,
+        name: Option<&str>,
+        project: Option<&Value>,
+    ) -> Result<Option<Arc<FilePair>>, RpcError> {
+        if let Some(pair) = self.cached_pair(id) {
+            if pair.rewritten.node_id == id {
+                self.adopt(snap, &pair);
+                return Ok(Some(pair));
+            }
+        }
+        let Some(name) = name else {
+            return Ok(None);
+        };
+        let key = Self::key_in(&lock(&self.state), name);
+        // The project the request names first, then any that has the file.
+        let candidates = project.into_iter().chain(
+            snap.projects
+                .iter()
+                .map(|project| &project.handle)
+                .filter(|handle| Some(*handle) != project),
+        );
+        for candidate in candidates {
+            let Some(file) = snap.file(Some(candidate), &key) else {
+                continue;
+            };
+            let pair = self.fetch_pair(up, snap, candidate, file)?;
+            if pair.rewritten.node_id == id {
+                return Ok(Some(pair));
+            }
+        }
+        Ok(None)
     }
 
-    pub(super) fn file_with_tree(&self, snap: &Snap, id: u64) -> Option<Arc<PairedFile>> {
-        Self::pairs(snap)
-            .into_iter()
-            .find(|(_, pair)| pair.original.node_id == id)
-            .map(|(file, _)| file)
+    /// The pair of a rewritten file as `project` parsed it for `snap`: one a
+    /// request about `snap` already used, or a new one.
+    pub(super) fn pair_of_file(
+        &self,
+        up: &dyn Upstream,
+        snap: &Snap,
+        project: &Value,
+        file: &Arc<PairedFile>,
+    ) -> Result<Arc<FilePair>, RpcError> {
+        let used = lock(&snap.used)
+            .iter()
+            .find(|pair| Arc::ptr_eq(&pair.user.file, file) && pair.user.project == *project)
+            .cloned();
+        match used {
+            Some(pair) => Ok(pair),
+            None => self.fetch_pair(up, snap, project, file),
+        }
     }
 
-    /// User trees to rewritten trees, in a request.
+    /// User trees to rewritten trees, in a request. A token the rewrite
+    /// replaced stands for the rewritten tree's end-of-file token, which the
+    /// checker answers about as it does about any token: no symbol, and the
+    /// error type.
     pub(super) fn translate_request(
         &self,
+        up: &dyn Upstream,
         snap: &Snap,
+        project: Option<&Value>,
         params: &mut Value,
     ) -> Result<(), RpcError> {
-        let pairs = Self::pairs(snap);
-        if pairs.is_empty() {
+        let mut by_original: HashMap<u64, Arc<FilePair>> = HashMap::new();
+        for id in named_tree_ids(params) {
+            if let Some(pair) = self.pair_of_user_tree(up, snap, id, project)? {
+                by_original.insert(id, pair);
+            }
+        }
+        if by_original.is_empty() {
             return Ok(());
         }
-        let by_original: HashMap<u64, &FilePair> = pairs
-            .iter()
-            .map(|(_, pair)| (pair.original.node_id, &**pair))
-            .collect();
+        fn counterpart(pair: &FilePair, index: u32, text: &str) -> Result<u32, RpcError> {
+            if let Some(index) = pair.pairing.rewritten_of(index) {
+                return Ok(index);
+            }
+            let token = pair
+                .user
+                .tree
+                .nodes
+                .get(index as usize)
+                .is_some_and(|node| encoded::is_token(node.kind));
+            match (token, pair.rewritten.end_of_file()) {
+                (true, Some(end)) => Ok(end),
+                _ => Err(no_counterpart(text)),
+            }
+        }
         fn handle(
             text: &mut String,
-            by_original: &HashMap<u64, &FilePair>,
+            by_original: &HashMap<u64, Arc<FilePair>>,
         ) -> Result<(), RpcError> {
             let Some(parsed) = parse_handle(text) else {
                 return Ok(());
@@ -127,10 +344,7 @@ impl Core {
             let Some(pair) = by_original.get(&parsed.file) else {
                 return Ok(());
             };
-            let index = pair
-                .pairing
-                .rewritten_of(parsed.index)
-                .ok_or_else(|| no_counterpart(text))?;
+            let index = counterpart(pair, parsed.index, text)?;
             let id = pair.rewritten.node_id;
             *text = match (parsed.kind, parsed.path) {
                 (Some(_), Some(path)) => {
@@ -141,7 +355,10 @@ impl Core {
             };
             Ok(())
         }
-        fn walk(value: &mut Value, by_original: &HashMap<u64, &FilePair>) -> Result<(), RpcError> {
+        fn walk(
+            value: &mut Value,
+            by_original: &HashMap<u64, Arc<FilePair>>,
+        ) -> Result<(), RpcError> {
             match value {
                 Value::Array(items) => {
                     for item in items {
@@ -170,10 +387,8 @@ impl Core {
                             .and_then(Value::as_str)
                             .and_then(|id| id.parse::<u64>().ok());
                         if let Some(pair) = id.and_then(|id| by_original.get(&id)) {
-                            let mapped =
-                                pair.pairing.rewritten_of(index as u32).ok_or_else(|| {
-                                    no_counterpart(&format!("{index}.#{}", pair.original.node_id))
-                                })?;
+                            let text = format!("{index}.#{}", pair.user.tree.node_id);
+                            let mapped = counterpart(pair, index as u32, &text)?;
                             object.insert("index".into(), json!(mapped));
                         }
                     }
@@ -202,18 +417,27 @@ impl Core {
     }
 
     /// Rewritten trees to user trees, in the answer to `method`.
-    pub(super) fn translate_response(&self, snap: &Snap, method: &str, value: &mut Value) {
-        let pairs = Self::pairs(snap);
-        if pairs.is_empty() {
-            return;
+    pub(super) fn translate_response(
+        &self,
+        up: &dyn Upstream,
+        snap: &Snap,
+        project: Option<&Value>,
+        method: &str,
+        value: &mut Value,
+    ) -> Result<(), RpcError> {
+        let keys = HandleKeys::response(method);
+        let mut by_rewritten: HashMap<u64, Arc<FilePair>> = HashMap::new();
+        for (id, name) in answered_tree_ids(value, keys) {
+            if let Some(pair) = self.pair_of_rewritten(up, snap, id, name.as_deref(), project)? {
+                by_rewritten.insert(id, pair);
+            }
         }
-        let by_rewritten: HashMap<u64, &FilePair> = pairs
-            .iter()
-            .map(|(_, pair)| (pair.rewritten.node_id, &**pair))
-            .collect();
+        if by_rewritten.is_empty() {
+            return Ok(());
+        }
         fn handle(
             text: &str,
-            by_rewritten: &HashMap<u64, &FilePair>,
+            by_rewritten: &HashMap<u64, Arc<FilePair>>,
             own_only: bool,
         ) -> Option<Option<String>> {
             let handle = parse_handle(text)?;
@@ -225,17 +449,17 @@ impl Core {
                 .pairing
                 .original_of(&pair.rewritten, handle.index)
                 .unwrap_or(1);
-            let id = pair.original.node_id;
+            let id = pair.user.tree.node_id;
             Some(Some(match (handle.kind, handle.path) {
                 (Some(_), Some(path)) => {
-                    let kind = pair.original.nodes[index as usize].kind;
+                    let kind = pair.user.tree.nodes[index as usize].kind;
                     format!("{index}.{kind}.#{id}.{path}")
                 }
                 _ => format!("{index}.#{id}"),
             }))
         }
         /// A value under a handle key: one handle, or a list of them.
-        fn handles(value: &mut Value, by_rewritten: &HashMap<u64, &FilePair>) {
+        fn handles(value: &mut Value, by_rewritten: &HashMap<u64, Arc<FilePair>>) {
             match value {
                 Value::String(text) => {
                     if let Some(Some(mapped)) = handle(text, by_rewritten, false) {
@@ -263,7 +487,7 @@ impl Core {
                 _ => {}
             }
         }
-        fn walk(value: &mut Value, keys: HandleKeys, by_rewritten: &HashMap<u64, &FilePair>) {
+        fn walk(value: &mut Value, keys: HandleKeys, by_rewritten: &HashMap<u64, Arc<FilePair>>) {
             match value {
                 Value::Array(items) => {
                     for item in items {
@@ -278,8 +502,8 @@ impl Core {
                             .and_then(|id| id.parse::<u64>().ok());
                         if let Some(pair) = id.and_then(|id| by_rewritten.get(&id)) {
                             object
-                                .insert("nodeId".into(), json!(pair.original.node_id.to_string()));
-                            object.insert("contentHash".into(), json!(pair.original.content_hash));
+                                .insert("nodeId".into(), json!(pair.user.tree.node_id.to_string()));
+                            object.insert("contentHash".into(), json!(pair.user.tree.content_hash));
                         }
                     }
                     let compact = object
@@ -287,7 +511,7 @@ impl Core {
                         .and_then(Value::as_str)
                         .and_then(|id| id.parse::<u64>().ok());
                     if let Some(pair) = compact.and_then(|id| by_rewritten.get(&id)) {
-                        object.insert("file".into(), json!(pair.original.node_id.to_string()));
+                        object.insert("file".into(), json!(pair.user.tree.node_id.to_string()));
                     }
                     for (key, item) in object.iter_mut() {
                         if keys.contains(key) {
@@ -299,10 +523,32 @@ impl Core {
                 _ => {}
             }
         }
-        let keys = HandleKeys::response(method);
         if keys.whole {
             handles(value, &by_rewritten);
         }
         walk(value, keys, &by_rewritten);
+        Ok(())
+    }
+
+    /// The handle in the rewritten tree that answers for a position
+    /// [`PairedFile::inside_operator`] places in an operator expression: the
+    /// counterpart of the whole expression, or of the operator token.
+    pub(super) fn node_for_position(pair: &FilePair, inside: &Inside) -> Option<String> {
+        let index = match inside {
+            // Like a token node in a request (see `translate_request`).
+            Inside::Token => pair.rewritten.end_of_file()?,
+            Inside::Between(rewrite) => {
+                let file = &pair.user.file;
+                let expression = &rewrite.site.expression;
+                let user = pair.user.tree.find(
+                    &file.original_offsets,
+                    expression.start,
+                    expression.end,
+                    encoded::KIND_BINARY_EXPRESSION,
+                )?;
+                pair.pairing.rewritten_of(user)?
+            }
+        };
+        Some(format!("{index}.#{}", pair.rewritten.node_id))
     }
 }

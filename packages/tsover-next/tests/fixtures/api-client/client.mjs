@@ -129,7 +129,7 @@ const scenarios = {
         left: await typeText(checker, left),
       });
       if (options.operatorToken && !result.operatorToken) {
-        // The operator itself has no counterpart in the rewrite.
+        // The rewrite replaces the operator itself.
         try {
           result.operatorToken = {
             type: await typeText(checker, await checker.getTypeAtLocation(node.operatorToken)),

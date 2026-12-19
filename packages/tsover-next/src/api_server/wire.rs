@@ -10,13 +10,22 @@ use std::io::{self, BufRead, Read, Write};
 
 // --- Content-Length framing ---------------------------------------------------
 
-/// Reads the body of one framed message. `Ok(None)` is a clean end of stream.
+/// Reads the body of one framed message. `Ok(None)` is a clean end of
+/// stream, between messages. Like the stock server, an unreadable
+/// `Content-Length` and a stream that ends inside a message are errors.
 pub fn read_frame(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
     let mut content_length: Option<usize> = None;
+    let mut in_headers = false;
     let mut line = String::new();
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
+            if in_headers {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the input ended inside a message header",
+                ));
+            }
             return Ok(None);
         }
         let header = line.trim_end_matches(['\r', '\n']);
@@ -26,9 +35,14 @@ pub fn read_frame(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
             }
             continue;
         }
+        in_headers = true;
         if let Some((name, value)) = header.split_once(':') {
             if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().ok();
+                let length = value
+                    .trim()
+                    .parse()
+                    .map_err(|_| invalid(format!("invalid Content-Length: {:?}", value.trim())))?;
+                content_length = Some(length);
             }
         }
     }
@@ -247,7 +261,15 @@ pub fn envelope(bytes: &[u8]) -> Option<Envelope> {
             _ => return None,
         }
         let key_end = skip_string(bytes, at)?;
-        let key = &bytes[at + 1..key_end - 1];
+        let raw_key = &bytes[at + 1..key_end - 1];
+        // An escaped key (`"m\u0065thod"`) is the same key to the server.
+        let decoded;
+        let key = if raw_key.contains(&b'\\') {
+            decoded = serde_json::from_slice::<String>(&bytes[at..key_end]).ok()?;
+            decoded.as_bytes()
+        } else {
+            raw_key
+        };
         at = skip_whitespace(bytes, key_end);
         if bytes.get(at) != Some(&b':') {
             return None;
@@ -370,6 +392,31 @@ mod tests {
                 has_method: true
             })
         );
+        let escaped = br#"{"\u0069d":8,"m\u0065thod":"getSourceFile"}"#;
+        assert_eq!(
+            envelope(escaped),
+            Some(Envelope {
+                id: Some("8".to_string()),
+                has_method: true
+            })
+        );
+    }
+
+    #[test]
+    fn frames_end_cleanly_only_between_messages() {
+        let read = |input: &[u8]| read_frame(&mut io::BufReader::new(input));
+        assert_eq!(
+            read(b"Content-Length: 2\r\n\r\n{}").unwrap(),
+            Some(b"{}".to_vec())
+        );
+        assert_eq!(read(b"").unwrap(), None);
+        for input in [
+            &b"Content-Length: abc\r\n\r\n{}"[..],
+            b"Content-Length: 9\r\n\r\n{}",
+            b"Content-Length: 2\r\n",
+        ] {
+            assert!(read(input).is_err(), "{}", String::from_utf8_lossy(input));
+        }
     }
 
     #[test]

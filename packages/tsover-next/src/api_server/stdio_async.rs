@@ -9,7 +9,7 @@
 //! client ID that is itself a string starting with `tsover:`, which is
 //! replaced on the way to the server and restored in the answer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{ChildStdin, ChildStdout};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -41,10 +41,16 @@ struct Shared {
     renamed: Mutex<HashMap<String, Value>>,
     /// Paths of `readFile` callbacks in flight, by the server's request ID.
     reads: Mutex<HashMap<String, Value>>,
+    /// The server's callbacks forwarded to the client and not answered yet,
+    /// by raw ID. Its lock also orders forwarding against the client going
+    /// away, after which the server's calls are refused.
+    callbacks: Mutex<HashSet<String>>,
     /// The server has exited.
     closed: AtomicBool,
     /// The client's input has ended.
     client_closed: AtomicBool,
+    /// Why the client's input could not be read, if it could not.
+    client_error: Mutex<Option<io::Error>>,
     /// Client requests tsover is answering, and a signal when one is done.
     active: Mutex<usize>,
     done: Condvar,
@@ -63,6 +69,12 @@ fn in_own_namespace(raw: &str) -> bool {
     }
     raw.starts_with('"')
         && serde_json::from_str::<String>(raw).is_ok_and(|id| id.starts_with("tsover:"))
+}
+
+/// Whether a raw JSON-RPC request ID is one the stock server accepts: a
+/// string, or an integer it can hold.
+fn is_valid_id(raw: &str) -> bool {
+    raw.starts_with('"') || raw.parse::<i64>().is_ok()
 }
 
 /// The result or error a JSON-RPC response carries.
@@ -86,6 +98,11 @@ impl Shared {
         wire::write_frame(&mut *lock(&self.client_out), body)
     }
 
+    /// Sends an answer to the client, as the client sees it.
+    fn answer_client(&self, body: &[u8]) -> io::Result<()> {
+        self.to_client(&self.core.client_view(body))
+    }
+
     fn to_server(&self, body: &[u8]) -> io::Result<()> {
         match &mut *lock(&self.server_in) {
             Some(server_in) => wire::write_frame(server_in, body),
@@ -106,7 +123,7 @@ impl Shared {
             }),
         };
         let body = serde_json::to_vec(&message).expect("JSON values serialize");
-        let _ = self.to_client(&body);
+        let _ = self.answer_client(&body);
     }
 
     /// Sends a request with an ID of tsover's own and waits for its answer.
@@ -154,6 +171,33 @@ impl Shared {
     fn finished(&self) {
         *lock(&self.active) -= 1;
         self.done.notify_all();
+    }
+
+    /// Refuses a callback of the server's: nobody will answer it, and the
+    /// server must not wait for it.
+    fn refuse_callback(&self, id: &str) {
+        let id: Value = serde_json::from_str(id).unwrap_or(Value::Null);
+        let refusal = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32603, "message": "tsover: the client has gone" },
+        });
+        let _ = self.to_server(&serde_json::to_vec(&refusal).expect("JSON values serialize"));
+    }
+
+    /// The client has gone: wakes every thread waiting for one of its
+    /// answers, and refuses the server's callbacks it will never answer.
+    fn client_gone(&self) {
+        let outstanding: Vec<String> = {
+            let mut calls = lock(&self.client_calls);
+            let mut callbacks = lock(&self.callbacks);
+            self.client_closed.store(true, Ordering::Release);
+            calls.clear();
+            callbacks.drain().collect()
+        };
+        for id in outstanding {
+            self.refuse_callback(&id);
+        }
     }
 
     /// Waits until tsover has answered every client request it accepted.
@@ -207,23 +251,18 @@ fn pump_server(shared: &Shared, mut server_out: impl BufRead) -> io::Result<()> 
                         let mut message: Value =
                             serde_json::from_slice(&body).unwrap_or(Value::Null);
                         message["id"] = original;
-                        shared.to_client(
+                        shared.answer_client(
                             &serde_json::to_vec(&message).expect("JSON values serialize"),
                         )?;
                     }
-                    None => shared.to_client(&body)?,
+                    None => shared.answer_client(&body)?,
                 }
             }
             Some(id) if envelope.has_method => {
+                let mut callbacks = lock(&shared.callbacks);
                 if shared.client_closed.load(Ordering::Acquire) {
-                    // Nobody will answer: the server must not wait for it.
-                    let id: Value = serde_json::from_str(id).unwrap_or(Value::Null);
-                    let refusal = json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": { "code": -32603, "message": "tsover: the client has gone" },
-                    });
-                    let _ = shared.to_server(&serde_json::to_vec(&refusal).expect("JSON"));
+                    drop(callbacks);
+                    shared.refuse_callback(id);
                     continue;
                 }
                 // A callback. Remember what a readFile asks for, to learn the
@@ -236,9 +275,10 @@ fn pump_server(shared: &Shared, mut server_out: impl BufRead) -> io::Result<()> 
                         }
                     }
                 }
+                callbacks.insert(id.clone());
                 shared.to_client(&body)?;
             }
-            _ => shared.to_client(&body)?,
+            _ => shared.answer_client(&body)?,
         }
     }
     Ok(())
@@ -312,7 +352,11 @@ fn serve(shared: &Arc<Shared>, workers: &Workers, id: &str, body: Vec<u8>) -> io
         Route::Pass => shared.to_server(&body),
         Route::Handle => {
             let shared = shared.clone();
-            let id = message.get("id").cloned().unwrap_or(Value::Null);
+            let id = match message.get("id").cloned().unwrap_or(Value::Null) {
+                // The stock server answers an empty string ID as 0.
+                Value::String(text) if text.is_empty() => json!(0),
+                id => id,
+            };
             shared.start_request();
             workers.run(Box::new(move || {
                 let result = shared.core.handle(&*shared, &method, params);
@@ -334,14 +378,26 @@ fn pump_client(shared: &Arc<Shared>, client_in: Box<dyn Read + Send>) -> io::Res
         };
         match (&envelope.id, envelope.has_method) {
             // A request with a null ID is not answered, by the server either.
-            (Some(id), true) if id == "null" => shared.to_server(&body)?,
-            (Some(id), true) => serve(shared, &workers, id, body)?,
+            (Some(id), true) if id == "null" => {
+                shared.to_server(&shared.core.server_view(&body))?
+            }
+            (Some(id), true) if !is_valid_id(id) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid request ID {id}: it must be an integer or a string"),
+                ))
+            }
+            (Some(id), true) => {
+                let body = shared.core.server_view(&body).into_owned();
+                serve(shared, &workers, id, body)?
+            }
             // The client's answer to a callback.
             (Some(id), false) => {
                 if let Some(sender) = lock(&shared.client_calls).remove(id) {
                     let _ = sender.send(outcome(&body));
                     continue;
                 }
+                lock(&shared.callbacks).remove(id);
                 let path = lock(&shared.reads).remove(id);
                 if let Some(path) = path {
                     if let Ok(message) = serde_json::from_slice::<Value>(&body) {
@@ -374,8 +430,10 @@ pub fn run(
         client_calls: Mutex::new(HashMap::new()),
         renamed: Mutex::new(HashMap::new()),
         reads: Mutex::new(HashMap::new()),
+        callbacks: Mutex::new(HashSet::new()),
         closed: AtomicBool::new(false),
         client_closed: AtomicBool::new(false),
+        client_error: Mutex::new(None),
         active: Mutex::new(0),
         done: Condvar::new(),
     });
@@ -383,21 +441,17 @@ pub fn run(
     // The client is read on its own thread. When it goes away, the requests
     // it made are still answered; then the server's input is closed and the
     // server exits. When the server exits, so does tsover, even if the client
-    // is still connected.
+    // is still connected. Input the client could not have meant (a broken
+    // frame, an ID the server rejects) ends the session as an error.
     {
         let shared = shared.clone();
         thread::spawn(move || {
             if let Err(error) = pump_client(&shared, client_in) {
                 if error.kind() != io::ErrorKind::BrokenPipe {
-                    eprintln!("tsover: {error}");
+                    *lock(&shared.client_error) = Some(error);
                 }
             }
-            {
-                // Wake every thread waiting for the client.
-                let mut calls = lock(&shared.client_calls);
-                shared.client_closed.store(true, Ordering::Release);
-                calls.clear();
-            }
+            shared.client_gone();
             shared.drain();
             lock(&shared.server_in).take();
         });
@@ -411,12 +465,24 @@ pub fn run(
         pending.clear();
     }
     let _ = lock(&shared.client_out).flush();
-    result
+    result?;
+    let client_error = lock(&shared.client_error).take();
+    client_error.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_ids_are_integers_or_strings() {
+        for valid in ["0", "-1", "7", r#""""#, r#""a""#] {
+            assert!(is_valid_id(valid), "{valid}");
+        }
+        for invalid in ["true", "{}", "[]", "3.5", "1e3", "99999999999999999999"] {
+            assert!(!is_valid_id(invalid), "{invalid}");
+        }
+    }
 
     #[test]
     fn own_ids_are_told_apart_by_their_value() {
