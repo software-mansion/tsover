@@ -721,6 +721,41 @@ fn files_on_disk_follow_the_editor_and_the_disk() {
     assert_eq!(double_returns(&mut editor, &user), vec2f);
 }
 
+#[test]
+fn a_change_on_disk_noticed_by_a_request_has_the_editor_pull_again() {
+    let workspace = shadow_workspace("refresh-on-request");
+    let (library, user) = (workspace.join("lib.ts"), workspace.join("use.ts"));
+    let refresh = json!({ "refreshSupport": true });
+    let mut editor = Editor::start_with(
+        &workspace,
+        json!({ "workspace": { "inlayHint": refresh, "diagnostics": refresh } }),
+    );
+    editor.open(&user);
+    assert_eq!(double_returns(&mut editor, &user), "Vec2f");
+
+    // The hover is answered from the new text; inlay hints and diagnostics
+    // the editor holds are older, so it is asked to pull them again.
+    std::fs::write(&library, LIBRARY.replace("v + v;", "(v + v).x;")).unwrap();
+    let (hover, mut seen) = editor.exchange(
+        "textDocument/hover",
+        json!({ "textDocument": text_document(&user), "position": { "line": 3, "character": 27 } }),
+    );
+    assert!(hover.to_string().contains("): number"), "{hover}");
+    while let Some(message) = editor.next_from_server(Duration::from_secs(3)) {
+        seen.push(message);
+    }
+    let methods: Vec<&str> = seen
+        .iter()
+        .filter_map(|message| message["method"].as_str())
+        .collect();
+    for method in [
+        "workspace/inlayHint/refresh",
+        "workspace/diagnostic/refresh",
+    ] {
+        assert!(methods.contains(&method), "{methods:?}");
+    }
+}
+
 // --- The protocol itself --------------------------------------------------------
 
 #[test]

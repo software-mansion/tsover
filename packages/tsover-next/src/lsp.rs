@@ -581,6 +581,16 @@ impl State {
         json!({ "jsonrpc": "2.0", "id": id, "method": method })
     }
 
+    /// Asks the editor to pull again everything it can: answers it holds
+    /// were given before a shadow changed.
+    fn refresh_requests(&mut self) -> Vec<Value> {
+        self.refreshable
+            .clone()
+            .into_iter()
+            .map(|method| self.own_request(method))
+            .collect()
+    }
+
     /// The spelling of `uri` to give the server.
     fn server_uri(&mut self, key: &str, uri: &str) -> String {
         self.spellings
@@ -2233,6 +2243,21 @@ fn refresh_shadow(state: &mut State, uri: &str, messages: &mut Vec<Value>) {
     }
 }
 
+/// Brings shadows up to date through `update`, and has the editor pull
+/// again when one changed, however the change was noticed.
+fn update_shadows(
+    state: &mut State,
+    routed: &mut Routed,
+    update: impl FnOnce(&mut State, &mut Vec<Value>),
+) {
+    let mut messages = Vec::new();
+    update(state, &mut messages);
+    if !messages.is_empty() {
+        routed.client.extend(state.refresh_requests());
+    }
+    routed.server.extend(messages);
+}
+
 /// Brings everything at `uri` up to date: a file, or a directory and the
 /// files in it, which may have been created, deleted or renamed.
 fn refresh_path(state: &mut State, uri: &str, messages: &mut Vec<Value>) {
@@ -2679,7 +2704,7 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
                     }
                 }
             }
-            refresh_stale_shadows(state, &mut routed.server);
+            update_shadows(state, &mut routed, refresh_stale_shadows);
             routed.server.push(message);
             return routed;
         }
@@ -2702,9 +2727,11 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
                 .filter_map(|uri| uri.as_str().map(str::to_string))
                 .collect();
             routed.server.push(message);
-            for uri in uris {
-                refresh_path(state, &uri, &mut routed.server);
-            }
+            update_shadows(state, &mut routed, |state, messages| {
+                for uri in uris {
+                    refresh_path(state, &uri, messages);
+                }
+            });
             return routed;
         }
         "$/cancelRequest" => {
@@ -2724,7 +2751,7 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
     let id = message.get("id").cloned();
     if id.is_some() {
         // Files that changed on disk since the last request.
-        refresh_stale_shadows(state, &mut routed.server);
+        update_shadows(state, &mut routed, refresh_stale_shadows);
     }
     let mut pending = Pending {
         method: method.clone(),
@@ -3593,9 +3620,7 @@ fn scan_and_watch(session: &Arc<Session>) {
         let mut refresh = Vec::new();
         if !state.scan_waiting && any {
             // Answers given before the shadows existed are stale.
-            for method in state.refreshable.clone() {
-                refresh.push(state.own_request(method));
-            }
+            refresh = state.refresh_requests();
         }
         drop(state);
         scanner.to_client(&refresh);
@@ -3640,9 +3665,7 @@ fn watch_workspace(session: &Session, roots: &[PathBuf], mut known: HashMap<Path
         refresh_stale_shadows(&mut state, &mut messages);
         let mut refresh = Vec::new();
         if !messages.is_empty() {
-            for method in state.refreshable.clone() {
-                refresh.push(state.own_request(method));
-            }
+            refresh = state.refresh_requests();
         }
         session.to_server(messages);
         drop(state);
