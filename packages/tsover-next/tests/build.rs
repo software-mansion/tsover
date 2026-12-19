@@ -1189,3 +1189,45 @@ fn status_views_never_stay_behind() {
         assert_eq!(views(), 0, "terminated after {delay} ms");
     }
 }
+
+/// Two builds in different modes at once leave outputs of one mode, under
+/// build info of that mode.
+#[test]
+fn concurrent_builds_leave_one_mode() {
+    let mut files = vec![(
+        "tsconfig.json".to_string(),
+        options_with(r#", "incremental": true"#),
+    )];
+    for index in 0..40 {
+        files.push((format!("a{index}.ts"), DEFAULT_SOURCE.to_string()));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    for round in 0..3 {
+        let directory = project(&format!("build-concurrent-{round}"), &files);
+        let start = |extra: &[&str]| {
+            Command::new(BINARY)
+                .args(["tsc", "-b", "--force"])
+                .args(extra)
+                .current_dir(&directory)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let mut plain = start(&[]);
+        let mut rewriting = start(&["--rewriteOperators"]);
+        assert!(plain.wait().unwrap().success());
+        assert!(rewriting.wait().unwrap().success());
+        let output = tsover(&["-b", "--rewriteOperators"], &directory);
+        assert_eq!(output.code, 0, "{}", output.stdout);
+        for index in 0..40 {
+            let text = fs::read_to_string(directory.join(format!("out/a{index}.js"))).unwrap();
+            assert!(
+                text.contains("__tsover_add(1, 2)"),
+                "round {round}, a{index}: {text}"
+            );
+        }
+    }
+}
