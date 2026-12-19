@@ -1929,3 +1929,66 @@ fn errors_stop_the_emit_of_their_own_project() {
     let a = fs::read_to_string(directory.join("out/a/a.js")).unwrap();
     assert!(a.contains("one + 4"), "{a}");
 }
+
+/// A compilation with options `tsc -b` does not take, whose outputs come
+/// out as they are on disk, writes nothing and leaves the build info that
+/// describes them current: the next build has nothing to do.
+#[test]
+fn a_compilation_that_changes_no_output_keeps_the_build() {
+    for (name, flag) in [
+        ("unchanged-unused", &["--noUnusedParameters"][..]),
+        ("unchanged-returns", &["--noImplicitReturns", "true"]),
+        ("unchanged-diagnostics", &["--diagnostics"]),
+    ] {
+        let directory = project(
+            name,
+            &[
+                (
+                    "tsconfig.json",
+                    &options_with(r#", "incremental": true, "declaration": true"#),
+                ),
+                ("a.ts", DEFAULT_SOURCE),
+            ],
+        );
+        assert_eq!(tsover(&["-b"], &directory).code, 0, "{name}");
+        let javascript = directory.join("out/a.js");
+        let modified = fs::metadata(&javascript).unwrap().modified().unwrap();
+        let output = tsover(&[&["-p", "."], flag].concat(), &directory);
+        assert_eq!(output.code, 0, "{name}: {}", output.stdout);
+        assert_eq!(
+            fs::metadata(&javascript).unwrap().modified().unwrap(),
+            modified,
+            "{name}"
+        );
+        let output = tsover(&["-b", "--listEmittedFiles"], &directory);
+        assert_eq!((output.code, output.stdout.as_str()), (0, ""), "{name}");
+    }
+}
+
+/// Options `tsc -b` does not take, given as the config gives them, leave an
+/// incremental project to its build info: an up-to-date one emits nothing,
+/// as with the stock compiler.
+#[test]
+fn options_that_repeat_the_config_keep_a_compilation_incremental() {
+    let directory = project(
+        "repeated-options",
+        &[
+            ("tsconfig.json", &options_with(r#", "incremental": true"#)),
+            ("a.ts", DEFAULT_SOURCE),
+        ],
+    );
+    assert_eq!(tsover(&["-b"], &directory).code, 0);
+    for flags in [&["--strict"][..], &["--target", "es2022", "--skipLibCheck"]] {
+        let output = tsover(
+            &[&["-p", ".", "--listEmittedFiles"], flags].concat(),
+            &directory,
+        );
+        assert_eq!((output.code, output.stdout.as_str()), (0, ""), "{flags:?}");
+    }
+    // Another value is no repeat.
+    let output = tsover(
+        &["-p", ".", "--listEmittedFiles", "--target", "es2020"],
+        &directory,
+    );
+    assert!(output.stdout.contains("TSFILE"), "{}", output.stdout);
+}

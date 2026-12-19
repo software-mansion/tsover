@@ -1567,6 +1567,11 @@ pub fn write_error(message: String) -> Diagnostic {
     }
 }
 
+/// Whether the file at the output's path holds exactly its text.
+fn is_on_disk(output: &Output) -> bool {
+    fs::read(&output.file).is_ok_and(|bytes| bytes == output.text.as_bytes())
+}
+
 /// Writes emitted files, reporting failures like the compiler does.
 pub fn write_outputs(outputs: &[Output], diagnostics: &mut Vec<Diagnostic>) -> Vec<String> {
     let mut written = Vec::new();
@@ -1900,6 +1905,12 @@ pub fn compile(
             project_references = parsed.project_references;
             config_raw = parsed.raw;
             config_errors.extend(parsed.errors);
+            // An option the command line gives as the config does changes
+            // nothing, though `tsc -b` would not take it.
+            let buildable = command_line_options.iter().all(|(key, value)| {
+                BUILD_COMPATIBLE_OPTIONS.contains(&key.as_str())
+                    || parsed.options.get(key) == Some(value)
+            });
             // Options given on the command line win over the config file's.
             let mut merged = parsed.options;
             for (key, value) in options {
@@ -1914,9 +1925,7 @@ pub fn compile(
                 && (is_true(&options, "incremental") || is_true(&options, "composite"))
                 && !has_references
                 && config_errors.is_empty()
-                && command_line_options
-                    .keys()
-                    .all(|key| BUILD_COMPATIBLE_OPTIONS.contains(&key.as_str()))
+                && buildable
                 && !reports_beyond_build_mode(&options)
             {
                 incremental = Some(config.clone());
@@ -1976,7 +1985,9 @@ pub fn compile(
         return Ok(Compilation::Stock(evidence));
     }
     if let Some(config) = incremental {
-        return Ok(Compilation::Incremental(config, command_line_options));
+        let mut build_options = command_line_options;
+        build_options.retain(|key, _| BUILD_COMPATIBLE_OPTIONS.contains(&key.as_str()));
+        return Ok(Compilation::Incremental(config, build_options));
     }
     if let Some(option) = unavailable_option(&options, one_shot) {
         return Err(unavailable(option));
@@ -2099,13 +2110,12 @@ pub fn compile(
             } else {
                 // No build info describes the outputs once they are replaced:
                 // neither an incremental compilation's nor `tsc -b`'s.
-                build::writers::replaced(&build::output_roots(
-                    &absolute_paths(&options, cwd),
-                    &root_files,
-                ));
+                let roots = build::output_roots(&absolute_paths(&options, cwd), &root_files);
+                let replaced = || build::writers::replaced(&roots);
                 let mut responses: Vec<(Value, bool)> = Vec::new();
                 match &checked {
                     None => {
+                        replaced();
                         let response = emit(session, &plain, None)?;
                         let files = api::array_field("emit", &response, "emittedFiles")?;
                         emitted.extend(
@@ -2183,7 +2193,14 @@ pub fn compile(
                                 .unwrap_or(usize::MAX);
                             (source, output_kind(&output.file))
                         });
-                        emitted.extend(write_outputs(&outputs, &mut all));
+                        // Outputs that are there already leave the build info
+                        // that describes them as true as it was.
+                        if outputs.iter().any(|output| !is_on_disk(output)) {
+                            replaced();
+                            emitted.extend(write_outputs(&outputs, &mut all));
+                        } else {
+                            emitted.extend(outputs.iter().map(|output| output.file.clone()));
+                        }
                     }
                 }
                 for (response, virtual_text) in &responses {
