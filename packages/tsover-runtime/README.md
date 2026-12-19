@@ -9,7 +9,7 @@ Minimal runtime library for overloading operators in [tsover](https://tsover.swm
 - `TsoverEnabled`: a type that is `true` when the program is checked by tsover.
 - `tsover-runtime/disable`: types only. Add it to `compilerOptions.types` to turn tsover's operator checking off for a program.
 
-The package works with both `import` and `require`. Initializing `Operator` also installs the six helpers as globals of the same names, for code rewritten by older tools.
+The package works with both `import` and `require`. Loading it also installs the six helpers as globals of the same names, for code rewritten by older tools, which calls them without importing them: `import "tsover-runtime"` (or `require`) installs them even in a production bundle.
 
 ## Documentation
 
