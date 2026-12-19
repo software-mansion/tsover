@@ -974,7 +974,11 @@ impl Rewritten {
             let Ok(text) = report::read_source(name) else {
                 continue;
             };
-            if let Some(output) = transform::transform(&text, name, Mode::Check) {
+            let options = transform::Options {
+                outside: files.outside,
+                ..transform::Options::default()
+            };
+            if let Some(output) = transform::transform_with(&text, name, Mode::Check, &options) {
                 layer.insert(name.clone(), Value::String(output.text.clone()));
                 rewritten.insert(name, text, output);
             }
@@ -1921,10 +1925,11 @@ pub fn compile(
     } else {
         None
     };
-    if run.hands_to_stock()
-        && !has_legacy_lib_entry(&config_errors, &mut session.files)
-        && !needs_tsover(&mut session.files, &names)
-    {
+    let needed = has_legacy_lib_entry(&config_errors, &mut session.files)
+        || needs_tsover(&mut session.files, &names);
+    if needed {
+        session.files.probe_outside();
+    } else if run.hands_to_stock() {
         let evidence = config_file
             .as_deref()
             .filter(|_| !stopped)
@@ -1958,6 +1963,11 @@ pub fn compile(
         let checked = if check_layer.is_empty() {
             None
         } else {
+            // tsover decides from the converted diagnostics whether errors
+            // stop emit: to the compiler, probes of operators outside scopes
+            // are errors, which tsover reports as warnings.
+            let mut definition = definition.clone();
+            definition["compilerOptions"]["noEmitOnError"] = json!(false);
             Some(create_program(session, &definition, Some(&check_layer))?)
         };
         let program = checked.as_ref().unwrap_or(&plain);

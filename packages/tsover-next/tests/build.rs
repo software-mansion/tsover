@@ -1847,3 +1847,85 @@ fn status_queries_hold_wherever_the_temporary_directory_is() {
     #[cfg(unix)]
     set_mode(&read_only, 0o755);
 }
+
+/// A build reports the warnings about operators outside scopes where the
+/// fork does, and in its order: by position within each file, though the
+/// compiler meets a probe before the operator it probes. A warm build
+/// reports them again.
+#[test]
+fn builds_get_the_forks_warnings_in_order() {
+    let directory = probed_project("build-probed", r#", "incremental": true"#);
+    for run in ["cold", "warm"] {
+        let output = tsover(&["-b", "--pretty", "false"], &directory);
+        assert_eq!(reported(&output.stdout), PROBED_REPORT, "{run}");
+        assert_eq!(output.code, 2, "{run}");
+    }
+}
+
+/// With `noEmitOnError`, a build whose only findings are warnings emits.
+#[test]
+fn a_build_with_only_warnings_emits() {
+    let directory = probed_project(
+        "build-probed-warnings",
+        r#", "declaration": true, "noEmitOnError": true"#,
+    );
+    let main = directory.join("main.ts");
+    let text = fs::read_to_string(&main).unwrap();
+    fs::write(&main, text.replace("c += a;\n", "")).unwrap();
+    let output = tsover(&["-b", "--pretty", "false"], &directory);
+    assert_eq!(output.code, 0, "{}", output.stdout);
+    for file in ["out/main.js", "out/main.d.ts", "out/vec.js", "out/vec.d.ts"] {
+        assert!(directory.join(file).is_file(), "{file}");
+    }
+}
+
+/// Errors stop the emit of their own project only, when one request builds
+/// every project; the outputs it had stay as they were.
+#[test]
+fn errors_stop_the_emit_of_their_own_project() {
+    let options = |name: &str| {
+        options_with(&format!(
+            r#", "composite": true, "noEmitOnError": true, "outDir": "../out/{name}""#
+        ))
+        .replace(r#""outDir": "out", "#, "")
+    };
+    let directory = project(
+        "build-stopped-by-errors",
+        &[
+            (
+                "tsconfig.json",
+                r#"{ "files": [], "references": [{ "path": "a" }, { "path": "b" }] }"#,
+            ),
+            ("a/tsconfig.json", &options("a")),
+            ("a/a.ts", DEFAULT_SOURCE),
+            ("b/tsconfig.json", &options("b")),
+            ("b/b.ts", DEFAULT_SOURCE),
+        ],
+    );
+    let output = tsover(&["-b", "--pretty", "false"], &directory);
+    assert_eq!((output.code, output.stdout.as_str()), (0, ""));
+
+    let broken = format!("{DEFAULT_SOURCE}export const y: string = x;\n");
+    fs::write(directory.join("a/a.ts"), &broken).unwrap();
+    fs::write(directory.join("b/b.ts"), DEFAULT_SOURCE.replace("2", "3")).unwrap();
+    let output = tsover(&["-b", "--pretty", "false"], &directory);
+    assert_eq!(output.code, 1, "{}", output.stdout);
+    assert!(
+        output.stdout.contains("a.ts(4,14): error TS2322"),
+        "{}",
+        output.stdout
+    );
+    let a = fs::read_to_string(directory.join("out/a/a.js")).unwrap();
+    assert!(!a.contains("y ="), "{a}");
+    let b = fs::read_to_string(directory.join("out/b/b.js")).unwrap();
+    assert!(b.contains("one + 3"), "{b}");
+
+    // Still stopped: its build info did not call the error current.
+    let output = tsover(&["-b", "--pretty", "false"], &directory);
+    assert_eq!(output.code, 1, "{}", output.stdout);
+    fs::write(directory.join("a/a.ts"), DEFAULT_SOURCE.replace("2", "4")).unwrap();
+    let output = tsover(&["-b", "--pretty", "false"], &directory);
+    assert_eq!((output.code, output.stdout.as_str()), (0, ""));
+    let a = fs::read_to_string(directory.join("out/a/a.js")).unwrap();
+    assert!(a.contains("one + 4"), "{a}");
+}

@@ -127,12 +127,20 @@ pub struct SourceFile {
 }
 
 impl SourceFile {
-    pub fn from_text(text: String, path: &str, mode: Option<Mode>) -> Self {
+    /// `text` of the file at `path`, with what the compiler is given in
+    /// `mode`, which probes operators outside scopes when `outside` says so
+    /// ([`transform::Options::outside`]).
+    pub fn from_text(text: String, path: &str, mode: Option<Mode>, outside: bool) -> Self {
         let original = text
             .strip_prefix('\u{feff}')
             .map(str::to_string)
             .unwrap_or(text);
-        let transformed = mode.and_then(|mode| transform::transform(&original, path, mode));
+        let options = transform::Options {
+            outside,
+            ..transform::Options::default()
+        };
+        let transformed =
+            mode.and_then(|mode| transform::transform_with(&original, path, mode, &options));
         let virtual_lines = transformed
             .as_ref()
             .map(|output| TsLines::new(&output.text));
@@ -144,9 +152,9 @@ impl SourceFile {
         }
     }
 
-    fn load(path: &str, mode: Option<Mode>) -> Option<Self> {
+    fn load(path: &str, mode: Option<Mode>, outside: bool) -> Option<Self> {
         let text = read_source(path).ok()?;
-        Some(Self::from_text(text, path, mode))
+        Some(Self::from_text(text, path, mode, outside))
     }
 
     /// Offset in the text the compiler saw.
@@ -188,6 +196,9 @@ impl Diagnostic {
 pub struct Files {
     pub lib_dir: String,
     pub disabled: bool,
+    /// Whether the checker is given probes of the operators outside scopes
+    /// ([`Files::probe_outside`]).
+    pub outside: bool,
     cache: HashMap<String, Option<SourceFile>>,
     /// Sources whose text was already found to mention no scope.
     pub without_scopes: HashSet<String>,
@@ -207,6 +218,7 @@ impl Files {
         Self {
             lib_dir,
             disabled: false,
+            outside: false,
             cache: HashMap::new(),
             without_scopes: HashSet::new(),
             binding_errors: HashMap::new(),
@@ -232,7 +244,7 @@ impl Files {
         if !self.cache.contains_key(path) {
             let mode = self.is_user_source(path).then_some(Mode::Check);
             self.cache
-                .insert(path.to_string(), SourceFile::load(path, mode));
+                .insert(path.to_string(), SourceFile::load(path, mode, self.outside));
         }
         self.cache.get(path).and_then(Option::as_ref)
     }
@@ -243,6 +255,18 @@ impl Files {
         self.without_scopes.clear();
         self.binding_errors.clear();
         self.disabled = false;
+        self.outside = false;
+    }
+
+    /// Gives the checker probes of the operators outside scopes from now
+    /// on, for a program that needs tsover: the patched checker warned
+    /// about an overload of one (TS95198 and TS95199). Files read so far go,
+    /// so that what is reported agrees with what the checker was given.
+    pub fn probe_outside(&mut self) {
+        if !self.outside {
+            self.outside = true;
+            self.cache.clear();
+        }
     }
 }
 
@@ -411,6 +435,22 @@ pub fn sort_and_dedup(all: &mut Vec<Diagnostic>) {
         key(a).cmp(&key(b))
     });
     all.dedup_by(|a, b| a.location == b.location && a.code == b.code && a.message == b.message);
+}
+
+/// Puts each file's diagnostics in order of position, keeping the order of
+/// the files and of diagnostics at one position. A build reports them in
+/// the order of the checked text, where a probe of an operator outside
+/// scopes comes before the operator; mapped back, they are out of order.
+pub fn sort_within_files(all: &mut [Diagnostic]) {
+    let file = |diagnostic: &Diagnostic| {
+        diagnostic
+            .location
+            .as_ref()
+            .map(|location| location.file.clone())
+    };
+    for run in all.chunk_by_mut(|a, b| a.location.is_some() && file(a) == file(b)) {
+        run.sort_by_key(|diagnostic| diagnostic.location.as_ref().map(|location| location.start));
+    }
 }
 
 pub fn relative_path(path: &str, base: &str) -> String {

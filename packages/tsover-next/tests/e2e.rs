@@ -586,3 +586,49 @@ fn rewritten_files_run_wherever_the_stock_compilers_do() {
     }
     assert!(compared > 200, "only {compared} files ran");
 }
+
+/// Operators outside scopes are probed for overloads, which the fork warns
+/// about whether or not the operator is an error; nothing of the probes
+/// reaches the outputs.
+#[test]
+fn operators_outside_scopes_get_the_forks_warnings() {
+    for (name, extra) in [
+        ("probed", &[][..]),
+        ("probed-rewritten", &["--rewriteOperators"]),
+    ] {
+        let directory = common::probed_project(name, r#", "declaration": true"#);
+        let output = common::tsover(
+            &[&["-p", ".", "--pretty", "false"], extra].concat(),
+            &directory,
+        );
+        assert_eq!(
+            common::reported(&output.stdout),
+            common::PROBED_REPORT,
+            "{name}"
+        );
+        assert_eq!(output.code, 2, "{name}");
+        for file in ["out/main.js", "out/main.d.ts"] {
+            let text = fs::read_to_string(directory.join(file)).unwrap();
+            assert!(!text.contains("outside"), "{name}: {file}: {text}");
+        }
+    }
+}
+
+/// A warning is no error: it neither fails the compilation nor, with
+/// `noEmitOnError`, stops its emit.
+#[test]
+fn warnings_alone_neither_fail_nor_stop_emit() {
+    let directory = common::probed_project(
+        "probed-warnings",
+        r#", "declaration": true, "noEmitOnError": true"#,
+    );
+    let main = directory.join("main.ts");
+    let text = fs::read_to_string(&main).unwrap();
+    fs::write(&main, text.replace("c += a;\n", "")).unwrap();
+    let output = common::tsover(&["-p", ".", "--pretty", "false"], &directory);
+    assert_eq!(common::reported(&output.stdout), common::PROBED_REPORT[..1]);
+    assert_eq!(output.code, 0);
+    for file in ["out/main.js", "out/main.d.ts", "out/vec.js", "out/vec.d.ts"] {
+        assert!(directory.join(file).is_file(), "{file}");
+    }
+}

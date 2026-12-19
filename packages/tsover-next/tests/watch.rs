@@ -281,7 +281,10 @@ fn build_watch_finds_new_files_next_to_outputs() {
         .ends_with("Found 0 errors. Watching for file changes."));
     assert!(directory.join("a.js").is_file());
     save(&directory.join("b.ts"), "export const x: string = 1;\n");
-    let lines = watcher.wait_for("Watching for file changes.");
+    // The stock compiler also compiles for changes beside the project, such
+    // as another test's new scratch project.
+    let lines =
+        watcher.wait_for_compilation(|lines| lines.iter().any(|line| line.starts_with("b.ts")));
     expect_line(&lines, "b.ts(1,14): error TS2322");
 }
 
@@ -642,5 +645,39 @@ fn a_scope_that_fails_keeps_the_last_good_outputs() {
             let text = fs::read_to_string(directory.join(output)).unwrap();
             assert!(text.contains("x = 42"), "{name}: {output}: {text}");
         }
+    }
+}
+
+/// Both watchers report the warnings about operators outside scopes, after
+/// an edit too.
+#[test]
+fn watchers_get_the_forks_warnings() {
+    // Both projects are made first: the stock compiler watching one compiles
+    // again when the other appears beside it.
+    let runs = [
+        (
+            "watch-probed",
+            &["-p", ".", "-w", "--preserveWatchOutput"][..],
+        ),
+        ("build-watch-probed", &["-b", "-w", "--preserveWatchOutput"]),
+    ]
+    .map(|(name, args)| (name, args, common::probed_project(name, "")));
+    for (name, args, directory) in runs {
+        let mut watcher = Watcher::start(args, &directory);
+        let lines = watcher.wait_for("Watching for file changes.");
+        assert_eq!(
+            common::reported(&lines.join("\n")),
+            common::PROBED_REPORT,
+            "{name}"
+        );
+        edit(&directory.join("main.ts"), "c += a;\n", "");
+        let lines =
+            watcher.wait_for_compilation(|lines| !lines.iter().any(|line| line.contains("TS2365")));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with(common::PROBED_REPORT[0])),
+            "{name}: {lines:?}"
+        );
     }
 }
