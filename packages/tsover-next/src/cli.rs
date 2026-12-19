@@ -856,102 +856,215 @@ impl Default for Rewritten {
 /// The module `--rewriteOperators` output takes its helpers from.
 const RUNTIME_MODULE: &str = "tsover-runtime";
 
-/// The compiler keeps a file whose imports and exports are all type-only a
-/// module (it emits `export {}`), so the helpers are imported there too.
-const TYPE_STRIPPING: bind::Stripping = bind::Stripping::KeepsModule;
-
 /// The runtime rewrite of `original` (the file `file`, compiled with
-/// `options`), with the helpers it calls bound (`bind::bind_runtime`): an
-/// `import`, which the compiler then turns into whatever `module` asks for,
-/// or a `require` in a CommonJS file. `None` when there is nothing to
+/// `options`), with the helpers it calls bound the way the compiler will
+/// load them in that file ([`emitted_format`]): an `import` in an ES
+/// module, a `require` in a CommonJS one. `None` when there is nothing to
 /// rewrite, and an error for the user when the helpers cannot be bound.
 ///
 /// A script (a file the compiler does not take for a module) stays one: an
-/// `import` would make it a module and change what its top-level
-/// declarations mean. It calls the helpers `tsover-runtime` installs as
-/// globals once it is loaded, as rewritten scripts always did.
+/// `import` would make it a module, and a `require` may not exist where it
+/// runs. It calls the helpers `tsover-runtime` installs as globals, so the
+/// runtime has to be loaded before it.
 pub fn runtime_rewrite(
     original: &str,
     file: &str,
     options: &Map<String, Value>,
 ) -> Option<Result<transform::Transformed, String>> {
     let output = transform::transform(original, file, Mode::Runtime)?;
-    if !is_script(original, file, options) {
-        return Some(bind::bind_runtime(
-            original,
-            file,
-            output,
-            RUNTIME_MODULE,
-            None,
-            TYPE_STRIPPING,
-        ));
-    }
-    let import = format!(
-        "from {};",
-        serde_json::to_string(RUNTIME_MODULE).unwrap_or_default()
-    );
-    Some(
-        match bind::bind_runtime(
-            original,
-            file,
-            output.clone(),
-            RUNTIME_MODULE,
-            None,
-            TYPE_STRIPPING,
-        ) {
-            Ok(bound) if bound.text.contains(&import) => Ok(output),
-            bound => bound,
-        },
-    )
+    let kind = match emitted_format(original, file, options) {
+        Format::Script => return Some(Ok(output)),
+        Format::CommonJs => bind::ModuleKind::CommonJs,
+        Format::Esm => bind::ModuleKind::Esm,
+    };
+    Some(bind::bind_runtime_as(
+        original,
+        file,
+        output,
+        RUNTIME_MODULE,
+        kind,
+    ))
 }
 
-/// `moduleDetection` and `jsx` as the compiler's options carry them.
-const MODULE_DETECTION_FORCE: u64 = 3;
-const MODULE_DETECTION_LEGACY: u64 = 2;
-const JSX_REACT_JSX: [u64; 2] = [4, 5];
-/// `module` from `node16` to `nodenext`, where `package.json` decides.
-const NODE_MODULES: std::ops::RangeInclusive<u64> = 100..=199;
+/// What the compiler makes of a file it emits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// Not a module: its top-level declarations are global.
+    Script,
+    /// A module emitted as CommonJS, which loads others with `require`.
+    CommonJs,
+    /// A module emitted with `import` declarations (any ES module format, and
+    /// `module: preserve`, which keeps them).
+    Esm,
+}
 
-/// Whether the compiler takes `file` for a script rather than a module: a
-/// `.ts` or `.tsx` file without `import`, `export` or `import.meta`, unless
-/// `moduleDetection` forces modules, or (when it is `auto`) the nearest
-/// `package.json` makes it an ES module under a Node `module` setting, or
-/// it is a `.tsx` file with the automatic JSX runtime.
-fn is_script(text: &str, file: &str, options: &Map<String, Value>) -> bool {
-    use oxc_ast::ast::{ModuleDeclaration, Statement, TSModuleReference};
-    let lower = file.to_ascii_lowercase();
-    if !(lower.ends_with(".ts") || lower.ends_with(".tsx")) || text.contains("import.meta") {
-        return false;
-    }
+/// `module`, `moduleResolution`, `moduleDetection` and `jsx` as the
+/// compiler's options carry them.
+const MODULE_COMMONJS: u64 = 1;
+/// `node16`, `node18`, `node20` and `nodenext`.
+const MODULE_NODE: std::ops::RangeInclusive<u64> = 100..=199;
+const MODULE_NODENEXT: u64 = 199;
+const RESOLUTION_NODE16: u64 = 3;
+const RESOLUTION_NODENEXT: u64 = 99;
+const RESOLUTION_BUNDLER: u64 = 100;
+const DETECTION_AUTO: u64 = 1;
+const DETECTION_LEGACY: u64 = 2;
+const DETECTION_FORCE: u64 = 3;
+const JSX_REACT_JSX: [u64; 2] = [4, 5];
+/// `target` below ES2015, where an unset `module` means CommonJS.
+const TARGET_ES2015: u64 = 2;
+/// `module: preserve`, which emits each import and export as it is written.
+const MODULE_PRESERVE: u64 = 200;
+
+/// Whether the compiler takes `file` (with the text `text`) for a module, and
+/// how it emits it, decided the way the compiler decides it: from the
+/// options, the extension, the nearest `package.json` and the file's syntax
+/// (`getEmitModuleFormatOfFile`, `getImpliedNodeFormatForFile` and
+/// `isFileProbablyExternalModule` with the module detection in effect).
+pub fn emitted_format(text: &str, file: &str, options: &Map<String, Value>) -> Format {
     let number = |key: &str| options.get(key).and_then(Value::as_u64);
-    let detection = number("moduleDetection").unwrap_or(1);
-    if detection == MODULE_DETECTION_FORCE {
-        return false;
+    let module = number("module").unwrap_or_else(|| {
+        if number("target").is_some_and(|target| target < TARGET_ES2015) {
+            MODULE_COMMONJS
+        } else {
+            99
+        }
+    });
+    let resolution = number("moduleResolution").unwrap_or(match module {
+        MODULE_NODENEXT => RESOLUTION_NODENEXT,
+        node if MODULE_NODE.contains(&node) => RESOLUTION_NODE16,
+        _ => RESOLUTION_BUNDLER,
+    });
+    let lower = file.to_ascii_lowercase();
+    let has_extension = |extensions: &[&str]| extensions.iter().any(|end| lower.ends_with(end));
+    let package_type = || bind::package_type(Path::new(file));
+    // The format Node would load the file in, where the compiler asks.
+    let implied = if has_extension(&[".mts", ".mjs"]) {
+        Some(Format::Esm)
+    } else if has_extension(&[".cts", ".cjs"]) {
+        Some(Format::CommonJs)
+    } else if [RESOLUTION_NODE16, RESOLUTION_NODENEXT].contains(&resolution)
+        || file.contains("/node_modules/")
+    {
+        Some(match package_type() {
+            Some(bind::ModuleKind::Esm) => Format::Esm,
+            _ => Format::CommonJs,
+        })
+    } else {
+        None
+    };
+    let implied_for_emit = if MODULE_NODE.contains(&module) {
+        implied
+    } else {
+        implied.filter(|format| {
+            let (types, extensions) = match format {
+                Format::Esm => (bind::ModuleKind::Esm, [".mts", ".mjs"]),
+                _ => (bind::ModuleKind::CommonJs, [".cts", ".cjs"]),
+            };
+            has_extension(&extensions) || package_type() == Some(types)
+        })
+    };
+    let detection = number("moduleDetection").unwrap_or(if MODULE_NODE.contains(&module) {
+        DETECTION_FORCE
+    } else {
+        DETECTION_AUTO
+    });
+    let syntax = Syntax::of(text, file);
+    let is_module = match detection {
+        DETECTION_FORCE => true,
+        DETECTION_LEGACY => syntax.module,
+        _ => {
+            syntax.module
+                || (syntax.jsx && number("jsx").is_some_and(|jsx| JSX_REACT_JSX.contains(&jsx)))
+                || implied_for_emit == Some(Format::Esm)
+                || has_extension(&[".mts", ".mjs", ".cts", ".cjs"])
+        }
+    };
+    if !is_module {
+        return Format::Script;
     }
-    if detection != MODULE_DETECTION_LEGACY {
-        let node_esm = number("module").is_some_and(|module| NODE_MODULES.contains(&module))
-            && bind::package_type(Path::new(file)) == Some(bind::ModuleKind::Esm);
-        let jsx = lower.ends_with(".tsx")
-            && number("jsx").is_some_and(|jsx| JSX_REACT_JSX.contains(&jsx));
-        if node_esm || jsx {
-            return false;
+    implied_for_emit.unwrap_or(match module {
+        MODULE_COMMONJS => Format::CommonJs,
+        // `export =` and `import x = require(...)` come out as CommonJS, and
+        // a file without module syntax (a module only by detection) comes
+        // out as it is, for whatever loads it to decide.
+        MODULE_PRESERVE
+            if syntax.commonjs
+                || (!syntax.module && package_type() == Some(bind::ModuleKind::CommonJs)) =>
+        {
+            Format::CommonJs
+        }
+        _ => Format::Esm,
+    })
+}
+
+/// What a file's syntax says about it as a module.
+struct Syntax {
+    /// It is a module: it has an `import` or `export` declaration, `export
+    /// =`, `import x = require(...)` or `import.meta`.
+    module: bool,
+    /// It has `export =` or a value `import x = require(...)`.
+    commonjs: bool,
+    /// It has JSX, which makes a module with the automatic JSX runtime.
+    jsx: bool,
+}
+
+impl Syntax {
+    fn of(text: &str, file: &str) -> Self {
+        use oxc_ast::ast::{
+            ImportMeta, ImportOrExportKind, JSXElement, JSXFragment, ModuleDeclaration, Statement,
+            TSModuleReference,
+        };
+        use oxc_ast_visit::{walk, Visit};
+
+        #[derive(Default)]
+        struct Found {
+            import_meta: bool,
+            jsx: bool,
+        }
+        impl<'a> Visit<'a> for Found {
+            fn visit_import_meta(&mut self, _: &ImportMeta) {
+                self.import_meta = true;
+            }
+            fn visit_jsx_element(&mut self, element: &JSXElement<'a>) {
+                self.jsx = true;
+                walk::walk_jsx_element(self, element);
+            }
+            fn visit_jsx_fragment(&mut self, fragment: &JSXFragment<'a>) {
+                self.jsx = true;
+                walk::walk_jsx_fragment(self, fragment);
+            }
+        }
+
+        let allocator = oxc_allocator::Allocator::default();
+        let source_type = oxc_span::SourceType::from_path(file).unwrap_or_default();
+        let parsed = oxc_parser::Parser::new(&allocator, text, source_type).parse();
+        let body = &parsed.program.body;
+        let required = |statement: &Statement, values_only: bool| {
+            matches!(
+                statement,
+                Statement::TSImportEqualsDeclaration(declaration)
+                    if matches!(declaration.module_reference, TSModuleReference::ExternalModuleReference(_))
+                        && (!values_only || declaration.import_kind == ImportOrExportKind::Value)
+            )
+        };
+        let declares = body.iter().any(|statement| {
+            matches!(
+                statement.as_module_declaration(),
+                Some(declaration) if !matches!(declaration, ModuleDeclaration::TSNamespaceExportDeclaration(_))
+            ) || required(statement, false)
+        });
+        let commonjs = body.iter().any(|statement| {
+            matches!(statement, Statement::TSExportAssignment(_)) || required(statement, true)
+        });
+        let mut found = Found::default();
+        found.visit_program(&parsed.program);
+        Self {
+            module: declares || found.import_meta,
+            commonjs,
+            jsx: found.jsx,
         }
     }
-    let allocator = oxc_allocator::Allocator::default();
-    let source_type = oxc_span::SourceType::from_path(file).unwrap_or_default();
-    let parsed = oxc_parser::Parser::new(&allocator, text, source_type).parse();
-    parsed.program.body.iter().all(|statement| {
-        let module = matches!(
-            statement.as_module_declaration(),
-            Some(declaration) if !matches!(declaration, ModuleDeclaration::TSNamespaceExportDeclaration(_))
-        );
-        let required = matches!(
-            statement,
-            Statement::TSImportEqualsDeclaration(declaration)
-                if matches!(declaration.module_reference, TSModuleReference::ExternalModuleReference(_))
-        );
-        !module && !required
-    })
 }
 
 /// The error for a file whose helpers cannot be bound, at its start.
