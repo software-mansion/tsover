@@ -1515,3 +1515,43 @@ export function walk(v?:V){
         }],
     );
 }
+
+#[test]
+fn grouped_values_of_literal_variables_check_like_the_fork() {
+    // The value of `x = (x + y) * 2` starts at a parenthesis, after a
+    // comment, or inside parentheses: wherever it does, it is compared with
+    // the base type of a literal-typed variable.
+    forked_files(
+        "parity-grouped-values",
+        &declaring(""),
+        &[Recorded {
+            case: Case {
+                name: "grouped",
+                source: "'use tsover';
+import 'tsover-runtime';
+export function next(slot:0|1){slot=(slot+1)%2;return slot;}
+export function f(x:1|2,y:number){x=(x+y)*2;return x;}
+export function g(x:1|2,y:number){x=((x+y)*2);return x;}
+export function h(x:1|2,y:number){x=x*(y+1);return x;}
+export function i(x:1|2,y:number){x=(x+y);return x;}
+export function j(x:1|2,y:number){x=(x)+y;return x;}
+export function k(x:1|2,y:number){x=/* round */ x+y;return x;}
+export function l(x:1|2,y:number){x=(x*2)+y;return x;}
+export function m(x:1|2,y:number){x=x*2+y;return x;}
+export function n(x:1|2,y:number){x=(x*y)/2;return x;}
+export function o(x:1|2,y:number){x=((x*y))/2;return x;}
+export function p(x:1|2,y:number){x=(
+  // round
+  x*y)/2;return x;}
+",
+            },
+            diagnostics: &[],
+            declarations: &[
+                "export declare function next(slot: 0 | 1): number;",
+                "export declare function f(x: 1 | 2, y: number): number;",
+                "export declare function k(x: 1 | 2, y: number): number;",
+                "export declare function p(x: 1 | 2, y: number): number;",
+            ],
+        }],
+    );
+}

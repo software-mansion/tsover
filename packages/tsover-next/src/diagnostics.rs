@@ -1025,12 +1025,33 @@ fn assigns_rewritten_operator(
     if value.starts_with(['=', '>']) {
         return false;
     }
-    let value = value.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
-    let value_start = (original.len() - value.len()) as u32;
+    // The value starts after any white space and comments, at one of the
+    // parentheses around its operator expression or inside them.
+    let mut starts = Vec::new();
+    let mut rest = value;
+    loop {
+        rest = rest.trim_start();
+        if let Some(comment) = rest.strip_prefix("/*") {
+            match comment.find("*/") {
+                Some(end) => rest = &comment[end + 2..],
+                None => break,
+            }
+            continue;
+        }
+        if let Some(comment) = rest.strip_prefix("//") {
+            rest = comment.find('\n').map_or("", |end| &comment[end..]);
+            continue;
+        }
+        starts.push((original.len() - rest.len()) as u32);
+        match rest.strip_prefix('(') {
+            Some(inner) => rest = inner,
+            None => break,
+        }
+    }
     transformed
         .rewrites
         .iter()
-        .any(|rewrite| rewrite.assigned && rewrite.site.expression.start == value_start)
+        .any(|rewrite| rewrite.assigned && starts.contains(&rewrite.site.expression.start))
 }
 
 /// The two types of `Type '{0}' is not assignable to type '{1}'.`
