@@ -2021,3 +2021,35 @@ fn a_missing_import_is_offered_as_often_as_by_the_stock_server() {
         assert!(!titles.as_array().unwrap().is_empty(), "{text}");
     }
 }
+
+#[test]
+fn names_spelled_like_the_helpers_that_the_user_declares_are_found() {
+    let text = "export const o = { __tsover_add: 1 };\no.__tsover_add;\nexport function __tsover_sub(n: number) { return n; }\n__tsover_sub(1);\n";
+    let mut pair = Pair::open(
+        &fixture("editor"),
+        "unsaved-own-helpers.ts",
+        text,
+        json!({}),
+    );
+    let labels = |completions: &Value| -> Vec<String> {
+        completions["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["label"].as_str())
+            .filter(|label| label.starts_with("__tsover"))
+            .map(str::to_string)
+            .collect()
+    };
+    // The server compared with has tsover's globals as well; the user's
+    // names are what both offer.
+    for (line, character, own) in [(1, 2, "__tsover_add"), (3, 0, "__tsover_sub")] {
+        let completions = pair
+            .tsover
+            .request("textDocument/completion", pair.at(line, character));
+        assert_eq!(labels(&completions), [own], "{line}:{character}");
+    }
+    let items = pair.same("textDocument/prepareCallHierarchy", pair.at(2, 17));
+    assert_eq!(items.as_array().map(Vec::len), Some(1), "{items}");
+    pair.same("callHierarchy/incomingCalls", json!({ "item": items[0] }));
+}

@@ -1700,6 +1700,16 @@ fn is_tsover_name(name: &str) -> bool {
     transform::is_scaffolding_name(name) || MARKERS.contains(&name)
 }
 
+/// Whether a completion item may be one of tsover's own declarations: the
+/// helpers and markers are variables, `__tsover` a namespace, and the
+/// runtime exports functions of the helpers' names to be imported.
+fn may_be_tsovers_own(item: &Value) -> bool {
+    const VARIABLE: u64 = 6;
+    const MODULE: u64 = 9;
+    let kind = item.get("kind").and_then(Value::as_u64);
+    matches!(kind, Some(VARIABLE | MODULE)) || item.pointer("/data/autoImport").is_some()
+}
+
 /// The identifiers in a text.
 fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$'))
@@ -3318,13 +3328,25 @@ fn map_result(
         }
         "textDocument/completion" => {
             // The helpers and markers are an implementation detail. A name of
-            // the user's own that merely starts with `__tsover` stays.
+            // the user's own that merely starts with `__tsover` stays, and so
+            // does one spelled like them that the user wrote.
             if let Some(items) = completion_items(result) {
+                let mut written: Option<HashSet<&str>> = None;
                 items.retain(|item| {
-                    !item
-                        .get("label")
-                        .and_then(Value::as_str)
-                        .is_some_and(is_tsover_name)
+                    let Some(label) = item.get("label").and_then(Value::as_str) else {
+                        return true;
+                    };
+                    if !is_tsover_name(label) {
+                        return true;
+                    }
+                    if may_be_tsovers_own(item) {
+                        return false;
+                    }
+                    let written = written.get_or_insert_with(|| {
+                        document
+                            .map_or_else(HashSet::new, |document| words(&document.text).collect())
+                    });
+                    written.contains(label)
                 });
             }
         }
@@ -3358,10 +3380,15 @@ fn map_result(
         "textDocument/prepareCallHierarchy" => {
             if let Value::Array(items) = result {
                 items.retain(|item| {
-                    !item
+                    let helper = item
                         .get("name")
                         .and_then(Value::as_str)
-                        .is_some_and(is_helper_label)
+                        .is_some_and(is_helper_label);
+                    let in_library = item
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .is_some_and(|uri| uri.to_ascii_lowercase().ends_with(".d.ts"));
+                    !(helper && in_library)
                 });
             }
         }
