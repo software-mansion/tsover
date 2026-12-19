@@ -2849,16 +2849,20 @@ fn refresh_path(state: &mut State, uri: &str, messages: &mut Vec<Value>) {
         refresh_shadow(state, &uri, messages);
     }
     let Some(path) = uri_to_path(uri) else { return };
-    let path = Path::new(&path);
-    if path.is_dir() {
+    let path = PathBuf::from(path);
+    let files = if path.is_dir() {
         let (mut found, mut budget) = (Vec::new(), MAX_SCANNED_FILES);
-        collect_sources(path, &mut Vec::new(), &mut budget, &mut found);
-        for file in found {
-            refresh_shadow(state, &path_to_uri(&file), messages);
-        }
+        collect_sources(&path, &mut Vec::new(), &mut budget, &mut found);
+        found
     } else {
-        refresh_shadow(state, uri, messages);
+        vec![path]
+    };
+    for file in &files {
+        refresh_shadow(state, &path_to_uri(file), messages);
     }
+    // What they import now may be outside the workspace, through a file
+    // without a scope of its own as well.
+    shadow_imports(state, files, messages);
 }
 
 /// Re-reads shadows whose file changed on disk. Editors that watch files say
@@ -4633,9 +4637,10 @@ fn watch_workspace(session: &Session, mut known: HashMap<PathBuf, Stamp>) {
         }
         let mut state = lock(&session.state);
         let mut messages = Vec::new();
-        for path in changed {
+        for path in &changed {
             refresh_shadow(&mut state, &path_to_uri(path), &mut messages);
         }
+        shadow_imports(&mut state, changed.into_iter().cloned().collect(), &mut messages);
         refresh_stale_shadows(&mut state, &mut messages);
         let mut refresh = Vec::new();
         if !messages.is_empty() {

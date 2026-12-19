@@ -6,7 +6,7 @@
 mod common;
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -2772,6 +2772,44 @@ fn files_outside_the_workspace_imported_late_or_indirectly_are_shadowed() {
         let diagnostics = editor.diagnostics(&user);
         let codes: Vec<&Value> = diagnostics.iter().map(|item| &item["code"]).collect();
         assert_eq!(codes, [&json!(2322)], "{case}: {diagnostics:?}");
+    }
+}
+
+#[test]
+fn a_barrel_changed_on_disk_shadows_what_it_now_imports() {
+    let (first, other) = (common::scratch("barrel-first"), common::scratch("barrel-other"));
+    std::fs::write(
+        first.join("tsconfig.json"),
+        r#"{ "extends": "../../../tests/fixtures/tsconfig.base.json", "include": ["*.ts"] }"#,
+    )
+    .unwrap();
+    std::fs::write(other.join("lib.ts"), LIBRARY).unwrap();
+    let (barrel, user) = (first.join("index.ts"), first.join("use.ts"));
+    std::fs::write(&user, USE.replace("'./lib'", "'./index'")).unwrap();
+    // Told of the change, or left to notice it.
+    for notified in [true, false] {
+        std::fs::write(&barrel, "export function double(v: unknown) { return 1; }\n").unwrap();
+        let mut editor = Editor::start(&first);
+        editor.open(&user);
+        assert!(editor.hover(&user, 3, 27).contains("double(v: unknown): number"));
+        std::fs::write(&barrel, "export { double } from '../barrel-other/lib';\n").unwrap();
+        if notified {
+            editor.notify(
+                "workspace/didChangeWatchedFiles",
+                json!({ "changes": [{ "uri": uri(&barrel), "type": 2 }] }),
+            );
+            assert_eq!(double_returns(&mut editor, &user), "Vec2f");
+        } else {
+            // Only the proxy's watcher can notice, whenever it next looks.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !editor.hover(&user, 3, 27).contains("double(v: Vec2f): Vec2f") {
+                assert!(Instant::now() < deadline, "lib.ts never got a shadow");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        let diagnostics = editor.diagnostics(&user);
+        let codes: Vec<&Value> = diagnostics.iter().map(|item| &item["code"]).collect();
+        assert_eq!(codes, [&json!(2322)], "{notified}: {diagnostics:?}");
     }
 }
 
