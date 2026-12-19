@@ -943,6 +943,11 @@ impl LineIndex {
         }
     }
 
+    /// How many lines the text has: one more than its line breaks.
+    pub fn line_count(&self) -> u32 {
+        self.line_starts.len() as u32
+    }
+
     pub fn line_start(&self, line: u32) -> u32 {
         self.line_starts
             .get(line as usize)

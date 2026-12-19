@@ -23,7 +23,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -37,8 +37,8 @@ use crate::mapping::{
     self, EditKind, Encoding, Inverse, Inverter, LineIndex, Position, SpanMap, TextEdit,
 };
 use crate::rpc;
-use crate::transform::{self, Mode, Outcome, Rewrite, Transformed};
-use crate::unbound::{self, Names};
+use crate::transform::{self, Mode, Outcome, Rewrite, Transformed, SCAFFOLDING_PREFIX};
+use crate::unbound;
 use crate::upstream::{self, Upstream};
 
 /// Directories that never hold a project's own sources.
@@ -88,6 +88,96 @@ const SCRATCH_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "m
 /// can tell whether the mapping they were reported under still holds.
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 
+/// What the server is given after a document's text when one of its
+/// directives is applied here and could be reported unused: a directive
+/// that covers nothing, which the server reports unused just when it
+/// checks the file and applies directives in it.
+const CHECKED: &str = "\n// @ts-expect-error";
+
+/// What the names only tsover declares start with in the server's text
+/// where the user wrote them ([`respelled`]): as long as `__tsover`, and far
+/// enough from it that the server suggests nothing of tsover's instead.
+const RESPELLED: &str = "__zqjxkw";
+
+/// How many document states have a server text of their own, whose
+/// spellings are restored on the way to the editor while there are any.
+static ALTERED: AtomicUsize = AtomicUsize::new(0);
+
+/// One of [`ALTERED`], for as long as it lives.
+struct Altered;
+
+impl Altered {
+    fn new() -> Self {
+        ALTERED.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Clone for Altered {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for Altered {
+    fn drop(&mut self) {
+        ALTERED.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Where the names only tsover declares that the server would take for its
+/// own start in the text it is given for `text`, rewritten as
+/// `transformed`: the user's, and the rewrite's copies of them. Spelled
+/// otherwise there, the server reports on them what the stock compiler
+/// does, which has no such names, under the project's options.
+fn respelled(text: &str, file_name: &str, transformed: Option<&Transformed>) -> Vec<u32> {
+    let written = unbound::spellings(text, file_name);
+    let Some(output) = transformed else {
+        return written.into_iter().map(|range| range.start).collect();
+    };
+    let mut found = Vec::new();
+    for range in written {
+        let name = &text[range.start as usize..range.end as usize];
+        for (at, _) in output.text.match_indices(name) {
+            let (start, end) = (at as u32, (at + name.len()) as u32);
+            if !output.map.is_synthesized(start, end)
+                && output.map.to_original_range(start, end) == (range.start, range.end)
+            {
+                found.push(start);
+            }
+        }
+    }
+    found
+}
+
+/// Gives back what the server's text spells otherwise than the user's
+/// ([`Document::server_text`]) in what is on its way to the editor: a
+/// directive's documentation, a name in a message.
+fn restore_spellings(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            if text.contains(RESPELLED) {
+                *text = text.replace(RESPELLED, SCAFFOLDING_PREFIX);
+            }
+            if text.contains("@ts_") {
+                *text = text
+                    .replace("@ts_expect-error", "@ts-expect-error")
+                    .replace("@ts_ignore", "@ts-ignore");
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(restore_spellings),
+        Value::Object(members) => {
+            for (key, member) in members.iter_mut() {
+                // What the server is handed back as it gave it.
+                if key != "data" {
+                    restore_spellings(member);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 #[derive(Clone)]
 struct Document {
     /// The spelling of the URI the server knows this document by.
@@ -102,10 +192,17 @@ struct Document {
     virtual_lines: Option<LineIndex>,
     /// The directives next to rewrites, which are applied to what the
     /// server reports by the lines the user wrote rather than by the server.
-    directives: Option<Moved>,
-    /// What the stock compiler reports on the names only tsover declares
-    /// that the user wrote, which the server knows.
-    names: Names,
+    directives: Option<Arc<Moved>>,
+    /// The text the server is given, where it is not the rewrite's or the
+    /// user's: with the directives applied here disarmed, the names only
+    /// tsover declares spelled otherwise ([`respelled`]), and the sentinel
+    /// that says whether the server checks the file ([`CHECKED`]).
+    server_text: Option<String>,
+    /// The line of that sentinel in the server's text.
+    sentinel: Option<u32>,
+    /// Counts the server text among those whose spellings are restored
+    /// on the way to the editor ([`restore_spellings`]).
+    altered: Option<Altered>,
     /// Open in the editor, as opposed to opened by the proxy alone.
     client_open: bool,
     /// For documents only the proxy opened: the file's modification time when
@@ -178,7 +275,9 @@ impl Document {
             transformed: None,
             virtual_lines: None,
             directives: None,
-            names: Names::default(),
+            server_text: None,
+            sentinel: None,
+            altered: None,
             client_open: true,
             disk_modified: None,
             encoding,
@@ -230,17 +329,12 @@ impl Document {
             .as_ref()
             .map(|output| LineIndex::with_encoding(&output.text, self.encoding));
         let file_name = self.file_name();
-        let directives = Directives::of(&text, &file_name);
         self.directives = transformed
             .as_ref()
-            .zip(directives.as_ref())
-            .and_then(|(output, all)| Moved::find(all, output, &file_name));
-        self.names = Names::find(
-            &text,
-            &file_name,
-            directives.as_ref(),
-            self.directives.as_ref(),
-        );
+            .zip(Directives::of(&text, &file_name))
+            .and_then(|(output, all)| Moved::find(all, output, &file_name))
+            .map(Arc::new);
+        self.install_server_text(&text, &file_name, transformed.as_ref());
         self.transformed = transformed;
         self.lines = LineIndex::with_encoding(&text, self.encoding);
         self.text = text;
@@ -330,10 +424,47 @@ impl Document {
             })
     }
 
+    /// Works out what the server is given for `text`, rewritten as
+    /// `transformed`, where it is not that: see [`Document::server_text`].
+    fn install_server_text(
+        &mut self,
+        text: &str,
+        file_name: &str,
+        transformed: Option<&Transformed>,
+    ) {
+        let written = transformed.map_or(text, |output| output.text.as_str());
+        let mut server_text = self.directives.as_ref().map(|moved| moved.disarm(written));
+        let respelled = respelled(text, file_name, transformed);
+        if !respelled.is_empty() {
+            let server_text = server_text.get_or_insert_with(|| written.to_string());
+            for at in respelled {
+                let at = at as usize;
+                server_text.replace_range(at..at + RESPELLED.len(), RESPELLED);
+            }
+        }
+        self.sentinel = None;
+        if self
+            .directives
+            .as_ref()
+            .is_some_and(|moved| moved.expects_errors())
+        {
+            let server_text = server_text.get_or_insert_with(|| written.to_string());
+            self.sentinel = Some(LineIndex::new(server_text).line_count());
+            server_text.push_str(CHECKED);
+        }
+        self.altered = server_text.as_ref().map(|_| Altered::new());
+        self.server_text = server_text;
+    }
+
+    /// Whether the server is given other text than the user's.
+    fn is_rewritten(&self) -> bool {
+        self.transformed.is_some() || self.server_text.is_some()
+    }
+
     /// The text the server is given for this document.
     fn server_text(&self) -> &str {
-        if let Some(moved) = &self.directives {
-            return &moved.server_text;
+        if let Some(text) = &self.server_text {
+            return text;
         }
         match &self.transformed {
             Some(output) => &output.text,
@@ -1648,12 +1779,18 @@ fn rewrite_diagnostics(items: &mut Vec<Value>, key: &str, view: &View) {
     let mut result = Vec::with_capacity(items.len());
     // Where each starts in the user's text, if a directive could hide it.
     let mut starts = Vec::with_capacity(items.len());
+    // Whether the server reported the sentinel: it checks the file.
+    let mut checked = false;
     for mut diagnostic in std::mem::take(items) {
         let Some((start, end)) = diagnostic.get("range").and_then(as_range) else {
             result.push(diagnostic);
             starts.push(None);
             continue;
         };
+        if document.sentinel.is_some_and(|line| start.line >= line) {
+            checked = true;
+            continue;
+        }
         let range = document.server_offset(start)..document.server_offset(end);
         let message = diagnostic
             .get("message")
@@ -1663,11 +1800,7 @@ fn rewrite_diagnostics(items: &mut Vec<Value>, key: &str, view: &View) {
         let outcome = diagnostics::rewrite(&context, range, diagnostic_code(&diagnostic), &message);
         let source = diagnostic.get("source").cloned();
 
-        let code = diagnostic_code(&diagnostic);
-        if let Some(kept) = outcome
-            .keep
-            .filter(|kept| !document.names.replace(code, kept))
-        {
+        if let Some(kept) = outcome.keep {
             unbind_suggestion(&mut diagnostic);
             diagnostic["range"] =
                 range_json(document.position(kept.start), document.position(kept.end));
@@ -1692,18 +1825,8 @@ fn rewrite_diagnostics(items: &mut Vec<Value>, key: &str, view: &View) {
             result.push(added);
         }
     }
-    for unbound in &document.names.unbound {
-        let added = json!({
-            "range": range_json(document.position(unbound.range.start), document.position(unbound.range.end)),
-            "severity": 1,
-            "code": unbound.code,
-            "source": "ts",
-            "message": unbound.message,
-        });
-        insert_checked(&mut result, &mut starts, added, unbound.range.start);
-    }
     if let Some(moved) = &document.directives {
-        apply_directives(&mut result, &starts, moved, document);
+        apply_directives(&mut result, &starts, moved, checked, document);
     }
     *items = result;
 }
@@ -1776,6 +1899,7 @@ fn apply_directives(
     items: &mut Vec<Value>,
     starts: &[Option<u32>],
     moved: &Moved,
+    checked: bool,
     document: &Document,
 ) {
     let (keep, unused) = moved.apply(starts);
@@ -1786,7 +1910,8 @@ fn apply_directives(
         .filter_map(|(item, keep)| keep.then_some(item))
         .unzip();
     *items = kept;
-    for range in unused {
+    // Where the server applies no directives, it reports none unused.
+    for range in unused.into_iter().filter(|_| checked) {
         let unused = json!({
             "range": range_json(document.position(range.start), document.position(range.end)),
             "severity": 1,
@@ -3469,7 +3594,7 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
                 probes,
             );
             spell(state, &mut message);
-            if document.transformed.is_some() {
+            if document.is_rewritten() {
                 if let Some(text_document) = message.pointer_mut("/params/textDocument") {
                     set_member(text_document, "text", json!(document.server_text()));
                 }
@@ -3488,7 +3613,7 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
                 routed.server.push(message);
                 return routed;
             };
-            let was_rewritten = document.transformed.is_some();
+            let was_rewritten = document.is_rewritten();
             let imported: Vec<String> = import_specifiers(&document.text)
                 .into_iter()
                 .map(str::to_string)
@@ -3512,7 +3637,7 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
             {
                 document.version = version;
             }
-            if was_rewritten || document.transformed.is_some() || applied < changes.len() {
+            if was_rewritten || document.is_rewritten() || applied < changes.len() {
                 // Incremental edits are relative to text the server never saw.
                 let text = json!([{ "text": document.server_text() }]);
                 if let Some(params) = message.get_mut("params") {
@@ -3552,7 +3677,7 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
         "textDocument/didSave" => {
             spell(state, &mut message);
             if let Some(document) = key.as_ref().and_then(|key| state.document(key)) {
-                if document.transformed.is_some() && message.pointer("/params/text").is_some() {
+                if document.is_rewritten() && message.pointer("/params/text").is_some() {
                     let text = json!(document.server_text());
                     if let Some(params) = message.get_mut("params") {
                         set_member(params, "text", text);
@@ -4190,7 +4315,16 @@ fn null_result(id: &Value) -> Value {
 }
 
 /// Handles one message from the server.
-fn from_server(state: &mut State, mut message: Value) -> Routed {
+fn from_server(state: &mut State, message: Value) -> Routed {
+    let mut routed = route_server_message(state, message);
+    if ALTERED.load(Ordering::Relaxed) > 0 {
+        routed.client.iter_mut().for_each(restore_spellings);
+    }
+    routed
+}
+
+/// Where a message of the server's goes, and as what: see [`from_server`].
+fn route_server_message(state: &mut State, mut message: Value) -> Routed {
     let mut routed = Routed::default();
     if let Some(method) = message
         .get("method")

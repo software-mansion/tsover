@@ -31,6 +31,10 @@ pub struct Unbound {
 
 /// What a document adds to what the compiler reports for such names.
 #[derive(Clone, Debug, Default)]
+#[allow(
+    dead_code,
+    reason = "the command line reports these; the editor has the server report them on the names respelled"
+)]
 pub struct Names {
     pub unbound: Vec<Unbound>,
     /// The `@ts-expect-error` directives the server applies that hide one:
@@ -38,6 +42,10 @@ pub struct Names {
     pub expected: Vec<Range<u32>>,
 }
 
+#[allow(
+    dead_code,
+    reason = "the command line reports these; the editor has the server report them on the names respelled"
+)]
 impl Names {
     /// The names of `text` only tsover declares, less those a directive the
     /// server applies hides. Those a directive applied by the lines written
@@ -65,6 +73,10 @@ impl Names {
     }
 }
 
+#[allow(
+    dead_code,
+    reason = "the command line reports these; the editor has the server report them on the names respelled"
+)]
 impl Names {
     /// Whether the server reports this, with code `code` on `range`, on
     /// one of the names instead of what the stock compiler does: it calls a
@@ -237,6 +249,87 @@ impl<'a> Visit<'a> for Finder<'_> {
     }
 }
 
+/// Where `text` spells the names only tsover declares that the compiler
+/// behind the editor would take for its own declarations, in order: names
+/// nothing in the file declares, and the properties of the global object
+/// so named, `globalThis.__tsover_add` or `window['__tsover_add']`, a
+/// string's text without its quotes. Spelled otherwise in what that
+/// compiler is given, they are reported, or not, as the stock compiler
+/// reports them, in whatever the project's options say.
+pub fn spellings(text: &str, file_name: &str) -> Vec<Range<u32>> {
+    if !text.contains(SCAFFOLDING_PREFIX) {
+        return Vec::new();
+    }
+    let Ok(source_type) = SourceType::from_path(file_name) else {
+        return Vec::new();
+    };
+    let allocator = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&allocator, text, source_type).parse();
+    if parsed.fatal_error {
+        return Vec::new();
+    }
+    let scoping = SemanticBuilder::new()
+        .build(&parsed.program)
+        .semantic
+        .into_scoping();
+    let mut spelled = Spelled {
+        finder: Finder {
+            scoping: &scoping,
+            found: Vec::new(),
+        },
+        found: Vec::new(),
+    };
+    spelled.visit_program(&parsed.program);
+    spelled.found.sort_by_key(|range| range.start);
+    spelled.found
+}
+
+/// What [`spellings`] finds.
+struct Spelled<'s> {
+    finder: Finder<'s>,
+    found: Vec<Range<u32>>,
+}
+
+impl Spelled<'_> {
+    /// Whether an expression is the global object by a global's name.
+    fn is_global_object(&self, expression: &Expression<'_>) -> bool {
+        match expression.without_parentheses() {
+            Expression::Identifier(identifier) => {
+                matches!(identifier.name.as_str(), "globalThis" | "window" | "self")
+                    && self.finder.is_global(identifier)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl<'a> Visit<'a> for Spelled<'_> {
+    fn visit_identifier_reference(&mut self, identifier: &IdentifierReference<'a>) {
+        if self.finder.unbound(identifier) {
+            self.found.push(identifier.span.start..identifier.span.end);
+        }
+    }
+
+    fn visit_static_member_expression(&mut self, member: &StaticMemberExpression<'a>) {
+        if self.is_global_object(&member.object) && is_declared_by_tsover(&member.property.name) {
+            self.found
+                .push(member.property.span.start..member.property.span.end);
+        }
+        walk::walk_static_member_expression(self, member);
+    }
+
+    fn visit_computed_member_expression(&mut self, member: &ComputedMemberExpression<'a>) {
+        if let Expression::StringLiteral(key) = &member.expression {
+            if self.is_global_object(&member.object)
+                && key.value.as_str().is_some_and(is_declared_by_tsover)
+            {
+                self.found.push(key.span.start + 1..key.span.end - 1);
+            }
+        }
+        walk::walk_computed_member_expression(self, member);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,6 +379,32 @@ mod tests {
             const globalThis = { __tsover_add: 1 };\n\
             export const g = globalThis.__tsover_add;\n";
         assert_eq!(found(text), []);
+    }
+
+    #[test]
+    fn spellings_are_where_the_names_and_the_global_objects_properties_are() {
+        let text = "\
+            export const a = __tsover_add + (window).__tsover_sub;\n\
+            export const b = self['__tsover'] ?? globalThis.__tsover__enabled;\n\
+            class T implements __tsover.Skip {}\n\
+            export let c: typeof __tsover_mul;\n\
+            export const d = { __tsover_add: 1 }.__tsover_add;\n\
+            export function f(window: { __tsover_div: 1 }) { return window.__tsover_div; }\n";
+        let spelled: Vec<_> = spellings(text, "test.ts")
+            .into_iter()
+            .map(|range| &text[range.start as usize..range.end as usize])
+            .collect();
+        assert_eq!(
+            spelled,
+            [
+                "__tsover_add",
+                "__tsover_sub",
+                "__tsover",
+                "__tsover__enabled",
+                "__tsover",
+                "__tsover_mul"
+            ]
+        );
     }
 
     #[test]
