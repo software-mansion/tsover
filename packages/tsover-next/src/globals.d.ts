@@ -146,7 +146,9 @@ declare namespace __tsover {
    * both writes are the arguments of `widened`, which gives the first.
    */
   let value: string | number | bigint | boolean | symbol | object | null | undefined;
-  function base<T>(value: T): T extends string ? string : T extends bigint ? bigint : T extends number ? number : any;
+  function base<T>(
+    value: T,
+  ): T extends string ? string : T extends bigint ? bigint : T extends number ? number : any;
   function widened<T>(value: T, write: unknown): T;
 
   // ---- What the middleware reports ----------------------------------------
@@ -881,7 +883,7 @@ declare namespace __tsover {
                                                         }
                                                         ? Found<P, Result>
                                                         : never
-                                                    : never;
+                                                      : never;
 
   type SameSignature<E, S> = E extends [infer A, infer B, infer R, unknown, infer P]
     ? S extends [infer A0, infer B0, infer R0, unknown, infer P0]
