@@ -1006,6 +1006,9 @@ impl Host<'_> {
             return use_os();
         }
         if self.phase == Phase::Runtime {
+            if !self.files.is_emitted_source(path) {
+                return use_os();
+            }
             let Ok(text) = report::read_source(path) else {
                 return use_os();
             };
@@ -1022,6 +1025,7 @@ impl Host<'_> {
                 None => use_os(),
             };
         }
+        let emitted = self.files.is_emitted_source(path);
         let Some(file) = self.files.get(path) else {
             return use_os();
         };
@@ -1033,7 +1037,7 @@ impl Host<'_> {
             self.checked
                 .insert(path, file.original.clone(), output.clone());
         }
-        if self.rewrite_operators {
+        if self.rewrite_operators && emitted {
             let original = file.original.clone();
             let options = self.file_options.get(path).cloned().unwrap_or_default();
             if let Some(Err(why)) = cli::runtime_rewrite(&original, path, &options) {

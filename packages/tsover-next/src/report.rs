@@ -213,10 +213,18 @@ impl Files {
         }
     }
 
+    /// Whether `path` is a TypeScript source the checker reads as tsover
+    /// rewrites it: anything but declarations and the lib. A dependency's
+    /// sources count too: an operator scope in one changes the types the
+    /// program sees.
     pub fn is_user_source(&self, path: &str) -> bool {
-        transform::is_supported_file(path)
-            && !path.starts_with(&self.lib_dir)
-            && !path.contains("/node_modules/")
+        transform::is_supported_file(path) && !path.starts_with(&self.lib_dir)
+    }
+
+    /// Whether the compiler emits JavaScript for a user source. A
+    /// dependency's sources are only checked.
+    pub fn is_emitted_source(&self, path: &str) -> bool {
+        self.is_user_source(path) && !path.contains("/node_modules/")
     }
 
     /// Loads a file the way the checked snapshot saw it.

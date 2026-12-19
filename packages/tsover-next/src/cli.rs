@@ -856,7 +856,7 @@ impl Rewritten {
         let mut rewritten = Self::new();
         let mut layer = Map::new();
         for name in names {
-            if !files.is_user_source(name) {
+            if !files.is_emitted_source(name) {
                 continue;
             }
             let Ok(text) = report::read_source(name) else {

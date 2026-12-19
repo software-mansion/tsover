@@ -1732,3 +1732,54 @@ fn a_locale_other_than_english_fails_for_operator_scopes() {
         (stock.code, stock.stdout.as_str())
     );
 }
+
+/// A dependency's TypeScript source with an operator scope declares its
+/// overloads like the program's own sources do, also when it is reached
+/// through a workspace link the program keeps (`preserveSymlinks`).
+#[test]
+fn scopes_in_a_dependencys_sources_declare_their_overloads() {
+    let library = "'use tsover';\nimport { Operator } from 'tsover-runtime';\ntype N = number & { [Operator.plus](lhs: N, rhs: number): string };\ndeclare const a: N;\nexport const x = a + 1;\n";
+    let program = "import { x } from 'lib';\nexport const y: string = x;\n";
+    let config = options_with(r#", "noEmit": true, "preserveSymlinks": true"#);
+    let direct = project(
+        "dependency-scope",
+        &[
+            ("tsconfig.json", &config),
+            ("a.ts", program),
+            ("node_modules/lib/package.json", r#"{ "name": "lib" }"#),
+            ("node_modules/lib/index.ts", library),
+        ],
+    );
+    let mut directories = vec![direct];
+    if can_link() {
+        let linked = project(
+            "dependency-scope-linked",
+            &[
+                ("app/tsconfig.json", &config),
+                ("app/a.ts", program),
+                ("lib/package.json", r#"{ "name": "lib" }"#),
+                ("lib/index.ts", library),
+            ],
+        );
+        fs::create_dir_all(linked.join("app/node_modules")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../../lib", linked.join("app/node_modules/lib")).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(linked.join("lib"), linked.join("app/node_modules/lib"))
+            .unwrap();
+        directories.push(linked.join("app"));
+    }
+    for directory in &directories {
+        let stock = run(&stock_tsc(), &["-p", "."], directory);
+        assert!(stock.stdout.contains("TS2322"), "{}", stock.stdout);
+        for args in [&["-p", "."][..], &["-b"]] {
+            let output = tsover(args, directory);
+            assert_eq!(
+                (output.code, output.stdout.as_str()),
+                (0, ""),
+                "{} {args:?}",
+                directory.display()
+            );
+        }
+    }
+}
