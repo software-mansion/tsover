@@ -3893,13 +3893,14 @@ mod tests {
                 "packages/app/src/c.ts",
                 "src/a.ts",
                 "src/b.tsx",
-                "src/nested/generated/kept.ts"
+                "src/nested/generated/kept.ts",
+                "src/plain.js"
             ]
         );
 
         let (shadows, files) = scan_workspace(std::slice::from_ref(&root), Encoding::Utf16);
-        assert_eq!(shadows.len(), 4);
-        assert_eq!(files.len(), 4);
+        assert_eq!(shadows.len(), 5);
+        assert_eq!(files.len(), 5);
         let _ = fs::remove_dir_all(&root);
     }
 
