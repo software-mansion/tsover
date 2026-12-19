@@ -702,6 +702,14 @@ pub fn compile(stock: &Stock, line: &CommandLine) -> Handover {
         .as_ref()
         .and_then(|config| kept_build_info(config, words));
     let verified = Verified::new(stock);
+    let directory = config
+        .as_ref()
+        .and_then(|config| config.path.parent().map(Path::to_path_buf))
+        .or_else(|| std::env::current_dir().ok());
+    let _locks = match cli::lock_projects(&Vec::from_iter(directory)) {
+        Ok(locks) => locks,
+        Err(error) => return refused(&error),
+    };
     let run = match run_held(stock, &line.stock, true) {
         Ok(run) => run,
         Err(_) => return Handover::Takeover,
@@ -827,7 +835,17 @@ pub fn build(stock: &Stock, line: &CommandLine, flags: &Flags) -> Handover {
         }
         build_infos.push(path);
     }
-    let run = match run_held(stock, &line.stock, !flags.has("--dry")) {
+    let dry = flags.has("--dry");
+    let directories: Vec<PathBuf> = configs
+        .iter()
+        .filter(|_| !dry)
+        .filter_map(|config| config.path.parent().map(Path::to_path_buf))
+        .collect();
+    let _locks = match cli::lock_projects(&directories) {
+        Ok(locks) => locks,
+        Err(error) => return refused(&error),
+    };
+    let run = match run_held(stock, &line.stock, !dry) {
         Ok(run) => run,
         Err(_) => return Handover::Takeover,
     };
@@ -841,6 +859,12 @@ pub fn build(stock: &Stock, line: &CommandLine, flags: &Flags) -> Handover {
         verified.record_for(path);
     }
     Handover::Answered(run.print())
+}
+
+/// The answer when what a build writes cannot be locked: nothing is written.
+fn refused(error: &str) -> Handover {
+    eprintln!("tsover: {error}");
+    Handover::Answered(1)
 }
 
 /// Whether a run wrote `path`.

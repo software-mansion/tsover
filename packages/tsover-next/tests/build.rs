@@ -1493,3 +1493,84 @@ fn helpers_that_cannot_be_bound_are_errors_before_anything_is_written() {
         assert!(again.stdout.contains("TS95197"), "{name}: {}", again.stdout);
     }
 }
+
+/// Two writers at once leave either one's outputs, never build info that
+/// calls a mix of both current.
+#[test]
+fn concurrent_writers_never_leave_mixed_outputs_current() {
+    let mut files = vec![(
+        "tsconfig.json".to_string(),
+        options_with(r#", "incremental": true"#),
+    )];
+    for index in 0..121 {
+        files.push((format!("f{index}.ts"), DEFAULT_SOURCE.to_string()));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let directory = project("concurrent-writers", &files);
+    let temporary = |name: &str| {
+        let path = directory.join(name);
+        fs::create_dir_all(&path).unwrap();
+        path
+    };
+    // The same directory under another spelling, where the file system
+    // ignores case.
+    let upper = directory.with_file_name("CONCURRENT-WRITERS");
+    let other_spelling = if upper.is_dir() {
+        upper
+    } else {
+        directory.clone()
+    };
+    let races: [(&[&str], &Path, &[&str], &Path); 3] = [
+        (
+            &["-b", "--force"],
+            &directory,
+            &["-p", ".", "--rootDir", ".", "--rewriteOperators"],
+            &directory,
+        ),
+        (
+            &["-b", "--force"],
+            &directory,
+            &["-b", "--force", "--rewriteOperators"],
+            &directory,
+        ),
+        (
+            &["-b", "--force"],
+            &directory,
+            &["-b", "--force", "--rewriteOperators"],
+            &other_spelling,
+        ),
+    ];
+    for round in 0..2 {
+        for (index, (first, first_dir, second, second_dir)) in races.iter().enumerate() {
+            let spawn = |args: &[&str], cwd: &Path, tmp: &str| {
+                Command::new(BINARY)
+                    .arg("tsc")
+                    .args(args)
+                    .current_dir(cwd)
+                    .env("TMPDIR", temporary(tmp))
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            };
+            let mut a = spawn(first, first_dir, "tmp-a");
+            let mut b = spawn(second, second_dir, "tmp-b");
+            assert!(a.wait().unwrap().success(), "round {round}, race {index}");
+            assert!(b.wait().unwrap().success(), "round {round}, race {index}");
+            let check = tsover(&["-b", "--listEmittedFiles"], &directory);
+            if check.stdout.is_empty() {
+                for index in 0..121 {
+                    let javascript =
+                        fs::read_to_string(directory.join(format!("out/f{index}.js"))).unwrap();
+                    assert!(
+                        !javascript.contains("__tsover_add"),
+                        "round {round}, race {index}: f{index}.js is rewritten under ordinary build info"
+                    );
+                }
+            }
+        }
+    }
+}

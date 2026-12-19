@@ -91,6 +91,65 @@ pub fn exec_stock(compiler: &Path, args: &[String]) -> i32 {
     })
 }
 
+/// Locks that keep two writers (tsover's builds and compilations, and the
+/// stock compiler it runs) from writing the outputs of one project at once,
+/// which would leave a mix of both under the build info of one: one per
+/// project directory, taken in order and held while writing, so that the
+/// second writer waits and then sees what the first left.
+///
+/// On Unix the lock is on the directory itself, so it is the same for every
+/// spelling of its path and needs no file anywhere. Elsewhere it is a file
+/// in tsover's cache, named after the directory's full path in lower case.
+/// A lock that cannot be taken fails the build before anything is written.
+pub fn lock_projects(directories: &[PathBuf]) -> Result<Vec<fs::File>, String> {
+    let mut locks: Vec<(String, fs::File)> = Vec::new();
+    for directory in directories {
+        let (key, file) = project_lock(directory).map_err(|error| {
+            format!(
+                "cannot lock {} against other builds: {error}",
+                directory.display()
+            )
+        })?;
+        if !locks.iter().any(|(taken, _)| *taken == key) {
+            locks.push((key, file));
+        }
+    }
+    // One order for everybody, so that two writers never wait for each other.
+    locks.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, file) in &locks {
+        file.lock()
+            .map_err(|error| format!("cannot lock against other builds: {error}"))?;
+    }
+    Ok(locks.into_iter().map(|(_, file)| file).collect())
+}
+
+/// What locks `directory`, and the key that orders it among the others.
+#[cfg(unix)]
+fn project_lock(directory: &Path) -> io::Result<(String, fs::File)> {
+    use std::os::unix::fs::MetadataExt;
+    let file = fs::File::open(directory)?;
+    let metadata = file.metadata()?;
+    Ok((format!("{:x}:{:x}", metadata.dev(), metadata.ino()), file))
+}
+
+#[cfg(not(unix))]
+fn project_lock(directory: &Path) -> io::Result<(String, fs::File)> {
+    use std::hash::{Hash, Hasher};
+    let path = fs::canonicalize(directory)?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.to_string_lossy().to_lowercase().hash(&mut hasher);
+    let key = format!("{:016x}", hasher.finish());
+    let locks = upstream::state_dir("locks")
+        .ok_or_else(|| io::Error::other("tsover has no cache directory for its locks"))?;
+    fs::create_dir_all(&locks)?;
+    let file = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(locks.join(&key))?;
+    Ok((key, file))
+}
+
 /// A command line as tsover reads it and as the stock compiler gets it.
 #[derive(Clone)]
 pub struct CommandLine {
@@ -1773,6 +1832,14 @@ pub fn compile(
         let mut runtime = (rewrite_operators && checked.is_some() && !no_emit && !declaration_only)
             .then(|| Rewritten::collect_runtime(&names, &session.files, &options, &mut all));
         let has_errors = all.iter().any(Diagnostic::is_error);
+        let project_directory = config_file
+            .as_deref()
+            .and_then(Path::parent)
+            .map_or_else(|| PathBuf::from(&session.cwd_text), Path::to_path_buf);
+        let _locks = match no_emit {
+            true => Vec::new(),
+            false => lock_projects(&[project_directory])?,
+        };
         if !no_emit {
             let invalidated = forget_build_info(session, &[&config_options, &options]);
             if no_emit_on_error && has_errors {

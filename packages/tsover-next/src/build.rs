@@ -1190,38 +1190,6 @@ fn replace_file(path: &Path, text: &str, permissions: Option<fs::Permissions>) -
     result
 }
 
-/// Locks that keep two builds of tsover from writing the outputs of one
-/// project at once, which would leave a mix of both under the build info
-/// of one: one per build info file, taken in order and held for a whole
-/// build, so that the second build waits and then sees what the first left.
-/// They live in the temporary directory, out of the user's tree; a build
-/// that cannot make them goes on without.
-fn lock_build_infos(paths: &HashSet<String>) -> Vec<fs::File> {
-    use std::hash::{Hash, Hasher};
-    let directory = std::env::temp_dir().join("tsover-locks");
-    if fs::create_dir_all(&directory).is_err() {
-        return Vec::new();
-    }
-    let mut paths: Vec<&String> = paths.iter().collect();
-    paths.sort();
-    paths
-        .into_iter()
-        .filter_map(|path| {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            path.hash(&mut hasher);
-            let name = format!("{:016x}", hasher.finish());
-            let file = fs::File::options()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(directory.join(name))
-                .ok()?;
-            file.lock().ok()?;
-            Some(file)
-        })
-        .collect()
-}
-
 /// Removes build info the compiler meant to replace, when what it would
 /// have described was not all written.
 fn forget_staged(staged: &[(String, Option<String>)]) {
@@ -2145,7 +2113,11 @@ impl Builder {
             None => self.build_order()?,
         };
         self.prepare(&order)?;
-        let _locks = lock_build_infos(&self.build_infos);
+        let directories: Vec<PathBuf> = order
+            .iter()
+            .filter_map(|project| Path::new(&project.config).parent().map(Path::to_path_buf))
+            .collect();
+        let _locks = cli::lock_projects(&directories)?;
         let verbose = self.flags.has("--verbose");
         if verbose {
             let list: String = order
