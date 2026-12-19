@@ -238,11 +238,7 @@ impl Pair {
             workspace,
             capabilities,
         );
-        let language = if name.ends_with(".tsx") {
-            "typescriptreact"
-        } else {
-            "typescript"
-        };
+        let language = language_of(name);
         for editor in [&mut tsover, &mut stock] {
             editor.notify(
                 "textDocument/didOpen",
@@ -288,6 +284,25 @@ impl Pair {
     fn at(&self, line: u32, character: u32) -> Value {
         json!({ "textDocument": text_document(&self.path), "position": { "line": line, "character": character } })
     }
+}
+
+/// The language an editor names a file in by its extension.
+fn language_of(name: &str) -> &'static str {
+    match name.rsplit('.').next() {
+        Some("tsx") => "typescriptreact",
+        Some("js") => "javascript",
+        Some("jsx") => "javascriptreact",
+        _ => "typescript",
+    }
+}
+
+/// Opens unsaved text in the language its extension names.
+fn open_in_language(editor: &mut Editor, path: &Path, text: &str) {
+    let language = language_of(&path.to_string_lossy());
+    editor.notify(
+        "textDocument/didOpen",
+        json!({ "textDocument": { "uri": uri(path), "languageId": language, "version": 1, "text": text } }),
+    );
 }
 
 fn semantic_token_capabilities() -> Value {
@@ -1697,4 +1712,196 @@ fn moved_code_keeps_what_the_user_wrote() {
         assert_eq!(fixed, extracted(&stock), "{expression}");
         assert!(fixed.contains(&format!("= {expression};")), "{fixed}");
     }
+}
+
+/// Every shape check mode writes: compound assignments in statement and
+/// value position, reported apart under a directive, with member and element
+/// targets, whose value is awaited or yielded; a plain assignment of an
+/// operator expression; operands with views and without.
+const SHAPES: &str = "'use tsover';\n// @ts-ignore\nlet t = 0, x = 3, a = 1, b = 2, i = 0;\nconst xs = [1, 2];\nt +=\n  x;\nconst r = (t -=\n  x);\nx = a * b;\nxs[i] += 1;\nclass P { v = 1; p = this; m() { this.p.v **= 2; return this.p.v * 2; } }\nasync function h(p: Promise<number>) { t += await p; return t; }\nfunction* g(): Generator<number, void, number> { t += yield 1; }\nexport const n = a + null + (r + h.length) * b;\nt *= Math.max(a, b) + 1;\n";
+
+/// Where each name in `text` starts, other than keywords and library names.
+fn name_starts(text: &str) -> Vec<(u32, u32)> {
+    const SKIP: &[&str] = &[
+        "use", "tsover", "ts", "ignore", "let", "const", "class", "this", "return", "async",
+        "function", "await", "yield", "export", "null", "Promise", "number", "length", "Math",
+        "max",
+    ];
+    let mut starts = Vec::new();
+    for (line, content) in text.lines().enumerate() {
+        let bytes = content.as_bytes();
+        let mut column = 0;
+        while column < bytes.len() {
+            let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+            if word(bytes[column]) && (column == 0 || !word(bytes[column - 1])) {
+                let end = (column..bytes.len())
+                    .find(|&at| !word(bytes[at]))
+                    .unwrap_or(bytes.len());
+                let name = &content[column..end];
+                if !SKIP.contains(&name) && !bytes[column].is_ascii_digit() {
+                    starts.push((line as u32, column as u32));
+                }
+                column = end;
+            } else {
+                column += 1;
+            }
+        }
+    }
+    starts
+}
+
+#[test]
+fn every_rewritten_shape_answers_like_the_stock_server() {
+    for (name, text) in [
+        ("unsaved-shapes.ts", SHAPES.to_string()),
+        (
+            "unsaved-shapes.js",
+            SHAPES.replace("(p: Promise<number>)", "(p)"),
+        ),
+    ] {
+        let mut pair = Pair::open(
+            &fixture("editor"),
+            name,
+            &text,
+            semantic_token_capabilities(),
+        );
+        for editor in [&mut pair.tsover, &mut pair.stock] {
+            editor.configure(json!({ "inlayHints": {
+                "parameterNames": { "enabled": "all" },
+                "parameterTypes": { "enabled": true },
+                "variableTypes": { "enabled": true },
+                "propertyDeclarationTypes": { "enabled": true },
+                "functionLikeReturnTypes": { "enabled": true },
+            } }));
+        }
+        let document = json!({ "textDocument": text_document(&pair.path) });
+        // Every use of every name once, none in a copy.
+        for (line, character) in name_starts(&text) {
+            let at = pair.at(line, character);
+            let mut references = at.clone();
+            references["context"] = json!({ "includeDeclaration": true });
+            pair.same("textDocument/references", references);
+            pair.same("textDocument/documentHighlight", at.clone());
+            pair.same("textDocument/definition", at.clone());
+            pair.same("textDocument/hover", at.clone());
+            let mut rename = at.clone();
+            rename["newName"] = json!("zz");
+            pair.same("textDocument/rename", rename);
+        }
+        for method in [
+            "textDocument/semanticTokens/full",
+            "textDocument/documentSymbol",
+            "textDocument/foldingRange",
+        ] {
+            pair.same(method, document.clone());
+        }
+        let lines = text.lines().count() as u32;
+        let mut hints = document.clone();
+        hints["range"] = range((0, 0), (lines, 0));
+        pair.same("textDocument/inlayHint", hints);
+        let positions: Vec<Value> = text
+            .lines()
+            .enumerate()
+            .flat_map(|(line, content)| {
+                (0..content.len())
+                    .map(move |character| json!({ "line": line, "character": character }))
+            })
+            .collect();
+        let mut selection = document.clone();
+        selection["positions"] = json!(positions);
+        pair.same("textDocument/selectionRange", selection);
+        for (line, content) in text.lines().enumerate() {
+            let line = line as u32;
+            let mut actions = document.clone();
+            actions["range"] = range((line, 0), (line, content.len() as u32));
+            actions["context"] = json!({ "diagnostics": [] });
+            pair.same("textDocument/codeAction", actions);
+        }
+        // Inside the arguments of a call in a compound assignment's value.
+        let call = text.lines().nth(14).unwrap().find("b)").unwrap() as u32;
+        let help = pair.same("textDocument/signatureHelp", pair.at(14, call));
+        assert!(help.to_string().contains("max"), "{help}");
+        let async_function = pair.at(11, 15);
+        let items = pair.same("textDocument/prepareCallHierarchy", async_function);
+        pair.same("callHierarchy/outgoingCalls", json!({ "item": items[0] }));
+        // Nothing the rewrite wrote is offered where an operator is.
+        for (line, content) in text.lines().enumerate() {
+            for (column, _) in content.match_indices(['+', '-', '*']) {
+                let completions = pair.tsover.request(
+                    "textDocument/completion",
+                    pair.at(line as u32, column as u32 + 1),
+                );
+                assert!(
+                    !completions.to_string().contains("__tsover"),
+                    "{name} {line}:{column}"
+                );
+            }
+        }
+    }
+}
+
+/// `main.js` of the `editor-js` fixtures, and the same functions in JSX.
+fn javascript_sources(workspace: &Path) -> [(&'static str, String); 2] {
+    let text = fs_text(&workspace.join("main.js")).replace("\r\n", "\n");
+    let jsx = text.replace("return sum.x;", "return <i>{sum.x}</i>;");
+    [("unsaved-main.js", text), ("unsaved-view.jsx", jsx)]
+}
+
+#[test]
+fn javascript_is_checked_and_edited_through_the_rewrite() {
+    let workspace = fixture("editor-js");
+    for (name, text) in javascript_sources(&workspace) {
+        let path = workspace.join(name);
+        let mut editor = Editor::start(&workspace);
+        open_in_language(&mut editor, &path, &text);
+        let diagnostics = editor.diagnostics(&path);
+        assert_eq!(diagnostics.len(), 1, "{name} {diagnostics:?}");
+        assert_eq!(diagnostics[0]["range"], range((18, 9), (18, 14)), "{name}");
+        assert!(
+            editor.hover(&path, 8, 8).contains("const sum: Vec2f"),
+            "{name}"
+        );
+        let edit = editor.request(
+            "textDocument/rename",
+            json!({ "textDocument": text_document(&path), "position": { "line": 8, "character": 8 }, "newName": "total" }),
+        );
+        let renamed = apply(&text, &edits_for(&edit, &path));
+        assert_eq!(renamed, text.replace("sum", "total"), "{name}");
+
+        // The type of the second operand fixed: the operator is fine.
+        let line = text.lines().nth(14).unwrap();
+        let column = line.find("Vec3f").unwrap() as u32;
+        editor.change(
+            &path,
+            2,
+            json!([{ "range": range((14, column), (14, column + 5)), "text": "Vec2f" }]),
+        );
+        assert_eq!(editor.diagnostics(&path), Vec::<Value>::new(), "{name}");
+        assert!(editor.hover(&path, 18, 9).contains("Vec2f"), "{name}");
+    }
+}
+
+#[test]
+fn unchecked_javascript_answers_like_the_stock_server() {
+    // With `checkJs` off nothing in a JavaScript file is reported, whatever
+    // its operators do. A member of an operator's value is another matter:
+    // the overload gives `sum` its type, where the stock server has none.
+    let workspace = fixture("editor-js-unchecked");
+    let [(name, text), _] = javascript_sources(&workspace);
+    let mut pair = Pair::open(&workspace, name, &text, json!({}));
+    let document = json!({ "textDocument": text_document(&pair.path) });
+    let diagnostics = pair.same("textDocument/diagnostic", document.clone());
+    assert_eq!(diagnostics["items"], json!([]), "{diagnostics}");
+    let lines: Vec<&str> = text.lines().collect();
+    let declared = |&(line, character): &(u32, u32)| {
+        !lines[line as usize][..character as usize].ends_with('.')
+    };
+    for (line, character) in name_starts(&text).into_iter().filter(declared) {
+        let at = pair.at(line, character);
+        pair.same("textDocument/definition", at.clone());
+        let mut rename = at.clone();
+        rename["newName"] = json!("zz");
+        pair.same("textDocument/rename", rename);
+    }
+    pair.same("textDocument/documentSymbol", document);
 }

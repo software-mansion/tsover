@@ -306,7 +306,7 @@ impl Document {
             .unwrap_or_else(|| output.map.to_virtual(start));
         let virtual_end = covered()
             .filter(|rewrite| rewrite.site.expression.end == end)
-            .map(|rewrite| call_end(output, rewrite))
+            .map(|rewrite| rewrite.end)
             .max()
             .unwrap_or_else(|| output.map.to_virtual(end));
         (
@@ -387,61 +387,25 @@ fn call_start(output: &Transformed, rewrite: &Rewrite) -> u32 {
     rewrite.callee.start - qualifier as u32
 }
 
-/// Where the call a rewrite wrote ends in the virtual text: after the
-/// arguments of its result read. Those are a number, and then functions the
-/// rewrite wrote around a copy of a compound assignment's target and around
-/// the receiver of the right operand's report; what follows the last of
-/// these is the rewrite's own text.
-fn call_end(output: &Transformed, rewrite: &Rewrite) -> u32 {
-    let ends = [&rewrite.check, &rewrite.right_report];
-    let after = ends
-        .into_iter()
-        .flatten()
-        .map(|range| range.end)
-        .fold(rewrite.helper.end, u32::max) as usize;
-    // `)` of the read; before it `.__tsover_right()` of the report, and the
-    // group that holds it together with the write of a target.
-    let closes = match (&rewrite.check, &rewrite.right_report) {
-        (_, None) => 1,
-        (None, Some(_)) => 2,
-        (Some(_), Some(_)) => 3,
-    };
-    output.text[after..]
-        .match_indices(')')
-        .nth(closes - 1)
-        .map_or(rewrite.helper.end, |(close, _)| (after + close + 1) as u32)
-}
-
-/// Whether an edit of the original text changes an operand the rewrite
-/// copied: a compound assignment's target, read again in the helper call,
-/// or an operand passed again as its second view, see [`is_viewed`].
-/// Carrying the rewrite through it would leave the copy as it was. Text
-/// added at either end of the operand may lengthen it, so that counts too.
+/// Whether an edit of the original text changes something the rewrite
+/// copied: a compound assignment's target, read again in the helper call
+/// and written again in the function after it; an operand passed again as
+/// its second view; or the variable a statement writes once more after a
+/// plain assignment. Carrying the rewrite through it would leave the copy
+/// as it was. Text added at either end of one may lengthen it, so that
+/// counts too.
 fn edits_a_copy(output: &Transformed, edit: std::ops::Range<u32>) -> bool {
     let inside =
-        |operand: &std::ops::Range<u32>| operand.start <= edit.end && edit.start <= operand.end;
+        |copied: &std::ops::Range<u32>| copied.start <= edit.end && edit.start <= copied.end;
     output.rewrites.iter().any(|rewrite| {
         let site = &rewrite.site;
-        if site.compound && inside(&site.left) {
-            return true;
-        }
-        [&site.left, &site.right]
-            .into_iter()
-            .any(|operand| inside(operand) && is_viewed(output, rewrite, operand))
+        (site.compound && inside(&site.left))
+            || rewrite.target.as_ref().is_some_and(inside)
+            || [&site.left, &site.right]
+                .into_iter()
+                .zip(&rewrite.views)
+                .any(|(operand, view)| view.is_some() && inside(operand))
     })
-}
-
-/// Whether an operand of a rewrite is passed again as its second view. The
-/// views sit between the right operand and the result read; a copied
-/// operand is there followed by its annotation.
-fn is_viewed(output: &Transformed, rewrite: &Rewrite, operand: &std::ops::Range<u32>) -> bool {
-    let map = &output.map;
-    let views = map.to_virtual(rewrite.site.right.end) as usize..rewrite.helper.start as usize;
-    let operand = map.to_virtual(operand.start) as usize..map.to_virtual(operand.end) as usize;
-    match (output.text.get(views), output.text.get(operand)) {
-        (Some(views), Some(operand)) => views.contains(&format!("{operand} satisfies unknown")),
-        _ => true,
-    }
 }
 
 /// Turns a document's virtual text back into what the user wrote.
@@ -1810,6 +1774,10 @@ fn remap_calls(result: &mut Value, incoming: bool, key: Option<&str>, view: &Vie
         }
         true
     });
+    // The stock server answers no calls with nothing at all.
+    if calls.is_empty() {
+        *result = Value::Null;
+    }
 }
 
 /// A references code lens counts locations, some of which may be in copies
@@ -4652,6 +4620,49 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_of_a_copied_name_is_not_carried_into_a_stale_copy() {
+        // While the file does not parse, the rewrite is carried through
+        // edits; one that renames something the rewrite wrote a copy of
+        // would leave the copy with the old name.
+        let uri = "file:///p/a.ts";
+        let head = "'use tsover';\nlet a = 1, b = 2, c = 3;\n";
+        for (code, renamed) in [
+            ("c = a * b;", "c"),
+            ("a += b;", "a"),
+            ("c = a * b;", "a"),
+            ("c = a * b;", "b"),
+        ] {
+            let source = format!("{head}{code}\n");
+            let mut state = state_with(uri, &source);
+            let line = 2;
+            let column = code.find(renamed).unwrap() as u32;
+            let end = at(3, 0);
+            from_client(
+                &mut state,
+                change(
+                    uri,
+                    2,
+                    json!([
+                        {
+                            "range": range_json(at(line, column), at(line, column + 1)),
+                            "text": "zz",
+                        },
+                        { "range": range_json(end, end), "text": "const broken = ;" },
+                    ]),
+                ),
+            );
+            let document = &state.documents[&document_key(uri)];
+            let stale = format!("{renamed} ");
+            let text = document.server_text();
+            let line = text.lines().nth(2).unwrap();
+            assert!(
+                !line.contains(&stale) && !line.ends_with(renamed),
+                "{code}: {line}"
+            );
+        }
+    }
+
+    #[test]
     fn a_range_takes_in_the_calls_of_the_expressions_it_covers_whole() {
         let head = "'use tsover';\nlet a = 1, b = 2, c = 3;\n";
         for (code, selected, expected) in [
@@ -4680,6 +4691,34 @@ mod tests {
                 "__tsover_add((a … (__tsover_w) => a = __tsover_w)",
             ),
             ("a += b;", "b", "b"),
+            // Reported apart: the right operand is on a line of its own.
+            (
+                "// @ts-ignore\na +=\n  b;",
+                "a +=\n  b",
+                "__tsover_add((a … __tsover_r.__tsover_right()))",
+            ),
+            (
+                "// @ts-ignore\nc = (a *\n  b);",
+                "a *\n  b",
+                "__tsover_mul(a … __tsover_r.__tsover_right())",
+            ),
+            (
+                "async function f(p: Promise<number>) { a += await p; }",
+                "a += await p",
+                "__tsover_add((a … .__tsover_add(1, (__tsover_w) => a = __tsover_w)",
+            ),
+            (
+                "function* g() { a += yield 1; }",
+                "a += yield 1",
+                "__tsover_add((a … (__tsover_w) => a = __tsover_w)",
+            ),
+            // Written once more after the statement, which stays outside.
+            ("c = a * b;", "a * b", "__tsover_mul(a … .__tsover_mul()"),
+            (
+                "c = a * b;",
+                "c = a * b",
+                "c = __tsover_mul(a … .__tsover_mul()",
+            ),
         ] {
             let source = format!("{head}{code}");
             let document = Document::new(

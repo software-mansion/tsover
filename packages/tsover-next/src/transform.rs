@@ -152,6 +152,10 @@ pub struct Rewrite {
     /// variable, `x = a + b`, which the checker calls compound-like: it
     /// compares the value with the base type of the variable's type.
     pub assigned: bool,
+    /// Where, in the original text, the variable of such an assignment sits
+    /// when check mode writes it once more after the statement, `x +=
+    /// __tsover.any`: an edit of it has to change that copy too.
+    pub target: Option<Range<u32>>,
     /// What the stock checker reports on the syntax of the operator
     /// expression, which the rewritten call does not have.
     pub syntactic: Vec<Syntactic>,
@@ -329,6 +333,7 @@ struct PendingRewrite {
     names: [Option<String>; 2],
     syntactic: Vec<Syntactic>,
     assigned: bool,
+    target: Option<Range<u32>>,
     outside: bool,
 }
 
@@ -1137,6 +1142,7 @@ impl<'s> Collector<'s> {
             names,
             syntactic,
             assigned: false,
+            target: None,
             outside: true,
         });
     }
@@ -1291,6 +1297,7 @@ impl<'s> Collector<'s> {
             ],
             syntactic,
             assigned: false,
+            target: None,
             outside: false,
         });
 
@@ -1416,6 +1423,7 @@ impl<'s> Collector<'s> {
             names: [name, entity_name(&expression.right)],
             syntactic,
             assigned: false,
+            target: None,
             outside: false,
         };
         if mode == Mode::Check {
@@ -1704,6 +1712,7 @@ impl<'s> Collector<'s> {
         rewrite.assigned = true;
         if self.mode == Some(Mode::Check) && self.unused.contains(&key(expression.span)) {
             let left = expression.left.span();
+            rewrite.target = Some(left.start..left.end);
             let target = self.copy(left.start, left.end);
             let any = self.sentinel("any");
             self.push(
@@ -2141,6 +2150,7 @@ fn apply(source: &str, collected: Collected) -> Transformed {
                 names: pending.names,
                 syntactic: pending.syntactic,
                 assigned: pending.assigned,
+                target: pending.target,
                 outside: pending.outside,
                 site: pending.site,
             }
@@ -2240,6 +2250,10 @@ impl Transformed {
                 end: shift_offset(rewrite.end, &virtual_range, new_len),
                 names: rewrite.names.clone(),
                 assigned: rewrite.assigned,
+                target: rewrite
+                    .target
+                    .as_ref()
+                    .map(|target| shift(target, &original)),
                 outside: rewrite.outside,
                 syntactic: rewrite
                     .syntactic
@@ -2272,10 +2286,18 @@ fn is_identifier_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_' || ch == '$'
 }
 
-/// Whether a name is one the rewrite introduces: a helper, or the
-/// `__tsover` namespace. `__tsover_test` is the user's own.
+/// The names check mode writes besides the helpers and the namespace: the
+/// parameters of the function a result read takes, the method that reports
+/// on a right operand apart, and the method a probe passes its operator to.
+const CHECK_NAMES: &[&str] = &["__tsover_w", "__tsover_r", "__tsover_right", PROBE_METHOD];
+
+/// Whether a name is one the rewrite introduces: a helper, the `__tsover`
+/// namespace, or another name check mode writes. `__tsover_test` is the
+/// user's own.
 pub fn is_scaffolding_name(name: &str) -> bool {
-    name == SCAFFOLDING_PREFIX || Operator::from_helper(name).is_some()
+    name == SCAFFOLDING_PREFIX
+        || Operator::from_helper(name).is_some()
+        || CHECK_NAMES.contains(&name)
 }
 
 /// How much of the rewrite's scaffolding a text contains: names the rewrite
@@ -3062,10 +3084,12 @@ impl Untransformer<'_> {
             operator: helper.operator,
             compound: true,
         });
+        // An assignment takes anything but a comma expression on its right,
+        // `yield` and another assignment included.
         self.operand(
             right,
             Some(Slot::Operand {
-                precedence: Precedence::Assign,
+                precedence: Precedence::Spread,
                 left: false,
             }),
             false,
@@ -3595,6 +3619,9 @@ mod tests {
             "'use tsover';\nconst __tsover_local = 1; v = a + b; v += w;".to_string(),
             "'use tsover';\nx = (a + 1); x = a - b, y = c * d;\nasync function g() { a[await k] -= 1; }".to_string(),
             "'use tsover';\nx = a *\n  // @ts-expect-error\n  b;\nx *=\n  // @ts-ignore\n  b;".to_string(),
+            "'use tsover';\nfunction* g() { t += yield 1; t -= yield* h(); }\nasync function f() { t *= await p; }".to_string(),
+            "'use tsover';\nt += u = v; t -= (a, b); t **= () => 1;".to_string(),
+            "'use tsover';\n// @ts-ignore\nt +=\n  x;\nconst r = (t -=\n  x);\nx = a * b;".to_string(),
         ];
         for directory in ["operators", "editor", "errors", "emit"] {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
