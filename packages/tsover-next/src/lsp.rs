@@ -3834,6 +3834,62 @@ mod tests {
     }
 
     #[test]
+    fn semantic_tokens_of_a_large_file_are_mapped_in_linear_time() {
+        // Mapped one token at a time from the start of the file, 32,000
+        // operators took over ten seconds.
+        let count = 32_000;
+        let source = format!(
+            "'use tsover';\nlet a = 1, b = 2;\n{}",
+            "a + b;\n".repeat(count)
+        );
+        let state = state_with("file:///p/a.ts", &source);
+        let document = &state.documents[&document_key("file:///p/a.ts")];
+        let text = document.server_text();
+        let line = text.lines().nth(2).unwrap();
+        // Every identifier on every line, views included.
+        let mut data = Vec::new();
+        for index in 0..count {
+            let mut previous = 0;
+            for (column, _) in line.match_indices(|ch: char| ch == 'a' || ch == 'b') {
+                let first = column == line.find(['a', 'b']).unwrap();
+                let delta_line = if first {
+                    if index == 0 {
+                        2
+                    } else {
+                        1
+                    }
+                } else {
+                    0
+                };
+                data.extend([delta_line, column - previous, 1, 8, 0]);
+                previous = column;
+            }
+        }
+        let mut result = json!({ "data": data });
+        let started = Instant::now();
+        remap_semantic_tokens(&mut result, document);
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        let mapped = result["data"].as_array().unwrap();
+        assert_eq!(mapped.len(), count * 2 * 5);
+        assert_eq!(
+            mapped[..10],
+            [
+                json!(2),
+                json!(0),
+                json!(1),
+                json!(8),
+                json!(0),
+                json!(0),
+                json!(4),
+                json!(1),
+                json!(8),
+                json!(0)
+            ]
+        );
+    }
+
+    #[test]
     fn hides_helpers_from_completions() {
         let mut state = state_with("file:///p/a.ts", SOURCE);
         let sent = from_client(
