@@ -2142,6 +2142,67 @@ fn unchecked_javascript_answers_like_the_stock_server() {
     pair.same("textDocument/documentSymbol", document);
 }
 
+/// Asks both servers about every character of `line`, and insists on the
+/// same answers, errors included. Hovers on operator tokens are tsover's own.
+fn every_character_answers_alike(pair: &mut Pair, line: u32, content: &str) {
+    for character in 0..=content.len() as u32 {
+        let at = pair.at(line, character);
+        let mut references = at.clone();
+        references["context"] = json!({ "includeDeclaration": true });
+        let mut rename = at.clone();
+        rename["newName"] = json!("total");
+        let on_operator = content
+            .as_bytes()
+            .get(character as usize)
+            .is_some_and(|byte| b"+-*/%=".contains(byte));
+        for (method, params) in [
+            ("textDocument/hover", at.clone()),
+            ("textDocument/definition", at.clone()),
+            ("textDocument/documentHighlight", at.clone()),
+            ("textDocument/references", references),
+            ("textDocument/prepareRename", at.clone()),
+            ("textDocument/rename", rename),
+        ] {
+            if method == "textDocument/hover" && on_operator {
+                continue;
+            }
+            let (ours, _) = pair.tsover.exchange(method, params.clone());
+            let (stock, _) = pair.stock.exchange(method, params);
+            assert_eq!(
+                (
+                    ours.get("result"),
+                    ours.get("error").map(|error| &error["code"])
+                ),
+                (
+                    stock.get("result"),
+                    stock.get("error").map(|error| &error["code"])
+                ),
+                "{method} at {line}:{character} of {content}"
+            );
+        }
+    }
+}
+
+#[test]
+fn positions_next_to_an_operator_answer_like_the_stock_server() {
+    // Right after a compact `+=` is the right operand, though the rewrite
+    // inserts the read of the target there.
+    let text = "'use tsover';\nlet a=1,b=2;\na+=b;\n";
+    let mut pair = Pair::open(&fixture("editor"), "unsaved-compact.ts", text, json!({}));
+    every_character_answers_alike(&mut pair, 2, "a+=b;");
+    // A probed operator stays where it is: inside it there is nothing to
+    // find, not the expression the probe passes on.
+    let text = "let o={x:1},b=2;\no.x += b;\n";
+    let mut pair = Pair::open_in(
+        &fixture("editor"),
+        "unsaved-probed.ts",
+        text,
+        json!({}),
+        &[("TSOVER_PROBE_OUTSIDE", std::ffi::OsStr::new("1"))],
+    );
+    every_character_answers_alike(&mut pair, 1, "o.x += b;");
+}
+
 #[test]
 fn string_operands_are_neither_renamed_nor_completed() {
     // Rewritten, a string operand is an argument whose parameter type would

@@ -328,10 +328,32 @@ impl Document {
     }
 
     fn to_server(&self, position: Position) -> Position {
-        match &self.transformed {
-            Some(output) => self.server_position(output.map.to_virtual(self.offset(position))),
-            None => position,
-        }
+        let Some(output) = &self.transformed else {
+            return position;
+        };
+        let offset = self.offset(position);
+        let virtual_offset = if self.starts_a_name(offset) {
+            // The server looks at the name starting here, past what the
+            // rewrite inserted in front of it: after a compact `a+=b`, the
+            // read of the target.
+            output.map.to_virtual_token(offset)
+        } else {
+            output.map.to_virtual(offset)
+        };
+        self.server_position(virtual_offset)
+    }
+
+    /// Whether a name starts at `offset`, with none ending there.
+    fn starts_a_name(&self, offset: u32) -> bool {
+        let is_name = |ch: char| ch.is_alphanumeric() || ch == '_' || ch == '$';
+        let (Some(before), Some(after)) = (
+            self.text.get(..offset as usize),
+            self.text.get(offset as usize..),
+        ) else {
+            return false;
+        };
+        after.chars().next().is_some_and(is_name)
+            && !before.chars().next_back().is_some_and(is_name)
     }
 
     /// Maps a range the editor sent. A rewritten expression the range covers
@@ -2908,10 +2930,10 @@ fn generations(documents: &Documents) -> HashSet<u64> {
 fn operator_inside(document: &Document, position: Position) -> Option<&transform::Rewrite> {
     let output = document.transformed.as_ref()?;
     let offset = document.offset(position);
-    output
-        .rewrites
-        .iter()
-        .find(|rewrite| rewrite.site.token.start < offset && offset < rewrite.site.token.end)
+    // A probed operator is where it was, and so is what the server finds.
+    output.rewrites.iter().find(|rewrite| {
+        !rewrite.outside && rewrite.site.token.start < offset && offset < rewrite.site.token.end
+    })
 }
 
 /// The rewritten operator whose token starts at or contains `position`:
