@@ -933,6 +933,29 @@ fn builds_without_operator_scopes_get_the_stock_orchestrator() {
     }
 }
 
+/// Whether a build needs tsover is decided on the files the client's
+/// `readFile` callback supplies, as the build reads them.
+#[test]
+fn builds_are_decided_on_the_clients_files() {
+    for mode in MODES {
+        let stock = case_with(mode, stock(), "build-callback");
+        assert_eq!(
+            stock,
+            json!({ "scoped": "created", "plain": "created", "runtime": "created" }),
+            "{mode}"
+        );
+        let tsover = case(mode, "build-callback");
+        assert_eq!(tsover["plain"], json!("created"), "{mode}");
+        for label in ["scoped", "runtime"] {
+            let error = tsover[label]["error"].as_str().unwrap_or_default();
+            assert!(
+                error.contains(&format!("{label}/lib/tsconfig.json")),
+                "{mode}: {tsover}"
+            );
+        }
+    }
+}
+
 #[test]
 fn plain_assignments_of_operators_answer_like_the_stock_server() {
     for mode in MODES {

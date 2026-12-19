@@ -1899,6 +1899,47 @@ const cases = {
     return seen;
   },
 
+  // A build orchestrator for an app that references a library whose file
+  // the client's `readFile` callback supplies, with another text on disk: a
+  // scope only the callback has, one only the disk has, and the
+  // `tsover-runtime` declarations only the callback brings in.
+  async 'build-callback'() {
+    const plain = 'export const v = 1 + 2;\n';
+    const seen = {};
+    for (const [label, onDisk, supplied] of [
+      ['scoped', plain, "'use tsover'; export const v = Math.PI + 2;\n"],
+      ['plain', "'use tsover'; export const v = Math.PI + 2;\n", plain],
+      ['runtime', plain, `import type { Operator } from 'tsover-runtime';\n${plain}`],
+    ]) {
+      const root = path.join(cwd, label);
+      const library = path.join(root, 'lib', 'v.ts');
+      for (const [name, text] of [
+        ['lib/tsconfig.json', '{ "compilerOptions": { "composite": true }, "files": ["v.ts"] }'],
+        ['lib/v.ts', onDisk],
+        ['app/tsconfig.json', '{ "files": ["w.ts"], "references": [{ "path": "../lib" }] }'],
+        ['app/w.ts', 'export const w = 1;\n'],
+      ]) {
+        fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+        fs.writeFileSync(path.join(root, name), text);
+      }
+      const readFile = (name) => (same(name, library) ? supplied : serverFS.useOS);
+      const api = new API({ tsserverPath: exe, cwd: root, fs: callbacks({ readFile }) });
+      try {
+        seen[label] = await attempt(async () => {
+          const orchestrator = await api.createBuildOrchestrator([path.join(root, 'app')], {
+            cwd: root,
+            dry: true,
+          });
+          await orchestrator.dispose();
+          return 'created';
+        });
+      } finally {
+        await api.close();
+      }
+    }
+    return seen;
+  },
+
   // Plain assignments of operator expressions, as statements and as values:
   // the assignment, its target and its value, by node and by position, and
   // the value's contextual type.

@@ -397,7 +397,12 @@ impl Core {
     /// Today it only depends on the file's own text: files without an
     /// operator scope stay as they are, and the rest are rewritten in
     /// [`Mode::Check`], referencing the helper file.
-    fn transform_of(&self, program: &[&str], name: &str, text: &str) -> Option<Transformed> {
+    pub(super) fn transform_of(
+        &self,
+        program: &[&str],
+        name: &str,
+        text: &str,
+    ) -> Option<Transformed> {
         let _ = program;
         if !self.is_user_source(name) || !transform::may_contain_scope(text) {
             return None;
