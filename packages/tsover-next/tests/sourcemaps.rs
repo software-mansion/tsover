@@ -316,3 +316,45 @@ fn maps_belong_to_the_project_that_emitted_them() {
         );
     }
 }
+
+#[test]
+fn maps_of_projects_sharing_an_output_directory_point_at_their_own_sources() {
+    let source = |name: &str| format!("'use tsover'; export const {name} = 1 + 2, marker = 2;");
+    let options = |build_info: &str| {
+        options_with(&format!(
+            r#", "outDir": "../out", "composite": true, "sourceMap": true, "declarationMap": true, "inlineSources": true, "sourceRoot": "https://example.net/src", "tsBuildInfoFile": "../out/{build_info}.tsbuildinfo""#
+        ))
+        .replace(r#", "outDir": "out""#, "")
+    };
+    let (x, y) = (source("x"), source("ylonger"));
+    let directory = project(
+        "sourcemaps-shared-outputs",
+        &[
+            (
+                "tsconfig.json",
+                r#"{ "files": [], "references": [{ "path": "./x" }, { "path": "./y" }] }"#,
+            ),
+            ("x/tsconfig.json", &options("x")),
+            ("x/x.ts", &x),
+            ("y/tsconfig.json", &options("y")),
+            ("y/y.ts", &y),
+        ],
+    );
+    for args in [
+        &["-b", "--builders", "1"][..],
+        &["-b", "--builders", "1", "--force", "--rewriteOperators"],
+    ] {
+        let output = tsover(args, &directory);
+        assert_eq!((output.code, output.stdout.as_str()), (0, ""), "{args:?}");
+        for (name, text) in [("x", &x), ("y", &y)] {
+            let declarations =
+                fs::read_to_string(directory.join(format!("out/{name}.d.ts"))).unwrap();
+            let map = read_map(&directory.join(format!("out/{name}.d.ts.map")));
+            assert_eq!(
+                origin(&declarations, &map, "marker", "marker"),
+                in_text(text, "marker", "marker"),
+                "{name} after {args:?}"
+            );
+        }
+    }
+}

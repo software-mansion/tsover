@@ -7,7 +7,7 @@
 //!
 //! `--build` lives in `build.rs` and `--watch` in `watch.rs`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -835,6 +835,9 @@ struct SourceProject {
     /// Directories the project's outputs are written under.
     output_roots: Vec<String>,
     common_source_dir: String,
+    /// The project's own files, to tell which project of several writing
+    /// into one directory a map names a file of.
+    files: HashSet<String>,
 }
 
 impl SourceDirs {
@@ -854,6 +857,10 @@ impl SourceDirs {
         self.projects.push(SourceProject {
             output_roots,
             common_source_dir,
+            files: files
+                .iter()
+                .map(|file| normalize_path(Path::new(file)))
+                .collect(),
         });
     }
 
@@ -882,15 +889,32 @@ impl SourceDirs {
                 .max()
         };
         let innermost = self.projects.iter().filter_map(depth).max()?;
-        let mut found = self
+        let candidates: Vec<(&SourceProject, String)> = self
             .projects
             .iter()
             .filter(|project| depth(project) == Some(innermost))
-            .map(|project| normalize_path(&Path::new(&project.common_source_dir).join(source)));
-        let first = found.next()?;
-        // Projects that share an output directory: the entry must name the
-        // same file for each of them.
-        found.all(|other| other == first).then_some(first)
+            .map(|project| {
+                let file = normalize_path(&Path::new(&project.common_source_dir).join(source));
+                (project, file)
+            })
+            .collect();
+        // Projects that share an output directory: the entry names a file of
+        // the project that emitted the map, when only one has it; otherwise
+        // it must name the same file for each of them.
+        let own: Vec<&String> = candidates
+            .iter()
+            .filter(|(project, file)| project.files.contains(file))
+            .map(|(_, file)| file)
+            .collect();
+        let found: Vec<&String> = match own.is_empty() {
+            true => candidates.iter().map(|(_, file)| file).collect(),
+            false => own,
+        };
+        let first = found.first()?;
+        found
+            .iter()
+            .all(|other| other == first)
+            .then(|| first.to_string())
     }
 }
 
