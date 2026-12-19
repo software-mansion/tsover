@@ -23,11 +23,12 @@ use std::time::SystemTime;
 use serde_json::{json, Map, Value};
 
 use super::encoded::{self, Decoded, Offsets, Pairing};
-use super::lib_paths::LibPaths;
 use super::wire;
 
 mod files;
 mod helpers;
+mod library;
+mod libs;
 mod nodes;
 mod output;
 mod paths;
@@ -453,6 +454,9 @@ struct Snap {
     /// The paired trees requests about this snapshot used, kept alive as
     /// long as it is (see [`State::pairs`]).
     used: Mutex<Vec<Arc<FilePair>>>,
+    /// Files its programs have in the stock library directory (libraries
+    /// listed as roots), by path key.
+    stock_named: HashSet<String>,
 }
 
 impl Snap {
@@ -517,6 +521,8 @@ struct State {
     callback_files: HashMap<String, Option<Arc<str>>>,
     pages: HashMap<String, VecDeque<Value>>,
     next_token: u64,
+    /// The trees of `lib.es5.d.ts` the client may know.
+    lib_trees: library::LibTrees,
 }
 
 impl State {
@@ -532,6 +538,7 @@ impl State {
             callback_files: HashMap::new(),
             pages: HashMap::new(),
             next_token: 0,
+            lib_trees: library::LibTrees::default(),
         }
     }
 }
@@ -542,8 +549,8 @@ pub struct Core {
     /// The lib directory of the compiler the overlay was made from, which is
     /// the one clients know.
     stock_lib_dir: Option<String>,
-    /// Between the two lib directories, in messages.
-    lib_paths: Option<LibPaths>,
+    /// The libraries as the client sees them (see [`library`]).
+    libraries: Option<library::Libraries>,
     writer: Writer,
     state: Mutex<State>,
 }
@@ -765,33 +772,15 @@ impl Core {
         case_sensitive: bool,
         writer: Writer,
     ) -> Self {
-        let lib_paths = stock_lib_dir
+        let libraries = stock_lib_dir
             .as_deref()
-            .and_then(|stock| LibPaths::new(&lib_dir, stock));
+            .and_then(|stock| library::Libraries::new(&lib_dir, stock, case_sensitive));
         Self {
             lib_dir,
             stock_lib_dir,
-            lib_paths,
+            libraries,
             writer,
             state: Mutex::new(State::new(cwd, case_sensitive)),
-        }
-    }
-
-    /// A message of the server's (an answer, not a callback) as the client
-    /// sees it: with the stock lib directory (see [`LibPaths`]).
-    pub fn client_view<'a>(&self, json: &'a [u8]) -> Cow<'a, [u8]> {
-        match &self.lib_paths {
-            Some(paths) => paths.to_client(json),
-            None => Cow::Borrowed(json),
-        }
-    }
-
-    /// A request of the client's as the server sees it: with tsover's lib
-    /// directory.
-    pub fn server_view<'a>(&self, json: &'a [u8]) -> Cow<'a, [u8]> {
-        match &self.lib_paths {
-            Some(paths) => paths.to_server(json),
-            None => Cow::Borrowed(json),
         }
     }
 
@@ -879,6 +868,7 @@ impl Core {
                 return if any { Route::Handle } else { Route::Pass };
             }
             _ if SEES_GLOBALS.contains(&method) => return Route::Handle,
+            _ if self.asks_for_lib_tree(method, params) => return Route::Handle,
             _ if helpers::asked_helper(method, params).is_some() => return Route::Handle,
             _ => {}
         }
@@ -1288,6 +1278,12 @@ impl Core {
     }
 
     fn plan(&self, up: &dyn Upstream, method: &str, mut params: Value) -> Result<Plan, RpcError> {
+        if self.asks_for_lib_tree(method, &params) {
+            return Ok(Plan::Answer {
+                method: method.to_string(),
+                value: self.lib_tree(up, method, &params)?.into_json(),
+            });
+        }
         if let Some(value) = self.hidden_property(up, method, &params)? {
             return Ok(Plan::Answer {
                 method: method.to_string(),

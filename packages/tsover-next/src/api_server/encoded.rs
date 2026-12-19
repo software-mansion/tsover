@@ -144,6 +144,179 @@ pub fn decode(data: &[u8]) -> Result<Decoded, String> {
     })
 }
 
+// --- The stock library's tree ---------------------------------------------------
+
+/// Where the stock part of a library tree ends: the overlay's tree (the stock
+/// text with tsover's declarations appended) as the stock tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cut {
+    /// The first node of the appended declarations, which is the stock
+    /// tree's end-of-file token.
+    pub first_appended: u32,
+    /// The overlay tree's end-of-file token.
+    pub end_of_file: u32,
+}
+
+impl Cut {
+    /// A node of the overlay tree as the stock tree has it: the same index
+    /// below the cut, its own index for the end-of-file token, and `None`
+    /// for the appended declarations.
+    pub fn to_stock(self, index: u32) -> Option<u32> {
+        if index < self.first_appended {
+            Some(index)
+        } else if index == self.end_of_file {
+            Some(self.first_appended)
+        } else {
+            None
+        }
+    }
+
+    /// A node of the stock tree as the overlay tree has it.
+    pub fn to_overlay(self, index: u32) -> u32 {
+        if index == self.first_appended {
+            self.end_of_file
+        } else {
+            index
+        }
+    }
+}
+
+const NO_DATA: u32 = u32::MAX;
+const NODE_NEXT: usize = 12;
+const NODE_DATA: usize = 20;
+/// `SourceFile` extended data: string indices of its text, file name, path
+/// and original text, and the node indices of its module indicators.
+const SOURCE_TEXT: usize = 0;
+const SOURCE_FILE_NAME: usize = 4;
+const SOURCE_PATH: usize = 8;
+const SOURCE_STRUCTURED: [usize; 2] = [32, 36];
+const SOURCE_INDICATORS: [usize; 2] = [44, 48];
+const SOURCE_ORIGINAL_TEXT: usize = 52;
+const HEADER_BINDER_DATA: usize = 60;
+
+fn put32(data: &mut [u8], at: usize, value: u32) {
+    data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// The overlay's encoded tree of a library as the encoding of the stock
+/// library: its text cut after `stock_text` (UTF-8 and UTF-16 lengths),
+/// the appended statements gone, and the file named `file_name` at `path`.
+/// The server's identity of the tree (node ID, content hash) stays, so
+/// that handles into it keep resolving.
+pub fn stock_tree(
+    data: &[u8],
+    stock_bytes: u32,
+    stock_units: u32,
+    file_name: &str,
+    path: &str,
+) -> Result<(Vec<u8>, Cut), String> {
+    let malformed = |what: &str| format!("unexpected library tree: {what}");
+    let tree = decode(data)?;
+    let string_offsets = le32(data, 24).ok_or_else(|| malformed("header"))? as usize;
+    let string_data = le32(data, 28).ok_or_else(|| malformed("header"))? as usize;
+    let extended = le32(data, 32).ok_or_else(|| malformed("header"))? as usize;
+    let nodes_at = le32(data, 40).ok_or_else(|| malformed("header"))? as usize;
+    if le32(data, HEADER_BINDER_DATA) != Some(0) {
+        return Err(malformed("binder data"));
+    }
+    let node = |index: u32| nodes_at + index as usize * NODE_SIZE;
+    let field = |index: u32, offset: usize| le32(data, node(index) + offset).unwrap_or(0);
+    let nodes = &tree.nodes;
+    let list = (2..nodes.len() as u32)
+        .find(|&index| nodes[index as usize].is_list() && nodes[index as usize].parent == 1)
+        .ok_or_else(|| malformed("no statements"))?;
+    let end_of_file = tree
+        .end_of_file()
+        .ok_or_else(|| malformed("no end of file"))?;
+    // The statements, through their `next` links, up to the first appended one.
+    let mut kept = Vec::new();
+    let mut first_appended = end_of_file;
+    let mut statement = if field(list, NODE_DATA) > 0 {
+        list + 1
+    } else {
+        0
+    };
+    while statement != 0 {
+        if nodes[statement as usize].end > stock_units {
+            first_appended = statement;
+            break;
+        }
+        kept.push(statement);
+        statement = field(statement, NODE_NEXT);
+    }
+    let root_data = field(1, NODE_DATA);
+    let root = extended + (root_data & 0x00ff_ffff) as usize;
+    let source = |offset: usize| le32(data, root + offset).unwrap_or(NO_DATA);
+    let indicators_cut = SOURCE_INDICATORS
+        .iter()
+        .any(|&offset| source(offset) >= first_appended);
+    let structured = SOURCE_STRUCTURED
+        .iter()
+        .any(|&offset| source(offset) != NO_DATA);
+    if indicators_cut || structured || first_appended > end_of_file {
+        return Err(malformed("module structure"));
+    }
+
+    // Strings: the text cut short, new ones for the name and path.
+    let mut out = Vec::with_capacity(data.len());
+    out.extend_from_slice(&data[..extended]);
+    let added = |out: &mut Vec<u8>, text: &str| {
+        let start = (out.len() - string_data) as u32;
+        out.extend_from_slice(text.as_bytes());
+        (start, start + text.len() as u32)
+    };
+    let names = [
+        (SOURCE_FILE_NAME, added(&mut out, file_name)),
+        (SOURCE_PATH, added(&mut out, path)),
+    ];
+    // A string index points at its start offset; its end follows.
+    let entry = |index: u32| string_offsets + index as usize * 4;
+    for (offset, (start, end)) in names {
+        let at = entry(source(offset));
+        put32(&mut out, at, start);
+        put32(&mut out, at + 4, end);
+    }
+    for offset in [SOURCE_TEXT, SOURCE_ORIGINAL_TEXT] {
+        let index = source(offset);
+        if index == NO_DATA {
+            continue;
+        }
+        let at = entry(index);
+        let start = le32(&out, at).ok_or_else(|| malformed("strings"))?;
+        put32(&mut out, at + 4, start + stock_bytes);
+    }
+    let shift = (out.len() - extended) as u32;
+    out.extend_from_slice(&data[extended..nodes_at]);
+    for offset in [32, 36, 40] {
+        let value = le32(&out, offset).ok_or_else(|| malformed("header"))?;
+        put32(&mut out, offset, value + shift);
+    }
+
+    // Nodes: the stock ones, then the end-of-file token.
+    let new_nodes = out.len();
+    out.extend_from_slice(&data[nodes_at..node(first_appended)]);
+    out.extend_from_slice(&data[node(end_of_file)..node(end_of_file) + NODE_SIZE]);
+    let at = |index: u32| new_nodes + index as usize * NODE_SIZE;
+    let last_end = kept.last().map_or(0, |&last| nodes[last as usize].end);
+    put32(&mut out, at(1) + 8, stock_units);
+    put32(&mut out, at(list) + 8, last_end);
+    put32(&mut out, at(list) + NODE_NEXT, first_appended);
+    put32(&mut out, at(list) + NODE_DATA, kept.len() as u32);
+    if let Some(&last) = kept.last() {
+        put32(&mut out, at(last) + NODE_NEXT, 0);
+    }
+    put32(&mut out, at(first_appended) + 4, last_end);
+    put32(&mut out, at(first_appended) + 8, stock_units);
+    put32(&mut out, at(first_appended) + NODE_NEXT, 0);
+    Ok((
+        out,
+        Cut {
+            first_appended,
+            end_of_file,
+        },
+    ))
+}
+
 // --- UTF-16 offsets -----------------------------------------------------------
 
 /// Converts between the UTF-16 offsets of the API and the UTF-8 offsets the

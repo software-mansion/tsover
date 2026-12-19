@@ -8,7 +8,6 @@
 
 mod core;
 mod encoded;
-mod lib_paths;
 mod pipe;
 mod stdio_async;
 mod stdio_sync;

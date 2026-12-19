@@ -970,6 +970,87 @@ const cases = {
     });
   },
 
+  // The stock lib.es5.d.ts as the client sees it, whatever tsover appends
+  // to it: its name, text and tree, nothing past its end, and the stock
+  // path only where the protocol carries paths.
+  async 'stock-lib'() {
+    const es5 = await run(async (snapshot, project) =>
+      (await project.program.getSourceFileNames()).find((n) => n.endsWith('lib.es5.d.ts')),
+    );
+    const onDisk = fs.readFileSync(es5, 'utf8');
+    const text = `'use tsover'; const x = 1; const z = x + null;\nexport const where = ${JSON.stringify(es5)};\n`;
+    const read = [];
+    const fs_ = callbacks({ readFile: (name) => (read.push(name), serverFS.useOS) });
+    const seen = await run(
+      async (snapshot, project) => {
+        const { program, checker } = project;
+        const tree = await program.getSourceFile(es5);
+        const eof = tree.endOfFileToken;
+        const end = tree.text.length;
+        const past = [];
+        for (const position of [end - 1, end, end + 3]) {
+          past.push([
+            await typeText(checker, await checker.getTypeAtPosition(es5, position)),
+            (await checker.getSymbolAtPosition(es5, position))?.name ?? null,
+          ]);
+        }
+        const user = await program.getSourceFile(file);
+        const binary = nodes(user, BINARY)[0];
+        const found = await project.languageService.getReferencedSymbolsForNode(
+          binary.right,
+          binary.right.end - 1,
+        );
+        // In the library: inside its stock text, past it; elsewhere.
+        const references = [0, 0, 0];
+        for (const handle of found.flatMap((symbol) => symbol.references)) {
+          const node = await handle.resolve(project);
+          const inLib = same(node.getSourceFile().fileName, es5);
+          references[inLib ? (node.end <= end ? 0 : 1) : 2] += 1;
+        }
+        const array = await checker.resolveName('Array', SymbolFlags.Value);
+        const declarations = [];
+        for (const handle of array.declarations) {
+          const node = await handle.resolve(project);
+          declarations.push([same(node.getSourceFile().fileName, es5), node.kind, node.pos]);
+        }
+        const uri = pathToFileURL(es5).href;
+        const byUri = [];
+        for (const id of [{ uri }, { uri: uri.replace('/lib.es5', '/%6cib.es5') }]) {
+          byUri.push([
+            Boolean(await program.getSourceFile(id)),
+            (await program.getSourceFileMetadata(id))?.isDefaultLibrary,
+          ]);
+        }
+        const emitted = [...(await program.emitToString()).outputFiles.values()][0].text;
+        return {
+          tree: [
+            same(tree.fileName, es5),
+            tree.text === onDisk,
+            nodes(tree).length,
+            [eof.pos, eof.end],
+            tree.statements.length,
+          ],
+          past,
+          references,
+          declarations,
+          byUri,
+          literal: [user.text === text, emitted.includes(es5)],
+          read: read.filter((name) => name.endsWith('lib.es5.d.ts')).map((name) => same(name, es5)),
+        };
+      },
+      { text, api: { fs: fs_ } },
+    );
+    // The library listed as a root, without the default ones.
+    seen.root = await run(
+      async (snapshot, project) => {
+        const tree = await project.program.getSourceFile(es5);
+        return tree ? [same(tree.fileName, es5), tree.text === onDisk] : null;
+      },
+      { text: PLAIN, options: { noLib: true }, more: { [es5]: onDisk } },
+    );
+    return seen;
+  },
+
   // Frames, ids and keys the client libraries never send, on the async protocol.
   async frames() {
     fs.writeFileSync(config, JSON.stringify({ files: ['a.ts'] }));

@@ -12,6 +12,17 @@ pub(super) struct NewSnap {
     pub prepare: Option<Value>,
 }
 
+/// What a snapshot's programs hold, as [`Core::find_rewrites`] finds it.
+#[derive(Default)]
+pub(super) struct Found {
+    /// Rewritten files, by project handle key.
+    pub files: HashMap<String, ProjectFiles>,
+    /// Projects whose program imports `tsover-runtime/disable`.
+    pub disabled: HashSet<String>,
+    /// Files in the stock library directory, by path key.
+    pub stock_named: HashSet<String>,
+}
+
 /// The snapshot a new one is derived from.
 pub(super) struct Base<'a> {
     pub snap: &'a Arc<Snap>,
@@ -182,13 +193,15 @@ impl Core {
             disabled: HashSet::new(),
             pins: HashMap::new(),
             used: Mutex::new(Vec::new()),
+            stock_named: HashSet::new(),
         };
         let previous = base.as_ref().map(|base| &**base.snap);
-        let (files, disabled) = self
+        let found = self
             .find_rewrites(up, &snap, previous)
             .map_err(release_plain)?;
-        snap.files = files;
-        snap.disabled = disabled;
+        snap.files = found.files;
+        snap.disabled = found.disabled;
+        snap.stock_named = found.stock_named;
         let derive_from = base
             .as_ref()
             .and_then(|base| Some((base.snap, base.changes.clone()?)));
@@ -202,6 +215,7 @@ impl Core {
                 if base.disabled.contains(&key) {
                     snap.disabled.insert(key);
                 }
+                snap.stock_named.extend(base.stock_named.iter().cloned());
             }
         }
         if snap.is_paired() {
@@ -257,20 +271,19 @@ impl Core {
     }
 
     /// The rewritten files of every project the server built for `snap`
-    /// (dirty ones keep their base's), and the projects that disable tsover.
-    /// Files whose text is the same as in `base`, the snapshot `snap`
-    /// updates, keep their rewrite.
-    #[allow(clippy::type_complexity)]
+    /// (dirty ones keep their base's), the projects that disable tsover, and
+    /// the files programs have in the stock library directory. Files whose
+    /// text is the same as in `base`, the snapshot `snap` updates, keep their
+    /// rewrite.
     pub(super) fn find_rewrites(
         &self,
         up: &dyn Upstream,
         snap: &Snap,
         base: Option<&Snap>,
-    ) -> Result<(HashMap<String, ProjectFiles>, HashSet<String>), RpcError> {
-        let mut files: HashMap<String, ProjectFiles> = HashMap::new();
+    ) -> Result<Found, RpcError> {
+        let mut found = Found::default();
         // Clean projects of one snapshot see the same text for a path.
         let mut by_key: HashMap<String, Option<Arc<PairedFile>>> = HashMap::new();
-        let mut disabled = HashSet::new();
         for project in snap.projects.iter().filter(|project| !project.dirty) {
             let names = json_result(up.call(
                 "getSourceFileNames",
@@ -286,18 +299,20 @@ impl Core {
                 .iter()
                 .any(|name| name.contains("tsover-runtime") && name.ends_with("/disable.d.ts"))
             {
-                disabled.insert(handle_key(&project.handle));
+                found.disabled.insert(handle_key(&project.handle));
             }
+            self.learn_lib_cut(up, snap.plain, &project.handle, &names)?;
             let mut own = ProjectFiles::new();
-            for name in names {
-                if !self.is_user_source(name) {
+            for &name in &names {
+                let key = Self::key_in(&lock(&self.state), name);
+                if self.is_stock_lib(name) {
+                    found.stock_named.insert(key);
                     continue;
                 }
-                let key = Self::key_in(&lock(&self.state), name);
                 let file = match by_key.get(&key) {
                     Some(file) => file.clone(),
                     None => {
-                        let file = self.rewrite(snap, base, &key, name);
+                        let file = self.rewrite(snap, base, &names, &key, name);
                         by_key.insert(key.clone(), file.clone());
                         file
                     }
@@ -307,32 +322,33 @@ impl Core {
                 }
             }
             if !own.is_empty() {
-                files.insert(handle_key(&project.handle), own);
+                found.files.insert(handle_key(&project.handle), own);
             }
         }
-        Ok((files, disabled))
+        Ok(found)
     }
 
-    /// The rewrite of one file, if it has an operator scope: `base`'s, if it
-    /// rewrote the same text under the same name.
+    /// The rewrite of one file of a program, if [`Self::transform_of`] says
+    /// it has one: `base`'s, if it rewrote the same text under the same name.
     fn rewrite(
         &self,
         snap: &Snap,
         base: Option<&Snap>,
+        program: &[&str],
         key: &str,
         name: &str,
     ) -> Option<Arc<PairedFile>> {
-        let text = self.text_of(&snap.fs, &snap.host, key, name)?;
-        if !transform::may_contain_scope(&text) {
+        if !self.is_user_source(name) {
             return None;
         }
+        let text = self.text_of(&snap.fs, &snap.host, key, name)?;
         let unchanged = base
             .and_then(|base| base.file(None, key))
             .filter(|file| file.original == *text && file.file_name == name);
         if let Some(file) = unchanged {
             return Some(file.clone());
         }
-        let transformed = transform::transform(&text, name, Mode::Check)?;
+        let transformed = self.transform_of(program, name, &text)?;
         Some(Arc::new(PairedFile {
             file_name: name.to_string(),
             original_offsets: Offsets::new(&text),
@@ -340,6 +356,20 @@ impl Core {
             original: text.to_string(),
             transformed,
         }))
+    }
+
+    /// Whether a file of a program is transformed for the checker, and how:
+    /// the one place that decides it. `program` is every file name of the
+    /// program `name` is in, so a decision can depend on the rest of it.
+    /// Today it only depends on the file's own text: files without an
+    /// operator scope stay as they are, and the rest are rewritten in
+    /// [`Mode::Check`].
+    fn transform_of(&self, program: &[&str], name: &str, text: &str) -> Option<Transformed> {
+        let _ = program;
+        if !self.is_user_source(name) || !transform::may_contain_scope(text) {
+            return None;
+        }
+        transform::transform(text, name, Mode::Check)
     }
 
     pub(super) fn clean_project_ids(snap: &Snap) -> Vec<Value> {

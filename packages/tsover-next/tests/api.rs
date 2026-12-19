@@ -781,6 +781,27 @@ fn libraries_are_where_the_stock_server_keeps_them() {
 }
 
 #[test]
+fn the_client_sees_the_stock_lib_es5() {
+    let seen = same_as_stock("stock-lib", &MODES);
+    // Its name and text, and its tree ends where the stock text does.
+    assert_eq!(
+        (&seen["tree"][0], &seen["tree"][1]),
+        (&json!(true), &json!(true))
+    );
+    // Past its end, the answers of a position past the end of a file.
+    assert_eq!(seen["past"][2], json!(["any", null]));
+    // No reference past the stock text.
+    assert_eq!(seen["references"][1], json!(0));
+    // File URIs, plain and escaped, a path in a string literal of the
+    // user's and in the JavaScript, the `readFile` callback, and the file
+    // listed as a root.
+    assert_eq!(seen["byUri"], json!([[true, true], [true, true]]));
+    assert_eq!(seen["literal"], json!([true, true]));
+    assert_eq!(seen["read"], json!([true]));
+    assert_eq!(seen["root"], json!([true, true]));
+}
+
+#[test]
 fn shutdown_with_a_callback_in_flight_ends_the_server() {
     let seen = same_as_stock("eof-callback", &["async"]);
     assert_eq!(seen["callback"], json!("readFile"));
