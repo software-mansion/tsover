@@ -1593,6 +1593,9 @@ pub struct Builder {
     /// Whether a config of the build has the legacy `"tsover"` lib entry,
     /// which only tsover hides from the compiler.
     legacy_lib: bool,
+    /// The build order and whether it has a cycle, as read to decide
+    /// whether the build needs tsover, for the build that follows at once.
+    decided: Option<(Vec<Project>, bool)>,
 }
 
 impl Builder {
@@ -1654,6 +1657,7 @@ impl Builder {
             writes: Vec::new(),
             statistics: Statistics::default(),
             legacy_lib: false,
+            decided: None,
         })
     }
 
@@ -1736,8 +1740,9 @@ impl Builder {
     /// [`cli::needs_tsover`]), or a config needs its legacy lib entry
     /// hidden. The programs are made in one request, without being checked.
     pub fn needs_tsover(&mut self) -> Result<bool, String> {
-        let (order, _) = self.build_order()?;
+        let (order, cyclic) = self.build_order()?;
         self.prepare(&order)?;
+        self.decided = Some((order.clone(), cyclic));
         // Root files decide most builds without making any program.
         let roots: Vec<String> = order.iter().flat_map(Project::root_files).collect();
         if self.legacy_lib || cli::needs_tsover(&mut self.session.files, &roots) {
@@ -2055,7 +2060,10 @@ impl Builder {
         self.reads.clear();
         self.writes.clear();
         self.statistics = Statistics::default();
-        let (order, cyclic) = self.build_order()?;
+        let (order, cyclic) = match self.decided.take() {
+            Some(decided) => decided,
+            None => self.build_order()?,
+        };
         self.prepare(&order)?;
         let _locks = lock_build_infos(&self.build_infos);
         let verbose = self.flags.has("--verbose");
