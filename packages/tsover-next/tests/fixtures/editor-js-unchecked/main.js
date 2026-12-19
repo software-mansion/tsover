@@ -1,4 +1,4 @@
-import { Vec2f, Vec3f } from '../shared/vec';
+/** @import { Vec2f, Vec3f } from '../shared/vec' */
 
 /**
  * @param {Vec2f} a
