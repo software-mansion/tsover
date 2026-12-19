@@ -2,6 +2,8 @@
 mod common;
 
 use std::fs;
+use std::path::Path;
+use std::process::{Command, Stdio};
 
 use common::*;
 
@@ -1070,4 +1072,120 @@ fn build_info_keeps_its_permissions_and_links() {
 
 fn build_info_path(directory: &std::path::Path) -> std::path::PathBuf {
     directory.join("out/tsconfig.tsbuildinfo")
+}
+
+/// Build info the compiler cannot read, older or empty, is a private file
+/// of a status query too: a verbose build marks what it writes.
+#[test]
+fn verbose_builds_mark_build_info_that_was_unreadable() {
+    let config = options_with(r#", "incremental": true"#);
+    let directory = project(
+        "build-verbose-old-build-info",
+        &[
+            ("x/tsconfig.json", &config),
+            ("x/a.ts", DEFAULT_SOURCE),
+            ("y/tsconfig.json", &config),
+            ("y/a.ts", DEFAULT_SOURCE),
+            ("x/out/tsconfig.tsbuildinfo", ""),
+        ],
+    );
+    let output = tsover(
+        &["-b", "x", "y", "--verbose", "--rewriteOperators"],
+        &directory,
+    );
+    assert_eq!(output.code, 0, "{}", output.stdout);
+    let text = fs::read_to_string(directory.join("x/out/tsconfig.tsbuildinfo")).unwrap();
+    assert!(text.contains("+tsover-rewriteOperators"), "{text}");
+    // The stock compiler takes none of it for its own and rebuilds.
+    let stock = run(&stock_tsc(), &["-b", "x", "--listEmittedFiles"], &directory);
+    assert!(stock.stdout.contains("x/out/a.js"), "{}", stock.stdout);
+    let text = fs::read_to_string(directory.join("x/out/a.js")).unwrap();
+    assert!(text.contains("1 + 2"), "{text}");
+}
+
+/// Status queries read configs that name absolute paths the way the build
+/// does.
+#[test]
+fn status_queries_follow_absolute_paths_in_configs() {
+    let directory = scratch("build-absolute-paths");
+    let absolute = |name: &str| {
+        serde_json::Value::String(directory.join(name).to_string_lossy().into_owned()).to_string()
+    };
+    let config = options_with(&format!(
+        r#", "incremental": true, "tsBuildInfoFile": {}"#,
+        absolute("cache/meta")
+    ))
+    .replace(
+        r#""outDir": "out""#,
+        &format!(r#""outDir": {}"#, absolute("out")),
+    );
+    write_files(
+        &directory,
+        &[("tsconfig.json", &config), ("a.ts", DEFAULT_SOURCE)],
+    );
+    assert_eq!(tsover(&["-b"], &directory).code, 0);
+    let dry = tsover(&["-b", "--dry", "--verbose"], &directory);
+    assert!(dry.stdout.contains("is up to date"), "{}", dry.stdout);
+    let output = tsover(&["-b", "--verbose", "--listEmittedFiles"], &directory);
+    assert!(output.stdout.contains("is up to date"), "{}", output.stdout);
+    assert!(!output.stdout.contains("TSFILE"), "{}", output.stdout);
+}
+
+/// Views of status queries that a process left behind go with the next
+/// query, and terminating a query leaves none.
+#[cfg(unix)]
+#[test]
+fn status_views_never_stay_behind() {
+    let directory = project(
+        "build-view-cleanup",
+        &[
+            ("tsconfig.json", &options_with(r#", "incremental": true"#)),
+            ("a.ts", DEFAULT_SOURCE),
+        ],
+    );
+    for index in 0..1200 {
+        fs::write(directory.join(format!("note{index}.txt")), "").unwrap();
+    }
+    let temporary = scratch("build-view-cleanup-tmp");
+    let views = || {
+        fs::read_dir(&temporary)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("tsover-view-")
+            })
+            .count()
+    };
+    // Left by a process that is gone: its lock is free.
+    let abandoned = temporary.join("tsover-view-1-0-0");
+    fs::create_dir_all(abandoned.join("root/somewhere")).unwrap();
+    fs::write(abandoned.join("lock"), "").unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+    fs::File::open(&abandoned)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let dry = |directory: &std::path::Path| {
+        Command::new(BINARY)
+            .args(["tsc", "-b", "--dry"])
+            .current_dir(directory)
+            .env("TMPDIR", &temporary)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    assert!(dry(&directory).wait().unwrap().success());
+    assert_eq!(views(), 0);
+
+    for delay in [100, 200, 300] {
+        let mut child = dry(&directory);
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        run(Path::new("kill"), &[&child.id().to_string()], &directory);
+        child.wait().unwrap();
+        assert_eq!(views(), 0, "terminated after {delay} ms");
+    }
 }

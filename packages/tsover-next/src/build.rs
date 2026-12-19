@@ -329,21 +329,24 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
 /// `--dry` only looks at timestamps and build info, never at sources, so the
 /// stock compiler answers, in a view of the file system where build info
 /// reads the way tsover reads it.
-fn dry_run(mut builder: Builder, stock: &[String]) -> i32 {
+fn dry_run(builder: Builder, stock: &[String]) -> i32 {
     let compiler = builder.session.compiler.clone();
     let cwd = builder.cwd().to_string();
     let projects: HashSet<String> = builder.flags.projects.iter().cloned().collect();
     let view = builder.status_view();
     let arguments: Vec<String> = stock
         .iter()
-        .map(|argument| match view {
+        .map(|argument| match &view {
             Some(view) if projects.contains(argument) => view.argument(argument),
             _ => argument.clone(),
         })
         .collect();
     let mut command = Command::new(&compiler);
     command.args(&arguments);
-    let Some(output) = run_stock(command, &cwd, view) else {
+    let output = run_stock(command, &cwd, view.as_ref());
+    // A termination put off while the view existed happens here.
+    drop(view);
+    let Some(output) = output else {
         eprintln!("tsover: cannot run {}", compiler.display());
         return 1;
     };
@@ -367,25 +370,91 @@ fn run_stock(
     cwd: &str,
     view: Option<&status_view::View>,
 ) -> Option<StockOutput> {
-    command.stdin(Stdio::null());
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     match view {
         // The compiler takes its working directory from `PWD` when it names
         // the same directory.
         Some(view) => command.current_dir(view.cwd()).env("PWD", view.cwd()),
         None => command.current_dir(cwd),
     };
-    let output = command.output().ok()?;
-    let text = |bytes: &[u8]| {
-        let text = String::from_utf8_lossy(bytes);
+    let mut child = command.spawn().ok()?;
+    let stdout = read_in_background(child.stdout.take());
+    let stderr = read_in_background(child.stderr.take());
+    // Termination asked for meanwhile stops the query, so that the view
+    // goes and the termination happens.
+    let status = loop {
+        if let Some(status) = child.try_wait().ok()? {
+            break status;
+        }
+        if view.is_some_and(status_view::View::interrupted) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    let text = |reader: std::thread::JoinHandle<Vec<u8>>| {
+        let bytes = reader.join().unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
         match view {
             Some(view) => view.restore(&text),
             None => text.into_owned(),
         }
     };
     Some(StockOutput {
-        code: output.status.code().unwrap_or(1),
-        stdout: text(&output.stdout),
-        stderr: text(&output.stderr),
+        code: status.code().unwrap_or(1),
+        stdout: text(stdout),
+        stderr: text(stderr),
+    })
+}
+
+/// The status lines for `config` in what a dry, verbose stock build
+/// printed, as a build that is not dry prints them.
+fn status_lines(text: &str, config: &str, cwd: &str) -> Vec<String> {
+    let text = text.replace("\r\n", "\u{1}");
+    let relative = report::relative_path(config, cwd);
+    let mine = format!("Project '{relative}'");
+    let mut lines = Vec::new();
+    for block in text.split("\n\n") {
+        let Some((_, message)) = block.split_once(" - ") else {
+            continue;
+        };
+        let message = message.trim_end().replace('\u{1}', "\r\n");
+        if message == format!("A non-dry build would build project '{config}'") {
+            lines.push(format!("Building project '{relative}'..."));
+        } else if message
+            == format!("A non-dry build would update timestamps for output of project '{config}'")
+        {
+            lines.push(format!(
+                "Updating output timestamps of project '{relative}'..."
+            ));
+        } else if message.starts_with(&mine)
+            || message.starts_with(&format!("Skipping build of project '{relative}'"))
+        {
+            lines.push(message);
+        }
+    }
+    lines
+}
+
+/// Whether a status line says the project's outputs stay as they are.
+fn is_up_to_date(line: &str) -> bool {
+    line.starts_with("Project '") && line.contains("' is up to date because ")
+}
+
+/// Everything `pipe` gives, read on a thread of its own.
+fn read_in_background(
+    pipe: Option<impl io::Read + Send + 'static>,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
     })
 }
 
@@ -1075,107 +1144,168 @@ fn latest(staged: Vec<(String, Option<String>)>) -> Vec<(String, Option<String>)
 }
 
 /// A private view of the file system for the stock compiler's status
-/// queries, in which build info reads the way tsover reads it.
+/// queries, in which build info and configs read the way tsover reads them.
 ///
 /// Stock `tsc` takes no build info of tsover's for its own, and the
 /// orchestrator behind the API keeps its status messages to itself. So the
 /// stock compiler answers `--dry` and `--verbose` here: in a temporary
-/// directory that mirrors the file system from its root. The directories
-/// leading to the working directory, to each project and to each build info
-/// file are directories of the view; everything else in them is a link to
-/// the real entry, and build info is a file of the view with its served
-/// text and its real modification time. The view is made once and brought
-/// up to date before each query. The live tree is never touched.
+/// directory that mirrors the file system from its root, made for one
+/// query. The directories leading to the working directory, to each project
+/// and to each private file are directories of the view; everything else in
+/// them is a link to the real entry. Build info and configs are private
+/// files of the view, never links, so nothing the compiler does there
+/// reaches the live tree: build info with its served text and its real
+/// modification time, configs with absolute paths moved into the view.
+///
+/// A view holds a lock while it exists, and views whose process is gone are
+/// removed by the next one made. While a view exists, termination by
+/// SIGINT or SIGTERM is put off until the view is removed.
 mod status_view {
     use std::collections::HashSet;
     use std::fs;
-    use std::io;
+    use std::io::{self, Write};
     use std::path::{Component, Path, PathBuf};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    /// A private file of the view: its real path, and its contents and
+    /// modification time, or `None` for a file that reads as missing.
+    pub type Private = (PathBuf, Option<(Vec<u8>, SystemTime)>);
+
+    /// What the names of views in the temporary directory start with.
+    const PREFIX: &str = "tsover-view-";
+    /// How old a view whose lock is free must be to count as abandoned:
+    /// one in the making takes its lock right after creating it.
+    const UNLOCKED_GRACE: Duration = Duration::from_secs(2);
+    /// How old a view without a lock file must be to count as abandoned.
+    const UNSTARTED_GRACE: Duration = Duration::from_secs(60);
 
     pub struct View {
+        /// The directory holding the view and its lock.
+        home: PathBuf,
+        /// Held while the view exists, so that no other process takes it for
+        /// abandoned.
+        lock: Option<fs::File>,
         root: PathBuf,
         cwd: PathBuf,
-        /// The directories of the view, shallowest first.
-        directories: Vec<PathBuf>,
-        /// The build info files the view has, with their real paths.
-        files: HashSet<PathBuf>,
+        /// Dropped last, once the view is gone.
+        _termination: termination::Deferred,
     }
 
     impl View {
         /// A view in which the working directory and `directories`, whether
-        /// they exist yet or not, are directories. All paths are absolute.
-        pub fn create(cwd: &Path, directories: &[PathBuf]) -> io::Result<Self> {
-            let mut directories: Vec<PathBuf> = directories
-                .iter()
-                .map(PathBuf::as_path)
-                .chain([cwd])
-                .flat_map(Path::ancestors)
-                .map(Path::to_path_buf)
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            directories.sort_by_key(|directory| directory.components().count());
+        /// they exist yet or not, are directories, `files` are private
+        /// files, and `configs` (path, text, modification time) are private
+        /// files with absolute paths moved into the view. All paths are
+        /// absolute.
+        pub fn create(
+            cwd: &Path,
+            directories: &[PathBuf],
+            files: &[Private],
+            configs: &[(PathBuf, String, SystemTime)],
+        ) -> io::Result<Self> {
+            let termination = termination::Deferred::start();
+            reclaim_abandoned();
+            let home = unique_directory()?;
             let mut view = Self {
-                root: unique_directory()?,
+                root: home.join("root"),
+                home,
+                lock: None,
                 cwd: PathBuf::new(),
-                directories,
-                files: HashSet::new(),
+                _termination: termination,
             };
+            let lock = fs::File::create(view.home.join("lock"))?;
+            lock.lock()?;
+            view.lock = Some(lock);
             view.cwd = view.mirror(cwd);
-            for directory in &view.directories {
-                fs::create_dir_all(view.mirror(directory))?;
-            }
+            view.populate(cwd, directories, files, configs)?;
             Ok(view)
         }
 
-        /// Brings the view up to date with the file system, with
-        /// `build_infos` (path, text, modification time) reading as given.
-        pub fn show(&mut self, build_infos: &[(PathBuf, String, SystemTime)]) -> io::Result<()> {
-            let own: HashSet<&Path> = self.directories.iter().map(PathBuf::as_path).collect();
-            let served: HashSet<&Path> = build_infos
+        fn populate(
+            &self,
+            cwd: &Path,
+            directories: &[PathBuf],
+            files: &[Private],
+            configs: &[(PathBuf, String, SystemTime)],
+        ) -> io::Result<()> {
+            let private: HashSet<&Path> = files
                 .iter()
-                .map(|(path, _, _)| path.as_path())
+                .map(|(path, _)| path.as_path())
+                .chain(configs.iter().map(|(path, _, _)| path.as_path()))
                 .collect();
-            for directory in &self.directories {
-                // Entries that went away, and build info, which is written
-                // again below.
-                for entry in fs::read_dir(self.mirror(directory))? {
-                    let entry = entry?;
-                    let real = directory.join(entry.file_name());
-                    if own.contains(real.as_path()) {
-                        continue;
-                    }
-                    if self.files.contains(&real) || fs::symlink_metadata(&real).is_err() {
-                        fs::remove_file(entry.path())?;
-                    }
-                }
+            let directories: HashSet<&Path> = directories
+                .iter()
+                .map(PathBuf::as_path)
+                .chain(private.iter().filter_map(|path| path.parent()))
+                .chain([cwd])
+                .flat_map(Path::ancestors)
+                .collect();
+            for directory in &directories {
+                fs::create_dir_all(self.mirror(directory))?;
+            }
+            for directory in &directories {
                 let Ok(entries) = fs::read_dir(directory) else {
                     continue;
                 };
                 for entry in entries {
-                    let real = entry?.path();
-                    let mirrored = self.mirror(&real);
-                    if own.contains(real.as_path())
-                        || served.contains(real.as_path())
-                        || fs::symlink_metadata(&mirrored).is_ok()
-                    {
-                        continue;
+                    if termination::received() {
+                        return Err(io::ErrorKind::Interrupted.into());
                     }
-                    link(&real, &mirrored)?;
+                    let real = entry?.path();
+                    if !directories.contains(real.as_path()) && !private.contains(real.as_path()) {
+                        link(&real, &self.mirror(&real))?;
+                    }
                 }
             }
-            self.files.clear();
-            for (path, text, modified) in build_infos {
-                let mirrored = self.mirror(path);
-                fs::write(&mirrored, text)?;
-                fs::File::options()
-                    .write(true)
-                    .open(&mirrored)?
-                    .set_modified(*modified)?;
-                self.files.insert(path.clone());
+            for (path, contents) in files {
+                if let Some((bytes, modified)) = contents {
+                    self.write_private(path, bytes, *modified)?;
+                }
+            }
+            for (path, text, modified) in configs {
+                if !files.iter().any(|(file, _)| file == path) {
+                    self.write_private(path, self.translate(text).as_bytes(), *modified)?;
+                }
             }
             Ok(())
+        }
+
+        /// Writes a private file of the view, which is never a link.
+        fn write_private(&self, path: &Path, bytes: &[u8], modified: SystemTime) -> io::Result<()> {
+            let mut file = fs::File::options()
+                .write(true)
+                .create_new(true)
+                .open(self.mirror(path))?;
+            file.write_all(bytes)?;
+            file.set_modified(modified)
+        }
+
+        /// A config's text with the absolute paths in its strings moved into
+        /// the view, so that it names what the view has in their place.
+        fn translate(&self, text: &str) -> String {
+            let Some(tokens) = super::jsonc::tokens(text) else {
+                return text.to_string();
+            };
+            let mut translated = String::with_capacity(text.len());
+            let mut copied = 0;
+            for token in tokens.iter().filter(|token| token.is(b'"')) {
+                let Ok(value) = serde_json::from_str::<String>(&text[token.start..token.end])
+                else {
+                    continue;
+                };
+                if !Path::new(&value).is_absolute() {
+                    continue;
+                }
+                let moved = self
+                    .mirror(Path::new(&value))
+                    .to_string_lossy()
+                    .into_owned();
+                translated.push_str(&text[copied..token.start]);
+                translated.push_str(&serde_json::Value::String(moved).to_string());
+                copied = token.end;
+            }
+            translated.push_str(&text[copied..]);
+            translated
         }
 
         /// The working directory in the view.
@@ -1192,6 +1322,12 @@ mod status_view {
             } else {
                 argument.to_string()
             }
+        }
+
+        /// Whether termination was asked for while the view exists: it
+        /// happens once the view is dropped.
+        pub fn interrupted(&self) -> bool {
+            termination::received()
         }
 
         fn mirror(&self, path: &Path) -> PathBuf {
@@ -1246,8 +1382,35 @@ mod status_view {
 
     impl Drop for View {
         fn drop(&mut self) {
+            // An open file cannot be removed on Windows.
+            drop(self.lock.take());
             // Links are removed, not followed.
-            let _ = fs::remove_dir_all(&self.root);
+            let _ = fs::remove_dir_all(&self.home);
+        }
+    }
+
+    /// Removes the views of processes that are gone: their lock is free.
+    fn reclaim_abandoned() {
+        let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
+            return;
+        };
+        let older_than = |path: &Path, grace: Duration| {
+            fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age > grace))
+        };
+        for entry in entries.flatten() {
+            if !entry.file_name().to_string_lossy().starts_with(PREFIX) {
+                continue;
+            }
+            let home = entry.path();
+            let abandoned = match fs::File::open(home.join("lock")) {
+                Ok(lock) => lock.try_lock().is_ok() && older_than(&home, UNLOCKED_GRACE),
+                Err(_) => older_than(&home, UNSTARTED_GRACE),
+            };
+            if abandoned {
+                let _ = fs::remove_dir_all(&home);
+            }
         }
     }
 
@@ -1258,10 +1421,7 @@ mod status_view {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.subsec_nanos());
         for attempt in 0..16 {
-            let path = base.join(format!(
-                "tsover-view-{}-{nanos}-{attempt}",
-                std::process::id()
-            ));
+            let path = base.join(format!("{PREFIX}{}-{nanos}-{attempt}", std::process::id()));
             match create_private(&path) {
                 Ok(()) => return real_path(&path),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -1307,6 +1467,79 @@ mod status_view {
             std::os::windows::fs::symlink_file(target, link)
         }
     }
+
+    /// SIGINT and SIGTERM put off while a view exists, so that it is never
+    /// left behind: the view is removed first, then the signal is raised
+    /// again with whatever handled it before.
+    #[cfg(unix)]
+    mod termination {
+        use std::os::raw::c_int;
+        use std::sync::atomic::{AtomicI32, Ordering};
+
+        const SIGINT: c_int = 2;
+        const SIGTERM: c_int = 15;
+        static RECEIVED: AtomicI32 = AtomicI32::new(0);
+
+        extern "C" {
+            fn signal(signal: c_int, handler: usize) -> usize;
+            fn raise(signal: c_int) -> c_int;
+        }
+
+        extern "C" fn on_signal(signal: c_int) {
+            RECEIVED.store(signal, Ordering::SeqCst);
+        }
+
+        pub fn received() -> bool {
+            RECEIVED.load(Ordering::SeqCst) != 0
+        }
+
+        pub struct Deferred {
+            previous: Vec<(c_int, usize)>,
+        }
+
+        impl Deferred {
+            pub fn start() -> Self {
+                let handler = on_signal as extern "C" fn(c_int) as usize;
+                // SAFETY: the handler only stores to an atomic, which is
+                // async-signal-safe.
+                let previous = [SIGINT, SIGTERM]
+                    .into_iter()
+                    .map(|number| (number, unsafe { signal(number, handler) }))
+                    .collect();
+                Self { previous }
+            }
+        }
+
+        impl Drop for Deferred {
+            fn drop(&mut self) {
+                for (number, previous) in &self.previous {
+                    // SAFETY: puts back the handler that was there before.
+                    unsafe { signal(*number, *previous) };
+                }
+                let number = RECEIVED.swap(0, Ordering::SeqCst);
+                if number != 0 {
+                    // SAFETY: raising a signal is always allowed.
+                    unsafe { raise(number) };
+                }
+            }
+        }
+    }
+
+    /// Windows has no signals to put off.
+    #[cfg(not(unix))]
+    mod termination {
+        pub fn received() -> bool {
+            false
+        }
+
+        pub struct Deferred;
+
+        impl Deferred {
+            pub fn start() -> Self {
+                Self
+            }
+        }
+    }
 }
 
 pub struct Builder {
@@ -1325,8 +1558,6 @@ pub struct Builder {
     reads: Vec<String>,
     writes: Vec<String>,
     statistics: Statistics,
-    /// Where the stock compiler answers status queries, once one was asked.
-    view: Option<status_view::View>,
     /// Whether a config of the build has the legacy `"tsover"` lib entry,
     /// which only tsover hides from the compiler.
     legacy_lib: bool,
@@ -1390,7 +1621,6 @@ impl Builder {
             reads: Vec::new(),
             writes: Vec::new(),
             statistics: Statistics::default(),
-            view: None,
             legacy_lib: false,
         })
     }
@@ -1687,38 +1917,60 @@ impl Builder {
             .collect()
     }
 
-    /// The build's build info that exists, as tsover reads it.
-    fn served_build_infos(&self) -> Vec<(PathBuf, String, SystemTime)> {
+    /// The build's build info as tsover reads it: served where tsover
+    /// serves it, as it is otherwise, missing where there is none.
+    fn private_build_infos(&self) -> Vec<status_view::Private> {
         self.build_infos
             .iter()
-            .filter_map(|path| {
-                let text = fs::read_to_string(path).ok()?;
-                let modified = fs::metadata(path).and_then(|data| data.modified()).ok()?;
-                let served = served_build_info(&text, self.rewrite_operators)?;
-                Some((PathBuf::from(path), served, modified))
+            .map(|path| {
+                let contents = fs::read(path).ok().and_then(|bytes| {
+                    let modified = fs::metadata(path).and_then(|data| data.modified()).ok()?;
+                    let served = std::str::from_utf8(&bytes)
+                        .ok()
+                        .and_then(|text| served_build_info(text, self.rewrite_operators));
+                    Some((served.map_or(bytes, String::into_bytes), modified))
+                });
+                (PathBuf::from(path), contents)
             })
             .collect()
     }
 
-    /// A private view of the file system where the build's build info reads
-    /// the way tsover reads it: made once per build and brought up to date
-    /// for each query. `None` when no view can be made here.
-    fn status_view(&mut self) -> Option<&status_view::View> {
-        if self.view.is_none() {
-            let directories: Vec<PathBuf> = self
-                .order
-                .iter()
-                .flat_map(|project| [Some(&project.config), project.build_info.as_ref()])
-                .flatten()
-                .filter_map(|path| Some(Path::new(path).parent()?.to_path_buf()))
-                .collect();
-            self.view = status_view::View::create(Path::new(self.cwd()), &directories).ok();
-        }
-        let build_infos = self.served_build_infos();
-        if self.view.as_mut()?.show(&build_infos).is_err() {
-            self.view = None;
-        }
-        self.view.as_ref()
+    /// The build's configs and the configs they extend, as the compiler is
+    /// given them, with their modification times.
+    fn private_configs(&self) -> Vec<(PathBuf, String, SystemTime)> {
+        let configs: HashSet<&str> = self
+            .order
+            .iter()
+            .map(|project| project.config.as_str())
+            .chain(self.config_files.iter().map(String::as_str))
+            .collect();
+        configs
+            .into_iter()
+            .filter_map(|path| {
+                let text = report::read_source(path).ok()?;
+                let text = without_tsover_lib(&text).unwrap_or(text);
+                let modified = fs::metadata(path).and_then(|data| data.modified()).ok()?;
+                Some((PathBuf::from(path), text, modified))
+            })
+            .collect()
+    }
+
+    /// A private view of the file system for one status query, where the
+    /// build's build info and configs read the way tsover reads them.
+    /// `None` when no view can be made here.
+    fn status_view(&self) -> Option<status_view::View> {
+        let directories: Vec<PathBuf> = self
+            .order
+            .iter()
+            .filter_map(|project| Some(Path::new(&project.config).parent()?.to_path_buf()))
+            .collect();
+        status_view::View::create(
+            Path::new(self.cwd()),
+            &directories,
+            &self.private_build_infos(),
+            &self.private_configs(),
+        )
+        .ok()
     }
 
     /// The command line's compiler options, as flags.
@@ -1771,7 +2023,6 @@ impl Builder {
         self.reads.clear();
         self.writes.clear();
         self.statistics = Statistics::default();
-        self.view = None;
         let (order, cyclic) = self.build_order()?;
         self.prepare(&order)?;
         let verbose = self.flags.has("--verbose");
@@ -1804,6 +2055,10 @@ impl Builder {
             });
         }
 
+        let mut early = match verbose {
+            true => self.early_statuses(),
+            false => HashMap::new(),
+        };
         let mut status = 0;
         let mut reported: Vec<Diagnostic> = Vec::new();
         let mut listed: HashSet<String> = HashSet::new();
@@ -1848,7 +2103,11 @@ impl Builder {
                 }
             }
             if verbose && !solution {
-                for line in self.verbose_status(&project.config) {
+                let lines = match early.remove(&project.config) {
+                    Some(lines) => lines,
+                    None => self.verbose_status(&project.config),
+                };
+                for line in lines {
                     self.status_line(&line, out)?;
                 }
             }
@@ -2266,7 +2525,16 @@ impl Builder {
     /// come from the stock compiler instead: a dry build of the project, in
     /// a view where build info reads the way tsover reads it, tells why it is
     /// or is not up to date, given everything built before it.
-    fn verbose_status(&mut self, config: &str) -> Vec<String> {
+    fn verbose_status(&self, config: &str) -> Vec<String> {
+        status_lines(
+            &self.status_query(&[config.to_string()]),
+            config,
+            self.cwd(),
+        )
+    }
+
+    /// What a dry, verbose build of `configs` prints, in a status view.
+    fn status_query(&self, configs: &[String]) -> String {
         let mut command = Command::new(&self.session.compiler);
         command.args(["--build", "--verbose", "--dry", "--pretty", "false"]);
         for flag in ["--force", "--stopbuildonerrors"] {
@@ -2275,38 +2543,40 @@ impl Builder {
             }
         }
         command.args(self.option_args());
-        let cwd = self.cwd().to_string();
         let view = self.status_view();
-        command.arg(view.map_or_else(|| config.to_string(), |view| view.argument(config)));
-        let Some(output) = run_stock(command, &cwd, view) else {
-            return Vec::new();
-        };
-        let text = output.stdout.replace("\r\n", "\u{1}");
-        let relative = report::relative_path(config, self.cwd());
-        let mine = format!("Project '{relative}'");
-        let mut lines = Vec::new();
-        for block in text.split("\n\n") {
-            let Some((_, message)) = block.split_once(" - ") else {
+        command.args(configs.iter().map(|config| match &view {
+            Some(view) => view.argument(config),
+            None => config.clone(),
+        }));
+        let output = run_stock(command, self.cwd(), view.as_ref());
+        // A termination put off while the view existed happens here.
+        drop(view);
+        output.map(|output| output.stdout).unwrap_or_default()
+    }
+
+    /// The status of every project of the build from one query, where it
+    /// still holds when the project's turn comes: for projects with nothing
+    /// upstream that was not up to date. Building the rest can change their
+    /// status, so they are asked about again in turn.
+    fn early_statuses(&self) -> HashMap<String, Vec<String>> {
+        let text = self.status_query(&self.root_projects());
+        let mut reliable: HashMap<String, Vec<String>> = HashMap::new();
+        let mut settled: HashSet<&str> = HashSet::new();
+        for project in &self.order {
+            let lines = status_lines(&text, &project.config, self.cwd());
+            if !project
+                .references
+                .iter()
+                .all(|reference| settled.contains(reference.as_str()))
+            {
                 continue;
-            };
-            let message = message.trim_end().replace('\u{1}', "\r\n");
-            if message == format!("A non-dry build would build project '{config}'") {
-                lines.push(format!("Building project '{relative}'..."));
-            } else if message
-                == format!(
-                    "A non-dry build would update timestamps for output of project '{config}'"
-                )
-            {
-                lines.push(format!(
-                    "Updating output timestamps of project '{relative}'..."
-                ));
-            } else if message.starts_with(&mine)
-                || message.starts_with(&format!("Skipping build of project '{relative}'"))
-            {
-                lines.push(message);
             }
+            if lines.iter().any(|line| is_up_to_date(line)) {
+                settled.insert(&project.config);
+            }
+            reliable.insert(project.config.clone(), lines);
         }
-        lines
+        reliable
     }
 
     fn print_step(&mut self, step: &Step, out: &mut impl Write) -> Result<(), String> {
@@ -2574,7 +2844,7 @@ mod tests {
     }
 
     #[test]
-    fn a_status_view_shows_build_info_as_served_and_changes_nothing() {
+    fn a_status_view_has_private_build_info_and_configs_and_changes_nothing() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
             .join("unit")
@@ -2584,22 +2854,36 @@ mod tests {
         fs::write(root.join("a.ts"), "source").unwrap();
         let info = root.join("out").join("info");
         fs::write(&info, "real").unwrap();
+        let missing = root.join("out").join("missing");
+        fs::write(&missing, "real").unwrap();
+        let config = root.join("tsconfig.json");
+        let config_text = format!(
+            r#"{{ "compilerOptions": {{ "outDir": {} }} }}"#,
+            Value::String(root.join("out").to_string_lossy().into_owned())
+        );
+        fs::write(&config, &config_text).unwrap();
         let modified = fs::metadata(&info).unwrap().modified().unwrap();
-        let served = [(info.clone(), "served".to_string(), modified)];
+        let files = [
+            (info.clone(), Some((b"served".to_vec(), modified))),
+            (missing.clone(), None),
+        ];
+        let configs = [(config.clone(), config_text.clone(), modified)];
         // Without links (Windows can forbid them), there is no view.
-        let Ok(mut view) = status_view::View::create(&root, &[root.join("out")]) else {
+        let Ok(view) = status_view::View::create(&root, &[], &files, &configs) else {
             return;
         };
-        if view.show(&served).is_err() {
-            return;
-        }
-        let mirrored = PathBuf::from(view.argument(&info.to_string_lossy()));
+        let in_view = |path: &Path| PathBuf::from(view.argument(&path.to_string_lossy()));
+        let mirrored = in_view(&info);
         assert_ne!(mirrored, info);
         assert_eq!(fs::read_to_string(&mirrored).unwrap(), "served");
-        assert_eq!(
-            fs::metadata(&mirrored).unwrap().modified().unwrap(),
-            modified
-        );
+        let metadata = fs::symlink_metadata(&mirrored).unwrap();
+        assert!(!metadata.file_type().is_symlink());
+        assert_eq!(metadata.modified().unwrap(), modified);
+        // Private files are never links to the real ones, even missing ones.
+        assert!(fs::symlink_metadata(in_view(&missing)).is_err());
+        let text = fs::read_to_string(in_view(&config)).unwrap();
+        let moved = Value::String(in_view(&root.join("out")).to_string_lossy().into_owned());
+        assert!(text.contains(&moved.to_string()), "{text}");
         assert_eq!(
             fs::read_to_string(view.cwd().join("a.ts")).unwrap(),
             "source"
@@ -2614,18 +2898,10 @@ mod tests {
             )),
             format!("'{}' and '{}'", slashes(&info), slashes(&root))
         );
-        // What changes in the real tree shows after the next update.
-        fs::write(root.join("out").join("a.js"), "output").unwrap();
-        fs::remove_file(root.join("a.ts")).unwrap();
-        let served = [(info.clone(), "newer".to_string(), modified)];
-        view.show(&served).unwrap();
-        assert_eq!(fs::read_to_string(&mirrored).unwrap(), "newer");
-        let out = PathBuf::from(view.argument(&root.join("out").to_string_lossy()));
-        assert_eq!(fs::read_to_string(out.join("a.js")).unwrap(), "output");
-        assert!(fs::symlink_metadata(view.cwd().join("a.ts")).is_err());
-        fs::write(root.join("a.ts"), "source").unwrap();
         drop(view);
         assert_eq!(fs::read_to_string(&info).unwrap(), "real");
+        assert_eq!(fs::read_to_string(&missing).unwrap(), "real");
+        assert_eq!(fs::read_to_string(&config).unwrap(), config_text);
         assert_eq!(fs::read_to_string(root.join("a.ts")).unwrap(), "source");
         assert!(!mirrored.exists());
     }

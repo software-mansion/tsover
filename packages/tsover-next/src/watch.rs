@@ -48,14 +48,14 @@ fn install_signal_handlers() {
         STOP.store(true, Ordering::SeqCst);
     }
     extern "C" {
-        fn signal(signal: c_int, handler: extern "C" fn(c_int)) -> usize;
+        fn signal(signal: c_int, handler: usize) -> usize;
     }
     const SIGINT: c_int = 2;
     const SIGTERM: c_int = 15;
     // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
     unsafe {
-        signal(SIGINT, on_signal);
-        signal(SIGTERM, on_signal);
+        signal(SIGINT, on_signal as extern "C" fn(c_int) as usize);
+        signal(SIGTERM, on_signal as extern "C" fn(c_int) as usize);
     }
 }
 
