@@ -642,11 +642,12 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
         Ok(builder) => builder,
         Err(error) => return failed(&error),
     };
-    // Whether the build needs tsover decides how it is checked; it is
-    // built here either way.
+    // Built here either way, and checked as a build that needs tsover is,
+    // which it may come to need at any change.
     if let Err(error) = builder.stock_answers() {
         return failed(&error);
     }
+    builder.probe_always();
     let pretty = flags.pretty();
     let clear = !(flags.has("--preservewatchoutput")
         || flags.has("--diagnostics")

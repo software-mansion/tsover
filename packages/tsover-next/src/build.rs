@@ -2491,6 +2491,14 @@ impl Builder {
             .map_err(|error| error.to_string())
     }
 
+    /// Gives the checker probes of operators outside scopes in every build
+    /// from now on, whether or not the build needs tsover now: a watcher's
+    /// may come to at any change, and the probes find nothing in a program
+    /// without the runtime's declarations.
+    pub fn probe_always(&mut self) {
+        self.probes = true;
+    }
+
     /// Builds everything once. Diagnostics are printed as they come.
     pub fn build(&mut self, out: &mut impl Write) -> Result<Outcome, String> {
         self.session.files.clear();

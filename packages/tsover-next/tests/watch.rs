@@ -790,3 +790,58 @@ fn an_interrupted_wait_for_a_lock_frees_the_others() {
         drop(held);
     }
 }
+
+/// A watcher whose program starts plain decides again on every change: an
+/// operator outside a scope on a type with an overload gets the fork's
+/// warning, which stops the emit, and the build info it leaves makes the
+/// next run report it again.
+#[test]
+fn a_watcher_that_starts_plain_warns_after_an_edit() {
+    const OVERLOADED: &str = "import {Operator} from 'tsover-runtime';\n\
+        export class V {\n  [Operator.plus](x:V,y:V):V {return x}\n}\n\
+        const a = new V();\nexport const s = a + 'x';\n";
+    let runs = [
+        (
+            "watch-plain-start",
+            &["-p", ".", "-w", "--preserveWatchOutput"][..],
+            &["-p", "."][..],
+        ),
+        (
+            "build-watch-plain-start",
+            &["-b", "-w", "--preserveWatchOutput"],
+            &["-b"],
+        ),
+    ]
+    .map(|(name, args, once)| {
+        let directory = common::project(
+            name,
+            &[
+                (
+                    "tsconfig.json",
+                    &common::options_with(r#", "incremental": true, "noEmitOnError": true"#),
+                ),
+                ("a.ts", "export const x = 42;\n"),
+            ],
+        );
+        (name, args, once, directory)
+    });
+    for (name, args, once, directory) in runs {
+        let mut watcher = Watcher::start(args, &directory);
+        settle(&mut watcher);
+        save(&directory.join("a.ts"), OVERLOADED);
+        let lines =
+            watcher.wait_for_compilation(|lines| lines.iter().any(|line| line.contains("TS95198")));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("a.ts(6,20): warning TS95198")),
+            "{name}: {lines:?}"
+        );
+        let written = fs::read_to_string(directory.join("out/a.js")).unwrap();
+        assert!(written.contains("42"), "{name}: {written}");
+        drop(watcher);
+        let run = common::tsover(once, &directory);
+        assert!(run.stdout.contains("TS95198"), "{name}: {}", run.stdout);
+        assert_ne!(run.code, 0, "{name}");
+    }
+}
