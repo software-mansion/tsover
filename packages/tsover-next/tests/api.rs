@@ -781,6 +781,27 @@ fn libraries_are_where_the_stock_server_keeps_them() {
 }
 
 #[test]
+fn the_client_sees_the_stock_lib_es5() {
+    let seen = same_as_stock("stock-lib", &MODES);
+    // Its name and text, and its tree ends where the stock text does.
+    assert_eq!(
+        (&seen["tree"][0], &seen["tree"][1]),
+        (&json!(true), &json!(true))
+    );
+    // Past its end, the answers of a position past the end of a file.
+    assert_eq!(seen["past"][2], json!(["any", null]));
+    // No reference past the stock text.
+    assert_eq!(seen["references"][1], json!(0));
+    // File URIs, plain and escaped, a path in a string literal of the
+    // user's and in the JavaScript, the `readFile` callback, and the file
+    // listed as a root.
+    assert_eq!(seen["byUri"], json!([[true, true], [true, true]]));
+    assert_eq!(seen["literal"], json!([true, true]));
+    assert_eq!(seen["read"], json!([true]));
+    assert_eq!(seen["root"], json!([true, true]));
+}
+
+#[test]
 fn shutdown_with_a_callback_in_flight_ends_the_server() {
     let seen = same_as_stock("eof-callback", &["async"]);
     assert_eq!(seen["callback"], json!("readFile"));
@@ -961,5 +982,122 @@ fn overhead() {
                 (tsover_ms - stock_ms) * 1000.0 / requests
             );
         }
+    }
+}
+
+#[test]
+fn trees_outlive_the_snapshot_they_came_from() {
+    let seen = same_as_stock("release-parent", &MODES);
+    assert_eq!(seen["other file"], json!([false, "number"]));
+    assert_eq!(seen["dirty"], json!([true, "number"]));
+}
+
+#[test]
+fn prepared_snapshots_complete_with_symbols() {
+    let seen = same_as_stock("prepared-completions", &MODES);
+    assert_eq!(seen, json!([[["a", "a"]], [["a", null]]]));
+}
+
+/// Every position of operator expressions, their operands' ends, the
+/// operator, parentheses, space and comments, answers what the stock checker
+/// finds there, never the helper the rewrite reads the result from.
+#[test]
+fn positions_in_operator_expressions_answer_as_stock() {
+    let seen = same_as_stock("operator-positions", &MODES);
+    let text = seen.to_string();
+    assert!(!text.contains("Add<") && !text.contains("Sub<"), "{text}");
+}
+
+/// Calls and variables among operands are used once each, as written.
+#[test]
+fn copied_operands_are_used_once() {
+    let seen = same_as_stock("copied-usages", &MODES);
+    assert_eq!(seen[0].as_array().unwrap().len(), 4);
+    assert!(seen[1]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|usage| usage[1] == 79));
+}
+
+/// The target of a compound assignment has the type it is read with, which
+/// narrowing decides.
+#[test]
+fn compound_targets_are_read_where_narrowed() {
+    let seen = same_as_stock("compound-read", &MODES);
+    // `x` of `x += 1`: its type, that of its symbol there, and at its end.
+    assert_eq!(seen[1], json!([79, 68, "number", "number", "number"]));
+}
+
+/// An operator token looks names up where its expression is.
+#[test]
+fn operator_tokens_have_the_scope_of_their_expression() {
+    let seen = same_as_stock("operator-token-scope", &MODES);
+    assert_eq!(seen[1], "b");
+    assert_eq!(seen[2], json!(["a", "b", "f"]));
+}
+
+/// Names of the user's spelled like a helper stay: a parameter in scope and
+/// completions, an export among a module's members.
+#[test]
+fn own_names_like_a_helpers_stay() {
+    let seen = same_as_stock("own-helper-names", &MODES);
+    assert_eq!(
+        seen,
+        json!([
+            "__tsover_add",
+            ["__tsover_add"],
+            ["__tsover_add"],
+            ["__tsover_add"]
+        ])
+    );
+}
+
+/// An operator expression has the unknown signature, as without tsover,
+/// not the helper's.
+#[test]
+fn operator_expressions_have_no_helper_signature() {
+    let seen = same_as_stock("operator-signature", &MODES);
+    assert_eq!(seen[0], json!(["(): any", null, 0, "any"]));
+}
+
+/// `globalThis.__tsover_add` names nothing, as without tsover.
+#[test]
+fn written_helpers_name_nothing() {
+    let seen = same_as_stock("written-helper", &MODES);
+    assert_eq!(seen[1], Value::Null);
+}
+
+/// Operands of an arithmetic operator have no contextual type; the right
+/// operand of `||` and `??` in one has the type of the left.
+#[test]
+fn operands_have_the_stock_contextual_type() {
+    same_as_stock("operand-context", &MODES);
+}
+
+/// Every node-, symbol-, type-, signature- and position-taking query about
+/// every node and position of programs with operators (see
+/// `tests/fixtures/api-client/sweep.mjs`) answers as the stock server does,
+/// types of overloaded operators aside, and no answer names a helper, a
+/// position past the user's text or anything twice.
+#[test]
+fn the_rewrite_is_invisible_to_every_query() {
+    for mode in MODES {
+        let directory = scratch(&format!("api-sweep-{mode}"));
+        let output = Command::new("node")
+            .arg(fixture("api-client").join("sweep.mjs"))
+            .arg(mode)
+            .arg(stock())
+            .arg(server())
+            .arg(&directory)
+            .output()
+            .expect("node runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "sweep ({mode}) failed:\n{stderr}");
+        let report: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("sweep ({mode}) printed no JSON ({error}):\n{stderr}"));
+        assert_eq!(report["differences"], json!([]), "{mode}");
+        assert_eq!(report["problems"], json!([]), "{mode}");
+        assert!(report["expected"].as_u64().unwrap() > 0, "{mode}: {report}");
     }
 }

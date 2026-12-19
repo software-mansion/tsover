@@ -3,6 +3,34 @@
 
 use super::*;
 
+/// A plain snapshot the server just made, as tsover models it.
+pub(super) struct NewSnap {
+    pub projects: Vec<ProjectInfo>,
+    pub fs: ClientFs,
+    pub host: HostTexts,
+    /// The file the client asked to prepare auto-imports for.
+    pub prepare: Option<Value>,
+}
+
+/// What a snapshot's programs hold, as [`Core::find_rewrites`] finds it.
+#[derive(Default)]
+pub(super) struct Found {
+    /// Rewritten files, by project handle key.
+    pub files: HashMap<String, ProjectFiles>,
+    /// Projects whose program imports `tsover-runtime/disable`.
+    pub disabled: HashSet<String>,
+    /// Files in the stock library directory, by path key.
+    pub stock_named: HashSet<String>,
+}
+
+/// The snapshot a new one is derived from.
+pub(super) struct Base<'a> {
+    pub snap: &'a Arc<Snap>,
+    /// The client's changes, when the checked snapshot follows them (an
+    /// update); `None` makes it from the plain one.
+    pub changes: Option<Value>,
+}
+
 impl Core {
     pub(super) fn parse_projects(value: Option<&Value>) -> Vec<ProjectInfo> {
         value
@@ -55,7 +83,13 @@ impl Core {
         let fs = self.derive_fs(&ClientFs::default(), params.get_mut("fileSystem"));
         let mut response = json_result(up.call("createSnapshot", &params)?);
         let projects = Self::parse_projects(response.get("projects"));
-        self.pair(up, &mut response, projects, fs, HostTexts::default(), None)?;
+        let new = NewSnap {
+            projects,
+            fs,
+            host: HostTexts::default(),
+            prepare: params.get("prepareAutoImports").cloned(),
+        };
+        self.pair(up, &mut response, new, None)?;
         Ok(Payload::Json(response))
     }
 
@@ -76,15 +110,17 @@ impl Core {
         let host = base.host.inherit(&changed);
         let fs = self.derive_fs(&base.fs, params.pointer_mut("/changes/fileSystem"));
         let mut response = json_result(up.call("updateSnapshot", &params)?);
-        let projects = Self::merge_projects(&base.projects, &response);
-        self.pair(
-            up,
-            &mut response,
-            projects,
+        let new = NewSnap {
+            projects: Self::merge_projects(&base.projects, &response),
             fs,
             host,
-            Some((&base, client_changes)),
-        )?;
+            prepare: client_changes.get("prepareAutoImports").cloned(),
+        };
+        let base = Base {
+            snap: &base,
+            changes: Some(client_changes),
+        };
+        self.pair(up, &mut response, new, Some(base))?;
         Ok(Payload::Json(response))
     }
 
@@ -109,7 +145,19 @@ impl Core {
                 HostTexts::default(),
             ),
         };
-        self.pair(up, &mut response, projects, ClientFs::default(), host, None)?;
+        let new = NewSnap {
+            projects,
+            fs: ClientFs::default(),
+            host,
+            prepare: None,
+        };
+        // The language server's changes are its own, so the checked
+        // snapshot is made from the plain one.
+        let base = base.as_ref().map(|snap| Base {
+            snap,
+            changes: None,
+        });
+        self.pair(up, &mut response, new, base)?;
         Ok(Payload::Json(response))
     }
 
@@ -124,10 +172,8 @@ impl Core {
         &self,
         up: &dyn Upstream,
         response: &mut Value,
-        projects: Vec<ProjectInfo>,
-        fs: ClientFs,
-        host: HostTexts,
-        base: Option<(&Arc<Snap>, Value)>,
+        new: NewSnap,
+        base: Option<Base>,
     ) -> Result<(), RpcError> {
         let Some(plain) = snapshot_id(response.get("snapshot")) else {
             return Ok(());
@@ -139,22 +185,27 @@ impl Core {
         let mut snap = Snap {
             id: plain,
             plain,
-            projects,
+            projects: new.projects,
             checked_handles: HashMap::new(),
-            fs,
-            host,
+            fs: new.fs,
+            host: new.host,
             files: HashMap::new(),
             disabled: HashSet::new(),
             pins: HashMap::new(),
             used: Mutex::new(Vec::new()),
+            stock_named: HashSet::new(),
         };
-        let previous = base.as_ref().map(|(base, _)| &***base);
-        let (files, disabled) = self
+        let previous = base.as_ref().map(|base| &**base.snap);
+        let found = self
             .find_rewrites(up, &snap, previous)
             .map_err(release_plain)?;
-        snap.files = files;
-        snap.disabled = disabled;
-        if let Some((base, _)) = &base {
+        snap.files = found.files;
+        snap.disabled = found.disabled;
+        snap.stock_named = found.stock_named;
+        let derive_from = base
+            .as_ref()
+            .and_then(|base| Some((base.snap, base.changes.clone()?)));
+        if let Some((base, _)) = &derive_from {
             // Programs not rebuilt are the base snapshot's.
             for project in snap.projects.iter().filter(|project| project.dirty) {
                 let key = handle_key(&project.handle);
@@ -164,14 +215,15 @@ impl Core {
                 if base.disabled.contains(&key) {
                     snap.disabled.insert(key);
                 }
+                snap.stock_named.extend(base.stock_named.iter().cloned());
             }
         }
         if snap.is_paired() {
-            let derived = match &base {
+            let derived = match derive_from {
                 Some((base, changes)) if base.is_paired() => {
-                    self.derive_from_checked(up, &mut snap, base, changes.clone())
+                    self.derive_from_checked(up, &mut snap, base, changes)
                 }
-                _ => self.derive_from_plain(up, &mut snap),
+                _ => self.derive_from_plain(up, &mut snap, new.prepare),
             };
             snap.id = derived.map_err(release_plain)?;
             response["snapshot"] = json!(snap.id);
@@ -180,25 +232,58 @@ impl Core {
         if snap.is_paired() {
             state.paired += 1;
         }
+        if let Some(base) = previous {
+            Self::inherit_trees(&mut state, base, &snap);
+        }
         state.snapshots.insert(snap.id, Arc::new(snap));
         Ok(())
     }
 
+    /// Makes `snap` an owner of the user trees `base` owns that it still
+    /// has: the same text of the same file, in any of its projects. The client
+    /// keeps using those trees in the new snapshot without asking for them
+    /// again, as the server keeps them while the text and the parse options
+    /// stay the same.
+    fn inherit_trees(state: &mut State, base: &Snap, snap: &Snap) {
+        let mut inherited = Vec::new();
+        for (id, entry) in &state.trees {
+            if !entry.owners.contains(&base.id) || entry.owners.contains(&snap.id) {
+                continue;
+            }
+            let user = &entry.user;
+            let key = Self::key_in(state, &user.file.file_name);
+            // Projects that parse the text alike share the tree, so any
+            // project that still has the text keeps it.
+            let same = snap.files.values().any(|files| {
+                files
+                    .get(&key)
+                    .is_some_and(|file| file.original == user.file.original)
+            });
+            if same {
+                inherited.push(*id);
+            }
+        }
+        for id in inherited {
+            if let Some(entry) = state.trees.get_mut(&id) {
+                entry.owners.push(snap.id);
+            }
+        }
+    }
+
     /// The rewritten files of every project the server built for `snap`
-    /// (dirty ones keep their base's), and the projects that disable tsover.
-    /// Files whose text is the same as in `base`, the snapshot `snap`
-    /// updates, keep their rewrite.
-    #[allow(clippy::type_complexity)]
+    /// (dirty ones keep their base's), the projects that disable tsover, and
+    /// the files programs have in the stock library directory. Files whose
+    /// text is the same as in `base`, the snapshot `snap` updates, keep their
+    /// rewrite.
     pub(super) fn find_rewrites(
         &self,
         up: &dyn Upstream,
         snap: &Snap,
         base: Option<&Snap>,
-    ) -> Result<(HashMap<String, ProjectFiles>, HashSet<String>), RpcError> {
-        let mut files: HashMap<String, ProjectFiles> = HashMap::new();
+    ) -> Result<Found, RpcError> {
+        let mut found = Found::default();
         // Clean projects of one snapshot see the same text for a path.
         let mut by_key: HashMap<String, Option<Arc<PairedFile>>> = HashMap::new();
-        let mut disabled = HashSet::new();
         for project in snap.projects.iter().filter(|project| !project.dirty) {
             let names = json_result(up.call(
                 "getSourceFileNames",
@@ -214,18 +299,20 @@ impl Core {
                 .iter()
                 .any(|name| name.contains("tsover-runtime") && name.ends_with("/disable.d.ts"))
             {
-                disabled.insert(handle_key(&project.handle));
+                found.disabled.insert(handle_key(&project.handle));
             }
+            self.learn_lib_cut(up, snap.plain, &project.handle, &names)?;
             let mut own = ProjectFiles::new();
-            for name in names {
-                if !self.is_user_source(name) {
+            for &name in &names {
+                let key = Self::key_in(&lock(&self.state), name);
+                if self.is_stock_lib(name) {
+                    found.stock_named.insert(key);
                     continue;
                 }
-                let key = Self::key_in(&lock(&self.state), name);
                 let file = match by_key.get(&key) {
                     Some(file) => file.clone(),
                     None => {
-                        let file = self.rewrite(snap, base, &key, name);
+                        let file = self.rewrite(snap, base, &names, &key, name);
                         by_key.insert(key.clone(), file.clone());
                         file
                     }
@@ -235,32 +322,33 @@ impl Core {
                 }
             }
             if !own.is_empty() {
-                files.insert(handle_key(&project.handle), own);
+                found.files.insert(handle_key(&project.handle), own);
             }
         }
-        Ok((files, disabled))
+        Ok(found)
     }
 
-    /// The rewrite of one file, if it has an operator scope: `base`'s, if it
-    /// rewrote the same text under the same name.
+    /// The rewrite of one file of a program, if [`Self::transform_of`] says
+    /// it has one: `base`'s, if it rewrote the same text under the same name.
     fn rewrite(
         &self,
         snap: &Snap,
         base: Option<&Snap>,
+        program: &[&str],
         key: &str,
         name: &str,
     ) -> Option<Arc<PairedFile>> {
-        let text = self.text_of(&snap.fs, &snap.host, key, name)?;
-        if !transform::may_contain_scope(&text) {
+        if !self.is_user_source(name) {
             return None;
         }
+        let text = self.text_of(&snap.fs, &snap.host, key, name)?;
         let unchanged = base
             .and_then(|base| base.file(None, key))
             .filter(|file| file.original == *text && file.file_name == name);
         if let Some(file) = unchanged {
             return Some(file.clone());
         }
-        let transformed = transform::transform(&text, name, Mode::Check)?;
+        let transformed = self.transform_of(program, name, &text)?;
         Some(Arc::new(PairedFile {
             file_name: name.to_string(),
             original_offsets: Offsets::new(&text),
@@ -268,6 +356,20 @@ impl Core {
             original: text.to_string(),
             transformed,
         }))
+    }
+
+    /// Whether a file of a program is transformed for the checker, and how:
+    /// the one place that decides it. `program` is every file name of the
+    /// program `name` is in, so a decision can depend on the rest of it.
+    /// Today it only depends on the file's own text: files without an
+    /// operator scope stay as they are, and the rest are rewritten in
+    /// [`Mode::Check`].
+    fn transform_of(&self, program: &[&str], name: &str, text: &str) -> Option<Transformed> {
+        let _ = program;
+        if !self.is_user_source(name) || !transform::may_contain_scope(text) {
+            return None;
+        }
+        transform::transform(text, name, Mode::Check)
     }
 
     pub(super) fn clean_project_ids(snap: &Snap) -> Vec<Value> {
@@ -284,6 +386,7 @@ impl Core {
         &self,
         up: &dyn Upstream,
         snap: &mut Snap,
+        prepare: Option<Value>,
     ) -> Result<u64, RpcError> {
         let mut layer = Map::new();
         for (_, file) in snap.unique_files() {
@@ -298,6 +401,11 @@ impl Core {
         let ensure = Self::clean_project_ids(snap);
         if !ensure.is_empty() {
             changes["ensurePrograms"] = Value::Array(ensure);
+        }
+        // Auto-import indexes are prepared per snapshot: the checked one
+        // answers completions.
+        if let Some(prepare) = prepare.filter(|prepare| !prepare.is_null()) {
+            changes["prepareAutoImports"] = prepare;
         }
         // Projects keep their handles across updates of one snapshot.
         let (checked, _) = self.checked_update(up, snap, snap.plain, changes, HashMap::new())?;

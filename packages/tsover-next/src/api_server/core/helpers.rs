@@ -71,34 +71,107 @@ pub(super) fn asked_helper<'a>(method: &str, params: &'a Value) -> Option<&'a st
         .filter(|name| is_helper_name(name))
 }
 
+/// Every meaning a name can have: completions list values, types and
+/// namespaces.
+const ANY_MEANING: u64 = 111551 | 788968 | 1920;
+
 impl Core {
-    /// Whether a symbol is one of the helpers: named like one, and declared
-    /// in tsover's libs. A symbol without a file (a completion entry) goes
-    /// by its name.
+    /// Whether a symbol is one of the helpers: declared only in the part
+    /// tsover appended to `lib.es5.d.ts`. A symbol of the user's named like
+    /// one, or merged with one, is not.
     fn is_helper_symbol(&self, symbol: &Value) -> bool {
-        let named = symbol
-            .get("name")
-            .and_then(Value::as_str)
-            .is_some_and(is_helper_name);
-        let file = symbol
-            .pointer("/reference/file/fileName")
-            .and_then(Value::as_str);
-        named && file.is_none_or(|file| self.is_lib(file))
+        let Some(declarations) = symbol.get("declarations").and_then(Value::as_array) else {
+            return false;
+        };
+        !declarations.is_empty()
+            && declarations.iter().all(|declaration| {
+                declaration
+                    .as_str()
+                    .is_some_and(|handle| self.is_appended_node(handle))
+            })
     }
 
-    /// Drops the helpers from an answer of a method in [`SEES_GLOBALS`].
-    pub(super) fn hide_helpers(&self, method: &str, value: &mut Value) {
-        if !SEES_GLOBALS.contains(&method) {
-            return;
-        }
-        if let Some(entries) = value.get_mut("entries").and_then(Value::as_array_mut) {
-            entries.retain(|entry| !self.is_helper_symbol(entry));
+    /// Drops the helpers from an answer to `request`, a request to `method`:
+    /// an answer that is a helper becomes null, and lists of symbols or
+    /// completions lose them.
+    pub(super) fn hide_helpers(
+        &self,
+        up: &dyn Upstream,
+        method: &str,
+        request: &Value,
+        value: &mut Value,
+    ) -> Result<(), RpcError> {
+        if method == "getCompletionsAtPosition" {
+            return self.hide_helper_completions(up, request, value);
         }
         match value {
             Value::Array(items) => items.retain(|item| !self.is_helper_symbol(item)),
             Value::Object(_) if self.is_helper_symbol(value) => *value = Value::Null,
             _ => {}
         }
+        Ok(())
+    }
+
+    /// Completions of the helpers. An entry names its symbol only when the
+    /// client asks for symbols, which needs a snapshot prepared for
+    /// auto-imports; otherwise an entry named like a helper is one if it is
+    /// no import from a module and its name means the helper where the
+    /// completions are asked for, among the globals (a list that has
+    /// `globalThis`, which members of the user's objects do not).
+    fn hide_helper_completions(
+        &self,
+        up: &dyn Upstream,
+        request: &Value,
+        value: &mut Value,
+    ) -> Result<(), RpcError> {
+        let Some(entries) = value.get_mut("entries").and_then(Value::as_array_mut) else {
+            return Ok(());
+        };
+        let globals = entries.iter().any(|entry| entry["name"] == "globalThis");
+        let mut asked: Vec<String> = Vec::new();
+        for entry in entries.iter() {
+            let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
+            let imported = entry.get("source").is_some()
+                || entry.get("data").is_some()
+                || entry.pointer("/labelDetails/description").is_some();
+            if globals
+                && entry.get("symbol").is_none()
+                && !imported
+                && is_helper_name(name)
+                && !asked.iter().any(|known| known == name)
+            {
+                asked.push(name.to_string());
+            }
+        }
+        let mut helpers: HashSet<String> = HashSet::new();
+        if !asked.is_empty() {
+            let requests = asked
+                .iter()
+                .map(|name| {
+                    json!({ "method": "resolveName", "params": {
+                        "snapshot": request.get("snapshot"),
+                        "project": request.get("project"),
+                        "name": name,
+                        "meaning": ANY_MEANING,
+                        "file": request.get("file"),
+                        "position": request.get("position"),
+                    } })
+                })
+                .collect();
+            for (name, answer) in asked.iter().zip(batch_call(up, requests)?) {
+                if self.is_helper_symbol(&answer["result"]) {
+                    helpers.insert(name.clone());
+                }
+            }
+        }
+        entries.retain(|entry| match entry.get("symbol") {
+            Some(symbol) => !self.is_helper_symbol(symbol),
+            None => !entry
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| helpers.contains(name)),
+        });
+        Ok(())
     }
 
     /// The answer to a request about a helper's name as a property (see

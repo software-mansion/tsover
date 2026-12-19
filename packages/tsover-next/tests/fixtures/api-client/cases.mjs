@@ -970,6 +970,87 @@ const cases = {
     });
   },
 
+  // The stock lib.es5.d.ts as the client sees it, whatever tsover appends
+  // to it: its name, text and tree, nothing past its end, and the stock
+  // path only where the protocol carries paths.
+  async 'stock-lib'() {
+    const es5 = await run(async (snapshot, project) =>
+      (await project.program.getSourceFileNames()).find((n) => n.endsWith('lib.es5.d.ts')),
+    );
+    const onDisk = fs.readFileSync(es5, 'utf8');
+    const text = `'use tsover'; const x = 1; const z = x + null;\nexport const where = ${JSON.stringify(es5)};\n`;
+    const read = [];
+    const fs_ = callbacks({ readFile: (name) => (read.push(name), serverFS.useOS) });
+    const seen = await run(
+      async (snapshot, project) => {
+        const { program, checker } = project;
+        const tree = await program.getSourceFile(es5);
+        const eof = tree.endOfFileToken;
+        const end = tree.text.length;
+        const past = [];
+        for (const position of [end - 1, end, end + 3]) {
+          past.push([
+            await typeText(checker, await checker.getTypeAtPosition(es5, position)),
+            (await checker.getSymbolAtPosition(es5, position))?.name ?? null,
+          ]);
+        }
+        const user = await program.getSourceFile(file);
+        const binary = nodes(user, BINARY)[0];
+        const found = await project.languageService.getReferencedSymbolsForNode(
+          binary.right,
+          binary.right.end - 1,
+        );
+        // In the library: inside its stock text, past it; elsewhere.
+        const references = [0, 0, 0];
+        for (const handle of found.flatMap((symbol) => symbol.references)) {
+          const node = await handle.resolve(project);
+          const inLib = same(node.getSourceFile().fileName, es5);
+          references[inLib ? (node.end <= end ? 0 : 1) : 2] += 1;
+        }
+        const array = await checker.resolveName('Array', SymbolFlags.Value);
+        const declarations = [];
+        for (const handle of array.declarations) {
+          const node = await handle.resolve(project);
+          declarations.push([same(node.getSourceFile().fileName, es5), node.kind, node.pos]);
+        }
+        const uri = pathToFileURL(es5).href;
+        const byUri = [];
+        for (const id of [{ uri }, { uri: uri.replace('/lib.es5', '/%6cib.es5') }]) {
+          byUri.push([
+            Boolean(await program.getSourceFile(id)),
+            (await program.getSourceFileMetadata(id))?.isDefaultLibrary,
+          ]);
+        }
+        const emitted = [...(await program.emitToString()).outputFiles.values()][0].text;
+        return {
+          tree: [
+            same(tree.fileName, es5),
+            tree.text === onDisk,
+            nodes(tree).length,
+            [eof.pos, eof.end],
+            tree.statements.length,
+          ],
+          past,
+          references,
+          declarations,
+          byUri,
+          literal: [user.text === text, emitted.includes(es5)],
+          read: read.filter((name) => name.endsWith('lib.es5.d.ts')).map((name) => same(name, es5)),
+        };
+      },
+      { text, api: { fs: fs_ } },
+    );
+    // The library listed as a root, without the default ones.
+    seen.root = await run(
+      async (snapshot, project) => {
+        const tree = await project.program.getSourceFile(es5);
+        return tree ? [same(tree.fileName, es5), tree.text === onDisk] : null;
+      },
+      { text: PLAIN, options: { noLib: true }, more: { [es5]: onDisk } },
+    );
+    return seen;
+  },
+
   // Frames, ids and keys the client libraries never send, on the async protocol.
   async frames() {
     fs.writeFileSync(config, JSON.stringify({ files: ['a.ts'] }));
@@ -997,6 +1078,286 @@ const cases = {
     result.escaped = Buffer.from(tree?.result?.data ?? '', 'base64').includes('__tsover_add');
     await server.close();
     return result;
+  },
+
+  // Trees the client keeps using after the snapshot it got them from is
+  // released: a child that left the file alone, a child whose program was
+  // not rebuilt, and projects that take turns being rebuilt.
+  async 'release-parent'() {
+    const text = "'use tsover'; let a = 1; export const z = a + 2;\n";
+    const typeOfSum = async (project) => {
+      const sourceFile = await project.program.getSourceFile(file);
+      return attempt(async () =>
+        typeText(
+          project.checker,
+          await project.checker.getTypeAtLocation(nodes(sourceFile, BINARY)[0]),
+        ),
+      );
+    };
+    const seen = {};
+    for (const [label, changes] of [
+      ['other file', { ...layer({ [other]: 'export const y = 2;' }), ensurePrograms: true }],
+      ['dirty', { ...layer({ [file]: `${text}// changed\n` }), ensurePrograms: [] }],
+    ]) {
+      seen[label] = await run(
+        async (snapshot, project) => {
+          await typeOfSum(project);
+          const next = await snapshot.update(changes);
+          await snapshot.dispose();
+          const child = next.getProjects()[0];
+          return [child.dirty, await typeOfSum(child)];
+        },
+        { text, more: { [other]: 'export const y = 1;' } },
+      );
+    }
+    seen.alternating = await run(
+      async (snapshot, project, api, files) => {
+        const settings = { ...JSON.parse(files[config]) };
+        settings.compilerOptions = { ...settings.compilerOptions, strict: false };
+        let current = await snapshot.update({
+          ...layer({ [second]: JSON.stringify(settings) }),
+          openProjects: [second],
+          ensurePrograms: true,
+        });
+        const rows = [];
+        for (let round = 0; round < 4; round++) {
+          const row = [];
+          for (const each of current.getProjects()) row.push([each.dirty, await typeOfSum(each)]);
+          rows.push(row);
+          const next = await current.update({
+            ...layer({ [file]: `// ${round}\n${text}` }),
+            ensurePrograms: [current.getProjects()[round % 2].id],
+          });
+          await current.dispose();
+          current = next;
+        }
+        return rows;
+      },
+      { text },
+    );
+    return seen;
+  },
+
+  // Completions with symbols from a snapshot prepared for auto-imports.
+  async 'prepared-completions'() {
+    const text = "'use tsover'; export const a = 1; const z = a + 2;\na";
+    return run(
+      async (snapshot, { languageService }) => {
+        const seen = [];
+        for (const includeSymbol of [true, false]) {
+          const completions = await attempt(() =>
+            languageService.getCompletionsAtPosition(file, text.length, { includeSymbol }),
+          );
+          seen.push(
+            completions?.error ??
+              completions?.entries
+                .filter((entry) => entry.name === 'a')
+                .map((entry) => [entry.name, entry.symbol?.name ?? null]),
+          );
+        }
+        return seen;
+      },
+      { text, extra: { prepareAutoImports: file } },
+    );
+  },
+
+  // What every position of operator expressions answers: operands, their
+  // ends, the operator, parentheses, space and comments around them.
+  async 'operator-positions'() {
+    const text =
+      "'use tsover';\ndeclare function f(): number;\nlet y = 2;\n" +
+      'export const s = (y += 1) + f() * (y - f()) /* c */ + -y;\n' +
+      'export const t = `${y + 1}` + (y);\n';
+    return run(
+      async (snapshot, { checker }) => {
+        const positions = Array.from({ length: text.length + 1 }, (_, i) => i);
+        const types = await checker.getTypeAtPosition(file, positions);
+        const symbols = await checker.getSymbolAtPosition(file, positions);
+        const seen = [];
+        for (const position of positions) {
+          seen.push([
+            position,
+            await typeText(checker, types[position]),
+            symbols[position]?.name ?? null,
+          ]);
+        }
+        return seen;
+      },
+      { text },
+    );
+  },
+
+  // Calls of a function among operands, which the rewrite copies.
+  async 'copied-usages'() {
+    const text =
+      "'use tsover';\nexport function g(n: number) { return n; }\n" +
+      'let t = g(1) + g(2) * g(3);\nt += g(4) + t;\nexport const u = (t -= 1) * t;\nexport { t };\n';
+    return run(
+      async (snapshot, { program, languageService }) => {
+        const sourceFile = await program.getSourceFile(file);
+        const seen = [];
+        // The function, and the variable its results go to.
+        for (const declaration of [nodes(sourceFile, 263)[0], nodes(sourceFile, 261)[0]]) {
+          const usages = await languageService.getSignatureUsage(declaration);
+          seen.push(
+            usages.map((usage) => [usage.name.index, usage.name.kind, usage.call?.index ?? null]),
+          );
+        }
+        return seen;
+      },
+      { text },
+    );
+  },
+
+  // The target of a compound assignment, narrowed where it is read.
+  async 'compound-read'() {
+    const text =
+      "'use tsover';\nlet x: number | string = 1;\nif (typeof x === 'number') x += 1;\n" +
+      'const o = { p: 1 as number | undefined };\nif (o.p !== undefined) o.p *= 2;\nexport { x, o };\n';
+    return run(
+      async (snapshot, { program, checker }) => {
+        const sourceFile = await program.getSourceFile(file);
+        const targets = nodes(sourceFile).filter(
+          (node) =>
+            (node.pos === text.indexOf(' x +=') || node.pos === text.indexOf(' o.p *=')) &&
+            node.kind !== BINARY,
+        );
+        const seen = [];
+        for (const node of [...targets, ...targets.flatMap((target) => nodes(target))]) {
+          const symbol = await checker.getSymbolAtLocation(node);
+          seen.push([
+            node.kind,
+            node.pos,
+            await typeText(checker, await checker.getTypeAtLocation(node)),
+            symbol
+              ? await typeText(checker, await checker.getTypeOfSymbolAtLocation(symbol, node))
+              : null,
+            await typeText(checker, (await checker.getTypeAtPosition(file, [node.end - 1]))[0]),
+          ]);
+        }
+        return seen;
+      },
+      { text },
+    );
+  },
+
+  // Names looked up from an operator token: those of its expression.
+  async 'operator-token-scope'() {
+    const text = "'use tsover';\nexport function f(a: number) { const b = 2; return a + b; }\n";
+    return run(
+      async (snapshot, { program, checker }) => {
+        const sourceFile = await program.getSourceFile(file);
+        const token = nodes(sourceFile, BINARY)[0].operatorToken;
+        const local = (list) =>
+          list
+            .filter((symbol) => symbol.declarations.some((d) => base(d.path ?? '') === 'a.ts'))
+            .map((symbol) => symbol.name)
+            .sort();
+        return [
+          token.kind,
+          (await checker.resolveName('b', SymbolFlags.Value, token))?.name ?? null,
+          local(await checker.getSymbolsInScope(token, SymbolFlags.Value)),
+        ];
+      },
+      { text },
+    );
+  },
+
+  // The user's own names that are spelled like a helper.
+  async 'own-helper-names'() {
+    const text =
+      "'use tsover';\nimport * as rt from 'tsover-runtime';\n" +
+      'export function k(__tsover_add: number) { return __tsover_add + 1; }\nexport const q = rt.';
+    return run(
+      async (snapshot, { checker, languageService }) => {
+        const inBody = text.indexOf('return') + 'return '.length;
+        const at = { document: file, position: inBody };
+        const resolved = await checker.resolveName('__tsover_add', SymbolFlags.Value, at);
+        // The runtime's exports of the other helpers' names are no
+        // completions with tsover (see the sweep's `isShadowedImport`).
+        const completed = async (position) =>
+          ((await languageService.getCompletionsAtPosition(file, position))?.entries ?? [])
+            .map((entry) => entry.name)
+            .filter((name) => name === '__tsover_add');
+        return [
+          resolved?.name ?? null,
+          (await checker.getSymbolsInScope(at, SymbolFlags.Value))
+            .filter((symbol) => symbol.name.startsWith('__tsover'))
+            .map((symbol) => symbol.name),
+          await completed(inBody),
+          await completed(text.length),
+        ];
+      },
+      { text },
+    );
+  },
+
+  // The signature of an operator expression, which is a call in the rewrite.
+  async 'operator-signature'() {
+    const text =
+      "'use tsover';\nlet y = 1;\nexport const z = y + 2;\nexport const same = y === 1;\n";
+    return run(
+      async (snapshot, { program, checker }) => {
+        const sourceFile = await program.getSourceFile(file);
+        const binary = nodes(sourceFile, BINARY)[0];
+        const describe = async (signature) =>
+          signature && [
+            await checker.signatureToString(signature),
+            signature.declaration?.kind ?? null,
+            signature.parameters.length,
+            await typeText(checker, await checker.getReturnTypeOfSignature(signature)),
+          ];
+        return [
+          await describe(await checker.getResolvedSignature(binary)),
+          await describe(await checker.getSignatureFromDeclaration(binary)),
+          await typeText(checker, await checker.getContextualTypeForArgumentAtIndex(binary, 0)),
+        ];
+      },
+      { text },
+    );
+  },
+
+  // A helper the user names through `globalThis`, which has none.
+  async 'written-helper'() {
+    const text =
+      "'use tsover';\nexport const h = globalThis.__tsover_add;\nexport const s = h + 1;\n";
+    return run(
+      async (snapshot, { program, checker }) => {
+        const sourceFile = await program.getSourceFile(file);
+        const access = nodes(sourceFile, 212)[0];
+        return [
+          (await checker.getSymbolAtLocation(access))?.name ?? null,
+          (await checker.getSymbolAtLocation(access.name))?.name ?? null,
+          (await checker.getSymbolAtPosition(file, text.indexOf('__tsover_add')))?.name ?? null,
+        ];
+      },
+      { text },
+    );
+  },
+
+  // Contextual types in and around operator expressions.
+  async 'operand-context'() {
+    const text =
+      "'use tsover';\nlet y = 1;\nexport const z = y + 2 * (y || 3) - (y ? 4 : y) + (y && 5) + (y ?? 6)!;\n" +
+      'export const w: number = y + 1;\nexport const v: number = (y || 7);\n' +
+      // What functions among operands return.
+      'export const q = ({ a: 1, m() { return 2; } }).a + (async () => y)() + ((): number => 3)();\n' +
+      'export const r = (() => { return 5; })() + (function () { return 6; })() + (() => 1);\n';
+    return run(
+      async (snapshot, { program, checker }) => {
+        const sourceFile = await program.getSourceFile(file);
+        const seen = [];
+        for (const node of nodes(sourceFile)) {
+          seen.push([
+            node.kind,
+            node.pos,
+            await typeText(checker, await checker.getContextualType(node)),
+          ]);
+        }
+        return seen;
+      },
+      { text },
+    );
   },
 };
 

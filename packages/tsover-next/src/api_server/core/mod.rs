@@ -23,12 +23,14 @@ use std::time::SystemTime;
 use serde_json::{json, Map, Value};
 
 use super::encoded::{self, Decoded, Offsets, Pairing};
-use super::lib_paths::LibPaths;
 use super::wire;
 
 mod files;
 mod helpers;
+mod library;
+mod libs;
 mod nodes;
+mod operators;
 mod output;
 mod paths;
 mod snapshots;
@@ -170,8 +172,8 @@ fn response_handle_keys(method: &str) -> (&'static [&'static str], bool) {
 }
 
 /// Queries about positions, and the queries about nodes that answer them for
-/// positions that have no place in the rewrite (see
-/// [`PairedFile::inside_operator`]).
+/// positions in rewritten operator expressions (see
+/// [`PairedFile::in_rewrite`]).
 const POSITION_QUERIES: &[(&str, &str)] = &[
     ("getTypeAtPosition", "getTypeAtLocation"),
     ("getSymbolAtPosition", "getSymbolAtLocation"),
@@ -391,38 +393,45 @@ impl PairedFile {
         self.original_offsets.to_utf16(offset)
     }
 
-    /// Where a UTF-16 position in the user's text falls in a rewritten
-    /// operator expression, if it is not inside one of its operands. Those
-    /// positions have no place in the rewrite that answers like the
-    /// user's text: the stock checker reads the space and comments around
-    /// the operator as the whole expression, and the operator as a token.
-    /// A position where the left operand ends still touches that operand.
-    fn inside_operator(&self, position: u32) -> Option<Inside<'_>> {
+    /// The UTF-8 offset of a UTF-16 position in the user's text, if it is
+    /// in a rewritten operator expression or at one of its ends. The rewrite
+    /// has no position there that answers like the user's text: what the
+    /// stock checker answers about is found in the user's tree (see
+    /// [`FilePair::touching`]).
+    fn in_rewrite(&self, position: u32) -> Option<u32> {
         let at = self.original_offsets.to_utf8(position);
-        let rewrite = self
-            .transformed
+        self.transformed
             .rewrites
             .iter()
-            .filter(|rewrite| rewrite.site.expression.contains(&at))
-            .min_by_key(|rewrite| rewrite.site.expression.len())?;
-        let site = &rewrite.site;
-        if at <= site.left.end || at >= site.right.start {
-            return None;
-        }
-        Some(if site.token.contains(&at) {
-            Inside::Token
-        } else {
-            Inside::Between(rewrite)
-        })
+            .any(|rewrite| rewrite.site.expression.start <= at && at <= rewrite.site.expression.end)
+            .then_some(at)
     }
-}
 
-/// A position in a rewritten operator expression that is in neither operand.
-enum Inside<'a> {
-    /// On the operator.
-    Token,
-    /// In the space or comments around it.
-    Between(&'a Rewrite),
+    /// Whether completions at the UTF-8 offset `at` list members: the word
+    /// being typed there follows a `.`.
+    fn completes_members(&self, at: u32) -> bool {
+        let before = &self.original.as_bytes()[..at as usize];
+        let word = before
+            .iter()
+            .rev()
+            .take_while(|byte| operators::is_word(**byte))
+            .count();
+        let rest = &before[..before.len() - word];
+        rest.iter()
+            .rev()
+            .find(|byte| !byte.is_ascii_whitespace())
+            .is_some_and(|byte| *byte == b'.')
+    }
+
+    /// Whether completions at a UTF-16 position come from the plain
+    /// snapshot: in a rewritten operator expression, where the rewrite would
+    /// give an operand the contextual type of a helper's parameter, which
+    /// the stock checker does not, unless they list members, whose types
+    /// may be those of overloaded operators.
+    fn completes_from_user_text(&self, position: u32) -> bool {
+        self.in_rewrite(position)
+            .is_some_and(|at| !self.completes_members(at))
+    }
 }
 
 /// The rewritten files of one project, by path key.
@@ -453,6 +462,9 @@ struct Snap {
     /// The paired trees requests about this snapshot used, kept alive as
     /// long as it is (see [`State::pairs`]).
     used: Mutex<Vec<Arc<FilePair>>>,
+    /// Files its programs have in the stock library directory (libraries
+    /// listed as roots), by path key.
+    stock_named: HashSet<String>,
 }
 
 impl Snap {
@@ -517,6 +529,8 @@ struct State {
     callback_files: HashMap<String, Option<Arc<str>>>,
     pages: HashMap<String, VecDeque<Value>>,
     next_token: u64,
+    /// The trees of `lib.es5.d.ts` the client may know.
+    lib_trees: library::LibTrees,
 }
 
 impl State {
@@ -532,6 +546,7 @@ impl State {
             callback_files: HashMap::new(),
             pages: HashMap::new(),
             next_token: 0,
+            lib_trees: library::LibTrees::default(),
         }
     }
 }
@@ -542,8 +557,8 @@ pub struct Core {
     /// The lib directory of the compiler the overlay was made from, which is
     /// the one clients know.
     stock_lib_dir: Option<String>,
-    /// Between the two lib directories, in messages.
-    lib_paths: Option<LibPaths>,
+    /// The libraries as the client sees them (see [`library`]).
+    libraries: Option<library::Libraries>,
     writer: Writer,
     state: Mutex<State>,
 }
@@ -765,33 +780,15 @@ impl Core {
         case_sensitive: bool,
         writer: Writer,
     ) -> Self {
-        let lib_paths = stock_lib_dir
+        let libraries = stock_lib_dir
             .as_deref()
-            .and_then(|stock| LibPaths::new(&lib_dir, stock));
+            .and_then(|stock| library::Libraries::new(&lib_dir, stock, case_sensitive));
         Self {
             lib_dir,
             stock_lib_dir,
-            lib_paths,
+            libraries,
             writer,
             state: Mutex::new(State::new(cwd, case_sensitive)),
-        }
-    }
-
-    /// A message of the server's (an answer, not a callback) as the client
-    /// sees it: with the stock lib directory (see [`LibPaths`]).
-    pub fn client_view<'a>(&self, json: &'a [u8]) -> Cow<'a, [u8]> {
-        match &self.lib_paths {
-            Some(paths) => paths.to_client(json),
-            None => Cow::Borrowed(json),
-        }
-    }
-
-    /// A request of the client's as the server sees it: with tsover's lib
-    /// directory.
-    pub fn server_view<'a>(&self, json: &'a [u8]) -> Cow<'a, [u8]> {
-        match &self.lib_paths {
-            Some(paths) => paths.to_server(json),
-            None => Cow::Borrowed(json),
         }
     }
 
@@ -879,6 +876,7 @@ impl Core {
                 return if any { Route::Handle } else { Route::Pass };
             }
             _ if SEES_GLOBALS.contains(&method) => return Route::Handle,
+            _ if self.asks_for_lib_tree(method, params) => return Route::Handle,
             _ if helpers::asked_helper(method, params).is_some() => return Route::Handle,
             _ => {}
         }
@@ -985,7 +983,9 @@ impl Core {
                 Payload::Json(value)
                     if !fix.is_none() || SEES_GLOBALS.contains(&method.as_str()) =>
                 {
-                    Ok(Payload::Json(self.finish(up, &method, &fix, value)?))
+                    Ok(Payload::Json(
+                        self.finish(up, &method, &params, &fix, value)?,
+                    ))
                 }
                 result => Ok(result),
             },
@@ -1021,25 +1021,8 @@ impl Core {
                 .iter()
                 .map(|(method, params, _)| json!({ "method": method, "params": params }))
                 .collect();
-            let mut page = json_result(up.call("batchRequests", &json!({ "requests": requests }))?);
-            let mut results: Vec<Value> = page
-                .get_mut("responses")
-                .and_then(Value::as_array_mut)
-                .map(std::mem::take)
-                .unwrap_or_default();
-            while let Some(token) = continuation_token(&page).map(str::to_string) {
-                page = json_result(up.call(
-                    "batchRequests",
-                    &json!({ "requests": [], "continuationToken": token }),
-                )?);
-                results.extend(
-                    page.get_mut("responses")
-                        .and_then(Value::as_array_mut)
-                        .map(std::mem::take)
-                        .unwrap_or_default(),
-                );
-            }
-            for ((method, _, fix), mut result) in run.drain(..).zip(results) {
+            let results = batch_call(up, requests)?;
+            for ((method, params, fix), mut result) in run.drain(..).zip(results) {
                 let failed = result
                     .get("error")
                     .and_then(Value::as_str)
@@ -1050,7 +1033,7 @@ impl Core {
                         .get_mut("result")
                         .map(Value::take)
                         .unwrap_or(Value::Null);
-                    match self.finish(up, &method, &fix, value) {
+                    match self.finish(up, &method, &params, &fix, value) {
                         Ok(value) => result["result"] = value,
                         Err(error) => result = error_response(&method, error),
                     }
@@ -1288,6 +1271,12 @@ impl Core {
     }
 
     fn plan(&self, up: &dyn Upstream, method: &str, mut params: Value) -> Result<Plan, RpcError> {
+        if self.asks_for_lib_tree(method, &params) {
+            return Ok(Plan::Answer {
+                method: method.to_string(),
+                value: self.lib_tree(up, method, &params)?.into_json(),
+            });
+        }
         if let Some(value) = self.hidden_property(up, method, &params)? {
             return Ok(Plan::Answer {
                 method: method.to_string(),
@@ -1302,6 +1291,12 @@ impl Core {
             });
         };
         let project = params.get("project").cloned();
+        if let Some(value) = self.operator_answer(up, &snap, project.as_ref(), method, &params)? {
+            return Ok(Plan::Answer {
+                method: method.to_string(),
+                value,
+            });
+        }
         let forward = |mut params: Value, fix: Fix| {
             Self::to_checked(&snap, &mut params);
             Plan::Forward {
@@ -1314,13 +1309,13 @@ impl Core {
         let custom = match method {
             "getSourceFile" => file.is_some(),
             "emit" | "emitToString" | "getJavaScriptEmit" | "getDeclarationEmit" => true,
-            // Positions in a rewritten operator expression outside its
-            // operands, which are answered through nodes.
+            // Positions in a rewritten operator expression, which are
+            // answered through nodes.
             _ if POSITION_QUERIES.iter().any(|(name, _)| *name == method) => {
                 file.as_ref().is_some_and(|file| {
                     Self::positions_of(&params)
                         .iter()
-                        .any(|position| file.inside_operator(*position).is_some())
+                        .any(|position| file.in_rewrite(*position).is_some())
                 })
             }
             _ => false,
@@ -1334,6 +1329,20 @@ impl Core {
         }
         if method == "getSourceFile" {
             return Ok(forward(params, Fix::None));
+        }
+        if method == "getCompletionsAtPosition" && params.get("includeSymbol") != Some(&json!(true))
+        {
+            let position = params.get("position").and_then(Value::as_u64);
+            if let (Some(file), Some(position)) = (&file, position) {
+                if file.completes_from_user_text(position as u32) {
+                    params["snapshot"] = json!(snap.plain);
+                    return Ok(Plan::Forward {
+                        method: method.to_string(),
+                        params,
+                        fix: Fix::None,
+                    });
+                }
+            }
         }
 
         // Positions in a rewritten file.
@@ -1368,7 +1377,7 @@ impl Core {
                     }
                 }
             }
-            self.translate_request(up, &snap, project.as_ref(), &mut params)?;
+            self.translate_request(up, &snap, project.as_ref(), method, &mut params)?;
         }
 
         let fix = if DIAGNOSTIC_METHODS.contains(&method) {
@@ -1399,10 +1408,13 @@ impl Core {
         }
     }
 
+    /// The answer to `request`, a request to `method` as it was forwarded,
+    /// as the client sees it.
     fn finish(
         &self,
         up: &dyn Upstream,
         method: &str,
+        request: &Value,
         fix: &Fix,
         value: Value,
     ) -> Result<Value, RpcError> {
@@ -1454,8 +1466,29 @@ impl Core {
         if let Some(snap) = fix.snap() {
             Self::from_checked(snap, &mut value);
         }
-        self.hide_helpers(method, &mut value);
+        self.hide_helpers(up, method, request, &mut value)?;
         Ok(value)
+    }
+}
+
+/// The answers to `requests`, sent as one batch, with every page of it.
+fn batch_call(up: &dyn Upstream, requests: Vec<Value>) -> Result<Vec<Value>, RpcError> {
+    let mut page = json_result(up.call("batchRequests", &json!({ "requests": requests }))?);
+    let mut results: Vec<Value> = Vec::new();
+    loop {
+        results.extend(
+            page.get_mut("responses")
+                .and_then(Value::as_array_mut)
+                .map(std::mem::take)
+                .unwrap_or_default(),
+        );
+        let Some(token) = continuation_token(&page).map(str::to_string) else {
+            return Ok(results);
+        };
+        page = json_result(up.call(
+            "batchRequests",
+            &json!({ "requests": [], "continuationToken": token }),
+        )?);
     }
 }
 
@@ -1553,40 +1586,24 @@ mod tests {
     }
 
     #[test]
-    fn helpers_are_hidden_from_lists_of_names() {
+    fn names_alone_hide_nothing() {
+        // Helpers are told by where they are declared: a symbol of the
+        // user's named like one stays.
         let core = Core::new("/lib".into(), None, "/w".into(), true, Writer::Disk);
-        let mut completions = json!({ "entries": [
-            { "name": "__tsover_add" },
-            { "name": "__tsoverUser" },
-            { "name": "x" },
-        ] });
-        core.hide_helpers("getCompletionsAtPosition", &mut completions);
-        assert_eq!(
-            completions,
-            json!({ "entries": [{ "name": "__tsoverUser" }, { "name": "x" }] })
-        );
-        let lib = json!({ "file": { "fileName": "/lib/lib.es5.d.ts" } });
-        let user = json!({ "file": { "fileName": "/w/a.ts" } });
+        let (_, upstream) = scripted();
+        let user = "3.262.#9./w/a.ts";
         let mut symbols = json!([
-            { "name": "___tsover_add", "reference": lib },
-            { "name": "___tsover__enabled", "reference": lib },
-            { "name": "__tsover", "reference": lib },
-            { "name": "___tsover_add", "reference": user },
-            { "name": "___tsoverUser", "reference": lib },
-            { "name": "y", "reference": lib },
+            { "name": "___tsover_add", "declarations": [user] },
+            { "name": "y", "declarations": [] },
         ]);
-        core.hide_helpers("getExportsOfSymbol", &mut symbols);
-        assert_eq!(
-            symbols,
-            json!([
-                { "name": "___tsover_add", "reference": user },
-                { "name": "___tsoverUser", "reference": lib },
-                { "name": "y", "reference": lib },
-            ])
-        );
-        let mut single = json!({ "name": "___tsover_mod", "reference": lib });
-        core.hide_helpers("resolveName", &mut single);
-        assert_eq!(single, Value::Null);
+        let before = symbols.clone();
+        core.hide_helpers(&upstream, "getExportsOfSymbol", &Value::Null, &mut symbols)
+            .unwrap();
+        assert_eq!(symbols, before);
+        let mut single = json!({ "name": "___tsover_mod", "declarations": [user] });
+        core.hide_helpers(&upstream, "resolveName", &Value::Null, &mut single)
+            .unwrap();
+        assert_eq!(single["name"], "___tsover_mod");
     }
 
     #[test]

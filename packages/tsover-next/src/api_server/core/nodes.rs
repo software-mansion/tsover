@@ -5,6 +5,7 @@
 //! a pair is reused for as long as the server keeps both trees (see
 //! [`State::pairs`]).
 
+use super::operators::Role;
 use super::*;
 
 /// The file IDs a request names: in node handles, and in source file
@@ -63,6 +64,29 @@ fn answered_tree_ids(value: &Value, keys: HandleKeys) -> Vec<(u64, Option<String
     }
     walk(value, &mut add);
     found
+}
+
+/// Drops the usages of a signature whose name or call is a copy the rewrite
+/// made (an operand appears more than once in the call that replaces its
+/// operator) or a call it added.
+fn drop_copied_usages(value: &mut Value, by_rewritten: &HashMap<u64, Arc<FilePair>>) {
+    let Value::Array(usages) = value else {
+        return;
+    };
+    usages.retain(|usage| {
+        ["name", "call"].iter().all(|key| {
+            let Some(handle) = usage
+                .get(*key)
+                .and_then(Value::as_str)
+                .and_then(parse_handle)
+            else {
+                return true;
+            };
+            by_rewritten
+                .get(&handle.file)
+                .is_none_or(|pair| pair.pairing.is_first_copy(handle.index))
+        })
+    });
 }
 
 impl Core {
@@ -299,15 +323,15 @@ impl Core {
         }
     }
 
-    /// User trees to rewritten trees, in a request. A token the rewrite
-    /// replaced stands for the rewritten tree's end-of-file token, which the
-    /// checker answers about as it does about any token: no symbol, and the
-    /// error type.
+    /// User trees to rewritten trees, in a request to `method`. What a node
+    /// stands for depends on what the request asks about it (see
+    /// [`operators::role`]).
     pub(super) fn translate_request(
         &self,
         up: &dyn Upstream,
         snap: &Snap,
         project: Option<&Value>,
+        method: &str,
         params: &mut Value,
     ) -> Result<(), RpcError> {
         let mut by_original: HashMap<u64, Arc<FilePair>> = HashMap::new();
@@ -319,23 +343,26 @@ impl Core {
         if by_original.is_empty() {
             return Ok(());
         }
-        fn counterpart(pair: &FilePair, index: u32, text: &str) -> Result<u32, RpcError> {
-            if let Some(index) = pair.pairing.rewritten_of(index) {
-                return Ok(index);
-            }
-            let token = pair
-                .user
-                .tree
-                .nodes
-                .get(index as usize)
-                .is_some_and(|node| encoded::is_token(node.kind));
-            match (token, pair.rewritten.end_of_file()) {
-                (true, Some(end)) => Ok(end),
-                _ => Err(no_counterpart(text)),
-            }
+        fn counterpart(
+            pair: &FilePair,
+            index: u32,
+            role: Role,
+            text: &str,
+        ) -> Result<u32, RpcError> {
+            pair.counterpart(index, role).ok_or_else(|| {
+                if role == Role::Signature && pair.rewrite_of(index).is_some() {
+                    RpcError::new(format!(
+                        "tsover: the signature of operator expression {text} is the checker's unknown signature, \
+                         which tsover asks for at another binary expression of the file, and the file has none."
+                    ))
+                } else {
+                    no_counterpart(text)
+                }
+            })
         }
         fn handle(
             text: &mut String,
+            role: Role,
             by_original: &HashMap<u64, Arc<FilePair>>,
         ) -> Result<(), RpcError> {
             let Some(parsed) = parse_handle(text) else {
@@ -344,7 +371,7 @@ impl Core {
             let Some(pair) = by_original.get(&parsed.file) else {
                 return Ok(());
             };
-            let index = counterpart(pair, parsed.index, text)?;
+            let index = counterpart(pair, parsed.index, role, text)?;
             let id = pair.rewritten.node_id;
             *text = match (parsed.kind, parsed.path) {
                 (Some(_), Some(path)) => {
@@ -357,12 +384,13 @@ impl Core {
         }
         fn walk(
             value: &mut Value,
+            method: &str,
             by_original: &HashMap<u64, Arc<FilePair>>,
         ) -> Result<(), RpcError> {
             match value {
                 Value::Array(items) => {
                     for item in items {
-                        walk(item, by_original)?;
+                        walk(item, method, by_original)?;
                     }
                 }
                 Value::Object(object) => {
@@ -388,32 +416,33 @@ impl Core {
                             .and_then(|id| id.parse::<u64>().ok());
                         if let Some(pair) = id.and_then(|id| by_original.get(&id)) {
                             let text = format!("{index}.#{}", pair.user.tree.node_id);
-                            let mapped = counterpart(pair, index as u32, &text)?;
+                            let mapped = counterpart(pair, index as u32, Role::Node, &text)?;
                             object.insert("index".into(), json!(mapped));
                         }
                     }
                     for (key, item) in object.iter_mut() {
                         if HandleKeys::REQUEST.contains(key) {
+                            let role = operators::role(method, key);
                             match item {
-                                Value::String(text) => handle(text, by_original)?,
+                                Value::String(text) => handle(text, role, by_original)?,
                                 Value::Array(items) => {
                                     for item in items {
                                         if let Value::String(text) = item {
-                                            handle(text, by_original)?;
+                                            handle(text, role, by_original)?;
                                         }
                                     }
                                 }
                                 _ => {}
                             }
                         }
-                        walk(item, by_original)?;
+                        walk(item, method, by_original)?;
                     }
                 }
                 _ => {}
             }
             Ok(())
         }
-        walk(params, &by_original)
+        walk(params, method, &by_original)
     }
 
     /// Rewritten trees to user trees, in the answer to `method`.
@@ -526,29 +555,16 @@ impl Core {
         if keys.whole {
             handles(value, &by_rewritten);
         }
+        if method == "getSignatureUsages" {
+            drop_copied_usages(value, &by_rewritten);
+        }
         walk(value, keys, &by_rewritten);
-        Ok(())
-    }
-
-    /// The handle in the rewritten tree that answers for a position
-    /// [`PairedFile::inside_operator`] places in an operator expression: the
-    /// counterpart of the whole expression, or of the operator token.
-    pub(super) fn node_for_position(pair: &FilePair, inside: &Inside) -> Option<String> {
-        let index = match inside {
-            // Like a token node in a request (see `translate_request`).
-            Inside::Token => pair.rewritten.end_of_file()?,
-            Inside::Between(rewrite) => {
-                let file = &pair.user.file;
-                let expression = &rewrite.site.expression;
-                let user = pair.user.tree.find(
-                    &file.original_offsets,
-                    expression.start,
-                    expression.end,
-                    encoded::KIND_BINARY_EXPRESSION,
-                )?;
-                pair.pairing.rewritten_of(user)?
+        if method == "getSignatureUsages" {
+            if let Value::Array(usages) = value {
+                let mut seen = HashSet::new();
+                usages.retain(|usage| seen.insert(usage.to_string()));
             }
-        };
-        Some(format!("{index}.#{}", pair.rewritten.node_id))
+        }
+        Ok(())
     }
 }
