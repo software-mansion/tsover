@@ -709,17 +709,19 @@ fn declarations_match_what_the_modules_export() {
 import esbuild from 'tsover/plugin/esbuild';
 import webpack from 'tsover/plugin/webpack';
 import type { TsOverPluginOptions } from 'tsover/plugin/options';
+import { esbuildPlugin, unplugin, unpluginFactory, vitePlugin } from 'tsover/plugin';
 import { tsoverVersion, version } from 'typescript';
 
-// `tsover/plugin` exports this type too, but also unplugin itself, whose
-// declarations need every bundler's.
+// The aggregate entry, whose declarations must not take in unplugin's: they
+// need every bundler's, `@farmfe/core` and `unloader` among them.
+const all = [esbuildPlugin(), vitePlugin(), unplugin.rollup(), unplugin.webpack(), typeof unpluginFactory];
 const options: TsOverPluginOptions = { include: 'src/**/*.ts' };
 const same: Parameters<typeof vite>[0] = options;
 // One plugin, not an array: assignable to a bundler's plugin type.
 const plugin: { name: string } = vite(options);
 const setup: (build: { onLoad(): void }) => void | Promise<void> = esbuild().setup;
 const apply: (compiler: { hooks: object }) => void = webpack().apply;
-export const used: string[] = [plugin.name, typeof setup, typeof apply, tsoverVersion, version, typeof same];
+export const used: string[] = [plugin.name, typeof setup, typeof apply, tsoverVersion, version, typeof same, typeof all];
 "#,
     )
     .unwrap();
@@ -727,7 +729,10 @@ export const used: string[] = [plugin.name, typeof setup, typeof apply, tsoverVe
         dir.join("types/cjs.cts"),
         r#"import vite = require('tsover/plugin/vite');
 import rspack = require('tsover/plugin/rspack');
+import aggregate = require('tsover/plugin');
 import type { TsOverPluginOptions } from 'tsover/plugin/options';
+
+export const rollup = aggregate.rollupPlugin();
 
 export const options: TsOverPluginOptions = { mode: 'runtime' };
 
@@ -870,25 +875,42 @@ fn link_dev_dependencies(dir: &Path, dependencies: &[&str]) {
     }
 }
 
-/// A `'use tsover'` scope in a component that tsover never sees as a module
-/// of its own gets a warning instead of being left alone silently: in
-/// Svelte, in Astro's frontmatter, and in Vue under the dev server.
+/// Vue script blocks that plugin-vue compiles into the component, as the
+/// dev server does with TypeScript and every build with JavaScript, are
+/// rewritten in the component's source, and so are Svelte scripts; a
+/// `'use tsover'` scope in Astro's frontmatter, which tsover never sees,
+/// gets a warning instead of being left alone silently.
 #[test]
-fn vite_warns_of_component_scopes_it_cannot_rewrite() {
+fn vite_rewrites_component_scripts_or_warns_of_them() {
     let dir = project("packaging-components");
     link_dev_dependencies(&dir, &["vite", "@vitejs/plugin-vue", "vue"]);
+    let widget = "<script setup lang=\"ts\">\n'use tsover';\nimport { Vec } from './vec';\nconst props = defineProps<{ a: Vec; b: Vec }>();\nconst sum: Vec = props.a + props.b;\n</script>\n\n<template><p>{{ sum.x }},{{ sum.y }}</p></template>\n";
+    fs::write(dir.join("src/Widget.vue"), widget).unwrap();
     fs::write(
-        dir.join("src/Widget.vue"),
-        "<script setup lang=\"ts\">\n'use tsover';\nconst n: number = a + b;\n</script>\n<template><p>{{ n }}</p></template>\n",
+        dir.join("src/vec.ts"),
+        "import 'tsover-runtime';\nexport class Vec {\n  constructor(public x: number, public y: number) {}\n  [Symbol.operatorPlus](a: Vec, b: Vec) {\n    return new Vec(a.x + b.x, a.y + b.y);\n  }\n}\n",
+    )
+    .unwrap();
+    // A directive Vue moves away from the top of `<script>`, which is only
+    // warned of; and TSX, which the dev server makes a module of.
+    fs::write(
+        dir.join("src/Top.vue"),
+        "<script lang=\"ts\">\n'use tsover';\nexport const n = 1;\n</script>\n<script setup lang=\"ts\">\nconst m = 2;\n</script>\n<template><p>{{ m }}</p></template>\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/Tsx.vue"),
+        "<script setup lang=\"tsx\">\n'use tsover';\nconst x = { v: 1 };\nconst total = x + x;\n</script>\n<template><p>{{ total }}</p></template>\n",
     )
     .unwrap();
     let report = node_json(
         &dir,
         "components.mjs",
         r#"import { readFileSync } from 'node:fs';
+import { SourceMap } from 'node:module';
 const { default: vite } = await import('tsover/plugin/vite');
 const cwd = process.cwd();
-const warned = async (id, code, command = 'build') => {
+const transformed = async (id, code, command = 'build') => {
   const plugin = vite();
   plugin.configResolved?.({ command });
   if (!plugin.transformInclude(id)) return 'excluded';
@@ -899,15 +921,23 @@ const warned = async (id, code, command = 'build') => {
 };
 const vue = readFileSync('src/Widget.vue', 'utf8');
 const results = {
-  svelte: await warned(cwd + '/src/C.svelte', "<script lang=\"ts\">\n'use tsover';\nlet n = a + b;\n</script>"),
-  astro: await warned(cwd + '/src/A.astro', "---\n'use tsover';\nconst n = a + b;\n---\n<p>{n}</p>"),
-  astroScript: await warned(cwd + '/src/A.astro', "---\nconst n = 1;\n---\n<script>\n'use tsover';\nx = a + b;\n</script>"),
-  vueBuild: await warned(cwd + '/src/Widget.vue', vue),
-  vueServe: await warned(cwd + '/src/Widget.vue', vue, 'serve'),
-  vueWithoutLang: await warned(cwd + '/src/Widget.vue', vue.replace(' lang="ts"', '')),
-  none: await warned(cwd + '/src/C.svelte', '<script>let n = a + b;</script>'),
-  excluded: await warned(cwd + '/node_modules/x/C.svelte', "<script>'use tsover';</script>"),
+  svelte: await transformed(cwd + '/src/C.svelte', "<script lang=\"ts\">\n'use tsover';\nlet n = a + b;\n</script>"),
+  astro: await transformed(cwd + '/src/A.astro', "---\n'use tsover';\nconst n = a + b;\n---\n<p>{n}</p>"),
+  astroScript: await transformed(cwd + '/src/A.astro', "---\nconst n = 1;\n---\n<script>\n'use tsover';\nx = a + b;\n</script>"),
+  vueBuild: await transformed(cwd + '/src/Widget.vue', vue),
+  vueServe: await transformed(cwd + '/src/Widget.vue', vue, 'serve'),
+  vueWithoutLang: await transformed(cwd + '/src/Widget.vue', vue.replace(' lang="ts"', '').replace(/<\{.*\}>/, '').replace(': Vec =', ' =')),
+  none: await transformed(cwd + '/src/C.svelte', '<script>let n = a + b;</script>'),
+  excluded: await transformed(cwd + '/node_modules/x/C.svelte', "<script>'use tsover';</script>"),
 };
+// plugin-vue compares the component as it compiled it with the file it
+// reads after an edit, to tell what changed: both are the rewrite.
+const hot = vite();
+hot.configResolved({ command: 'serve' });
+const context = { file: cwd + '/src/Widget.vue', read: async () => vue };
+await hot.handleHotUpdate(context);
+results.hotRead = (await context.read()).includes('__tsover_add(');
+hot.buildEnd();
 // And the real dev server, with plugin-vue.
 const { createServer } = await import('vite');
 const { default: pluginVue } = await import('@vitejs/plugin-vue');
@@ -921,7 +951,33 @@ const server = await createServer({
   server: { middlewareMode: true, hmr: false, ws: false }, plugins: [vite(), pluginVue()],
 });
 const served = await server.transformRequest('/src/Widget.vue');
-results.devServer = { rewritten: served.code.includes('__tsover_add('), logged };
+// Where the right operand and a template expression map back to.
+const lines = served.code.split('\n');
+const at = (needle) => {
+  const line = lines.findIndex((text) => text.includes(needle));
+  const entry = new SourceMap(served.map).findEntry(line, lines[line].indexOf(needle));
+  return [entry.originalLine, entry.originalColumn];
+};
+const { createSSRApp, h } = await import('vue');
+const { renderToString } = await import('vue/server-renderer');
+const { default: Widget } = await server.ssrLoadModule('/src/Widget.vue');
+const { Vec } = await server.ssrLoadModule('/src/vec.ts');
+const html = await renderToString(
+  createSSRApp({ render: () => h(Widget, { a: new Vec(1, 2), b: new Vec(3, 4) }) }),
+);
+// Requested twice, as after an edit, a component warns once.
+await server.transformRequest('/src/Top.vue');
+server.moduleGraph.invalidateAll();
+await server.transformRequest('/src/Top.vue');
+await server.transformRequest('/src/Tsx.vue');
+const tsx = await server.transformRequest('/src/Tsx.vue?vue&type=script&setup=true&lang.tsx');
+results.devServer = {
+  html: html.replace(/<[^>]*>/g, ''),
+  operand: at('props.b'),
+  template: at('sum.y'),
+  tsx: tsx.code.includes('__tsover_add('),
+  logged,
+};
 console.log(JSON.stringify(results));
 // Closing a middleware-mode server without a WebSocket server never settles.
 process.exit(0);
@@ -939,21 +995,30 @@ process.exit(0);
             "{name}: {warning}"
         );
     };
-    warning("svelte", "Svelte compiles");
     warning("astro", "frontmatter");
-    warning("vueServe", "dev server");
-    warning("vueWithoutLang", "lang=\"ts\"");
+    // A build makes a module of the TypeScript block, rewritten as that.
     for quiet in ["astroScript", "vueBuild", "none"] {
         assert_eq!(report[quiet], serde_json::json!([]), "{quiet}");
     }
+    for rewritten in ["svelte", "vueServe", "vueWithoutLang"] {
+        assert_eq!(report[rewritten], "rewritten", "{rewritten}: {report}");
+    }
     assert_eq!(report["excluded"], "excluded");
+    assert_eq!(report["hotRead"], true);
     let dev = &report["devServer"];
-    assert_eq!(dev["rewritten"], false);
-    let logged = dev["logged"].as_array().unwrap();
+    assert_eq!(dev["html"], "4,6", "{dev}");
+    assert_eq!(dev["operand"], serde_json::json!([4, 27]), "{dev}");
+    assert_eq!(dev["template"], serde_json::json!([7, 28]), "{dev}");
+    assert_eq!(dev["tsx"], true, "{dev}");
+    let logged: Vec<&str> = dev["logged"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message.as_str().unwrap())
+        .collect();
+    assert_eq!(logged.len(), 1, "{logged:?}");
     assert!(
-        logged
-            .iter()
-            .any(|message| message.as_str().unwrap().contains("dev server")),
+        logged[0].contains("Top.vue") && logged[0].contains("top of <script>"),
         "{logged:?}"
     );
 }
@@ -978,6 +1043,9 @@ fn bundled_output_runs_under_every_bundler() {
             "@rspack/core",
             "@vitejs/plugin-vue",
             "vue",
+            "vue-loader",
+            "svelte",
+            "@sveltejs/vite-plugin-svelte",
         ],
     );
     let script =
@@ -1033,6 +1101,29 @@ fn bundled_output_runs_under_every_bundler() {
             "locals: esbuild esm",
             "locals: webpack esm",
             "locals: rspack esm",
+            "exports: rolldown computed",
+            "exports: rolldown assign",
+            "exports: rolldown ambient",
+            "exports: rolldown empty-import",
+            "exports: esbuild computed",
+            "exports: esbuild assign",
+            "exports: esbuild ambient",
+            "exports: esbuild empty-import",
+            "exports: webpack computed",
+            "exports: webpack assign",
+            "exports: webpack ambient",
+            "exports: webpack empty-import",
+            "exports: rspack computed",
+            "exports: rspack assign",
+            "exports: rspack ambient",
+            "exports: rspack empty-import",
+            "guard: vite esm ssr",
+            "guard: rollup esm",
+            "guard: webpack esm",
+            "esm-output: esbuild plain",
+            "esm-output: esbuild classic-jsx",
+            "esm-output: esbuild automatic-jsx",
+            "esm-output: esbuild await-using",
             "legacy: vite esm",
             "legacy: rollup esm",
             "legacy: rolldown esm",
@@ -1066,7 +1157,17 @@ fn bundled_output_runs_under_every_bundler() {
             "stray: rspack esm",
             "raw: vite esm",
             "raw: esbuild esm",
-            "vue: vite esm ssr",
+            "vue: vite ts ssr",
+            "vue: vite ts-await ssr",
+            "vue: vite js ssr",
+            "vue: webpack ts",
+            "vue: webpack ts-await",
+            "vue: webpack js",
+            "vue: rspack ts",
+            "vue: rspack ts-await",
+            "vue: rspack js",
+            "svelte: vite ts ssr",
+            "svelte: vite js ssr",
         ]
     );
 }

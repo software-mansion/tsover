@@ -28,15 +28,16 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::ImportOrExportKind;
 use oxc_ast::ast::{
     ArrowFunctionExpression, AwaitExpression, BindingIdentifier, CallExpression, Comment,
-    CommentContent, ExportDefaultDeclarationKind, Expression, ForOfStatement, Function,
-    IdentifierReference, ImportDeclaration, ImportDeclarationSpecifier, ImportMeta,
-    ModuleDeclaration, ModuleExportName, Program, Statement, StaticMemberExpression,
-    TSModuleReference,
+    CommentContent, ComputedMemberExpression, ExportDefaultDeclarationKind, Expression,
+    ForOfStatement, Function, IdentifierReference, ImportDeclaration, ImportDeclarationSpecifier,
+    ImportMeta, ModuleDeclaration, ModuleExportName, Program, Statement, StaticMemberExpression,
+    TSModuleReference, UnaryExpression, VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType};
+use oxc_syntax::operator::UnaryOperator;
 use oxc_syntax::scope::ScopeFlags;
 use oxc_syntax::symbol::{SymbolFlags, SymbolId};
 
@@ -104,7 +105,8 @@ pub enum Stripping {
 /// helper it calls: the rewritten call would reach the file's own binding,
 /// or the two bindings would clash. A file that already imports a helper
 /// from `module` under its own name keeps that import, and is not given a
-/// second one.
+/// second one; nor is a helper named in `bound`, which the module the code
+/// ends up in binds elsewhere (an earlier script of the same component).
 pub fn bind_runtime(
     original: &str,
     file: &str,
@@ -112,12 +114,14 @@ pub fn bind_runtime(
     module: &str,
     assumed: Option<ModuleKind>,
     stripping: Stripping,
+    bound: &[&str],
 ) -> Result<Transformed, String> {
     bind_with(
         original,
         file,
         transformed,
         module,
+        bound,
         |program, scan, scoping| {
             extension_kind(file)
                 .or_else(|| syntax_kind(program, scan, scoping, stripping))
@@ -137,7 +141,7 @@ pub fn bind_runtime_as(
     module: &str,
     kind: ModuleKind,
 ) -> Result<Transformed, String> {
-    bind_with(original, file, transformed, module, |_, _, _| kind)
+    bind_with(original, file, transformed, module, &[], |_, _, _| kind)
 }
 
 fn bind_with(
@@ -145,6 +149,7 @@ fn bind_with(
     file: &str,
     transformed: Transformed,
     module: &str,
+    bound: &[&str],
     kind: impl FnOnce(&Program, &Scan, &Scoping) -> ModuleKind,
 ) -> Result<Transformed, String> {
     let used: Vec<Operator> = OPERATORS
@@ -170,7 +175,7 @@ fn bind_with(
     let semantic = SemanticBuilder::new().build(program).semantic;
     let scoping = semantic.scoping();
     let imported = imported_helpers(program, module);
-    let mut scan = Scan::new(scoping);
+    let mut scan = Scan::new(scoping, source_type.is_typescript());
     scan.visit_program(program);
 
     let mut missing = Vec::new();
@@ -187,10 +192,10 @@ fn bind_with(
                 operator.token()
             ));
         }
-        if !imported
+        let imports = imported
             .iter()
-            .any(|start| scan.helper_bindings.contains(&(name.to_string(), *start)))
-        {
+            .any(|start| scan.helper_bindings.contains(&(name.to_string(), *start)));
+        if !imports && !bound.contains(&name) {
             missing.push(name);
         }
     }
@@ -235,6 +240,18 @@ fn insert(transformed: Transformed, at: u32, text: &str) -> Transformed {
             helper: shift(rewrite.helper),
             callee: shift(rewrite.callee),
             read: rewrite.read.map(shift),
+            check: rewrite.check.map(shift),
+            right_report: rewrite.right_report.map(shift),
+            views: rewrite.views.map(|view| view.map(shift)),
+            target: rewrite.target.map(|target| crate::mapping::Copied {
+                copy: shift(target.copy),
+                ..target
+            }),
+            end: if rewrite.end >= virtual_at {
+                rewrite.end + len
+            } else {
+                rewrite.end
+            },
             ..rewrite
         })
         .collect();
@@ -262,12 +279,12 @@ fn extension_kind(file: &str) -> Option<ModuleKind> {
 ///
 /// `export =` and `import x = require(...)` compile to CommonJS whatever else
 /// the file holds. Otherwise `import` and `export` declarations that survive
-/// stripping, `import.meta` and a top-level `await` make an ES module; and
-/// `module.exports`, `exports.x` or a `require(...)` call, on the names the
-/// module system provides rather than a variable of the file's, CommonJS.
-/// Type-only imports and exports (`import type`, an import used only in
-/// types, `export interface`) are erased, and say nothing, unless the
-/// stripping keeps their module an ES module: then they decide first.
+/// stripping, `import.meta` and a top-level `await` (or `await using`) make
+/// an ES module; and
+/// what [`Scan::commonjs`] finds, CommonJS. Type-only imports and exports
+/// (`import type`, an import used only in types, `export interface`) are
+/// erased, and say nothing, unless the stripping keeps their module an ES
+/// module: then they decide first.
 fn syntax_kind(
     program: &Program,
     scan: &Scan,
@@ -295,11 +312,11 @@ fn syntax_kind(
         || program
             .body
             .iter()
-            .any(|statement| survives_stripping(statement, scoping));
+            .any(|statement| survives_stripping(statement, scoping, scan.typescript));
     if esm {
         Some(ModuleKind::Esm)
     } else {
-        scan.commonjs.then_some(ModuleKind::CommonJs)
+        scan.commonjs().then_some(ModuleKind::CommonJs)
     }
 }
 
@@ -319,13 +336,15 @@ fn is_commonjs_declaration(statement: &Statement) -> bool {
 }
 
 /// Whether a statement is an `import` or `export` declaration that is still
-/// there once types are stripped.
-fn survives_stripping(statement: &Statement, scoping: &Scoping) -> bool {
+/// there once types are stripped. Only TypeScript has types to strip.
+fn survives_stripping(statement: &Statement, scoping: &Scoping, typescript: bool) -> bool {
     let Some(declaration) = statement.as_module_declaration() else {
         return false;
     };
     match declaration {
-        ModuleDeclaration::ImportDeclaration(import) => import_survives(import, scoping),
+        ModuleDeclaration::ImportDeclaration(import) => {
+            !typescript || import_survives(import, scoping)
+        }
         ModuleDeclaration::ExportDeclaration(export) => {
             export.export_kind() == ImportOrExportKind::Value
         }
@@ -358,9 +377,9 @@ fn survives_stripping(statement: &Statement, scoping: &Scoping) -> bool {
     }
 }
 
-/// Whether an import is kept when types are stripped: one that imports
-/// nothing by name (`import "./polyfill"`), or a name the file uses as a
-/// value. TypeScript and esbuild remove the others.
+/// Whether an import is kept when types are stripped: one for its side
+/// effects alone (`import "./polyfill"`), or one of a name the file uses as
+/// a value. TypeScript and esbuild remove the others, `import {} from` too.
 fn import_survives(import: &ImportDeclaration, scoping: &Scoping) -> bool {
     if import.import_kind == ImportOrExportKind::Type {
         return false;
@@ -368,9 +387,6 @@ fn import_survives(import: &ImportDeclaration, scoping: &Scoping) -> bool {
     let Some(specifiers) = &import.specifiers else {
         return true;
     };
-    if specifiers.is_empty() {
-        return true;
-    }
     specifiers.iter().any(|specifier| {
         let (local, kind) = match specifier {
             ImportDeclarationSpecifier::ImportSpecifier(specifier) => {
@@ -541,11 +557,17 @@ fn imported_helpers(program: &Program, module: &str) -> Vec<u32> {
 /// What one pass over the file finds.
 struct Scan<'s> {
     scoping: &'s Scoping,
+    /// Whether the file is TypeScript.
+    typescript: bool,
     /// Declarations of names a helper has, with where they start.
     helper_bindings: Vec<(String, u32)>,
-    /// `module.exports`, `exports.x` or a `require(...)` call, on the names
-    /// the module system provides.
-    commonjs: bool,
+    /// A use of `exports`, or `module.exports`, on the names the module
+    /// system provides.
+    exports: bool,
+    /// A call of the module system's `require`.
+    require: bool,
+    /// `typeof require`: code that works with or without `require`.
+    require_tested: bool,
     /// `import.meta`, or `await` outside every function.
     esm: bool,
     /// How many functions the pass is inside.
@@ -553,20 +575,43 @@ struct Scan<'s> {
 }
 
 impl<'s> Scan<'s> {
-    fn new(scoping: &'s Scoping) -> Self {
+    fn new(scoping: &'s Scoping, typescript: bool) -> Self {
         Scan {
             scoping,
+            typescript,
             helper_bindings: Vec::new(),
-            commonjs: false,
+            exports: false,
+            require: false,
+            require_tested: false,
             esm: false,
             depth: 0,
         }
     }
 
+    /// Whether the file uses CommonJS: its `exports` object in any way
+    /// (`exports.x`, `exports["x"]`, `Object.assign(exports, ...)`),
+    /// `module.exports`, or a `require` call it does not first test for with
+    /// `typeof require`, which code meant to run as an ES module too does.
+    fn commonjs(&self) -> bool {
+        self.exports || self.require && !self.require_tested
+    }
+
     /// Whether `name` is the module system's own: `require` that no
     /// declaration of the file shadows, say, rather than a local variable.
+    /// An ambient declaration (`declare const module: ...`) only types it.
     fn is_free(&self, reference: &IdentifierReference) -> bool {
-        symbol_of(reference, self.scoping).is_none()
+        symbol_of(reference, self.scoping).is_none_or(|symbol| {
+            self.scoping
+                .symbol_flags(symbol)
+                .contains(SymbolFlags::Ambient)
+        })
+    }
+
+    /// Whether `object` is the module system's `module` and `property` its
+    /// `exports`.
+    fn is_module_exports(&self, object: &Expression, property: Option<&str>) -> bool {
+        matches!(object, Expression::Identifier(module) if module.name == "module" && self.is_free(module))
+            && property == Some("exports")
     }
 }
 
@@ -578,25 +623,46 @@ impl<'a> Visit<'a> for Scan<'_> {
         }
     }
 
-    fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
-        if let Expression::Identifier(object) = &it.object {
-            if (object.name == "exports"
-                || (object.name == "module" && it.property.name == "exports"))
-                && self.is_free(object)
-            {
-                self.commonjs = true;
-            }
+    fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+        let value = it
+            .reference_id
+            .get()
+            .is_some_and(|id| self.scoping.get_reference(id).is_value());
+        if it.name == "exports" && value && self.is_free(it) {
+            self.exports = true;
         }
+    }
+
+    fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
+        self.exports |= self.is_module_exports(&it.object, Some(it.property.name.as_str()));
         walk::walk_static_member_expression(self, it);
+    }
+
+    fn visit_computed_member_expression(&mut self, it: &ComputedMemberExpression<'a>) {
+        let property = match &it.expression {
+            Expression::StringLiteral(literal) => literal.value.as_str(),
+            _ => None,
+        };
+        self.exports |= self.is_module_exports(&it.object, property);
+        walk::walk_computed_member_expression(self, it);
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         if let Expression::Identifier(callee) = &it.callee {
             if callee.name == "require" && self.is_free(callee) {
-                self.commonjs = true;
+                self.require = true;
             }
         }
         walk::walk_call_expression(self, it);
+    }
+
+    fn visit_unary_expression(&mut self, it: &UnaryExpression<'a>) {
+        if it.operator == UnaryOperator::Typeof {
+            if let Expression::Identifier(name) = &it.argument {
+                self.require_tested |= name.name == "require" && self.is_free(name);
+            }
+        }
+        walk::walk_unary_expression(self, it);
     }
 
     fn visit_import_meta(&mut self, _: &ImportMeta) {
@@ -611,6 +677,11 @@ impl<'a> Visit<'a> for Scan<'_> {
     fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
         self.esm |= it.r#await && self.depth == 0;
         walk::walk_for_of_statement(self, it);
+    }
+
+    fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
+        self.esm |= it.kind == VariableDeclarationKind::AwaitUsing && self.depth == 0;
+        walk::walk_variable_declaration(self, it);
     }
 
     fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
@@ -643,6 +714,7 @@ mod tests {
             RUNTIME_MODULE,
             assumed,
             Stripping::Erases,
+            &[],
         )?;
         assert!(result.map.describes(code, &result.text), "{}", result.text);
         Ok(result.text)
@@ -789,6 +861,7 @@ mod tests {
             "'use tsover'; export default interface I {} module.exports = a + b;",
             "'use tsover'; interface I {} type A = I; export { I, type A }; module.exports = a + b;",
             "'use tsover'; import type { T } from './t'; export { T }; module.exports = a + b;",
+            "'use tsover'; import {} from './t'; module.exports = a + b;",
         ] {
             assert!(
                 bound("/a.ts", code, Some(ModuleKind::Esm))
@@ -801,7 +874,6 @@ mod tests {
         for code in [
             "'use tsover'; import { f } from './t'; module.exports = a + f();",
             "'use tsover'; import './polyfill'; module.exports = a + b;",
-            "'use tsover'; import {} from './t'; module.exports = a + b;",
             "'use tsover'; export {}; module.exports = a + b;",
             "'use tsover'; export enum E { A } module.exports = a + b;",
             "'use tsover'; const c = a + b; export { c }; module.exports = c;",
@@ -828,6 +900,7 @@ mod tests {
                 RUNTIME_MODULE,
                 assumed,
                 stripping,
+                &[],
             )
             .unwrap()
             .text
@@ -908,10 +981,94 @@ mod tests {
                 "{code}"
             );
         }
+        // A JavaScript import is never erased.
+        assert!(bound(
+            "/a.js",
+            "'use tsover'; import {} from './t'; module.exports = a + b;",
+            Some(ModuleKind::CommonJs)
+        )
+        .unwrap()
+        .contains("import {"));
         // `await` inside a function says nothing.
         assert!(bound(
             "/a.ts",
             "'use tsover'; async function f() { await g(); } module.exports = a + b;",
+            Some(ModuleKind::Esm)
+        )
+        .unwrap()
+        .contains("= require("));
+    }
+
+    #[test]
+    fn every_use_of_the_exports_object_makes_commonjs() {
+        for code in [
+            "'use tsover'; exports[\"answer\"] = a + b;",
+            "'use tsover'; Object.assign(exports, { answer: a + b });",
+            "'use tsover'; module[\"exports\"] = a + b;",
+            // A guard does not make it an ES module: this is how UMD exports.
+            "'use tsover'; if (typeof module === 'object') module.exports = a + b;",
+        ] {
+            assert!(
+                bound("/a.ts", code, Some(ModuleKind::Esm))
+                    .unwrap()
+                    .contains("= require("),
+                "{code}"
+            );
+        }
+        // `exports` as a type says nothing.
+        assert!(bound(
+            "/a.ts",
+            "'use tsover'; let e: typeof exports; x = a + b;",
+            Some(ModuleKind::Esm)
+        )
+        .unwrap()
+        .contains("import {"));
+    }
+
+    #[test]
+    fn an_ambient_declaration_does_not_hide_the_module_systems_names() {
+        // `declare` only types the name; the module system still provides it.
+        for code in [
+            "'use tsover'; declare const module: { exports: number }; module.exports = a + b;",
+            "'use tsover'; declare var exports: any; exports.x = a + b;",
+            "'use tsover'; declare function require(name: string): any; x = require('y') + b;",
+        ] {
+            assert!(
+                bound("/a.ts", code, Some(ModuleKind::Esm))
+                    .unwrap()
+                    .contains("= require("),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_require_the_file_tests_for_says_nothing() {
+        let code =
+            "'use tsover'; if (typeof require !== 'undefined') require('node:path'); x = a + b;";
+        for assumed in [Some(ModuleKind::Esm), None] {
+            assert!(
+                bound("/a.ts", code, assumed).unwrap().contains("import {"),
+                "{assumed:?}"
+            );
+        }
+        assert!(bound("/a.ts", code, Some(ModuleKind::CommonJs))
+            .unwrap()
+            .contains("= require("));
+    }
+
+    #[test]
+    fn a_top_level_await_using_makes_an_es_module() {
+        assert!(bound(
+            "/a.ts",
+            "'use tsover'; await using r = open(); x = a + b;",
+            Some(ModuleKind::CommonJs)
+        )
+        .unwrap()
+        .contains("import {"));
+        assert!(bound(
+            "/a.ts",
+            "'use tsover'; async function f() { await using r = open(); } module.exports = a + b;",
             Some(ModuleKind::Esm)
         )
         .unwrap()
@@ -987,12 +1144,20 @@ mod tests {
             RUNTIME_MODULE,
             None,
             Stripping::Erases,
+            &[],
         )
         .unwrap();
         let callee = &result.rewrites[0].callee;
         assert_eq!(
             &result.text[callee.start as usize..callee.end as usize],
             "__tsover_add"
+        );
+        // The call ends where it did before the binding went in front of it.
+        let end = result.rewrites[0].end as usize;
+        assert!(
+            result.text[..end].ends_with("y)"),
+            "{}",
+            &result.text[..end]
         );
         // The binding maps to where it was inserted, the code after it to itself.
         assert_eq!(result.map.to_original(14), 13);

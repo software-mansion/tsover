@@ -230,19 +230,28 @@ struct Pair {
 
 impl Pair {
     fn open(workspace: &Path, name: &str, text: &str, capabilities: Value) -> Self {
+        Self::open_in(workspace, name, text, capabilities, &[])
+    }
+
+    /// Like `open`, with tsover's environment variables.
+    fn open_in(
+        workspace: &Path,
+        name: &str,
+        text: &str,
+        capabilities: Value,
+        environment: &[(&str, &std::ffi::OsStr)],
+    ) -> Self {
         let path = workspace.join(name);
-        let mut tsover = Editor::start_with(workspace, capabilities.clone());
+        let mut tsover =
+            Editor::launch(Path::new(common::BINARY), &["lsp"], workspace, environment);
+        tsover.initialize(workspace, capabilities.clone());
         let mut stock = Editor::start_program(
             &Editor::stock_compiler(),
             &["--lsp", "--stdio"],
             workspace,
             capabilities,
         );
-        let language = if name.ends_with(".tsx") {
-            "typescriptreact"
-        } else {
-            "typescript"
-        };
+        let language = language_of(name);
         for editor in [&mut tsover, &mut stock] {
             editor.notify(
                 "textDocument/didOpen",
@@ -287,6 +296,37 @@ impl Pair {
 
     fn at(&self, line: u32, character: u32) -> Value {
         json!({ "textDocument": text_document(&self.path), "position": { "line": line, "character": character } })
+    }
+}
+
+/// The language an editor names a file in by its extension.
+fn language_of(name: &str) -> &'static str {
+    match name.rsplit('.').next() {
+        Some("tsx") => "typescriptreact",
+        Some("js") => "javascript",
+        Some("jsx") => "javascriptreact",
+        _ => "typescript",
+    }
+}
+
+/// Opens unsaved text in the language its extension names.
+fn open_in_language(editor: &mut Editor, path: &Path, text: &str) {
+    let language = language_of(&path.to_string_lossy());
+    editor.notify(
+        "textDocument/didOpen",
+        json!({ "textDocument": { "uri": uri(path), "languageId": language, "version": 1, "text": text } }),
+    );
+}
+
+/// Both servers are ended the way an editor ends them, so the proxy
+/// removes the scratch project it may have made, which killing it leaves.
+impl Drop for Pair {
+    fn drop(&mut self) {
+        for editor in [&mut self.tsover, &mut self.stock] {
+            editor.start_request("shutdown", Value::Null);
+            editor.send(json!({ "jsonrpc": "2.0", "method": "exit" }));
+            editor.wait_exit(Duration::from_secs(5));
+        }
     }
 }
 
@@ -1696,5 +1736,621 @@ fn moved_code_keeps_what_the_user_wrote() {
         let fixed = extracted(&actions);
         assert_eq!(fixed, extracted(&stock), "{expression}");
         assert!(fixed.contains(&format!("= {expression};")), "{fixed}");
+    }
+}
+
+/// Every shape check mode writes: compound assignments in statement and
+/// value position, reported apart under a directive, with member and element
+/// targets, whose value is awaited or yielded; a plain assignment of an
+/// operator expression; operands with views and without.
+const SHAPES: &str = "'use tsover';\n// @ts-ignore\nlet t = 0, x = 3, a = 1, b = 2, i = 0;\nconst xs = [1, 2];\nt +=\n  x;\nconst r = (t -=\n  x);\nx = a * b;\nxs[i] += 1;\nclass P { v = 1; p = this; m() { this.p.v **= 2; return this.p.v * 2; } }\nasync function h(p: Promise<number>) { t += await p; return t; }\nfunction* g(): Generator<number, void, number> { t += yield 1; }\nexport const n = a + null + (r + h.length) * b;\nt *= Math.max(a, b) + 1;\n";
+
+/// Where each name in `text` starts, other than keywords and library names.
+fn name_starts(text: &str) -> Vec<(u32, u32)> {
+    const SKIP: &[&str] = &[
+        "use", "tsover", "ts", "ignore", "let", "const", "class", "this", "return", "async",
+        "function", "await", "yield", "export", "null", "Promise", "number", "length", "Math",
+        "max",
+    ];
+    let mut starts = Vec::new();
+    for (line, content) in text.lines().enumerate() {
+        let bytes = content.as_bytes();
+        let mut column = 0;
+        while column < bytes.len() {
+            let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+            if word(bytes[column]) && (column == 0 || !word(bytes[column - 1])) {
+                let end = (column..bytes.len())
+                    .find(|&at| !word(bytes[at]))
+                    .unwrap_or(bytes.len());
+                let name = &content[column..end];
+                if !SKIP.contains(&name) && !bytes[column].is_ascii_digit() {
+                    starts.push((line as u32, column as u32));
+                }
+                column = end;
+            } else {
+                column += 1;
+            }
+        }
+    }
+    starts
+}
+
+#[test]
+fn every_rewritten_shape_answers_like_the_stock_server() {
+    for (name, text) in [
+        ("unsaved-shapes.ts", SHAPES.to_string()),
+        (
+            "unsaved-shapes.js",
+            SHAPES.replace("(p: Promise<number>)", "(p)"),
+        ),
+    ] {
+        let mut pair = Pair::open(
+            &fixture("editor"),
+            name,
+            &text,
+            semantic_token_capabilities(),
+        );
+        for editor in [&mut pair.tsover, &mut pair.stock] {
+            editor.configure(json!({ "inlayHints": {
+                "parameterNames": { "enabled": "all" },
+                "parameterTypes": { "enabled": true },
+                "variableTypes": { "enabled": true },
+                "propertyDeclarationTypes": { "enabled": true },
+                "functionLikeReturnTypes": { "enabled": true },
+            } }));
+        }
+        let document = json!({ "textDocument": text_document(&pair.path) });
+        // Every use of every name once, none in a copy.
+        for (line, character) in name_starts(&text) {
+            let at = pair.at(line, character);
+            let mut references = at.clone();
+            references["context"] = json!({ "includeDeclaration": true });
+            pair.same("textDocument/references", references);
+            pair.same("textDocument/documentHighlight", at.clone());
+            pair.same("textDocument/definition", at.clone());
+            pair.same("textDocument/hover", at.clone());
+            let mut rename = at.clone();
+            rename["newName"] = json!("zz");
+            pair.same("textDocument/rename", rename);
+        }
+        for method in [
+            "textDocument/semanticTokens/full",
+            "textDocument/documentSymbol",
+            "textDocument/foldingRange",
+        ] {
+            pair.same(method, document.clone());
+        }
+        let lines = text.lines().count() as u32;
+        let mut hints = document.clone();
+        hints["range"] = range((0, 0), (lines, 0));
+        pair.same("textDocument/inlayHint", hints);
+        let positions: Vec<Value> = text
+            .lines()
+            .enumerate()
+            .flat_map(|(line, content)| {
+                (0..content.len())
+                    .map(move |character| json!({ "line": line, "character": character }))
+            })
+            .collect();
+        let mut selection = document.clone();
+        selection["positions"] = json!(positions);
+        pair.same("textDocument/selectionRange", selection);
+        for (line, content) in text.lines().enumerate() {
+            let line = line as u32;
+            let mut actions = document.clone();
+            actions["range"] = range((line, 0), (line, content.len() as u32));
+            actions["context"] = json!({ "diagnostics": [] });
+            pair.same("textDocument/codeAction", actions);
+        }
+        // Inside the arguments of a call in a compound assignment's value.
+        let call = text.lines().nth(14).unwrap().find("b)").unwrap() as u32;
+        let help = pair.same("textDocument/signatureHelp", pair.at(14, call));
+        assert!(help.to_string().contains("max"), "{help}");
+        let async_function = pair.at(11, 15);
+        let items = pair.same("textDocument/prepareCallHierarchy", async_function);
+        pair.same("callHierarchy/outgoingCalls", json!({ "item": items[0] }));
+        // Nothing the rewrite wrote is offered where an operator is.
+        for (line, content) in text.lines().enumerate() {
+            for (column, _) in content.match_indices(['+', '-', '*']) {
+                let completions = pair.tsover.request(
+                    "textDocument/completion",
+                    pair.at(line as u32, column as u32 + 1),
+                );
+                assert!(
+                    !completions.to_string().contains("__tsover"),
+                    "{name} {line}:{column}"
+                );
+            }
+        }
+    }
+}
+
+/// Operators outside scopes, some with operands that have overloads: the
+/// source `tests/parity.rs` compares with the fork.
+const OUTSIDE: &str = "import 'tsover-runtime';
+interface V { x: number; [Symbol.operatorPlus](a: V, b: V): V; [Symbol.operatorStar](a: V | number, b: V | number): V }
+declare const v: V;
+declare const w: V;
+declare function mk(): V;
+declare const n: number;
+let u = v;
+export const a = v + w;
+export const b = v + 'x';
+u += w;
+export const c = v * 2;
+export const d = n * 2;
+export const e = ({}) * 2;
+export const f = mk() * 2;
+export const g = v * w * 2;
+export const h = 2 * mk();
+export function k<T extends V>(t: T) { return t * 2; }
+export function m<T extends V | number>(t: T) { return t * 2; }
+export const p = (v + w, 1);
+export const q = (v + w) ?? 1;
+export const r = 'a' + 1;
+export const s = n + n;
+export function t() { 'use tsover'; return v * 2; }
+export const y = v *
+  w;
+export const z = [v].map((x) => x * x);
+";
+
+#[test]
+fn probed_operators_outside_scopes_warn_and_answer_like_the_stock_server() {
+    let probing = [("TSOVER_PROBE_OUTSIDE", std::ffi::OsStr::new("1"))];
+    let mut pair = Pair::open_in(
+        &fixture("editor"),
+        "unsaved-outside.ts",
+        OUTSIDE,
+        semantic_token_capabilities(),
+        &probing,
+    );
+    for editor in [&mut pair.tsover, &mut pair.stock] {
+        editor.configure(json!({ "inlayHints": {
+            "parameterNames": { "enabled": "all" },
+            "variableTypes": { "enabled": true },
+            "functionLikeReturnTypes": { "enabled": true },
+        } }));
+    }
+    let document = json!({ "textDocument": text_document(&pair.path) });
+    // What the stock server reports, and a warning where the fork warned:
+    // an operand has an overload that only applies inside a scope.
+    let (ours, stock) = pair.ask("textDocument/diagnostic", document.clone());
+    let mut warned: Vec<u64> = ours["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["code"] == 95198)
+        .map(|item| item["range"]["start"]["line"].as_u64().unwrap() + 1)
+        .collect();
+    warned.sort_unstable();
+    assert_eq!(
+        warned,
+        [8, 9, 10, 11, 14, 15, 16, 17, 18, 19, 20, 24, 26],
+        "{ours}"
+    );
+    // Inside the scope, `v * 2` has its overload: the line is tsover's own.
+    const SCOPE: u32 = 22;
+    // Where one diagnostic
+    // stands for what the probe hid, it comes after those on the same range.
+    let sorted = |items: &Value| {
+        let mut items: Vec<String> = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["code"] != 95198 && item["range"]["start"]["line"] != SCOPE)
+            .map(|item| {
+                let fields: std::collections::BTreeMap<String, Value> =
+                    serde_json::from_value(item.clone()).unwrap();
+                serde_json::to_string(&fields).unwrap()
+            })
+            .collect();
+        items.sort();
+        items
+    };
+    assert_eq!(sorted(&ours["items"]), sorted(&stock["items"]));
+
+    // Typed a character at a time, through text that does not parse, then
+    // renamed: the probes come along and are found where they were.
+    let lines = OUTSIDE.lines().count() as u32;
+    let typed = "export const x = (v + mk()) * w;";
+    for (index, _) in typed.char_indices() {
+        let character = index as u32;
+        let change = json!([{ "range": range((lines, character), (lines, character)), "text": &typed[index..=index] }]);
+        for editor in [&mut pair.tsover, &mut pair.stock] {
+            editor.change(&pair.path, 2 + index as i64, change.clone());
+        }
+        let (ours, stock) = pair.ask("textDocument/diagnostic", document.clone());
+        assert_eq!(
+            sorted(&ours["items"]),
+            sorted(&stock["items"]),
+            "{}",
+            &typed[..=index]
+        );
+    }
+    let (ours, _) = pair.ask("textDocument/diagnostic", document.clone());
+    let typed_warnings = ours["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["code"] == 95198 && item["range"]["start"]["line"] == lines)
+        .count();
+    assert_eq!(typed_warnings, 2, "{ours}");
+    let mut rename = pair.at(lines, typed.find("mk").unwrap() as u32);
+    rename["newName"] = json!("make");
+    pair.same("textDocument/rename", rename);
+
+    for (line, character) in name_starts(OUTSIDE) {
+        if line == SCOPE {
+            continue;
+        }
+        let at = pair.at(line, character);
+        let mut references = at.clone();
+        references["context"] = json!({ "includeDeclaration": true });
+        pair.same("textDocument/references", references);
+        pair.same("textDocument/definition", at.clone());
+        pair.same("textDocument/hover", at.clone());
+        let mut rename = at.clone();
+        rename["newName"] = json!("zz");
+        pair.same("textDocument/rename", rename);
+    }
+    // Every operator token, and right after it.
+    for (line, content) in OUTSIDE.lines().enumerate() {
+        if line as u32 == SCOPE {
+            continue;
+        }
+        for (column, _) in content.match_indices(['+', '*']) {
+            for character in [column, column + 1] {
+                let at = pair.at(line as u32, character as u32);
+                pair.same("textDocument/hover", at.clone());
+                // Where an operand is typed. In the blank in front of an
+                // operator, the previous token is the probe's parenthesis,
+                // and auto-imports are offered where stock offers none.
+                if character == column {
+                    continue;
+                }
+                // Where to resolve an item is the server's own business.
+                let (mut ours, mut stock) = pair.ask("textDocument/completion", at);
+                let resolved = |editor: &mut Editor, list: &Value| {
+                    let mut item =
+                        editor.request("completionItem/resolve", list["items"][0].clone());
+                    item.as_object_mut().unwrap().remove("data");
+                    item
+                };
+                assert_eq!(
+                    resolved(&mut pair.tsover, &ours),
+                    resolved(&mut pair.stock, &stock)
+                );
+                // The stock server's lib has tsover's globals, which tsover
+                // does not offer.
+                if let Some(items) = stock["items"].as_array_mut() {
+                    items.retain(|item| !item["label"].as_str().unwrap().starts_with("__tsover"));
+                }
+                // Editors order items by their sort text and label; among
+                // equals, auto-imports come in whatever order the server
+                // found the modules in.
+                for list in [&mut ours, &mut stock] {
+                    let items = list["items"].as_array_mut().unwrap();
+                    for item in items.iter_mut() {
+                        item.as_object_mut().unwrap().remove("data");
+                    }
+                    items.sort_by_key(|item| {
+                        (item["sortText"].to_string(), item["label"].to_string())
+                    });
+                }
+                assert_eq!(ours, stock, "{line}:{character}");
+            }
+        }
+    }
+    for method in [
+        "textDocument/semanticTokens/full",
+        "textDocument/documentSymbol",
+        "textDocument/foldingRange",
+    ] {
+        pair.same(method, document.clone());
+    }
+    let lines = OUTSIDE.lines().count() as u32;
+    let mut hints = document.clone();
+    hints["range"] = range((0, 0), (lines, 0));
+    let (mut ours, mut stock) = pair.ask("textDocument/inlayHint", hints);
+    for hints in [&mut ours, &mut stock] {
+        hints
+            .as_array_mut()
+            .unwrap()
+            .retain(|hint| hint["position"]["line"] != SCOPE);
+    }
+    assert_eq!(ours, stock);
+    for (line, content) in OUTSIDE.lines().enumerate() {
+        let line = line as u32;
+        // Inside the arguments of a call that is an operand.
+        for (column, _) in content.match_indices("mk(") {
+            pair.same(
+                "textDocument/signatureHelp",
+                pair.at(line, column as u32 + 3),
+            );
+        }
+        let mut actions = document.clone();
+        actions["range"] = range((line, 0), (line, content.len() as u32));
+        actions["context"] = json!({ "diagnostics": [] });
+        pair.same("textDocument/codeAction", actions);
+    }
+}
+
+/// `main.js` of the `editor-js` fixtures, and the same functions in JSX.
+fn javascript_sources(workspace: &Path) -> [(&'static str, String); 2] {
+    let text = fs_text(&workspace.join("main.js")).replace("\r\n", "\n");
+    let jsx = text.replace("return sum.x;", "return <i>{sum.x}</i>;");
+    [("unsaved-main.js", text), ("unsaved-view.jsx", jsx)]
+}
+
+#[test]
+fn javascript_is_checked_and_edited_through_the_rewrite() {
+    let workspace = fixture("editor-js");
+    for (name, text) in javascript_sources(&workspace) {
+        let path = workspace.join(name);
+        let mut editor = Editor::start(&workspace);
+        open_in_language(&mut editor, &path, &text);
+        let diagnostics = editor.diagnostics(&path);
+        assert_eq!(diagnostics.len(), 1, "{name} {diagnostics:?}");
+        assert_eq!(diagnostics[0]["range"], range((18, 9), (18, 14)), "{name}");
+        assert!(
+            editor.hover(&path, 8, 8).contains("const sum: Vec2f"),
+            "{name}"
+        );
+        let edit = editor.request(
+            "textDocument/rename",
+            json!({ "textDocument": text_document(&path), "position": { "line": 8, "character": 8 }, "newName": "total" }),
+        );
+        let renamed = apply(&text, &edits_for(&edit, &path));
+        assert_eq!(renamed, text.replace("sum", "total"), "{name}");
+
+        // The type of the second operand fixed: the operator is fine.
+        let line = text.lines().nth(14).unwrap();
+        let column = line.find("Vec3f").unwrap() as u32;
+        editor.change(
+            &path,
+            2,
+            json!([{ "range": range((14, column), (14, column + 5)), "text": "Vec2f" }]),
+        );
+        assert_eq!(editor.diagnostics(&path), Vec::<Value>::new(), "{name}");
+        assert!(editor.hover(&path, 18, 9).contains("Vec2f"), "{name}");
+    }
+}
+
+#[test]
+fn unchecked_javascript_answers_like_the_stock_server() {
+    // With `checkJs` off nothing in a JavaScript file is reported, whatever
+    // its operators do. A member of an operator's value is another matter:
+    // the overload gives `sum` its type, where the stock server has none.
+    let workspace = fixture("editor-js-unchecked");
+    let [(name, text), _] = javascript_sources(&workspace);
+    let mut pair = Pair::open(&workspace, name, &text, json!({}));
+    let document = json!({ "textDocument": text_document(&pair.path) });
+    let diagnostics = pair.same("textDocument/diagnostic", document.clone());
+    assert_eq!(diagnostics["items"], json!([]), "{diagnostics}");
+    let lines: Vec<&str> = text.lines().collect();
+    let declared = |&(line, character): &(u32, u32)| {
+        !lines[line as usize][..character as usize].ends_with('.')
+    };
+    for (line, character) in name_starts(&text).into_iter().filter(declared) {
+        let at = pair.at(line, character);
+        pair.same("textDocument/definition", at.clone());
+        let mut rename = at.clone();
+        rename["newName"] = json!("zz");
+        pair.same("textDocument/rename", rename);
+    }
+    pair.same("textDocument/documentSymbol", document);
+}
+
+#[test]
+fn string_operands_are_neither_renamed_nor_completed() {
+    // Rewritten, a string operand is an argument whose parameter type would
+    // suggest it and rename it as a string literal type.
+    let text = "'use tsover';\nlet a = 1; a + \"foo\"; let x = \"foo\"; a + ('foo'); x += `foo`;\n";
+    let mut pair = Pair::open(&fixture("editor"), "unsaved-strings.ts", text, json!({}));
+    let line = text.lines().nth(1).unwrap();
+    for character in 0..=line.len() as u32 {
+        let at = pair.at(1, character);
+        let mut rename = at.clone();
+        rename["newName"] = json!("bar");
+        for (method, params) in [
+            ("textDocument/prepareRename", at.clone()),
+            ("textDocument/rename", rename),
+        ] {
+            let (tsover, _) = pair.tsover.exchange(method, params.clone());
+            let (stock, _) = pair.stock.exchange(method, params);
+            assert_eq!(
+                (tsover.get("result"), tsover.get("error")),
+                (stock.get("result"), stock.get("error")),
+                "{method} at {character}"
+            );
+        }
+        // The lists elsewhere hold tsover's globals; inside a string there
+        // is none.
+        let (tsover, stock) = pair.ask("textDocument/completion", at);
+        assert_eq!(tsover.is_null(), stock.is_null(), "at {character}");
+        assert!(!tsover.to_string().contains("\"foo\""), "at {character}");
+    }
+}
+
+#[test]
+fn closing_a_file_the_disk_disagrees_with_has_the_editor_pull_again() {
+    let workspace = shadow_workspace("refresh-on-close");
+    let (library, user) = (workspace.join("lib.ts"), workspace.join("use.ts"));
+    let refresh = json!({ "refreshSupport": true });
+    let mut editor = Editor::start_with(
+        &workspace,
+        json!({ "workspace": { "inlayHint": refresh, "diagnostics": refresh } }),
+    );
+    editor.open(&user);
+    // How many refresh requests the editor gets in the next while.
+    let refreshes = |editor: &mut Editor| {
+        let mut seen = Vec::new();
+        while let Some(message) = editor.next_from_server(Duration::from_secs(2)) {
+            seen.push(message);
+        }
+        seen.iter()
+            .filter(|message| {
+                message["method"]
+                    .as_str()
+                    .is_some_and(|method| method.ends_with("/refresh"))
+            })
+            .count()
+    };
+
+    // Unsaved, `double` returns a number; closed, the disk has it return a
+    // vector again.
+    open_in_language(
+        &mut editor,
+        &library,
+        &LIBRARY.replace("v + v;", "(v + v).x;"),
+    );
+    assert_eq!(double_returns(&mut editor, &user), "number");
+    refreshes(&mut editor);
+    editor.notify(
+        "textDocument/didClose",
+        json!({ "textDocument": text_document(&library) }),
+    );
+    assert_eq!(refreshes(&mut editor), 2);
+    assert_eq!(double_returns(&mut editor, &user), "Vec2f");
+
+    // Closed as it is on disk, nothing changes for anyone.
+    open_in_language(&mut editor, &library, LIBRARY);
+    double_returns(&mut editor, &user);
+    refreshes(&mut editor);
+    editor.notify(
+        "textDocument/didClose",
+        json!({ "textDocument": text_document(&library) }),
+    );
+    assert_eq!(refreshes(&mut editor), 0);
+}
+
+#[test]
+fn a_missing_import_is_offered_as_often_as_by_the_stock_server() {
+    // In the rewritten file the missing name is read twice, once in the
+    // second view of the operand, and the server offers to fix both.
+    let workspace = common::scratch("missing-import");
+    std::fs::write(
+        workspace.join("tsconfig.json"),
+        r#"{ "extends": "../../../tests/fixtures/tsconfig.base.json", "include": ["*.ts"] }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("sibling.ts"),
+        "export const myLongConstant = 1;\n",
+    )
+    .unwrap();
+    for text in [
+        "'use tsover';\nlet a = 1; a + myLongConstant;\n",
+        "'use tsover';\nlet a = 1; a + myLongConstant; myLongConstant;\n",
+    ] {
+        let mut pair = Pair::open(&workspace, "unsaved-imports.ts", text, json!({}));
+        let diagnostics = pair.tsover.diagnostics(&pair.path);
+        let missing: Vec<Value> = diagnostics
+            .into_iter()
+            .filter(|diagnostic| diagnostic["code"] == 2304)
+            .collect();
+        let mut actions = json!({ "textDocument": text_document(&pair.path) });
+        actions["range"] = missing[0]["range"].clone();
+        actions["context"] = json!({ "diagnostics": [missing[0]] });
+        let titles = pair.same("textDocument/codeAction", actions);
+        assert!(!titles.as_array().unwrap().is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn names_spelled_like_the_helpers_that_the_user_declares_are_found() {
+    let text = "export const o = { __tsover_add: 1 };\no.__tsover_add;\nexport function __tsover_sub(n: number) { return n; }\n__tsover_sub(1);\n";
+    let mut pair = Pair::open(
+        &fixture("editor"),
+        "unsaved-own-helpers.ts",
+        text,
+        json!({}),
+    );
+    let labels = |completions: &Value| -> Vec<String> {
+        completions["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["label"].as_str())
+            .filter(|label| label.starts_with("__tsover"))
+            .map(str::to_string)
+            .collect()
+    };
+    // The server compared with has tsover's globals as well; the user's
+    // names are what both offer.
+    for (line, character, own) in [(1, 2, "__tsover_add"), (3, 0, "__tsover_sub")] {
+        let completions = pair
+            .tsover
+            .request("textDocument/completion", pair.at(line, character));
+        assert_eq!(labels(&completions), [own], "{line}:{character}");
+    }
+    let items = pair.same("textDocument/prepareCallHierarchy", pair.at(2, 17));
+    assert_eq!(items.as_array().map(Vec::len), Some(1), "{items}");
+    pair.same("callHierarchy/incomingCalls", json!({ "item": items[0] }));
+}
+
+#[test]
+fn selections_and_folds_follow_the_code_the_user_wrote() {
+    // The calls the operators became nest differently, and their copies of
+    // operands hold blanked comments.
+    for text in [
+        "'use tsover';\nlet a = 1; `sum ${a + a}`;\n",
+        "'use tsover';\nlet a = 1, b = 2;\n/*c*/ a + b;\nconst o = {\n  v: a *\n    b,\n};\n",
+    ] {
+        let mut pair = Pair::open(&fixture("editor"), "unsaved-structure.ts", text, json!({}));
+        let document = json!({ "textDocument": text_document(&pair.path) });
+        pair.same("textDocument/foldingRange", document.clone());
+        let positions: Vec<Value> = text
+            .lines()
+            .enumerate()
+            .flat_map(|(line, content)| {
+                (0..=content.len())
+                    .map(move |character| json!({ "line": line, "character": character }))
+            })
+            .collect();
+        let mut selection = document;
+        selection["positions"] = json!(positions);
+        pair.same("textDocument/selectionRange", selection);
+    }
+}
+
+#[test]
+fn files_outside_the_workspace_that_it_imports_are_shadowed() {
+    // The same answers whether the folder with the library was never in the
+    // workspace, or was and has been taken out of it.
+    let (first, other) = (
+        common::scratch("imports-first"),
+        common::scratch("imports-other"),
+    );
+    std::fs::write(
+        first.join("tsconfig.json"),
+        r#"{ "extends": "../../../tests/fixtures/tsconfig.base.json", "include": ["*.ts"] }"#,
+    )
+    .unwrap();
+    let user = first.join("use.ts");
+    std::fs::write(&user, USE.replace("'./lib'", "'../imports-other/lib'")).unwrap();
+    std::fs::write(other.join("lib.ts"), LIBRARY).unwrap();
+    let folder = json!([{ "uri": uri(&other), "name": "other" }]);
+    for removed in [false, true] {
+        let mut editor = Editor::start(&first);
+        if removed {
+            editor.notify(
+                "workspace/didChangeWorkspaceFolders",
+                json!({ "event": { "added": folder, "removed": [] } }),
+            );
+        }
+        editor.open(&user);
+        if removed {
+            assert_eq!(double_returns(&mut editor, &user), "Vec2f");
+            editor.notify(
+                "workspace/didChangeWorkspaceFolders",
+                json!({ "event": { "added": [], "removed": folder } }),
+            );
+        }
+        assert_eq!(double_returns(&mut editor, &user), "Vec2f", "{removed}");
+        let diagnostics = editor.diagnostics(&user);
+        let codes: Vec<&Value> = diagnostics.iter().map(|item| &item["code"]).collect();
+        assert_eq!(codes, [&json!(2322)], "{removed}: {diagnostics:?}");
     }
 }

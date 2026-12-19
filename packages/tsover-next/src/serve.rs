@@ -38,7 +38,19 @@
 //! end in its extension: `ts`, `tsx`, `mts`, `cts`, `js`, `jsx`, `mjs` or
 //! `cjs`, as for the `<script lang="ts">` block of a Vue component
 //! (`Widget.vue?vue&type=script&lang.ts`). `file` stays the module's name,
-//! and the source map's.
+//! and the source map's. Such a block is compiled before tsover sees it,
+//! and the compiler may put statements of its own in front of a directive
+//! the block had: `<script setup>` becomes a `setup()` function that starts
+//! with `__expose()`, and with `let __temp, __restore` for a top-level
+//! `await`. A `'use tsover'` that only those keep from the start of its
+//! function is taken for that function's directive.
+//!
+//! `block`, `[start, end]` in UTF-16 code units, says that only that part
+//! of `code` is the script, when `code` is a whole component whose compiler
+//! takes its scripts from its source (a Svelte component, say); the rest is
+//! left as it is. `bound` lists helpers (`__tsover_add`) that the module
+//! the code ends up in imports already, as a component's earlier script
+//! does for its later ones: the code then gets no import of them.
 //!
 //! An answer carries a `warning` too when a `'use tsover'` cannot take
 //! effect, so that the operators it was meant for are not left alone
@@ -51,18 +63,19 @@
 //! and the server carries on with the next one.
 
 use std::io::{self, BufRead, Write};
+use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Expression, ExpressionStatement};
-use oxc_ast_visit::Visit;
+use oxc_ast::ast::{BindingPattern, Expression, ExpressionStatement, FunctionBody, Statement};
+use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
-use oxc_span::SourceType;
+use oxc_span::{GetSpan, SourceType};
 use serde_json::{json, Map, Value};
 
 use crate::bind::{self, ModuleKind, Stripping};
 use crate::mapping::{LineIndex, SpanMap};
-use crate::transform::{self, Mode, Outcome};
+use crate::transform::{self, Mode, Outcome, Transformed};
 
 pub fn run() -> i32 {
     let stdin = io::stdin();
@@ -184,10 +197,50 @@ pub fn handle(request: &Value) -> Value {
             return Value::Object(answer);
         }
     };
-    if let Some(warning) = ineffective_scope(code, &name) {
+    let block = match request.get("block") {
+        None => 0..code.len(),
+        Some(value) => match utf16_range(code, value) {
+            Some(range) => range,
+            None => {
+                answer.insert(
+                    "error".into(),
+                    "`block` must be `[start, end]`, UTF-16 offsets into `code`".into(),
+                );
+                return Value::Object(answer);
+            }
+        },
+    };
+    let script = &code[block.clone()];
+    let bound: Vec<&str> = match request.get("bound") {
+        None => Vec::new(),
+        Some(value) => match value
+            .as_array()
+            .and_then(|names| names.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+        {
+            Some(names) => names,
+            None => {
+                answer.insert(
+                    "error".into(),
+                    "`bound` must be an array of helper names".into(),
+                );
+                return Value::Object(answer);
+            }
+        },
+    };
+    let first_line = LineIndex::new(code).position(code, block.start as u32).line;
+    let displaced = request
+        .get("lang")
+        .is_some()
+        .then(|| displaced_directive(script, &name))
+        .flatten();
+    let compiled = displaced.as_ref().map_or_else(
+        || script.to_string(),
+        |displaced| displaced.restored(script),
+    );
+    if let Some(warning) = ineffective_scope(&compiled, &name, first_line) {
         answer.insert("warning".into(), warning.into());
     }
-    match transform::try_transform(code, &name, Mode::Runtime) {
+    match transform::try_transform(&compiled, &name, Mode::Runtime) {
         Outcome::Unchanged => {}
         Outcome::Unparseable => {
             answer.insert(
@@ -196,9 +249,16 @@ pub fn handle(request: &Value) -> Value {
             );
         }
         Outcome::Rewritten(rewritten) => {
+            let rewritten = match &displaced {
+                Some(displaced) => displaced.unrestored(rewritten),
+                None => rewritten,
+            };
             let rewritten = match runtime {
                 Some(module) => {
-                    match bind::bind_runtime(code, &name, rewritten, module, assumed, stripping) {
+                    let bound = &bound;
+                    match bind::bind_runtime(
+                        script, &name, rewritten, module, assumed, stripping, bound,
+                    ) {
                         Ok(bound) => bound,
                         Err(error) => {
                             answer.insert("error".into(), error.into());
@@ -208,6 +268,7 @@ pub fn handle(request: &Value) -> Value {
                 }
                 None => rewritten,
             };
+            let rewritten = in_place(code, &block, rewritten);
             let map = source_map(file, code, &rewritten.text, &rewritten.map);
             answer.insert("code".into(), rewritten.text.into());
             answer.insert("map".into(), map);
@@ -216,11 +277,161 @@ pub fn handle(request: &Value) -> Value {
     Value::Object(answer)
 }
 
+/// The byte range of `code` that `value`, `[start, end]` in UTF-16 code
+/// units as JavaScript counts them, stands for.
+fn utf16_range(code: &str, value: &Value) -> Option<Range<usize>> {
+    let [start, end] = value.as_array()?.as_slice() else {
+        return None;
+    };
+    // `None` for an offset inside a character or past the end.
+    let byte = |wanted: u64| {
+        let mut units = 0u64;
+        for (index, ch) in code.char_indices() {
+            if units >= wanted {
+                return (units == wanted).then_some(index);
+            }
+            units += ch.len_utf16() as u64;
+        }
+        (units == wanted).then_some(code.len())
+    };
+    let (start, end) = (byte(start.as_u64()?)?, byte(end.as_u64()?)?);
+    (start <= end).then_some(start..end)
+}
+
+/// `transformed`, the rewrite of the `block` of `code`, as the rewrite of
+/// the whole of `code`, the rest of which it leaves as it is.
+fn in_place(code: &str, block: &Range<usize>, transformed: Transformed) -> Transformed {
+    let start = block.start as u32;
+    Transformed {
+        text: format!(
+            "{}{}{}",
+            &code[..block.start],
+            transformed.text,
+            &code[block.end..]
+        ),
+        map: transformed.map.shifted(0..0, 0..0, start),
+        ..transformed
+    }
+}
+
+/// A `'use tsover'` statement that a component's compiler put statements of
+/// its own in front of, at the start of a function.
+struct Displaced {
+    /// Where the first of those statements starts.
+    at: u32,
+    /// The `'use tsover'` statement.
+    statement: Range<u32>,
+}
+
+impl Displaced {
+    /// The directive put back: `code` with it at `at`, and blanked where it
+    /// was, which keeps every other offset after `at` as it was plus the
+    /// length of the directive.
+    fn restored(&self, code: &str) -> String {
+        let (at, start, end) = (
+            self.at as usize,
+            self.statement.start as usize,
+            self.statement.end as usize,
+        );
+        format!(
+            "{}{DIRECTIVE}{}{}{}",
+            &code[..at],
+            &code[at..start],
+            " ".repeat(end - start),
+            &code[end..]
+        )
+    }
+
+    /// `transformed`, the rewrite of [`Self::restored`], mapped to the code
+    /// as it was given: the directive put back is text the rewrite inserted.
+    fn unrestored(&self, transformed: Transformed) -> Transformed {
+        let len = DIRECTIVE.len() as u32;
+        let virtual_at = transformed.map.to_virtual(self.at);
+        let map = transformed
+            .map
+            .shifted(self.at..self.at + len, virtual_at..virtual_at + len, 0)
+            .with_insertion(self.at, virtual_at, len);
+        Transformed { map, ..transformed }
+    }
+}
+
+const DIRECTIVE: &str = "'use tsover';";
+
+/// The displaced `'use tsover'` in `code`, if there is one.
+fn displaced_directive(code: &str, file: &str) -> Option<Displaced> {
+    let source_type = SourceType::from_path(file).ok()?;
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, code, source_type).parse();
+    let mut finder = DisplacedDirective::default();
+    finder.visit_program(&parsed.program);
+    finder.found
+}
+
+#[derive(Default)]
+struct DisplacedDirective {
+    found: Option<Displaced>,
+}
+
+impl<'a> Visit<'a> for DisplacedDirective {
+    fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
+        let preamble = it
+            .statements
+            .iter()
+            .take_while(|statement| is_compiler_preamble(statement))
+            .count();
+        let directive = it.statements.get(preamble).filter(|_| preamble > 0);
+        if let (Some(statement), None) = (directive, &self.found) {
+            if is_use_tsover(statement) && it.directives.is_empty() {
+                self.found = Some(Displaced {
+                    at: it.statements[0].span().start,
+                    statement: statement.span().start..statement.span().end,
+                });
+            }
+        }
+        walk::walk_function_body(self, it);
+    }
+}
+
+/// What Vue's compiler puts at the start of `setup()`: `__expose()`, and
+/// `let __temp, __restore` where the code awaits.
+fn is_compiler_preamble(statement: &Statement) -> bool {
+    match statement {
+        Statement::ExpressionStatement(statement) => matches!(
+            &statement.expression,
+            Expression::CallExpression(call)
+                if call.arguments.is_empty()
+                    && matches!(&call.callee, Expression::Identifier(callee) if callee.name == "__expose")
+        ),
+        Statement::VariableDeclaration(declaration) => {
+            declaration.declarations.iter().all(|declarator| {
+                declarator.init.is_none()
+                    && matches!(
+                        &declarator.id,
+                        BindingPattern::BindingIdentifier(name)
+                            if name.name == "__temp" || name.name == "__restore"
+                    )
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Whether a statement is `'use tsover'`, as a statement rather than a
+/// directive.
+fn is_use_tsover(statement: &Statement) -> bool {
+    matches!(
+        statement,
+        Statement::ExpressionStatement(statement)
+            if matches!(&statement.expression, Expression::StringLiteral(literal) if literal.value.as_str() == Some("use tsover"))
+    )
+}
+
 /// The languages a request's `lang` may name.
 const LANGS: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 
-/// Why a `'use tsover'` in `code` has no effect, if one has none.
-fn ineffective_scope(code: &str, file: &str) -> Option<String> {
+/// Why a `'use tsover'` in `code` has no effect, if one has none. `code`
+/// starts on line `first_line` of its file, counted from 0.
+fn ineffective_scope(code: &str, file: &str, first_line: u32) -> Option<String> {
     if !code.contains("use tsover") {
         return None;
     }
@@ -245,7 +456,7 @@ fn ineffective_scope(code: &str, file: &str) -> Option<String> {
     let mut stray = StrayDirective::default();
     stray.visit_program(&parsed.program);
     let offset = stray.offset?;
-    let line = LineIndex::new(code).position(code, offset).line + 1;
+    let line = first_line + LineIndex::new(code).position(code, offset).line + 1;
     Some(format!(
         "`'use tsover'` on line {line} is not at the start of its file or function, so it is \
          not a directive and the operators it was meant for were not rewritten. (A Vue \
@@ -268,6 +479,8 @@ impl<'a> Visit<'a> for StrayDirective {
                 self.offset = Some(it.span.start);
             }
         }
+        // The expression may hold functions: `xs.forEach((x) => { ... })`.
+        walk::walk_expression_statement(self, it);
     }
 }
 
@@ -770,11 +983,119 @@ mod tests {
         );
         assert!(answer["code"].as_str().unwrap().contains("__tsover_add"));
         assert!(answer["warning"].is_string(), "{answer}");
+        // In a function that is an argument.
+        let answer =
+            request("[7].forEach((n) => {\n  const k = 1;\n  'use tsover';\n  f(n + 2);\n});\n");
+        assert!(
+            answer["warning"].as_str().unwrap().contains("on line 3"),
+            "{answer}"
+        );
         // A string that only mentions it is fine.
         assert_eq!(
             request("const s = 'use tsover';\nx = a + b;\n"),
             json!({ "id": 7 })
         );
+    }
+
+    #[test]
+    fn a_directive_the_component_compiler_displaced_is_one() {
+        // What plugin-vue makes of `<script setup lang="ts">` that awaits.
+        let code = "import { withAsyncContext as _w } from 'vue'\n\
+                    export default {\n\
+                    \x20 async setup(__props) {\n\
+                    \n\
+                    let __temp: any, __restore: any\n\
+                    \n\
+                    'use tsover';\n\
+                    ;(([__temp,__restore] = _w(() => p)), await __temp, __restore());\n\
+                    const total = x + y;\n\
+                    }}\n";
+        let block = |code: &str| {
+            handle(&json!({
+                "id": 7, "file": "/src/W.vue", "lang": "ts", "code": code,
+                "runtime": "tsover-runtime",
+            }))
+        };
+        let answer = block(code);
+        assert!(answer.get("warning").is_none(), "{answer}");
+        let rewritten = answer["code"].as_str().unwrap();
+        assert!(rewritten.contains("__tsover_add(x , y)"), "{rewritten}");
+        assert!(
+            rewritten.contains("'use tsover';let __temp: any"),
+            "{rewritten}"
+        );
+        assert_eq!(lookup(&answer, 8, "y", 0), (8, 18));
+        assert_eq!(lookup(&answer, 8, "const", 0), (8, 0));
+        // And with `__expose()` in front, as in a dev server.
+        let code = "export default { setup(__props, { expose: __expose }) {\n\
+                    __expose();\n\
+                    'use tsover';\n\
+                    const total = x + y;\n\
+                    }}\n";
+        assert!(block(code)["code"]
+            .as_str()
+            .unwrap()
+            .contains("__tsover_add(x , y)"));
+        // Not after anything else, nor outside a component's block.
+        let code = "function f() {\n  g();\n  'use tsover';\n  return x + y;\n}\n";
+        assert!(block(code)["warning"].is_string());
+        let code = "function f() {\n  __expose();\n  'use tsover';\n  return x + y;\n}\n";
+        assert!(request(code)["warning"].is_string());
+    }
+
+    #[test]
+    fn a_block_of_a_whole_component_is_rewritten_in_place() {
+        let component = "<template><p>{{ a + b }} \u{1f600}</p></template>\n\
+                         <script setup lang=\"ts\">\n\
+                         'use tsover';\n\
+                         const c = a + b;\n\
+                         </script>\n";
+        let utf16 = |text: &str| text.encode_utf16().count();
+        let start = utf16(&component[..component.find("\n'use").unwrap()]);
+        let end = utf16(&component[..component.find("</script>").unwrap()]);
+        let block = |range: Value| {
+            handle(&json!({
+                "id": 7, "file": "/src/W.vue", "lang": "ts", "code": component,
+                "runtime": "tsover-runtime", "block": range,
+            }))
+        };
+        let answer = block(json!([start, end]));
+        assert_eq!(
+            answer["code"].as_str().unwrap(),
+            "<template><p>{{ a + b }} \u{1f600}</p></template>\n\
+             <script setup lang=\"ts\">\n\
+             'use tsover';import { __tsover_add } from \"tsover-runtime\";\n\
+             const c = __tsover_add(a , b);\n\
+             </script>\n"
+        );
+        assert_eq!(lookup(&answer, 3, "b", 0), (3, 14));
+        assert_eq!(lookup(&answer, 0, "b", 0), (0, 20));
+        // A helper an earlier script imports is not imported again.
+        let answer = handle(&json!({
+            "id": 7, "file": "/src/W.vue", "lang": "ts", "code": component,
+            "runtime": "tsover-runtime", "block": [start, end], "bound": ["__tsover_add"],
+        }));
+        let code = answer["code"].as_str().unwrap();
+        assert!(
+            code.contains("__tsover_add(a , b)") && !code.contains("import"),
+            "{code}"
+        );
+        assert_eq!(lookup(&answer, 4, "script", 0), (4, 2));
+        // A warning gives the line in the component.
+        let stray = component.replace("'use tsover';\nconst", "const k = 1;\n'use tsover';\nconst");
+        let answer = handle(&json!({
+            "id": 7, "file": "/src/W.vue", "lang": "ts", "code": stray,
+            "block": [start, utf16(&stray[..stray.find("</script>").unwrap()])],
+        }));
+        assert!(
+            answer["warning"].as_str().unwrap().contains("on line 4"),
+            "{answer}"
+        );
+        // Offsets inside a character, or out of order, are refused.
+        let emoji = utf16(&component[..component.find('\u{1f600}').unwrap()]);
+        for range in [json!([emoji + 1, end]), json!([end, start]), json!([0])] {
+            assert!(block(range)["error"].is_string());
+        }
     }
 
     #[test]

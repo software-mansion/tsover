@@ -139,7 +139,7 @@ declare namespace __tsover {
    * of the variable's type, and narrows that base type by the value. The
    * rewritten value is a call, so the rewrite writes the variable once more
    * by such an expression, which does not read it:
-   * `x = (__tsover.value = <call>), x = __tsover.base(__tsover.value) +
+   * `x = __tsover.value = <call>, x = __tsover.base(__tsover.value) +
    * __tsover.base(__tsover.value)`. `value` is narrowed to what the call
    * gives, and the sum of its `base` is that as a primitive, or `any` for
    * an object (whose type is no literal's). Where the assignment is used,

@@ -47,6 +47,8 @@ const MAX_SCANNED_FILE_SIZE: u64 = 4 << 20;
 /// Parameter names of the helper declarations (`globals.d.ts`). Inlay hints
 /// naming them are noise.
 const HELPER_PARAMETERS: &[&str] = &["lhs", "rhs"];
+/// The parameter of the method a probe passes an operator expression to.
+const PROBE_PARAMETER: &str = "value";
 /// Asked for on the editor's behalf when it did not ask itself, so resolved
 /// code lenses carry the locations they count.
 const LOCATIONS_COMMAND: &str = "tsover.showLocations";
@@ -102,6 +104,9 @@ struct Document {
     encoding: Encoding,
     /// Whether turning the virtual text back gives exactly `text`.
     round_trips: OnceLock<bool>,
+    /// The operators outside scopes are probed for overloads, which the
+    /// editor is then warned about (see [`State::probes`]).
+    probes: bool,
 }
 
 /// Documents by key. Requests keep the state they were sent against, so a
@@ -117,12 +122,35 @@ impl Document {
         client_open: bool,
         encoding: Encoding,
     ) -> Self {
+        Self::probed(
+            uri,
+            language_id,
+            version,
+            text,
+            client_open,
+            encoding,
+            false,
+        )
+    }
+
+    /// A document as [`Document::new`] makes it, with the operators outside
+    /// scopes probed or not.
+    fn probed(
+        uri: &str,
+        language_id: &str,
+        version: i64,
+        text: String,
+        client_open: bool,
+        encoding: Encoding,
+        probes: bool,
+    ) -> Self {
         let mut document = Self::plain(uri, language_id, text, encoding);
         document.version = version;
         document.client_open = client_open;
         if !client_open {
             document.disk_modified = modified(&document.file_name());
         }
+        document.probes = probes;
         let text = std::mem::take(&mut document.text);
         document.set_text(text);
         document
@@ -143,6 +171,7 @@ impl Document {
             disk_modified: None,
             encoding,
             round_trips: OnceLock::new(),
+            probes: false,
         }
     }
 
@@ -159,11 +188,29 @@ impl Document {
     }
 
     fn set_text(&mut self, text: String) {
-        let transformed = match transform::try_transform(&text, &self.file_name(), Mode::Check) {
+        let transformed = match self.rewrite(&text) {
             Outcome::Rewritten(output) => Some(output),
             Outcome::Unchanged | Outcome::Unparseable => None,
         };
         self.install(text, transformed);
+    }
+
+    /// What check mode makes of `text`: its scopes rewritten, and where the
+    /// document probes, the operators outside them probed.
+    fn rewrite(&self, text: &str) -> Outcome {
+        let file_name = self.file_name();
+        if !self.probes {
+            return transform::try_transform(text, &file_name, Mode::Check);
+        }
+        let options = transform::Options {
+            outside: true,
+            ..transform::Options::default()
+        };
+        match transform::transform_with(text, &file_name, Mode::Check, &options) {
+            Some(output) => Outcome::Rewritten(output),
+            None if parses(text, &file_name) => Outcome::Unchanged,
+            None => Outcome::Unparseable,
+        }
     }
 
     fn install(&mut self, text: String, transformed: Option<Transformed>) {
@@ -223,7 +270,12 @@ impl Document {
             edits.push((from..to, new_text.to_string()));
             text.replace_range(from as usize..to as usize, new_text);
         }
-        let transformed = match transform::try_transform(&text, &self.file_name(), Mode::Check) {
+        // The same text again is the same state: what was reported on it,
+        // and the ids that say so, still hold.
+        if text == self.text {
+            return applied;
+        }
+        let transformed = match self.rewrite(&text) {
             Outcome::Rewritten(output) => Some(output),
             Outcome::Unchanged => None,
             Outcome::Unparseable => self.carried(&edits),
@@ -306,7 +358,7 @@ impl Document {
             .unwrap_or_else(|| output.map.to_virtual(start));
         let virtual_end = covered()
             .filter(|rewrite| rewrite.site.expression.end == end)
-            .map(|rewrite| call_end(output, rewrite))
+            .map(|rewrite| rewrite.end)
             .max()
             .unwrap_or_else(|| output.map.to_virtual(end));
         (
@@ -387,61 +439,28 @@ fn call_start(output: &Transformed, rewrite: &Rewrite) -> u32 {
     rewrite.callee.start - qualifier as u32
 }
 
-/// Where the call a rewrite wrote ends in the virtual text: after the
-/// arguments of its result read. Those are a number, and then functions the
-/// rewrite wrote around a copy of a compound assignment's target and around
-/// the receiver of the right operand's report; what follows the last of
-/// these is the rewrite's own text.
-fn call_end(output: &Transformed, rewrite: &Rewrite) -> u32 {
-    let ends = [&rewrite.check, &rewrite.right_report];
-    let after = ends
-        .into_iter()
-        .flatten()
-        .map(|range| range.end)
-        .fold(rewrite.helper.end, u32::max) as usize;
-    // `)` of the read; before it `.__tsover_right()` of the report, and the
-    // group that holds it together with the write of a target.
-    let closes = match (&rewrite.check, &rewrite.right_report) {
-        (_, None) => 1,
-        (None, Some(_)) => 2,
-        (Some(_), Some(_)) => 3,
-    };
-    output.text[after..]
-        .match_indices(')')
-        .nth(closes - 1)
-        .map_or(rewrite.helper.end, |(close, _)| (after + close + 1) as u32)
-}
-
-/// Whether an edit of the original text changes an operand the rewrite
-/// copied: a compound assignment's target, read again in the helper call,
-/// or an operand passed again as its second view, see [`is_viewed`].
-/// Carrying the rewrite through it would leave the copy as it was. Text
-/// added at either end of the operand may lengthen it, so that counts too.
+/// Whether an edit of the original text changes something the rewrite
+/// copied: a compound assignment's target, read again in the helper call
+/// and written again in the function after it; an operand passed again as
+/// its second view; or the variable a statement writes once more after a
+/// plain assignment. Carrying the rewrite through it would leave the copy
+/// as it was. Text added at either end of one may lengthen it, so that
+/// counts too.
 fn edits_a_copy(output: &Transformed, edit: std::ops::Range<u32>) -> bool {
     let inside =
-        |operand: &std::ops::Range<u32>| operand.start <= edit.end && edit.start <= operand.end;
+        |copied: &std::ops::Range<u32>| copied.start <= edit.end && edit.start <= copied.end;
     output.rewrites.iter().any(|rewrite| {
         let site = &rewrite.site;
-        if site.compound && inside(&site.left) {
-            return true;
-        }
-        [&site.left, &site.right]
-            .into_iter()
-            .any(|operand| inside(operand) && is_viewed(output, rewrite, operand))
+        (site.compound && inside(&site.left))
+            || rewrite
+                .target
+                .as_ref()
+                .is_some_and(|target| inside(&target.original))
+            || [&site.left, &site.right]
+                .into_iter()
+                .zip(&rewrite.views)
+                .any(|(operand, view)| view.is_some() && inside(operand))
     })
-}
-
-/// Whether an operand of a rewrite is passed again as its second view. The
-/// views sit between the right operand and the result read; a copied
-/// operand is there followed by its annotation.
-fn is_viewed(output: &Transformed, rewrite: &Rewrite, operand: &std::ops::Range<u32>) -> bool {
-    let map = &output.map;
-    let views = map.to_virtual(rewrite.site.right.end) as usize..rewrite.helper.start as usize;
-    let operand = map.to_virtual(operand.start) as usize..map.to_virtual(operand.end) as usize;
-    match (output.text.get(views), output.text.get(operand)) {
-        (Some(views), Some(operand)) => views.contains(&format!("{operand} satisfies unknown")),
-        _ => true,
-    }
 }
 
 /// Turns a document's virtual text back into what the user wrote.
@@ -463,7 +482,16 @@ impl Inverter for DocumentInverter<'_> {
         fresh: &[std::ops::Range<u32>],
         scaffold: &[std::ops::Range<u32>],
     ) -> Option<Inverse> {
-        transform::untransform(virtual_text, &self.file_name, fresh, Some(scaffold))
+        // A helper call the user writes may have been copied too.
+        let fresh_calls = !words(&self.document.text)
+            .any(|word| transform::Operator::from_helper(word).is_some());
+        transform::untransform(
+            virtual_text,
+            &self.file_name,
+            fresh,
+            Some(scaffold),
+            fresh_calls,
+        )
     }
 
     fn round_trips(
@@ -486,6 +514,13 @@ impl Inverter for DocumentInverter<'_> {
         !outside
             .iter()
             .any(|site| operators.binary_search(&site.token.start).is_ok())
+    }
+
+    fn copies(&self) -> Vec<mapping::Copied> {
+        self.document
+            .transformed
+            .as_ref()
+            .map_or_else(Vec::new, Transformed::copies)
     }
 }
 
@@ -521,6 +556,11 @@ struct Pending {
     /// the token, which is the innermost range there.
     tokens: Vec<Option<(Position, Position)>>,
 }
+
+/// A request whose results may come in parts: its method, document, the
+/// documents as they were when it was sent, and its parameters as the editor
+/// sent them.
+type PartialRequest = (String, Option<String>, Arc<Documents>, Option<Value>);
 
 /// The private project formatting requests are answered in.
 #[derive(Default)]
@@ -571,7 +611,7 @@ struct State {
     /// The code lens command was asked for by the proxy, not the editor.
     lens_command_injected: bool,
     /// Partial result tokens, with the request each belongs to.
-    partial: HashMap<String, (String, Option<String>, Arc<Documents>)>,
+    partial: HashMap<String, PartialRequest>,
     /// Set once the workspace should be scanned for files to shadow.
     scan_requested: bool,
     /// Folders the editor added to the workspace, still to be scanned.
@@ -580,6 +620,15 @@ struct State {
     refreshable: Vec<&'static str>,
     /// The editor's messages are held back until the shadow scan is done.
     scan_waiting: bool,
+    /// For each document, the state it was in when the editor was last told
+    /// its diagnostics, and how many of each code there were.
+    reported: HashMap<String, (u64, HashMap<String, usize>)>,
+    /// Documents the editor opens have the operators outside scopes probed
+    /// for overloads, where one can exist (see [`runtime_resolves`]). That
+    /// makes checking them several times the work for the server, so it is
+    /// asked for with `TSOVER_PROBE_OUTSIDE=1`. Shadows are never probed:
+    /// nothing reports on them.
+    probes: bool,
 }
 
 /// What a mapping function needs to know about the session.
@@ -794,20 +843,28 @@ fn path_to_uri(path: &Path) -> String {
 /// Identifies a document regardless of how its URI happens to be encoded.
 fn document_key(uri: &str) -> String {
     match uri_to_path(uri) {
-        Some(path) if cfg!(windows) => path.to_ascii_lowercase(),
-        Some(path) => path,
+        Some(path) => folded(path),
         None => uri.to_string(),
     }
 }
 
 /// The key of a file name the server put in a result (completion data).
 fn path_key(path: &str) -> String {
-    let path = path.replace('\\', "/");
+    folded(path.replace('\\', "/"))
+}
+
+/// A path as the file system tells paths apart: on Windows, any letter in
+/// either case, `Ä` included, names the same file.
+fn folded(path: String) -> String {
     if cfg!(windows) {
-        path.to_ascii_lowercase()
+        case_folded(&path)
     } else {
         path
     }
+}
+
+fn case_folded(path: &str) -> String {
+    path.to_lowercase()
 }
 
 // --- JSON helpers -----------------------------------------------------------
@@ -1442,27 +1499,40 @@ fn rewrite_diagnostics(items: &mut Vec<Value>, key: &str, view: &View) {
 }
 
 /// Rewrites one document's diagnostic report. Its result id is tied to the
-/// document state it was mapped with, see [`decode_result_id`].
-fn rewrite_diagnostic_report(report: &mut Value, key: &str, view: &View) {
+/// document state it was mapped with, see [`decode_result_id`]. `previous`
+/// is the result id the editor sent for the document, if any.
+fn rewrite_diagnostic_report(report: &mut Value, key: &str, view: &View, previous: Option<&Value>) {
     if let Some(Value::Array(items)) = report.get_mut("items") {
         rewrite_diagnostics(items, key, view);
     }
-    stamp_result_id(report, key, view);
+    stamp_result_id(report, key, view, previous);
     if let Some(Value::Object(related)) = report.get_mut("relatedDocuments") {
         for (uri, report) in related.iter_mut() {
             let key = document_key(uri);
             if let Some(Value::Array(items)) = report.get_mut("items") {
                 rewrite_diagnostics(items, &key, view);
             }
-            stamp_result_id(report, &key, view);
+            stamp_result_id(report, &key, view, None);
         }
     }
 }
 
 /// Ties a report's result id to the states of the documents its ranges
 /// were mapped with: its own, and those its related information points into.
-fn stamp_result_id(report: &mut Value, key: &str, view: &View) {
+/// An unchanged report has no items: the editor keeps the ones it has, so
+/// they were mapped with what the result id it sent says, which still holds
+/// or the server would not have been asked whether anything changed.
+fn stamp_result_id(report: &mut Value, key: &str, view: &View, previous: Option<&Value>) {
     let own = generation_of(view.documents, key);
+    if report.get("kind").and_then(Value::as_str) == Some("unchanged") {
+        let related = previous
+            .and_then(Value::as_str)
+            .map_or_else(Vec::new, stamped_related);
+        if let Some(Value::String(result_id)) = report.get_mut("resultId") {
+            *result_id = encode_result_id(result_id, own, &related);
+        }
+        return;
+    }
     let mut related: Vec<u64> = report
         .get("items")
         .and_then(Value::as_array)
@@ -1696,6 +1766,16 @@ fn is_tsover_name(name: &str) -> bool {
     transform::is_scaffolding_name(name) || MARKERS.contains(&name)
 }
 
+/// Whether a completion item may be one of tsover's own declarations: the
+/// helpers and markers are variables, `__tsover` a namespace, and the
+/// runtime exports functions of the helpers' names to be imported.
+fn may_be_tsovers_own(item: &Value) -> bool {
+    const VARIABLE: u64 = 6;
+    const MODULE: u64 = 9;
+    let kind = item.get("kind").and_then(Value::as_u64);
+    matches!(kind, Some(VARIABLE | MODULE)) || item.pointer("/data/autoImport").is_some()
+}
+
 /// The identifiers in a text.
 fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$'))
@@ -1760,6 +1840,15 @@ fn filter_inlay_hints(result: &mut Value, document: &Document) {
         }
         let label = hint.get("label").map(label_text).unwrap_or_default();
         let parameter = label.trim().trim_end_matches(':').trim();
+        if parameter == PROBE_PARAMETER {
+            // The probe's argument starts after the parenthesis that
+            // follows the method's name.
+            let offset = document.server_offset(position);
+            return !output
+                .rewrites
+                .iter()
+                .any(|rewrite| rewrite.outside && rewrite.helper.end + 1 == offset);
+        }
         if HELPER_PARAMETERS.contains(&parameter) {
             let offset = output.map.to_original(document.server_offset(position));
             return !output.rewrites.iter().any(|rewrite| {
@@ -1801,6 +1890,10 @@ fn remap_calls(result: &mut Value, incoming: bool, key: Option<&str>, view: &Vie
         }
         true
     });
+    // The stock server answers no calls with nothing at all.
+    if calls.is_empty() {
+        *result = Value::Null;
+    }
 }
 
 /// A references code lens counts locations, some of which may be in copies
@@ -2053,6 +2146,40 @@ fn read_rewritable(path: &str) -> Option<String> {
     transform::transform(&text, path, Mode::Check).map(|_| text)
 }
 
+/// The package that declares overloads, and the probes look for.
+const RUNTIME_PACKAGE: &str = "tsover-runtime";
+
+/// Whether an overload can exist in the program `file_name` is part of:
+/// `tsover-runtime` resolves from the file's directory as an import of it
+/// would, through a `node_modules` directory, or the file is part of that
+/// package. The server does not say which files a program has, so this
+/// stands in for [`crate::cli::needs_tsover`]. `paths` mappings to a copy
+/// of the package elsewhere are not followed.
+fn runtime_resolves(file_name: &str) -> bool {
+    Path::new(file_name).ancestors().skip(1).any(|directory| {
+        directory
+            .join("node_modules")
+            .join(RUNTIME_PACKAGE)
+            .join("package.json")
+            .is_file()
+            || fs::read_to_string(directory.join("package.json"))
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .is_some_and(|package| package["name"] == RUNTIME_PACKAGE)
+    })
+}
+
+/// Whether `text` parses, as far as the rewrite is concerned.
+fn parses(text: &str, file_name: &str) -> bool {
+    let Ok(source_type) = oxc_span::SourceType::from_path(file_name) else {
+        return true;
+    };
+    let allocator = oxc_allocator::Allocator::default();
+    !oxc_parser::Parser::new(&allocator, text, source_type)
+        .parse()
+        .fatal_error
+}
+
 fn modified(path: &str) -> Option<SystemTime> {
     fs::metadata(path)
         .and_then(|metadata| metadata.modified())
@@ -2276,19 +2403,160 @@ fn scan_workspace(
     (shadows, files)
 }
 
-/// Opens shadows found by a scan, unless the editor got there first.
+/// Opens shadows found by a scan, unless the editor got there first, and
+/// for the files outside the workspace they import.
 fn install_shadows(state: &mut State, shadows: Vec<Document>) -> Vec<Value> {
     let mut messages = Vec::new();
+    let mut files = Vec::new();
     for mut document in shadows {
         let key = document_key(&document.uri);
         if state.documents.contains_key(&key) {
             continue;
         }
+        files.extend(uri_to_path(&document.uri).map(PathBuf::from));
         document.uri = state.server_uri(&key, &document.uri);
         messages.push(did_open(&document));
         state.insert_document(key, document);
     }
+    shadow_imports(state, files, &mut messages);
     messages
+}
+
+/// The files a text imports by a relative path that exist: `from './x'`,
+/// `import './x'`, `import('./x')` and `require('./x')`.
+fn relative_imports(text: &str, file: &Path) -> Vec<PathBuf> {
+    let Some(directory) = file.parent() else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    let mut index = 0;
+    while let Some(offset) = text[index..].find(['\'', '"']) {
+        let start = index + offset;
+        let quote = &text[start..start + 1];
+        let Some(length) = text[start + 1..].find([quote.chars().next().unwrap_or('"'), '\n'])
+        else {
+            break;
+        };
+        let end = start + 1 + length;
+        index = end + 1;
+        let specifier = &text[start + 1..end];
+        if !(specifier.starts_with("./") || specifier.starts_with("../")) {
+            continue;
+        }
+        let before = text[..start].trim_end();
+        let before = before.strip_suffix('(').map_or(before, str::trim_end);
+        let imports = ["from", "import", "require"]
+            .iter()
+            .any(|word| before.ends_with(word));
+        if let Some(path) = imports
+            .then(|| resolve_relative(directory, specifier))
+            .flatten()
+        {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// The file a relative module specifier names, as the compiler resolves it:
+/// as written, with `.js` standing for `.ts`, with an extension added, or a
+/// directory's index.
+fn resolve_relative(directory: &Path, specifier: &str) -> Option<PathBuf> {
+    // `a/../b` is `b`, so it can be compared with the roots.
+    let mut base = PathBuf::new();
+    for component in directory.join(specifier).components() {
+        match component {
+            std::path::Component::ParentDir => {
+                base.pop();
+            }
+            std::path::Component::CurDir => {}
+            component => base.push(component),
+        }
+    }
+    let named = base.to_string_lossy().into_owned();
+    let mut candidates = vec![base.clone()];
+    for (javascript, typescript) in [
+        (".js", ".ts"),
+        (".jsx", ".tsx"),
+        (".mjs", ".mts"),
+        (".cjs", ".cts"),
+    ] {
+        if let Some(stem) = named.strip_suffix(javascript) {
+            candidates.push(PathBuf::from(format!("{stem}{typescript}")));
+        }
+    }
+    for extension in SCRATCH_EXTENSIONS {
+        candidates.push(PathBuf::from(format!("{named}.{extension}")));
+    }
+    for extension in SCRATCH_EXTENSIONS {
+        candidates.push(base.join(format!("index.{extension}")));
+    }
+    candidates.into_iter().find(|candidate| {
+        candidate.is_file() && transform::is_supported_file(&candidate.to_string_lossy())
+    })
+}
+
+/// Opens shadows for the files outside the workspace roots that `files`
+/// import, and that those import in turn. Inside the roots the scan finds
+/// them; outside, a file that imports one is the only way to know of it.
+fn shadow_imports(state: &mut State, files: Vec<PathBuf>, messages: &mut Vec<Value>) {
+    let mut queue = files;
+    let mut seen: HashSet<PathBuf> = queue.iter().cloned().collect();
+    // Without roots, everything is outside them: as many as a scan reads.
+    while let Some(file) = queue.pop().filter(|_| seen.len() <= MAX_SCANNED_FILES) {
+        let key = document_key(&path_to_uri(&file));
+        let text = match state.document(&key) {
+            Some(document) => document.text.clone(),
+            None => match fs::read_to_string(&file) {
+                Ok(text) => text,
+                Err(_) => continue,
+            },
+        };
+        for imported in relative_imports(&text, &file) {
+            let outside = !state.roots.iter().any(|root| imported.starts_with(root));
+            if outside && seen.insert(imported.clone()) {
+                refresh_shadow(state, &path_to_uri(&imported), messages);
+                queue.push(imported);
+            }
+        }
+    }
+}
+
+/// Closes the shadows under folders taken out of the workspace that no
+/// file still in it imports, directly or through another.
+fn close_unreachable_shadows(state: &mut State, removed: &[PathBuf], messages: &mut Vec<Value>) {
+    let path_of = |document: &Document| uri_to_path(&document.uri).map(PathBuf::from);
+    let under_removed = |path: &Path| removed.iter().any(|root| path.starts_with(root));
+    let (mut kept, mut candidates): (Vec<PathBuf>, HashSet<PathBuf>) = (Vec::new(), HashSet::new());
+    for document in state.documents.values() {
+        let Some(path) = path_of(document) else {
+            continue;
+        };
+        if !document.client_open && under_removed(&path) {
+            candidates.insert(path);
+        } else {
+            kept.push(path);
+        }
+    }
+    // What the files that stay import, and what that imports in turn.
+    let mut queue = kept;
+    while let Some(file) = queue.pop() {
+        let key = document_key(&path_to_uri(&file));
+        let Some(text) = state.document(&key).map(|document| document.text.clone()) else {
+            continue;
+        };
+        for imported in relative_imports(&text, &file) {
+            if candidates.remove(&imported) {
+                queue.push(imported);
+            }
+        }
+    }
+    for path in candidates {
+        let key = document_key(&path_to_uri(&path));
+        if let Some(shadow) = state.remove_document(&key) {
+            messages.push(did_close(&shadow.uri));
+        }
+    }
 }
 
 /// Brings the shadow of a file that is not open in the editor up to date.
@@ -2609,6 +2877,19 @@ fn decode_result_id(result_id: &str, own: u64, current: &HashSet<u64>) -> Option
     holds.then(|| server.to_string())
 }
 
+/// The states of other documents a result id this session gave was tied to.
+fn stamped_related(result_id: &str) -> Vec<u64> {
+    result_id
+        .rsplit_once(RESULT_ID_SEPARATOR)
+        .map_or_else(Vec::new, |(_, stamp)| {
+            stamp
+                .split('.')
+                .skip(2)
+                .filter_map(|number| number.parse().ok())
+                .collect()
+        })
+}
+
 fn generation_of(documents: &Documents, key: &str) -> u64 {
     documents.get(key).map_or(0, |document| document.generation)
 }
@@ -2640,6 +2921,70 @@ fn operator_token_at(document: &Document, position: Position) -> Option<&transfo
         .transformed
         .as_ref()?
         .rewrite_at_token(document.offset(position))
+}
+
+/// The string literal, quotes included, that an operand of a rewritten
+/// operator is, within any parentheses: `"foo"`, `'foo'` or a template
+/// without substitutions.
+fn string_operand(text: &str, operand: &std::ops::Range<u32>) -> Option<std::ops::Range<u32>> {
+    let mut literal = text.get(operand.start as usize..operand.end as usize)?;
+    let mut start = operand.start as usize;
+    loop {
+        let trimmed = literal.trim_start();
+        start += literal.len() - trimmed.len();
+        literal = trimmed.trim_end();
+        match literal
+            .strip_prefix('(')
+            .and_then(|inner| inner.strip_suffix(')'))
+        {
+            Some(inner) => {
+                start += 1;
+                literal = inner;
+            }
+            None => break,
+        }
+    }
+    let quote = literal.chars().next()?;
+    let closed = literal.len() >= 2 && literal.ends_with(quote);
+    let plain = match quote {
+        '"' | '\'' => true,
+        '`' => !literal.contains("${"),
+        _ => false,
+    };
+    (closed && plain).then(|| start as u32..(start + literal.len()) as u32)
+}
+
+/// What the stock server answers about a string literal the user wrote as
+/// an operand, which nothing gives a type: it cannot be renamed, and inside
+/// it nothing is completed. Rewritten, it is an argument of a helper call,
+/// whose parameter suggests and renames it as a string literal type.
+fn about_a_string_operand(
+    document: &Document,
+    method: &str,
+    position: Position,
+    id: &Value,
+) -> Option<Value> {
+    let output = document.transformed.as_ref()?;
+    let offset = document.offset(position);
+    let literal = output.rewrites.iter().find_map(|rewrite| {
+        [&rewrite.site.left, &rewrite.site.right]
+            .into_iter()
+            .filter_map(|operand| string_operand(&document.text, operand))
+            .find(|literal| literal.start <= offset && offset <= literal.end)
+    })?;
+    let nothing = json!({ "jsonrpc": "2.0", "id": id, "result": null });
+    match method {
+        "textDocument/prepareRename" => Some(error_with(
+            id.clone(),
+            REQUEST_FAILED,
+            "You cannot rename this element.",
+        )),
+        "textDocument/rename" => Some(nothing),
+        "textDocument/completion" if literal.start < offset && offset < literal.end => {
+            Some(nothing)
+        }
+        _ => None,
+    }
 }
 
 /// Handles one message from the editor. Returns what to send on.
@@ -2751,6 +3096,9 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
             };
             let (added, removed) = (folders("added"), folders("removed"));
             state.roots.retain(|root| !removed.contains(root));
+            update_shadows(state, &mut routed, |state, messages| {
+                close_unreachable_shadows(state, &removed, messages);
+            });
             for root in added {
                 if !state.roots.contains(&root) {
                     state.roots.push(root.clone());
@@ -2770,7 +3118,11 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
                 routed.server.push(did_close(&shadow.uri));
             }
             let params = &message["params"]["textDocument"];
-            let document = Document::new(
+            let probes = state.probes
+                && uri_to_path(&uri).is_some_and(|path| {
+                    transform::is_supported_file(&path) && runtime_resolves(&path)
+                });
+            let document = Document::probed(
                 &server_uri,
                 params
                     .get("languageId")
@@ -2784,6 +3136,7 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
                     .to_string(),
                 true,
                 state.encoding,
+                probes,
             );
             spell(state, &mut message);
             if document.transformed.is_some() {
@@ -2791,7 +3144,11 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
                     set_member(text_document, "text", json!(document.server_text()));
                 }
             }
+            let file = uri_to_path(&uri).map(PathBuf::from);
             state.insert_document(key, document);
+            if let Some(file) = file {
+                shadow_imports(state, vec![file], &mut routed.server);
+            }
             routed.server.push(message);
             return routed;
         }
@@ -2835,8 +3192,17 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
             spell(state, &mut message);
             routed.server.push(message);
             if let (Some(uri), Some(key)) = (uri, key) {
-                state.remove_document(&key);
+                // The text on disk takes over. Where it is not the text the
+                // editor had, what other files report on it changes.
+                let closed = state.remove_document(&key);
                 refresh_shadow(state, &uri, &mut routed.server);
+                let reverted = state
+                    .document(&key)
+                    .zip(closed)
+                    .is_some_and(|(shadow, closed)| shadow.server_text() != closed.server_text());
+                if reverted {
+                    routed.client.extend(state.refresh_requests());
+                }
             }
             return routed;
         }
@@ -2908,17 +3274,27 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
     };
     let document = key.as_ref().and_then(|key| state.document(key));
     let rewritten = document.filter(|document| document.transformed.is_some());
+    let position = message.pointer("/params/position").and_then(as_position);
+    if let (Some(document), Some(position), Some(id)) = (rewritten, position, &id) {
+        if let Some(reply) = about_a_string_operand(document, &method, position, id) {
+            routed.client.push(reply);
+            return routed;
+        }
+    }
 
     if let (
         "textDocument/formatting"
         | "textDocument/rangeFormatting"
-        | "textDocument/onTypeFormatting",
+        | "textDocument/onTypeFormatting"
+        | "textDocument/selectionRange"
+        | "textDocument/foldingRange",
         Some(document),
         Some(id),
     ) = (method.as_str(), rewritten, &id)
     {
-        // Formatting is answered for the text the user wrote, from a copy of
-        // it that exists on the server only for the length of this request.
+        // Formatting, and the structure of the code, are answered for the
+        // text the user wrote, from a copy of it that exists on the server
+        // only for the length of this request.
         let (text, language_id, file_name) = (
             document.text.clone(),
             document.language_id.clone(),
@@ -3020,7 +3396,10 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
         .cloned()
         .unwrap_or(Value::Null);
 
-    if method == "completionItem/resolve" {
+    if matches!(
+        method.as_str(),
+        "completionItem/resolve" | "textDocument/diagnostic" | "workspace/diagnostic"
+    ) {
         pending.original = message.get("params").cloned();
     }
     if pending.operator.is_none() {
@@ -3096,7 +3475,12 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
     if let Some(token) = message.pointer("/params/partialResultToken") {
         state.partial.insert(
             token.to_string(),
-            (method.clone(), key.clone(), Arc::clone(&state.documents)),
+            (
+                method.clone(),
+                key.clone(),
+                Arc::clone(&state.documents),
+                pending.original.clone(),
+            ),
         );
     }
     if let Some(id) = id {
@@ -3153,33 +3537,50 @@ fn map_result(
     view: &View,
     keep_lens_command: bool,
 ) -> Option<String> {
+    if pending.scratch {
+        return None;
+    }
     let key = pending.key.as_deref();
     let document = key.and_then(|key| view.document(key));
     match pending.method.as_str() {
         "textDocument/formatting"
         | "textDocument/rangeFormatting"
         | "textDocument/onTypeFormatting" => {
-            if pending.scratch {
-                return None;
-            }
             if let Some(document) = document {
                 drop_edits_in_rewritten_code(result, document);
             }
         }
         "textDocument/diagnostic" => {
             if let Some(key) = key {
-                rewrite_diagnostic_report(result, key, view);
+                let previous = pending
+                    .original
+                    .as_ref()
+                    .and_then(|params| params.get("previousResultId"));
+                rewrite_diagnostic_report(result, key, view, previous);
             }
             return None;
         }
         "workspace/diagnostic" => {
+            let previous: HashMap<String, &Value> = pending
+                .original
+                .as_ref()
+                .and_then(|params| params.get("previousResultIds"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| {
+                    let uri = entry.get("uri").and_then(Value::as_str)?;
+                    Some((document_key(uri), entry.get("value")?))
+                })
+                .collect();
             if let Some(Value::Array(reports)) = result.get_mut("items") {
                 for report in reports {
                     let Some(key) = report.get("uri").and_then(Value::as_str).map(document_key)
                     else {
                         continue;
                     };
-                    rewrite_diagnostic_report(report, &key, view);
+                    let previous = previous.get(&key).copied();
+                    rewrite_diagnostic_report(report, &key, view, previous);
                 }
             }
             return None;
@@ -3192,13 +3593,25 @@ fn map_result(
         }
         "textDocument/completion" => {
             // The helpers and markers are an implementation detail. A name of
-            // the user's own that merely starts with `__tsover` stays.
+            // the user's own that merely starts with `__tsover` stays, and so
+            // does one spelled like them that the user wrote.
             if let Some(items) = completion_items(result) {
+                let mut written: Option<HashSet<&str>> = None;
                 items.retain(|item| {
-                    !item
-                        .get("label")
-                        .and_then(Value::as_str)
-                        .is_some_and(is_tsover_name)
+                    let Some(label) = item.get("label").and_then(Value::as_str) else {
+                        return true;
+                    };
+                    if !is_tsover_name(label) {
+                        return true;
+                    }
+                    if may_be_tsovers_own(item) {
+                        return false;
+                    }
+                    let written = written.get_or_insert_with(|| {
+                        document
+                            .map_or_else(HashSet::new, |document| words(&document.text).collect())
+                    });
+                    written.contains(label)
                 });
             }
         }
@@ -3232,10 +3645,15 @@ fn map_result(
         "textDocument/prepareCallHierarchy" => {
             if let Value::Array(items) = result {
                 items.retain(|item| {
-                    !item
+                    let helper = item
                         .get("name")
                         .and_then(Value::as_str)
-                        .is_some_and(is_helper_label)
+                        .is_some_and(is_helper_label);
+                    let in_library = item
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .is_some_and(|uri| uri.to_ascii_lowercase().ends_with(".d.ts"));
+                    !(helper && in_library)
                 });
             }
         }
@@ -3262,6 +3680,70 @@ fn map_result(
         *result = Value::Null;
     }
     None
+}
+
+/// How many diagnostics of each code a report holds.
+fn codes_of(items: &[Value]) -> HashMap<String, usize> {
+    let mut codes = HashMap::new();
+    for item in items {
+        let code = item.get("code").map_or_else(String::new, Value::to_string);
+        *codes.entry(code).or_insert(0) += 1;
+    }
+    codes
+}
+
+/// Notes what the editor was told about the diagnostics of each document a
+/// report covers.
+fn note_reported(state: &mut State, report: &Value, key: &str, documents: &Documents) {
+    if let Some(Value::Array(items)) = report.get("items") {
+        if report.get("kind").and_then(Value::as_str) == Some("full") {
+            let generation = generation_of(documents, key);
+            state
+                .reported
+                .insert(key.to_string(), (generation, codes_of(items)));
+        }
+    }
+    if let Some(Value::Object(related)) = report.get("relatedDocuments") {
+        for (uri, report) in related {
+            note_reported(state, report, &document_key(uri), documents);
+        }
+    }
+}
+
+/// The server offers to fix all of a kind of error in a file where it sees
+/// more than one, and in a rewritten file it sees the errors in copies of
+/// operands too: "Add all missing imports" next to the one import a single
+/// missing name needs. A fix for all, which names no diagnostic, that edits
+/// exactly what a fix before it does is left out, unless the editor was told
+/// of more than one diagnostic that fix is for.
+fn drop_repeated_fixes(result: &mut Value, reported: Option<&HashMap<String, usize>>) {
+    let Value::Array(actions) = result else {
+        return;
+    };
+    // The edits so far, with the code of the diagnostic each fixes.
+    let mut edits: Vec<(Value, Option<String>)> = Vec::new();
+    actions.retain(|action| {
+        let Some(edit) = action.get("edit") else {
+            return true;
+        };
+        let diagnostics = action.get("diagnostics").and_then(Value::as_array);
+        let Some(diagnostics) = diagnostics else {
+            let repeats = edits.iter().find(|(earlier, _)| earlier == edit);
+            let alone = repeats.is_some_and(|(_, code)| {
+                let count = code
+                    .as_ref()
+                    .and_then(|code| reported.and_then(|reported| reported.get(code)));
+                count.is_some_and(|&count| count < 2)
+            });
+            return !alone;
+        };
+        let code = diagnostics
+            .first()
+            .and_then(|diagnostic| diagnostic.get("code"))
+            .map(Value::to_string);
+        edits.push((edit.clone(), code));
+        true
+    });
 }
 
 /// Leaves out the scratch project's file watchers, which the server
@@ -3368,16 +3850,22 @@ fn from_server(state: &mut State, mut message: Value) -> Routed {
                 else {
                     return routed;
                 };
-                // Nobody is looking at a document only the proxy opened.
+                // Nobody is looking at a document only the proxy opened. A
+                // report on a version the editor has moved on from was made
+                // for text, and a mapping, that are gone.
+                let version = message.pointer("/params/version").and_then(Value::as_i64);
                 if view.is_scratch(&key)
-                    || view
-                        .document(&key)
-                        .is_some_and(|document| !document.client_open)
+                    || view.document(&key).is_some_and(|document| {
+                        !document.client_open
+                            || version.is_some_and(|version| version < document.version)
+                    })
                 {
                     return routed;
                 }
                 if let Some(Value::Array(items)) = message.pointer_mut("/params/diagnostics") {
                     rewrite_diagnostics(items, &key, &view);
+                    let generation = generation_of(view.documents, &key);
+                    state.reported.insert(key, (generation, codes_of(items)));
                 }
             }
             // The server logs every project it loads, the scratch one too.
@@ -3409,12 +3897,13 @@ fn from_server(state: &mut State, mut message: Value) -> Routed {
             "$/progress" => {
                 let token = message.pointer("/params/token").map(Value::to_string);
                 let request = token.and_then(|token| state.partial.get(&token));
-                if let (Some((method, key, documents)), Some(value)) =
+                if let (Some((method, key, documents, original)), Some(value)) =
                     (request, message.pointer_mut("/params/value"))
                 {
                     let pending = Pending {
                         method: method.clone(),
                         key: key.clone(),
+                        original: original.clone(),
                         ..Pending::default()
                     };
                     let view = state.view_of(documents);
@@ -3540,7 +4029,40 @@ fn from_server(state: &mut State, mut message: Value) -> Routed {
             .and_then(|params| params.get("newName"))
             .and_then(Value::as_str);
     }
-    if let Some(problem) = map_result(result, &pending, &view, !state.lens_command_injected) {
+    let problem = map_result(result, &pending, &view, !state.lens_command_injected);
+    if pending.method == "textDocument/codeAction" {
+        let rewritten = view
+            .document(key_of(&pending))
+            .is_some_and(|document| document.transformed.is_some());
+        if rewritten {
+            let generation = generation_of(&pending.documents, key_of(&pending));
+            let reported = state
+                .reported
+                .get(key_of(&pending))
+                .filter(|(reported, _)| *reported == generation)
+                .map(|(_, codes)| codes);
+            drop_repeated_fixes(result, reported);
+        }
+    }
+    match pending.method.as_str() {
+        "textDocument/diagnostic" => {
+            note_reported(state, result, key_of(&pending), &pending.documents);
+        }
+        "workspace/diagnostic" => {
+            for report in result
+                .get("items")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(uri) = report.get("uri").and_then(Value::as_str) {
+                    note_reported(state, report, &document_key(uri), &pending.documents);
+                }
+            }
+        }
+        _ => {}
+    }
+    if let Some(problem) = problem {
         match pending.method.as_str() {
             "textDocument/rename" => message = error_response(client_id, &problem),
             // Resolving adds nothing then: the item stays as the editor has it.
@@ -3554,6 +4076,10 @@ fn from_server(state: &mut State, mut message: Value) -> Routed {
     }
     routed.client.push(message);
     routed
+}
+
+fn key_of(pending: &Pending) -> &str {
+    pending.key.as_deref().unwrap_or_default()
 }
 
 /// What to tell the editor about a server message that could not be read:
@@ -3856,7 +4382,10 @@ fn serve(
 ) -> i32 {
     let (to_server, server_queue) = mpsc::channel::<Option<Value>>();
     let session = Arc::new(Session {
-        state: Mutex::new(State::default()),
+        state: Mutex::new(State {
+            probes: std::env::var_os("TSOVER_PROBE_OUTSIDE").is_some_and(|value| value == "1"),
+            ..State::default()
+        }),
         to_server,
         client: Mutex::new(client_output),
         stopping: AtomicBool::new(false),
@@ -3944,8 +4473,14 @@ mod tests {
 
     const SOURCE: &str = "'use tsover';\nconst c = a + b;\nc.x;";
 
+    /// A state with `text` open at `uri`. Formatting and the structure of
+    /// code fall back to mapping the rewritten file's answers: a test that
+    /// wants a scratch project sets one up.
     fn state_with(uri: &str, text: &str) -> State {
-        let mut state = State::default();
+        let mut state = State {
+            scratch: Scratch::Failed,
+            ..State::default()
+        };
         from_client(
             &mut state,
             json!({ "jsonrpc": "2.0", "method": "textDocument/didOpen", "params": { "textDocument": {
@@ -3953,6 +4488,14 @@ mod tests {
             } } }),
         );
         state
+    }
+
+    #[test]
+    fn windows_paths_that_differ_in_the_case_of_any_letter_are_one() {
+        assert_eq!(
+            case_folded("C:/Äpfel/Ünits.ts"),
+            case_folded("c:/äpfel/üNITS.ts")
+        );
     }
 
     #[test]
@@ -4249,6 +4792,80 @@ mod tests {
     }
 
     #[test]
+    fn renames_and_references_in_a_large_file_are_mapped_quickly() {
+        // Each location was mapped through every edit before it, and every
+        // piece of scaffolding cut by every edit: 16,000 uses took seconds.
+        let (uri, count) = ("file:///p/a.ts", 32_000);
+        let source = format!(
+            "'use tsover';\nlet a = 1, b = 2;\n{}",
+            "a + b;\n".repeat(count)
+        );
+        let mut state = state_with(uri, &source);
+        let document = state.document(&document_key(uri)).unwrap();
+        let text = document.server_text().to_string();
+        let ranges: Vec<Value> = text
+            .match_indices('a')
+            .map(|(at, _)| at as u32)
+            .filter(|&at| {
+                let word = |c: char| c.is_alphanumeric() || c == '_';
+                !text[..at as usize].ends_with(word) && !text[at as usize + 1..].starts_with(word)
+            })
+            .map(|at| {
+                range_json(
+                    document.server_position(at),
+                    document.server_position(at + 1),
+                )
+            })
+            .collect();
+        let started = Instant::now();
+        let id = ask(
+            &mut state,
+            request(
+                json!(1),
+                "textDocument/references",
+                json!({ "textDocument": { "uri": uri }, "position": position_json(at(1, 4)), "context": { "includeDeclaration": true } }),
+            ),
+        );
+        let locations: Vec<Value> = ranges
+            .iter()
+            .map(|range| json!({ "uri": uri, "range": range }))
+            .collect();
+        let reply = from_server(
+            &mut state,
+            json!({ "jsonrpc": "2.0", "id": id, "result": locations }),
+        )
+        .client
+        .remove(0);
+        let references = started.elapsed();
+        assert_eq!(reply["result"].as_array().unwrap().len(), count + 1);
+
+        let started = Instant::now();
+        let id = ask(
+            &mut state,
+            request(
+                json!(2),
+                "textDocument/rename",
+                json!({ "textDocument": { "uri": uri }, "position": position_json(at(1, 4)), "newName": "c" }),
+            ),
+        );
+        let edits: Vec<Value> = ranges
+            .iter()
+            .map(|range| json!({ "range": range, "newText": "c" }))
+            .collect();
+        let reply = from_server(
+            &mut state,
+            json!({ "jsonrpc": "2.0", "id": id, "result": { "changes": { uri: edits } } }),
+        )
+        .client
+        .remove(0);
+        let rename = started.elapsed();
+        assert_eq!(apply_rename(&source, &reply), source.replace('a', "c"));
+        eprintln!("references {references:?}, rename {rename:?}");
+        assert!(references < Duration::from_secs(1), "{references:?}");
+        assert!(rename < Duration::from_secs(2), "{rename:?}");
+    }
+
+    #[test]
     fn semantic_tokens_of_a_large_file_are_mapped_in_linear_time() {
         // Mapped one token at a time from the start of the file, 32,000
         // operators took over ten seconds.
@@ -4475,15 +5092,26 @@ mod tests {
             let mut state = state_with("file:///p/a.ts", source);
             let document = &state.documents[&document_key("file:///p/a.ts")];
             let text = document.server_text();
-            let start = text.find(operand).unwrap() as u32;
-            let edit = json!({
-                "range": range_json(document.server_position(start), document.server_position(start + 1)),
-                "newText": replacement,
-            });
+            // The operand, and its copy in its second view.
+            let name = &operand[..1];
+            let view = format!("{name} satisfies unknown");
+            let edits: Vec<Value> = [
+                text.find(operand).unwrap(),
+                text.find(&view).unwrap(),
+            ]
+            .into_iter()
+            .map(|start| {
+                let start = start as u32;
+                json!({
+                    "range": range_json(document.server_position(start), document.server_position(start + 1)),
+                    "newText": replacement,
+                })
+            })
+            .collect();
             let routed = from_server(
                 &mut state,
                 json!({ "jsonrpc": "2.0", "id": "s1", "method": "workspace/applyEdit", "params": {
-                    "edit": { "changes": { "file:///p/a.ts": [edit] } },
+                    "edit": { "changes": { "file:///p/a.ts": edits } },
                 } }),
             );
             assert!(!routed.client.is_empty(), "{replacement}: {routed:?}");
@@ -4492,6 +5120,94 @@ mod tests {
                 apply_lsp(source, edits),
                 source.replace("a + b * c", expected),
                 "{replacement}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_operand_replaced_by_the_server_keeps_apart_from_a_compact_operator() {
+        // `a+++c` reads as `a++ + c`, and `a//foo/` starts a comment.
+        for (source, replacement, expected) in [
+            ("const x = a+b;", "++c", "const x = a+ ++c;"),
+            (
+                "const x = a/b;",
+                "/foo/.source.length",
+                "const x = a/ /foo/.source.length;",
+            ),
+            ("const x = a-b;", "-c", "const x = a- -c;"),
+            ("const x = a*b;", "c", "const x = a*c;"),
+        ] {
+            let source = format!("'use tsover';\n{source}");
+            let uri = "file:///p/a.ts";
+            let replace = |state: &mut State, copies: usize| {
+                let document = &state.documents[&document_key(uri)];
+                let text = document.server_text();
+                // The operand, and then its copy in its second view.
+                let edits: Vec<Value> = [text.find("b , ").unwrap(), text.find("b satisfies").unwrap()]
+                    [..copies]
+                    .iter()
+                    .map(|&start| {
+                        let start = start as u32;
+                        json!({
+                            "range": range_json(document.server_position(start), document.server_position(start + 1)),
+                            "newText": replacement,
+                        })
+                    })
+                    .collect();
+                from_server(
+                    state,
+                    json!({ "jsonrpc": "2.0", "id": "s1", "method": "workspace/applyEdit", "params": {
+                        "edit": { "changes": { uri: edits } },
+                    } }),
+                )
+            };
+            let mut state = state_with(uri, &source);
+            let routed = replace(&mut state, 2);
+            let edits = &routed.client[0]["params"]["edit"]["changes"][uri];
+            assert_eq!(
+                apply_lsp(&source, edits),
+                format!("'use tsover';\n{expected}"),
+                "{replacement}"
+            );
+            // The operand alone, its copy left as it was: no edit of the
+            // user's text says what the server meant.
+            let mut state = state_with(uri, &source);
+            let routed = replace(&mut state, 1);
+            assert!(routed.client.is_empty(), "{replacement}: {routed:?}");
+            assert_eq!(routed.server[0]["result"]["applied"], false);
+        }
+    }
+
+    #[test]
+    fn a_helper_call_the_user_may_have_written_is_not_turned_into_an_operator() {
+        // Code the server moves is written afresh, and a helper call in it
+        // is taken for one the rewrite made, unless the user writes such
+        // calls themselves: then it may be a copy of theirs, which is not
+        // an operator, and the edit is declined.
+        let own = "function __tsover_add(x: number, y: number) { return { __tsover_add: () => x - y }; }\n";
+        for (helper, expected) in [(own, None), ("", Some("export default a + b;"))] {
+            let source = format!("'use tsover';\n{helper}let a = 1, b = 2;\n");
+            let uri = "file:///p/a.ts";
+            let mut state = state_with(uri, &source);
+            let document = state.document(&document_key(uri)).unwrap();
+            let end = document.server_position(document.server_text().len() as u32);
+            let edit = json!({
+                "range": range_json(end, end),
+                "newText": "export default __tsover_add(a , b).__tsover_add();",
+            });
+            let routed = from_server(
+                &mut state,
+                json!({ "jsonrpc": "2.0", "id": "s1", "method": "workspace/applyEdit", "params": {
+                    "edit": { "changes": { uri: [edit] } },
+                } }),
+            );
+            let applied = routed
+                .client
+                .first()
+                .map(|message| apply_lsp(&source, &message["params"]["edit"]["changes"][uri]));
+            assert_eq!(
+                applied,
+                expected.map(|expected| format!("{source}{expected}"))
             );
         }
     }
@@ -4588,8 +5304,28 @@ mod tests {
     /// What renaming `from` to `to` at its first use does to `source`, with
     /// the server renaming every whole-word occurrence in the text it has.
     fn renamed(source: &str, from: &str, to: &str) -> Result<String, Value> {
+        renamed_with(source, "", from, to)
+    }
+
+    /// [`renamed`], after `typed` was added at the end of `source`.
+    fn renamed_with(source: &str, typed: &str, from: &str, to: &str) -> Result<String, Value> {
         let uri = "file:///p/r.ts";
         let mut state = state_with(uri, source);
+        if !typed.is_empty() {
+            let end = state
+                .document(&document_key(uri))
+                .unwrap()
+                .position(source.len() as u32);
+            from_client(
+                &mut state,
+                change(
+                    uri,
+                    2,
+                    json!([{ "range": range_json(end, end), "text": typed }]),
+                ),
+            );
+        }
+        let source = &format!("{source}{typed}");
         let document = state.document(&document_key(uri)).unwrap();
         let first = source.find(from).unwrap() as u32;
         let position = document.position(first);
@@ -4632,6 +5368,132 @@ mod tests {
     }
 
     #[test]
+    fn a_rename_goes_through_while_another_line_is_unfinished() {
+        // Turning the edited text back needs it to parse; a rename needs no
+        // more than every copy agreeing with what it copies.
+        for (source, from, to) in [
+            (
+                "'use tsover';\nlet alpha=1,b=2;\nalpha + b;\n",
+                "alpha",
+                "other",
+            ),
+            ("'use tsover';\nlet t=1,b=2;\nt += b;\n", "t", "u"),
+            ("'use tsover';\nlet t=1,b=2;\n(t) += b;\n", "t", "u"),
+            (
+                "'use tsover';\nlet t=1,b=2;\nconst r = (t -=\n  b);\n",
+                "t",
+                "u",
+            ),
+            ("'use tsover';\nlet x=1,a=2,b=3;\nx = a * b;\n", "x", "y"),
+            ("'use tsover';\nconst o={v:1};\no.v **= 2;\n", "o", "p"),
+            ("'use tsover';\nconst o={v:1};\no.v **= o.v;\n", "v", "w"),
+        ] {
+            let typed = "const bad =";
+            let expected = renamed(source, from, to).unwrap() + typed;
+            assert_eq!(
+                renamed_with(source, typed, from, to),
+                Ok(expected),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rename_that_leaves_a_copy_behind_is_refused_while_unfinished() {
+        let source = "'use tsover';\nlet t=1,b=2;\nt += b;\nconst bad =";
+        let uri = "file:///p/r.ts";
+        let mut state = state_with(uri, "'use tsover';\nlet t=1,b=2;\nt += b;\n");
+        let end = at(3, 0);
+        from_client(
+            &mut state,
+            change(
+                uri,
+                2,
+                json!([{ "range": range_json(end, end), "text": "const bad =" }]),
+            ),
+        );
+        let document = state.document(&document_key(uri)).unwrap();
+        assert_eq!(document.text, source);
+        let text = document.server_text().to_string();
+        // Every `t` but the copy in the function that writes it again.
+        let skipped = text.find("=> t =").unwrap() + 3;
+        let edits: Vec<Value> = text
+            .match_indices('t')
+            .map(|(at, _)| at)
+            .filter(|&at| {
+                at != skipped
+                    && !text[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                    && !text[at + 1..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            })
+            .map(|at| {
+                let at = at as u32;
+                json!({
+                    "range": range_json(document.server_position(at), document.server_position(at + 1)),
+                    "newText": "u",
+                })
+            })
+            .collect();
+        let id = ask(
+            &mut state,
+            request(
+                json!(1),
+                "textDocument/rename",
+                json!({ "textDocument": { "uri": uri }, "position": position_json(at(2, 0)), "newName": "u" }),
+            ),
+        );
+        let reply = from_server(
+            &mut state,
+            json!({ "jsonrpc": "2.0", "id": id, "result": { "changes": { uri: edits } } }),
+        )
+        .client
+        .remove(0);
+        assert!(reply.get("error").is_some(), "{reply}");
+    }
+
+    #[test]
+    fn an_edit_of_a_copied_name_is_not_carried_into_a_stale_copy() {
+        // While the file does not parse, the rewrite is carried through
+        // edits; one that renames something the rewrite wrote a copy of
+        // would leave the copy with the old name.
+        let uri = "file:///p/a.ts";
+        let head = "'use tsover';\nlet a = 1, b = 2, c = 3;\n";
+        for (code, renamed) in [
+            ("c = a * b;", "c"),
+            ("a += b;", "a"),
+            ("c = a * b;", "a"),
+            ("c = a * b;", "b"),
+        ] {
+            let source = format!("{head}{code}\n");
+            let mut state = state_with(uri, &source);
+            let line = 2;
+            let column = code.find(renamed).unwrap() as u32;
+            let end = at(3, 0);
+            from_client(
+                &mut state,
+                change(
+                    uri,
+                    2,
+                    json!([
+                        {
+                            "range": range_json(at(line, column), at(line, column + 1)),
+                            "text": "zz",
+                        },
+                        { "range": range_json(end, end), "text": "const broken = ;" },
+                    ]),
+                ),
+            );
+            let document = &state.documents[&document_key(uri)];
+            let stale = format!("{renamed} ");
+            let text = document.server_text();
+            let line = text.lines().nth(2).unwrap();
+            assert!(
+                !line.contains(&stale) && !line.ends_with(renamed),
+                "{code}: {line}"
+            );
+        }
+    }
+
+    #[test]
     fn a_range_takes_in_the_calls_of_the_expressions_it_covers_whole() {
         let head = "'use tsover';\nlet a = 1, b = 2, c = 3;\n";
         for (code, selected, expected) in [
@@ -4660,6 +5522,34 @@ mod tests {
                 "__tsover_add((a … (__tsover_w) => a = __tsover_w)",
             ),
             ("a += b;", "b", "b"),
+            // Reported apart: the right operand is on a line of its own.
+            (
+                "// @ts-ignore\na +=\n  b;",
+                "a +=\n  b",
+                "__tsover_add((a … __tsover_r.__tsover_right()))",
+            ),
+            (
+                "// @ts-ignore\nc = (a *\n  b);",
+                "a *\n  b",
+                "__tsover_mul(a … __tsover_r.__tsover_right())",
+            ),
+            (
+                "async function f(p: Promise<number>) { a += await p; }",
+                "a += await p",
+                "__tsover_add((a … .__tsover_add(1, (__tsover_w) => a = __tsover_w)",
+            ),
+            (
+                "function* g() { a += yield 1; }",
+                "a += yield 1",
+                "__tsover_add((a … (__tsover_w) => a = __tsover_w)",
+            ),
+            // Written once more after the statement, which stays outside.
+            ("c = a * b;", "a * b", "__tsover_mul(a … .__tsover_mul()"),
+            (
+                "c = a * b;",
+                "c = a * b",
+                "c = __tsover.value = __tsover_mul(a … .__tsover_mul()",
+            ),
         ] {
             let source = format!("{head}{code}");
             let document = Document::new(
@@ -5157,6 +6047,151 @@ mod tests {
         );
         let sent = from_client(&mut state, pull(4, Some(&result_id))).server;
         assert_eq!(previous_of(&sent), None);
+    }
+
+    #[test]
+    fn a_folder_taken_out_keeps_the_shadows_the_workspace_still_imports() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/lsp-unit/folders");
+        let (kept, removed) = (root.join("kept"), root.join("removed"));
+        for directory in [&kept, &removed] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        let scoped = "'use tsover';\nlet a = 1;\nexport const x = a + a;\n";
+        let importing = scoped.replace("let a", "import './deeper';\nlet a");
+        fs::write(removed.join("imported.ts"), importing).unwrap();
+        fs::write(removed.join("deeper.ts"), scoped).unwrap();
+        fs::write(removed.join("alone.ts"), scoped).unwrap();
+        let user = kept.join("use.ts");
+        let text = "import { x } from '../removed/imported';\nx;\n";
+        fs::write(&user, text).unwrap();
+
+        let mut state = State {
+            roots: vec![kept.clone(), removed.clone()],
+            ..State::default()
+        };
+        from_client(&mut state, open(&path_to_uri(&user), text));
+        let mut messages = Vec::new();
+        for name in ["imported.ts", "deeper.ts", "alone.ts"] {
+            refresh_shadow(&mut state, &path_to_uri(&removed.join(name)), &mut messages);
+            let key = document_key(&path_to_uri(&removed.join(name)));
+            assert!(state.document(&key).is_some(), "{name}");
+        }
+        let routed = from_client(
+            &mut state,
+            json!({ "jsonrpc": "2.0", "method": "workspace/didChangeWorkspaceFolders", "params": {
+                "event": { "added": [], "removed": [{ "uri": path_to_uri(&removed), "name": "removed" }] },
+            } }),
+        );
+        let closed: Vec<&str> = routed
+            .server
+            .iter()
+            .filter(|message| message["method"] == "textDocument/didClose")
+            .filter_map(|message| message.pointer("/params/textDocument/uri")?.as_str())
+            .collect();
+        assert_eq!(closed, [path_to_uri(&removed.join("alone.ts"))]);
+        for name in ["imported.ts", "deeper.ts"] {
+            let key = document_key(&path_to_uri(&removed.join(name)));
+            assert!(state.document(&key).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_same_text_again_keeps_the_state_of_the_document() {
+        let uri = "file:///p/a.ts";
+        let mut state = state_with(uri, SOURCE);
+        let before = state.document(&document_key(uri)).unwrap().generation;
+        from_client(&mut state, change(uri, 2, json!([{ "text": SOURCE }])));
+        let document = state.document(&document_key(uri)).unwrap();
+        assert_eq!(document.generation, before);
+        assert_eq!(document.version, 2);
+        from_client(
+            &mut state,
+            change(uri, 3, json!([{ "text": format!("{SOURCE} ") }])),
+        );
+        assert_ne!(
+            state.document(&document_key(uri)).unwrap().generation,
+            before
+        );
+    }
+
+    #[test]
+    fn a_report_pushed_for_an_older_version_is_not_mapped_with_the_newer_one() {
+        let uri = "file:///p/a.ts";
+        let mut state = state_with(uri, "'use tsover';\na + b; missing;");
+        from_client(
+            &mut state,
+            change(uri, 2, json!([{ "text": "'use strict';\na + b; fixed;" }])),
+        );
+        let push = |version: i64| {
+            json!({ "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {
+                "uri": uri, "version": version,
+                "diagnostics": [{ "range": range_json(at(1, 7), at(1, 12)), "message": "m" }],
+            } })
+        };
+        let routed = from_server(&mut state, push(1));
+        assert!(routed.client.is_empty(), "{:?}", routed.client);
+        let routed = from_server(&mut state, push(2));
+        assert_eq!(
+            routed.client[0]["params"]["diagnostics"][0]["range"],
+            range_json(at(1, 7), at(1, 12))
+        );
+    }
+
+    #[test]
+    fn an_unchanged_report_keeps_what_the_editor_has_tied_to_the_same_mappings() {
+        let mut state = state_with("file:///p/a.ts", "export {};\n");
+        from_client(
+            &mut state,
+            open("file:///p/b.ts", "'use tsover';\naa ** bb; missing;"),
+        );
+        let pull = |id: i64, previous: Option<&Value>| {
+            let mut params = json!({ "textDocument": { "uri": "file:///p/a.ts" } });
+            if let Some(previous) = previous {
+                params["previousResultId"] = previous.clone();
+            }
+            request(json!(id), "textDocument/diagnostic", params)
+        };
+        let answer = |state: &mut State, request: Value, result: Value| {
+            let id = ask(state, request);
+            let reply = from_server(
+                state,
+                json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            )
+            .client
+            .remove(0);
+            reply["result"]["resultId"].clone()
+        };
+        let b = state.document(&document_key("file:///p/b.ts")).unwrap();
+        let missing = b.server_text().find("missing").unwrap() as u32;
+        let range = range_json(b.server_position(missing), b.server_position(missing + 7));
+        let related = json!([{
+            "location": { "uri": "file:///p/b.ts", "range": range },
+            "message": "here",
+        }]);
+        let first = answer(
+            &mut state,
+            pull(1, None),
+            json!({ "kind": "full", "resultId": "36", "items": [{
+                "range": range_json(at(0, 0), at(0, 1)), "message": "m", "relatedInformation": related,
+            }] }),
+        );
+        let second = answer(
+            &mut state,
+            pull(2, Some(&first)),
+            json!({ "kind": "unchanged", "resultId": "36" }),
+        );
+        // The document the related information points into changes: the
+        // ranges the editor kept no longer fit, whichever id it sends.
+        from_client(
+            &mut state,
+            change(
+                "file:///p/b.ts",
+                2,
+                json!([{ "range": range_json(at(1, 3), at(1, 5)), "text": "+" }]),
+            ),
+        );
+        let sent = from_client(&mut state, pull(3, Some(&second))).server;
+        assert_eq!(sent[0]["params"].get("previousResultId"), None);
     }
 
     #[test]
@@ -5755,5 +6790,50 @@ mod tests {
         drop(client_input);
         server.join().unwrap();
         reader.join().unwrap();
+    }
+
+    #[test]
+    fn documents_the_editor_opens_are_probed_when_asked_and_shadows_never() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/lsp-unit/probes");
+        fs::create_dir_all(&root).unwrap();
+        // The package's own `node_modules` has `tsover-runtime`.
+        assert!(runtime_resolves(&root.join("x.ts").to_string_lossy()));
+        assert!(!runtime_resolves("/tsover-nowhere/x.ts"));
+
+        let text = "declare const v: number;\nexport const c = v + 1;\n";
+        let uri = path_to_uri(&root.join("open.ts"));
+        let key = document_key(&uri);
+        let probed = |state: &State| {
+            state.document(&key).is_some_and(|document| {
+                document
+                    .transformed
+                    .as_ref()
+                    .is_some_and(|output| output.rewrites.iter().any(|rewrite| rewrite.outside))
+            })
+        };
+        let mut state = State {
+            scratch: Scratch::Failed,
+            probes: true,
+            ..State::default()
+        };
+        from_client(&mut state, open(&uri, text));
+        assert!(probed(&state));
+        assert!(!probed(&state_with(&uri, text)));
+        // While the text does not parse, the probes are carried along.
+        let unfinished = json!([{ "range": range_json(Position { line: 2, character: 0 }, Position { line: 2, character: 0 }), "text": "const d = (" }]);
+        from_client(&mut state, change(&uri, 2, unfinished));
+        assert!(probed(&state));
+
+        // A file only the proxy opens is checked as it is everywhere else.
+        let shadow = root.join("shadow.ts");
+        fs::write(&shadow, "export function f(a: number) { 'use tsover'; return a * 2; }\nexport const c = f(1) + 1;\n").unwrap();
+        let mut messages = Vec::new();
+        refresh_shadow(&mut state, &path_to_uri(&shadow), &mut messages);
+        let document = state
+            .document(&document_key(&path_to_uri(&shadow)))
+            .unwrap();
+        let rewrites = &document.transformed.as_ref().unwrap().rewrites;
+        assert_eq!(rewrites.len(), 1);
+        assert!(!rewrites[0].outside);
     }
 }
