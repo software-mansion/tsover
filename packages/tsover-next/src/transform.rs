@@ -141,6 +141,10 @@ pub struct Rewrite {
     /// Where the copy of a compound assignment's target that the value is
     /// assigned to in a function that never runs, `t = __tsover_w`, ended up.
     pub check: Option<Range<u32>>,
+    /// Where the receiver that reports what is about the right operand
+    /// apart, `__tsover_r.__tsover_right()`, ended up: in check mode, for a
+    /// right operand on a line of its own in a file with directives.
+    pub right_report: Option<Range<u32>>,
     /// `entityNameToString` of the left and right operand, where they are
     /// entity names.
     pub names: [Option<String>; 2],
@@ -256,6 +260,8 @@ struct PendingRewrite {
     /// check the value.
     read: Option<Inserted>,
     check: Option<Inserted>,
+    /// The receiver that reports on the right operand apart.
+    right_report: Option<Inserted>,
     names: [Option<String>; 2],
     syntactic: Vec<Syntactic>,
     assigned: bool,
@@ -312,6 +318,11 @@ fn collect(source: &str, file_name: &str, mode: Option<Mode>) -> Option<Collecte
             .iter()
             .map(|comment| comment.span)
             .collect(),
+        directives: mode == Some(Mode::Check)
+            && parsed.program.comments.iter().any(|comment| {
+                let text = comment.span.source_text(source);
+                text.contains("@ts-expect-error") || text.contains("@ts-ignore")
+            }),
         scoping,
         tsover_depth: 0,
         gpu_depth: 0,
@@ -341,6 +352,8 @@ struct Collector<'s> {
     sentinels: Sentinels,
     /// Where the comments are.
     comments: Vec<Span>,
+    /// Some comment may be a `@ts-expect-error` or `@ts-ignore` directive.
+    directives: bool,
     /// What the names in the file refer to, in check mode.
     scoping: Option<Scoping>,
     tsover_depth: u32,
@@ -354,7 +367,7 @@ struct Collector<'s> {
     statements: HashSet<u32>,
     /// What the stock checker says about the syntax of an operator
     /// expression, by span.
-    syntactic: HashMap<(u32, u32), Syntactic>,
+    syntactic: HashMap<(u32, u32), Vec<Syntactic>>,
     /// Names of constants initialized with literals only.
     constants: HashSet<&'s str>,
     collected: Collected,
@@ -501,29 +514,6 @@ fn is_side_effect_free(expression: &Expression<'_>) -> bool {
     }
 }
 
-/// `getSyntacticNullishnessSemantics` says "never" of the expression, and it
-/// is an operator the rewrite turns into a call, which it says "sometimes" of.
-fn rewritten_never_nullish<'e, 'a>(expression: &'e Expression<'a>) -> Option<&'e Expression<'a>> {
-    let inner = strip_outer(expression);
-    match inner {
-        Expression::BinaryExpression(binary)
-            if Operator::from_binary(binary.operator).is_some() =>
-        {
-            Some(inner)
-        }
-        Expression::AssignmentExpression(assignment)
-            if Operator::from_assignment(assignment.operator).is_some() =>
-        {
-            Some(inner)
-        }
-        Expression::SequenceExpression(sequence) => sequence
-            .expressions
-            .last()
-            .and_then(rewritten_never_nullish),
-        _ => None,
-    }
-}
-
 fn key(span: Span) -> (u32, u32) {
     (span.start, span.end)
 }
@@ -620,7 +610,6 @@ const SIDE_EFFECT_FREE_COMMA: &str =
     "Left side of comma operator is unused and has no side effects.";
 const NEVER_NULLISH_LEFT: &str =
     "Right operand of ?? is unreachable because the left operand is never nullish.";
-const NEVER_NULLISH: &str = "This expression is never nullish.";
 
 impl<'s> Collector<'s> {
     fn in_scope(&self) -> bool {
@@ -898,8 +887,7 @@ impl<'s> Collector<'s> {
         let syntactic = self
             .syntactic
             .remove(&key(expression.span))
-            .into_iter()
-            .collect::<Vec<_>>();
+            .unwrap_or_default();
         let forced = !syntactic.is_empty();
         let rewrite = self.collected.rewrites.len();
         self.collected.rewrites.push(PendingRewrite {
@@ -912,6 +900,7 @@ impl<'s> Collector<'s> {
             member: None,
             read: None,
             check: None,
+            right_report: None,
             names: [
                 entity_name(&expression.left),
                 entity_name(&expression.right),
@@ -923,14 +912,25 @@ impl<'s> Collector<'s> {
         self.replace(token, ",");
         if mode == Mode::Check {
             let twins = [self.twin(&expression.left), self.twin(&expression.right)];
-            let (member, _) = self.close_call(
-                right.end,
-                operator,
-                twins,
-                if forced { 4 } else { 0 },
-                Vec::new(),
-            );
-            self.collected.rewrites[rewrite].member = Some(member);
+            let apart = self.reports_apart(left.start, right.start);
+            let tail = if apart {
+                vec![
+                    "(__tsover_w, __tsover_r) => ".to_string(),
+                    "__tsover_r".to_string(),
+                    ".__tsover_right()".to_string(),
+                ]
+            } else {
+                Vec::new()
+            };
+            let mode = if forced { 4 } else { 0 } + if apart { 16 } else { 0 };
+            let (member, first) = self.close_call(right.end, operator, twins, mode, tail);
+            let pending = &mut self.collected.rewrites[rewrite];
+            pending.member = Some(member);
+            pending.right_report = apart.then_some(Inserted {
+                sequence: member.sequence,
+                piece: first + 1,
+                offset: 0,
+            });
         } else {
             self.push(right.end, 0, EditKind::Suffix, vec![")".to_string()]);
         }
@@ -990,8 +990,7 @@ impl<'s> Collector<'s> {
         let syntactic = self
             .syntactic
             .remove(&key(expression.span))
-            .into_iter()
-            .collect::<Vec<_>>();
+            .unwrap_or_default();
         let (helper, callee_offset) = self.helper_name(operator);
         let mut pending = PendingRewrite {
             site,
@@ -999,6 +998,7 @@ impl<'s> Collector<'s> {
             member: None,
             read: None,
             check: None,
+            right_report: None,
             names: [name, entity_name(&expression.right)],
             syntactic,
             assigned: false,
@@ -1095,7 +1095,9 @@ impl<'s> Collector<'s> {
     }
 
     /// `t += v` in check mode: `__tsover_add((t += __tsover.any, t) , v ,
-    /// <views>).__tsover_add(<mode>, (__tsover_w) => t = __tsover_w)`.
+    /// <views>).__tsover_add(<mode>, (__tsover_w) => t = __tsover_w)`, or
+    /// `(__tsover_w, __tsover_r) => (t = __tsover_w,
+    /// __tsover_r.__tsover_right())` with mode flag 16.
     ///
     /// The target stays where it is and is written there. That is where the
     /// checker reports what is wrong with reading and writing it, and it
@@ -1154,10 +1156,20 @@ impl<'s> Collector<'s> {
                 0
             };
         // No arrow function may hold `yield`: the value goes unchecked then.
+        let apart = !contents.yields && self.reports_apart(start, expression.right.span().start);
+        let mode = mode + if apart { 16 } else { 0 };
+        let asynchronous = if contents.awaits { "async " } else { "" };
         let tail = if contents.yields {
             Vec::new()
+        } else if apart {
+            vec![
+                format!("{asynchronous}(__tsover_w, __tsover_r) => ("),
+                target,
+                " = __tsover_w, ".to_string(),
+                "__tsover_r".to_string(),
+                ".__tsover_right())".to_string(),
+            ]
         } else {
-            let asynchronous = if contents.awaits { "async " } else { "" };
             vec![
                 format!("{asynchronous}(__tsover_w) => "),
                 target,
@@ -1179,6 +1191,19 @@ impl<'s> Collector<'s> {
             piece: first + 1,
             offset: 0,
         });
+        pending.right_report = apart.then_some(Inserted {
+            sequence: member.sequence,
+            piece: first + 3,
+            offset: 0,
+        });
+    }
+
+    /// Directives apply by the line a diagnostic starts on: what is about a
+    /// right operand on a line of its own is reported apart, on its line.
+    fn reports_apart(&self, start: u32, right: u32) -> bool {
+        self.directives
+            && self.source[start as usize..right as usize]
+                .contains(['\n', '\r', '\u{2028}', '\u{2029}'])
     }
 
     /// The checker compares a compound assignment's value with what its
@@ -1305,11 +1330,122 @@ impl<'s> Collector<'s> {
     }
 
     fn note_syntactic(&mut self, operator: Span, code: i64, range: Span, message: &'static str) {
-        self.syntactic.entry(key(operator)).or_insert(Syntactic {
+        let noted = self.syntactic.entry(key(operator)).or_default();
+        let syntactic = Syntactic {
             code,
             range: range.start..range.end,
             message,
-        });
+        };
+        if !noted.contains(&syntactic) {
+            noted.push(syntactic);
+        }
+    }
+
+    /// A rewritten operator that `isSideEffectFree` would reach in
+    /// `expression`, which it takes for free of side effects as written: the
+    /// call it becomes is not.
+    fn effect_free_operator(&self, expression: &Expression<'_>) -> Option<Span> {
+        let inner = strip_parentheses(expression);
+        if let Some(operator) = self.rewritten_operator(inner) {
+            return Some(operator);
+        }
+        match inner {
+            Expression::BinaryExpression(binary) => self
+                .effect_free_operator(&binary.left)
+                .or_else(|| self.effect_free_operator(&binary.right)),
+            Expression::LogicalExpression(logical) => self
+                .effect_free_operator(&logical.left)
+                .or_else(|| self.effect_free_operator(&logical.right)),
+            Expression::ConditionalExpression(conditional) => self
+                .effect_free_operator(&conditional.consequent)
+                .or_else(|| self.effect_free_operator(&conditional.alternate)),
+            Expression::SequenceExpression(sequence) => sequence
+                .expressions
+                .iter()
+                .find_map(|element| self.effect_free_operator(element)),
+            _ => None,
+        }
+    }
+
+    /// A rewritten operator that makes `getSyntacticNullishnessSemantics`
+    /// say "sometimes" of `expression`, where it says "never" of the text as
+    /// written: the operator becomes a call.
+    fn never_nullish_operator(&self, expression: &Expression<'_>) -> Option<Span> {
+        let inner = strip_outer(expression);
+        if let Some(operator) = self.rewritten_operator(inner) {
+            return Some(operator);
+        }
+        match inner {
+            Expression::SequenceExpression(sequence) => sequence
+                .expressions
+                .last()
+                .and_then(|last| self.never_nullish_operator(last)),
+            Expression::ConditionalExpression(conditional)
+                if self.never_nullish(&conditional.consequent)
+                    && self.never_nullish(&conditional.alternate) =>
+            {
+                self.never_nullish_operator(&conditional.consequent)
+                    .or_else(|| self.never_nullish_operator(&conditional.alternate))
+            }
+            // `a ?? b` is "never" if either side is: every such side must lose it.
+            Expression::LogicalExpression(logical)
+                if logical.operator == LogicalOperator::Coalesce =>
+            {
+                let mut found = None;
+                for side in [&logical.left, &logical.right] {
+                    if self.never_nullish(side) {
+                        found = found.or(Some(self.never_nullish_operator(side)?));
+                    }
+                }
+                found
+            }
+            _ => None,
+        }
+    }
+
+    /// `getSyntacticNullishnessSemantics` says "never" of `expression` as
+    /// written.
+    fn never_nullish(&self, expression: &Expression<'_>) -> bool {
+        match strip_outer(expression) {
+            Expression::AwaitExpression(_)
+            | Expression::CallExpression(_)
+            | Expression::TaggedTemplateExpression(_)
+            | Expression::ComputedMemberExpression(_)
+            | Expression::StaticMemberExpression(_)
+            | Expression::PrivateFieldExpression(_)
+            | Expression::ChainExpression(_)
+            | Expression::ImportMeta(_)
+            | Expression::NewTarget(_)
+            | Expression::ImportExpression(_)
+            | Expression::NewExpression(_)
+            | Expression::YieldExpression(_)
+            | Expression::ThisExpression(_)
+            | Expression::NullLiteral(_)
+            | Expression::Identifier(_) => false,
+            Expression::AssignmentExpression(assignment) => {
+                Operator::from_assignment(assignment.operator).is_some()
+                    || !matches!(
+                        assignment.operator,
+                        AssignmentOperator::Assign
+                            | AssignmentOperator::LogicalOr
+                            | AssignmentOperator::LogicalAnd
+                            | AssignmentOperator::LogicalNullish
+                    )
+            }
+            Expression::LogicalExpression(logical) => {
+                logical.operator == LogicalOperator::Coalesce
+                    && (self.never_nullish(&logical.left) || self.never_nullish(&logical.right))
+            }
+            Expression::SequenceExpression(sequence) => sequence
+                .expressions
+                .last()
+                .is_some_and(|last| self.never_nullish(last)),
+            Expression::ConditionalExpression(conditional) => {
+                self.never_nullish(&conditional.consequent)
+                    && self.never_nullish(&conditional.alternate)
+            }
+            _ => true,
+        }
     }
 }
 
@@ -1444,7 +1580,7 @@ impl<'a> Visit<'a> for Collector<'a> {
             }
             let operator = elements[..=index]
                 .iter()
-                .find_map(|element| self.rewritten_operator(element));
+                .find_map(|element| self.effect_free_operator(element));
             if let (Some(operator), Some(first)) = (operator, first) {
                 let range = Span::new(first.start, element.span().end);
                 self.note_syntactic(operator, 2695, range, SIDE_EFFECT_FREE_COMMA);
@@ -1455,27 +1591,9 @@ impl<'a> Visit<'a> for Collector<'a> {
 
     fn visit_logical_expression(&mut self, expression: &LogicalExpression<'a>) {
         if expression.operator == LogicalOperator::Coalesce {
-            if let Some(left) = rewritten_never_nullish(&expression.left) {
-                if let Some(operator) = self.rewritten_operator(left).or_else(|| match left {
-                    Expression::SequenceExpression(sequence) => sequence
-                        .expressions
-                        .last()
-                        .and_then(|last| self.rewritten_operator(last)),
-                    _ => None,
-                }) {
-                    let range = strip_outer(&expression.left).span();
-                    self.note_syntactic(operator, 2869, range, NEVER_NULLISH_LEFT);
-                }
-            }
-            if let Expression::LogicalExpression(inner) = &expression.left {
-                if inner.operator == LogicalOperator::Coalesce {
-                    if let Some(operator) = rewritten_never_nullish(&inner.right)
-                        .and_then(|right| self.rewritten_operator(right))
-                    {
-                        let range = strip_outer(&inner.right).span();
-                        self.note_syntactic(operator, 2881, range, NEVER_NULLISH);
-                    }
-                }
+            if let Some(operator) = self.never_nullish_operator(&expression.left) {
+                let range = strip_outer(&expression.left).span();
+                self.note_syntactic(operator, 2869, range, NEVER_NULLISH_LEFT);
             }
         }
         walk::walk_logical_expression(self, expression);
@@ -1576,6 +1694,7 @@ fn apply(source: &str, collected: Collected) -> Transformed {
                 callee,
                 read: pending.read.map(piece),
                 check: pending.check.map(piece),
+                right_report: pending.right_report.map(piece),
                 names: pending.names,
                 syntactic: pending.syntactic,
                 assigned: pending.assigned,
@@ -1671,6 +1790,10 @@ impl Transformed {
                     .check
                     .as_ref()
                     .map(|check| shift(check, &virtual_range)),
+                right_report: rewrite
+                    .right_report
+                    .as_ref()
+                    .map(|receiver| shift(receiver, &virtual_range)),
                 names: rewrite.names.clone(),
                 assigned: rewrite.assigned,
                 syntactic: rewrite
@@ -2661,6 +2784,7 @@ mod tests {
             "'use tsover';\nx = x as T + y; y = -(a + b); z = `${a % b}` + await c;".to_string(),
             "'use tsover';\nconst f = (a: V) => a / 2 + g(a - 1, (b) => b ** 2);".to_string(),
             "'use tsover';\nx = (a + 1); x = a - b, y = c * d;\nasync function g() { a[await k] -= 1; }".to_string(),
+            "'use tsover';\nx = a *\n  // @ts-expect-error\n  b;\nx *=\n  // @ts-ignore\n  b;".to_string(),
         ];
         for directory in ["operators", "editor", "errors", "emit"] {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

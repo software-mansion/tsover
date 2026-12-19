@@ -747,6 +747,15 @@ declare namespace __tsover {
   // - 8 (added to 1 or 2): the target is a property access, or a binding
   //   that cannot be assigned. The checker compares the value with what the
   //   target accepts itself (see `Check`).
+  // - 16 (added): the right operand starts on a line of its own, in a file
+  //   with `@ts-expect-error` or `@ts-ignore` comments. The compiler applies
+  //   those by the line a diagnostic starts on, and the stock checker reports
+  //   on the right operand where it is, so what is about the right operand is
+  //   reported apart, on a receiver on the right operand's line (see
+  //   `Right`): `.__tsover_add(16, (__tsover_w, __tsover_r) =>
+  //   __tsover_r.__tsover_right())`, or `(__tsover_w, __tsover_r) =>
+  //   (t = __tsover_w, __tsover_r.__tsover_right())` for a compound
+  //   assignment.
   //
   // A compound assignment `t -= v` becomes
   // `__tsover_sub((t += __tsover.any, t) , v , ...).__tsover_sub(1,
@@ -823,15 +832,28 @@ declare namespace __tsover {
     ? ['operands' | 'symbol', ...unknown[]]
     : ['arithmetic', ...unknown[]];
   type Blocked<O extends Op, E> = [Extract<E, Blocking<O>>] extends [never] ? false : true;
-  type Compound<Mode> = Mode extends 1 | 2 | 5 | 6 | 9 | 10 | 13 | 14 ? true : false;
-  type ForcedOf<Mode> = Mode extends 4 | 5 | 6 | 13 | 14 ? ['forced'] : never;
+  type Compound<Mode> = Mode extends 1 | 2 | 5 | 6 | 9 | 10 | 13 | 14 | 17 | 18 | 21 | 22 | 25 | 26 | 29 | 30
+    ? true
+    : false;
+  type ForcedOf<Mode> = Mode extends 4 | 5 | 6 | 13 | 14 | 20 | 21 | 22 | 29 | 30 ? ['forced'] : never;
+  /** Flag 16: the entries about the right operand are reported apart. */
+  type Apart<Mode> = Mode extends 16 | 17 | 18 | 20 | 21 | 22 | 25 | 26 | 29 | 30 ? true : false;
+  type OnRight<E> = Extract<E, [unknown, 'right', ...unknown[]]>;
+  /** The entries the method's `this` type reports. */
+  type Here<E, Mode> = Apart<Mode> extends true ? Exclude<E, OnRight<E>> : E;
+  /** Reports the entries about the right operand on the receiver of its call. */
+  interface Right<E> {
+    __tsover_right(this: ReportOf<E>): void;
+  }
+  /** What reports the entries about the right operand, when they are apart. */
+  type RightOf<E, Mode> = Right<Apart<Mode> extends true ? OnRight<E> : never>;
   /**
    * The checker compares a compound assignment's value with its target
    * itself: the target is a property access (flag 8), whose setter takes
    * the value, or one typed by a type parameter (`G`) or by `never`.
    */
   type ByTarget<L, G, Mode> = Or<
-    Mode extends 9 | 10 | 13 | 14 ? true : false,
+    Mode extends 9 | 10 | 13 | 14 | 25 | 26 | 29 | 30 ? true : false,
     Or<G, IsNever<L>>
   >;
   /** A compound assignment's value that does not fit what its target reads as. */
@@ -856,44 +878,44 @@ declare namespace __tsover {
 
   interface Add<L, R, T, E, Via, B, G> {
     __tsover_add<Lhs = L, Rhs = R, Resolution = Via, Mode extends number = 0>(
-      this: ReportOf<E | AssignOf<'+', L, T, E, B, G, Mode> | ForcedOf<Mode>>,
+      this: ReportOf<Here<E | AssignOf<'+', L, T, E, B, G, Mode> | ForcedOf<Mode>, Mode>>,
       mode?: Mode,
-      check?: (value: Check<'+', L, T, E, G, Mode>) => unknown,
+      check?: (value: Check<'+', L, T, E, G, Mode>, right: RightOf<E, Mode>) => unknown,
     ): T;
   }
   interface Sub<L, R, T, E, Via, B, G> {
     __tsover_sub<Lhs = L, Rhs = R, Resolution = Via, Mode extends number = 0>(
-      this: ReportOf<E | AssignOf<'-', L, T, E, B, G, Mode> | ForcedOf<Mode>>,
+      this: ReportOf<Here<E | AssignOf<'-', L, T, E, B, G, Mode> | ForcedOf<Mode>, Mode>>,
       mode?: Mode,
-      check?: (value: Check<'-', L, T, E, G, Mode>) => unknown,
+      check?: (value: Check<'-', L, T, E, G, Mode>, right: RightOf<E, Mode>) => unknown,
     ): T;
   }
   interface Mul<L, R, T, E, Via, B, G> {
     __tsover_mul<Lhs = L, Rhs = R, Resolution = Via, Mode extends number = 0>(
-      this: ReportOf<E | AssignOf<'*', L, T, E, B, G, Mode> | ForcedOf<Mode>>,
+      this: ReportOf<Here<E | AssignOf<'*', L, T, E, B, G, Mode> | ForcedOf<Mode>, Mode>>,
       mode?: Mode,
-      check?: (value: Check<'*', L, T, E, G, Mode>) => unknown,
+      check?: (value: Check<'*', L, T, E, G, Mode>, right: RightOf<E, Mode>) => unknown,
     ): T;
   }
   interface Div<L, R, T, E, Via, B, G> {
     __tsover_div<Lhs = L, Rhs = R, Resolution = Via, Mode extends number = 0>(
-      this: ReportOf<E | AssignOf<'/', L, T, E, B, G, Mode> | ForcedOf<Mode>>,
+      this: ReportOf<Here<E | AssignOf<'/', L, T, E, B, G, Mode> | ForcedOf<Mode>, Mode>>,
       mode?: Mode,
-      check?: (value: Check<'/', L, T, E, G, Mode>) => unknown,
+      check?: (value: Check<'/', L, T, E, G, Mode>, right: RightOf<E, Mode>) => unknown,
     ): T;
   }
   interface Pow<L, R, T, E, Via, B, G> {
     __tsover_pow<Lhs = L, Rhs = R, Resolution = Via, Mode extends number = 0>(
-      this: ReportOf<E | AssignOf<'**', L, T, E, B, G, Mode> | ForcedOf<Mode>>,
+      this: ReportOf<Here<E | AssignOf<'**', L, T, E, B, G, Mode> | ForcedOf<Mode>, Mode>>,
       mode?: Mode,
-      check?: (value: Check<'**', L, T, E, G, Mode>) => unknown,
+      check?: (value: Check<'**', L, T, E, G, Mode>, right: RightOf<E, Mode>) => unknown,
     ): T;
   }
   interface Mod<L, R, T, E, Via, B, G> {
     __tsover_mod<Lhs = L, Rhs = R, Resolution = Via, Mode extends number = 0>(
-      this: ReportOf<E | AssignOf<'%', L, T, E, B, G, Mode> | ForcedOf<Mode>>,
+      this: ReportOf<Here<E | AssignOf<'%', L, T, E, B, G, Mode> | ForcedOf<Mode>, Mode>>,
       mode?: Mode,
-      check?: (value: Check<'%', L, T, E, G, Mode>) => unknown,
+      check?: (value: Check<'%', L, T, E, G, Mode>, right: RightOf<E, Mode>) => unknown,
     ): T;
   }
   interface Results<L, R, T, E, Via, B, G> {

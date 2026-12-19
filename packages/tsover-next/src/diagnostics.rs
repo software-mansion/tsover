@@ -680,7 +680,14 @@ fn rewrite_for_call(transformed: &Transformed, virtual_start: u32) -> Option<&Re
 fn rewrite_reporting_at(transformed: &Transformed, virtual_start: u32) -> Option<&Rewrite> {
     let rest = transformed.text.get(virtual_start as usize..).unwrap_or("");
     let virtual_start = virtual_start + (rest.len() - rest.trim_start().len()) as u32;
-    rewrite_for_call(transformed, virtual_start)
+    rewrite_for_call(transformed, virtual_start).or_else(|| {
+        transformed.rewrites.iter().find(|rewrite| {
+            rewrite
+                .right_report
+                .as_ref()
+                .is_some_and(|receiver| receiver.start == virtual_start)
+        })
+    })
 }
 
 fn rewrite_for_marker(

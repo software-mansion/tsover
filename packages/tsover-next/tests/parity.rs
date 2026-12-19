@@ -213,27 +213,86 @@ fn constant_expressions_stay_constant() {
     );
 }
 
+// A grammar error skips the semantic checks of the whole project: these get
+// one of their own.
 #[test]
-fn syntax_errors_and_directives_survive_the_rewrite() {
+fn syntax_errors_survive_the_rewrite() {
     same_as_stock(
         "parity-syntax",
         &declaring(""),
+        &[Case {
+            name: "exponent",
+            source: "export function f(n: number) { return -n ** 2; }\nexport const x = -2 ** 2;",
+        }],
+    );
+}
+
+/// The checker reports commas and `??` from the syntax as written, where a
+/// rewritten operator is free of side effects and never nullish.
+#[test]
+fn commas_and_nullish_operands_are_judged_as_written() {
+    same_as_stock(
+        "parity-syntactic",
+        &declaring(""),
         &[
-            Case {
-                name: "exponent",
-                source: "export function f(n: number) { return -n ** 2; }\nexport const x = -2 ** 2;",
-            },
             Case {
                 name: "side_effects",
                 source: "export function f(n: number) { return (n + 1, 0); }\n\
                          export function g(n: number) { return n + 1 ?? 0; }\n\
                          export function h(n: number, m?: number) { return m ?? n + 1 ?? 0; }",
             },
+            Case {
+                name: "comma",
+                source: "export function f(n: number) { return (n + 1, n + 2, 0); }\n\
+                         export function g(n: number) { return (n + 1 && 1, 0); }\n\
+                         export function h(n: number) { return ((n + 1)!, 0); }\n\
+                         export function k(n: number, c: boolean) { return (c ? n + 1 : n, 0); }\n\
+                         export function m(n: number) { return (n, n - 1) ?? 0; }\n\
+                         export function p(n: number) { return (n - 1, n) ?? 0; }",
+            },
+            Case {
+                name: "nullish",
+                source: "export function a(n: number) { return n ?? (n - 1) ?? 0; }\n\
+                         export function b(n: number) { return (n - 1) ?? n ?? 0; }\n\
+                         export function c(n: number, m: number) { return n ?? (m || 1) ?? 0; }\n\
+                         export function d(n: number, m: number) { return m ?? (n - 1); }\n\
+                         export function e(n: number) { return (n ?? 1) ?? 0; }\n\
+                         export function f(n: number, m: number) { return n ?? m ?? (n - 1) ?? 0; }\n\
+                         export function g(n: number) { return ((n - 1) ?? 1) ?? 0; }\n\
+                         export function h(n: number, m: number) { return (n ? n - 1 : m + 1) ?? 0; }\n\
+                         export function k(n: number, c: boolean) { return (c ? n + 1 : 2) ?? 0; }\n\
+                         export function l(n: number, c: boolean) { return (c ? n + 1 : n) ?? 0; }",
+            },
+        ],
+    );
+}
+
+#[test]
+fn directives_survive_the_rewrite() {
+    same_as_stock(
+        "parity-directives",
+        &declaring(""),
+        &[
             // A directive in front of an operand on a line of its own.
             Case {
                 name: "expect_error",
                 source: "export const x = 1 *\n  // @ts-expect-error\n  's';\n\
                          export function f(n: number) {\n  return n *\n    // @ts-expect-error\n    'm';\n}",
+            },
+            // Each side is reported on its own line, where a directive may
+            // or may not cover it.
+            Case {
+                name: "sides",
+                source: "export function f(n?: number) {\n  // @ts-expect-error\n  return n *\n  's';\n}\n\
+                         export function g(n?: number) {\n  return n *\n  // @ts-ignore\n  's';\n}\n\
+                         export function h(n: number) {\n  // @ts-expect-error\n  return n *\n  1;\n}\n\
+                         export function k(n?: number) {\n  return n *\n  's'; // @ts-expect-error\n}\n\
+                         export function m(n?: number) {\n  // @ts-expect-error\n  return n\n  * 2;\n}",
+            },
+            Case {
+                name: "compound",
+                source: "export function f() {\n  let x = 1;\n  x *=\n  // @ts-expect-error\n  's';\n  return x;\n}\n\
+                         export function g(o: { v?: number }) {\n  // @ts-expect-error\n  o.v *=\n  's';\n}",
             },
             // No semicolons: the rewrite must not join statements.
             Case {
@@ -607,7 +666,10 @@ fn overloads_resolve_like_the_fork() {
     let sources: Vec<String> = recorded
         .iter()
         .map(|recorded| {
-            let prelude = if matches!(recorded.case.name, "same" | "asserted" | "defaults" | "targets") {
+            let prelude = if matches!(
+                recorded.case.name,
+                "same" | "asserted" | "defaults" | "targets"
+            ) {
                 PLUS_V
             } else if recorded.case.source.contains("interface W")
                 || recorded.case.source.contains("interface C0")
