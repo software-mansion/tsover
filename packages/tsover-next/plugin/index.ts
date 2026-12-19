@@ -3,8 +3,9 @@
  * scopes into `tsover-runtime` calls, using the native tsover binary.
  */
 
+import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { dirname, isAbsolute, join, parse, relative } from 'node:path';
+import { dirname, extname, isAbsolute, join, parse, relative } from 'node:path';
 import { minimatch } from 'minimatch';
 import {
   createUnplugin,
@@ -13,7 +14,13 @@ import {
   type UnpluginOptions,
 } from 'unplugin';
 import { findBinary } from './binary.ts';
-import { TransformClient, type Answer, type ModuleKind, type SourceMap } from './client.ts';
+import {
+  TransformClient,
+  type Answer,
+  type ModuleKind,
+  type Request,
+  type SourceMap,
+} from './client.ts';
 import { compose } from './compose.ts';
 import type { LoaderOptions } from './loader.ts';
 import type {
@@ -101,15 +108,54 @@ function fileOf(id: string): string {
   return id.replace(/[?#].*$/, '');
 }
 
-let instances = 0;
+/** The languages a module id's query can give, as extensions. */
+const langs = new Set(['ts', 'tsx', 'mts', 'cts', 'js', 'jsx', 'mjs', 'cjs']);
 
 /**
- * Factory function for creating the tsover unplugin
+ * The language the query of a module id gives a module whose file is not a
+ * script, as an extension: a block of a component that a framework's plugin
+ * loads as a module of its own, such as `Widget.vue?vue&type=script&lang.ts`
+ * (Vite) or `Widget.vue?vue&type=script&lang=ts` (webpack).
  */
-export const unpluginFactory: UnpluginFactory<TsOverPluginOptions | undefined> = (
-  options = {},
-  meta,
-): UnpluginOptions => {
+function queryLang(id: string): string | undefined {
+  const query = /\?([^#]*)/.exec(id)?.[1] ?? '';
+  for (const part of query.split('&')) {
+    const lang = /^lang[.=](\w+)$/.exec(part)?.[1];
+    if (lang !== undefined && langs.has(lang)) {
+      return lang;
+    }
+  }
+  return undefined;
+}
+
+/** A rewritten module and its source map back to the code it was given. */
+interface Rewritten {
+  code: string;
+  map: SourceMap;
+}
+
+/** How a bundler loads a module, in the transform server's terms. */
+type Loading = Pick<Request, 'moduleKind' | 'typeOnlyEsm'>;
+
+/** What every bundler's adapter shares. */
+interface Core {
+  /** Whether the options include the module `id`. */
+  transformInclude(id: string): boolean;
+  /**
+   * Rewrites one module, or says there is nothing to rewrite. `loading` is
+   * what the bundler tells about how it loads the module.
+   */
+  rewrite(
+    code: string,
+    id: string,
+    loading: Loading,
+    warn: (message: string) => void,
+  ): Promise<Rewritten | null>;
+  /** Stops the transform server until the next rewrite. */
+  close(): void;
+}
+
+function core(options: TsOverPluginOptions): Core {
   const root = process.cwd();
   const include = patterns(options.include, defaultInclude);
   const exclude = patterns(options.exclude, defaultExclude);
@@ -120,23 +166,37 @@ export const unpluginFactory: UnpluginFactory<TsOverPluginOptions | undefined> =
     if (id.startsWith('\0')) {
       return false;
     }
-    const file = subjects(fileOf(id), root);
-    return !matches(file, exclude) && matches(file, include);
+    // A script block is matched as a file of its language too, so that
+    // `**/*.ts` takes in `Widget.vue?vue&type=script&lang.ts`.
+    const file = fileOf(id);
+    const lang = queryLang(id);
+    const names = lang === undefined ? [file] : [file, `${file}.${lang}`];
+    const files = names.map((name) => subjects(name, root));
+    return (
+      !files.some((name) => matches(name, exclude)) && files.some((name) => matches(name, include))
+    );
   };
 
   const rewrite = async (
     code: string,
     id: string,
-    moduleKind: ModuleKind | undefined,
+    loading: Loading,
     warn: (message: string) => void,
-  ): Promise<{ code: string; map: SourceMap } | null> => {
+  ): Promise<Rewritten | null> => {
     // Most files have no operator scope and never reach the binary.
     if (!code.includes('use tsover')) {
       return null;
     }
     let answer: Answer;
     try {
-      answer = await client.transform({ file: fileOf(id), code, mode, runtime, moduleKind });
+      answer = await client.transform({
+        file: fileOf(id),
+        lang: queryLang(id),
+        code,
+        mode,
+        runtime,
+        ...loading,
+      });
     } catch (error) {
       throw new Error(`[tsover] Failed to transform ${id}: ${(error as Error).message}`, {
         cause: error,
@@ -154,11 +214,25 @@ export const unpluginFactory: UnpluginFactory<TsOverPluginOptions | undefined> =
     return { code: answer.code, map: answer.map };
   };
 
+  return { transformInclude, rewrite, close: () => client.close() };
+}
+
+let instances = 0;
+
+/**
+ * Factory function for creating the tsover unplugin. The esbuild plugin is
+ * {@link esbuildPlugin}, not unplugin's.
+ */
+export const unpluginFactory: UnpluginFactory<TsOverPluginOptions | undefined> = (
+  options = {},
+  meta,
+): UnpluginOptions => {
+  const { transformInclude, rewrite, close } = core(options);
   const plugin: UnpluginOptions = {
     name: 'tsover',
     enforce: 'pre',
     buildEnd() {
-      client.close();
+      close();
     },
   };
 
@@ -170,7 +244,7 @@ export const unpluginFactory: UnpluginFactory<TsOverPluginOptions | undefined> =
     const loader = loaderPath();
     const loaderOptions: LoaderOptions = {
       async transform(code, id, map, moduleType, warn) {
-        const result = await rewrite(code, id, webpackModuleKind(moduleType), warn);
+        const result = await rewrite(code, id, { moduleKind: webpackModuleKind(moduleType) }, warn);
         return result && { code: result.code, map: compose(result.map, map) };
       },
     };
@@ -187,17 +261,79 @@ export const unpluginFactory: UnpluginFactory<TsOverPluginOptions | undefined> =
     }) as never;
   } else {
     // Rollup, and Vite and Rolldown after it, load every module as an ES
-    // module unless its own syntax says otherwise. esbuild takes both.
-    const moduleKind = rollupLike.has(meta.framework) ? 'esm' : undefined;
+    // module unless its own syntax says otherwise, and Rolldown's TypeScript
+    // transform keeps one with only type-only imports an ES module.
+    const loading: Loading = { moduleKind: 'esm', typeOnlyEsm: true };
     plugin.transformInclude = transformInclude;
     plugin.transform = async function (code: string, id: string) {
-      return rewrite(code, id, moduleKind, (message) => this.warn(message));
+      return rewrite(code, id, loading, (message) => this.warn(message));
     };
   }
   return plugin;
 };
 
-const rollupLike = new Set(['vite', 'rollup', 'rolldown']);
+/**
+ * The esbuild plugin. esbuild has no transform step: the first plugin whose
+ * `onLoad` returns contents loads the module, and nothing runs after it. So
+ * this one returns contents only for a module it rewrote, and leaves every
+ * other one to the plugins after it and to esbuild's own loaders, which
+ * unplugin's adapter does not. A module imported with a query or hash
+ * (`./logo.svg?raw`) is something another plugin makes of the file, and is
+ * never touched.
+ */
+function esbuildAdapter(options: TsOverPluginOptions = {}): EsbuildPlugin {
+  return {
+    name: 'tsover',
+    setup(build: EsbuildBuild) {
+      const { transformInclude, rewrite, close } = core(options);
+      build.onLoad({ filter: /.*/, namespace: 'file' }, async (args) => {
+        if (args.suffix || !transformInclude(args.path)) {
+          return undefined;
+        }
+        const code = await readFile(args.path, 'utf8');
+        const warnings: Array<{ text: string }> = [];
+        // esbuild takes both module kinds.
+        const result = await rewrite(code, args.path, {}, (text) => warnings.push({ text }));
+        if (!result) {
+          // Contents left unset: the next plugin, or esbuild, loads it.
+          return warnings.length > 0 ? { warnings } : undefined;
+        }
+        const extension = extname(args.path);
+        const map = Buffer.from(JSON.stringify(result.map)).toString('base64');
+        return {
+          // esbuild reads an inline source map and composes it with its own.
+          contents: `${result.code}\n//# sourceMappingURL=data:application/json;base64,${map}\n`,
+          loader: build.initialOptions.loader?.[extension] ?? esbuildLoaders[extension] ?? 'ts',
+          resolveDir: dirname(args.path),
+          warnings,
+        };
+      });
+      build.onEnd(() => close());
+    },
+  };
+}
+
+/** esbuild's default loader for each extension the plugin rewrites. */
+const esbuildLoaders: Record<string, string> = {
+  '.ts': 'ts',
+  '.mts': 'ts',
+  '.cts': 'ts',
+  '.tsx': 'tsx',
+  '.js': 'js',
+  '.mjs': 'js',
+  '.cjs': 'js',
+  '.jsx': 'jsx',
+};
+
+/** The part of esbuild's plugin build object the plugin uses. */
+interface EsbuildBuild {
+  initialOptions: { loader?: Record<string, string> };
+  onLoad(
+    options: { filter: RegExp; namespace?: string },
+    callback: (args: { path: string; suffix?: string }) => Promise<object | undefined>,
+  ): void;
+  onEnd(callback: () => void): void;
+}
 
 /**
  * How webpack or Rspack loads a module of the given type: `javascript/esm`
@@ -235,8 +371,7 @@ export const rollupPlugin: (options?: TsOverPluginOptions) => RollupLikePlugin =
   unplugin.rollup as never;
 export const rolldownPlugin: (options?: TsOverPluginOptions) => RollupLikePlugin =
   unplugin.rolldown as never;
-export const esbuildPlugin: (options?: TsOverPluginOptions) => EsbuildPlugin =
-  unplugin.esbuild as never;
+export const esbuildPlugin: (options?: TsOverPluginOptions) => EsbuildPlugin = esbuildAdapter;
 export const webpackPlugin: (options?: TsOverPluginOptions) => WebpackLikePlugin =
   unplugin.webpack as never;
 export const rspackPlugin: (options?: TsOverPluginOptions) => WebpackLikePlugin =

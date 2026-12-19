@@ -503,6 +503,15 @@ console.log(JSON.stringify({
   exclude: [excluded.transformInclude(cwd + '/src/probe.ts'), excluded.transformInclude(cwd + '/lib/probe.ts')],
   named: [named.transformInclude(cwd + '/deep/a.mts'), named.transformInclude(cwd + '/deep/a.ts')],
   query: included.transformInclude(cwd + '/src/probe.ts?v=1'),
+  // A component's script block is a module of its language.
+  blocks: [
+    defaults.transformInclude(cwd + '/src/W.vue?vue&type=script&setup=true&lang.ts'),
+    defaults.transformInclude(cwd + '/src/W.vue?vue&type=script&lang=tsx'),
+    defaults.transformInclude(cwd + '/src/W.vue?vue&type=style&index=0&lang.css'),
+    defaults.transformInclude(cwd + '/src/W.vue'),
+    vite({ exclude: '**/*.vue' }).transformInclude(cwd + '/src/W.vue?vue&type=script&lang.ts'),
+    vite({ include: '**/*.js' }).transformInclude(cwd + '/src/W.vue?vue&type=script&lang.js'),
+  ],
   defaults: [
     defaults.transformInclude(cwd + '/src/a.ts'),
     defaults.transformInclude(resolve(cwd, '../elsewhere/a.ts')),
@@ -520,6 +529,11 @@ console.log(JSON.stringify({
         assert_eq!(report["exclude"], serde_json::json!([false, true]), "{at}");
         assert_eq!(report["named"], serde_json::json!([true, false]), "{at}");
         assert_eq!(report["query"], true, "{at}");
+        assert_eq!(
+            report["blocks"],
+            serde_json::json!([true, true, false, false, false, true]),
+            "{at}"
+        );
         assert_eq!(
             report["defaults"],
             serde_json::json!([true, true, false, false]),
@@ -845,37 +859,38 @@ console.log(JSON.stringify(results));
     }
 }
 
-/// The program in `tests/fixtures/bundlers/matrix.mjs`, built by every
-/// bundler tsover has a plugin for, as an ES module and as CommonJS where
-/// the bundler takes CommonJS, with production settings, and run under
-/// Node. The bundlers are this package's dev dependencies, so nothing is
+/// The programs in `tests/fixtures/bundlers/matrix.mjs`, built by every
+/// bundler tsover has a plugin for, as ES modules and as CommonJS where the
+/// bundler takes CommonJS, with production settings, and run under Node.
+/// The bundlers are this package's dev dependencies, so nothing is
 /// downloaded. Rollup, and Vite's build with it, take CommonJS only through
-/// `@rollup/plugin-commonjs`, so they build the ES module alone.
+/// `@rollup/plugin-commonjs`, so they build ES modules alone.
 #[test]
 fn bundled_output_runs_under_every_bundler() {
     let dir = project("packaging-bundlers");
     let tsover_modules = fs::canonicalize(Path::new(ROOT).join("node_modules")).unwrap();
-    let bundlers = [
+    let dependencies = [
         "vite",
         "rollup",
         "rolldown",
         "esbuild",
         "webpack",
         "@rspack/core",
+        "@vitejs/plugin-vue",
+        "vue",
     ];
-    for bundler in bundlers {
-        let installed = fs::canonicalize(tsover_modules.join(bundler))
-            .unwrap_or_else(|_| panic!("{bundler} is a dev dependency: run pnpm install"));
-        link_dir(&installed, &dir.join("node_modules").join(bundler));
+    for dependency in dependencies {
+        let installed = fs::canonicalize(tsover_modules.join(dependency))
+            .unwrap_or_else(|_| panic!("{dependency} is a dev dependency: run pnpm install"));
+        link_dir(&installed, &dir.join("node_modules").join(dependency));
     }
     let script =
         fs::read_to_string(Path::new(ROOT).join("tests/fixtures/bundlers/matrix.mjs")).unwrap();
     let report = node_json(&dir, "matrix.mjs", &script, &[]);
-    let expected = serde_json::json!({ "plain": 9, "overloaded": [4, 6] });
     let cases = report.as_array().unwrap();
     let failed: Vec<String> = cases
         .iter()
-        .filter(|case| case["result"] != expected)
+        .filter(|case| case["ok"] != true)
         .map(|case| format!("{}: {}", case["case"], case))
         .collect();
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
@@ -886,21 +901,76 @@ fn bundled_output_runs_under_every_bundler() {
     assert_eq!(
         names,
         [
-            "vite client",
-            "vite ssr",
-            "rollup esm",
-            "rolldown esm",
-            "rolldown cjs",
-            "rolldown cts",
-            "esbuild esm",
-            "esbuild cjs",
-            "esbuild cts",
-            "webpack esm",
-            "webpack cjs",
-            "webpack cts",
-            "rspack esm",
-            "rspack cjs",
-            "rspack cts",
+            "operators: vite esm",
+            "operators: vite esm ssr",
+            "operators: vite mts",
+            "operators: rollup esm",
+            "operators: rollup mts",
+            "operators: rolldown esm",
+            "operators: rolldown cjs",
+            "operators: rolldown cts",
+            "operators: rolldown mts",
+            "operators: esbuild esm",
+            "operators: esbuild cjs",
+            "operators: esbuild cts",
+            "operators: esbuild mts",
+            "operators: webpack esm",
+            "operators: webpack cjs",
+            "operators: webpack cts",
+            "operators: webpack mts",
+            "operators: rspack esm",
+            "operators: rspack cjs",
+            "operators: rspack cts",
+            "operators: rspack mts",
+            "type-only: rolldown cjs",
+            "type-only: rolldown export=",
+            "type-only: esbuild cjs",
+            "type-only: esbuild export=",
+            "type-only: webpack cjs",
+            "type-only: webpack export=",
+            "type-only: rspack cjs",
+            "type-only: rspack export=",
+            "locals: vite esm",
+            "locals: vite esm ssr",
+            "locals: rollup esm",
+            "locals: rolldown esm",
+            "locals: esbuild esm",
+            "locals: webpack esm",
+            "locals: rspack esm",
+            "legacy: vite esm",
+            "legacy: rollup esm",
+            "legacy: rolldown esm",
+            "legacy: rolldown cjs",
+            "legacy: esbuild esm",
+            "legacy: esbuild cjs",
+            "legacy: webpack esm",
+            "legacy: webpack cjs",
+            "legacy: rspack esm",
+            "legacy: rspack cjs",
+            "compound: vite esm",
+            "compound: vite esm ssr",
+            "compound: rollup esm",
+            "compound: rolldown esm",
+            "compound: rolldown cjs",
+            "compound: esbuild esm",
+            "compound: esbuild cjs",
+            "compound: webpack esm",
+            "compound: webpack cjs",
+            "compound: rspack esm",
+            "compound: rspack cjs",
+            "bom: vite esm",
+            "bom: rollup esm",
+            "bom: webpack esm",
+            "bom: rspack esm",
+            "stray: vite esm",
+            "stray: rollup esm",
+            "stray: rolldown esm",
+            "stray: esbuild esm",
+            "stray: webpack esm",
+            "stray: rspack esm",
+            "raw: vite esm",
+            "raw: esbuild esm",
+            "vue: vite esm ssr",
         ]
     );
 }

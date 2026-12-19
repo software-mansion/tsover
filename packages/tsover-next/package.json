@@ -18,6 +18,7 @@
   "devDependencies": {
     "@jridgewell/remapping": "^2.3.5",
     "@rspack/core": "1.7.12",
+    "@vitejs/plugin-vue": "6.0.11",
     "@vscode/test-electron": "^4.0.0",
     "esbuild": "0.27.3",
     "minimatch": "^9.0.5",
@@ -28,6 +29,7 @@
     "typescript-native": "npm:typescript@7.1.2",
     "unplugin": "^2.3.11",
     "vite": "7.3.1",
+    "vue": "3.5.46",
     "webpack": "5.114.1"
   }
 }
