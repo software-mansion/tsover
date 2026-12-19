@@ -1819,11 +1819,26 @@ fn members_of_a_compound_target_are_completed() {
 fn names_inside_nested_operators_are_renamed() {
     let probing = [("TSOVER_PROBE_OUTSIDE", std::ffi::OsStr::new("1"))];
     for (text, environment) in [
-        ("'use tsover';\nlet a = 1, b = 2, arr = [1];\narr[a + b] += b;\n", &[][..]),
-        ("'use tsover';\nlet a = 1, b = 2, arr = [[1]];\narr[a * b][b - a] -= a + b;\n", &[][..]),
-        ("function f(n: number) { return n; }\nlet a = 1, b = 2;\na + f(a + b);\n", &probing[..]),
+        (
+            "'use tsover';\nlet a = 1, b = 2, arr = [1];\narr[a + b] += b;\n",
+            &[][..],
+        ),
+        (
+            "'use tsover';\nlet a = 1, b = 2, arr = [[1]];\narr[a * b][b - a] -= a + b;\n",
+            &[][..],
+        ),
+        (
+            "function f(n: number) { return n; }\nlet a = 1, b = 2;\na + f(a + b);\n",
+            &probing[..],
+        ),
     ] {
-        let mut pair = Pair::open_in(&fixture("editor"), "unsaved-nested.ts", text, json!({}), environment);
+        let mut pair = Pair::open_in(
+            &fixture("editor"),
+            "unsaved-nested.ts",
+            text,
+            json!({}),
+            environment,
+        );
         for (line, character) in name_starts(text) {
             let mut rename = pair.at(line, character);
             rename["newName"] = json!("total");

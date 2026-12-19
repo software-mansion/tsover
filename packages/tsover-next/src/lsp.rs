@@ -285,8 +285,12 @@ impl Document {
     }
 
     /// The current rewrite carried through `edits`, applied in order, if it
-    /// can be without parsing the result.
+    /// can be without parsing the result. An edit of a scope directive may
+    /// change what is in scope anywhere after it, so it cannot.
     fn carried(&self, edits: &[(std::ops::Range<u32>, String)]) -> Option<Transformed> {
+        if touches_a_directive(&self.text, edits) {
+            return None;
+        }
         edits
             .iter()
             .try_fold(self.transformed.clone()?, |output, (range, text)| {
@@ -483,6 +487,30 @@ fn edits_a_copy(output: &Transformed, edit: std::ops::Range<u32>) -> bool {
                 .zip(&rewrite.views)
                 .any(|(operand, view)| view.is_some() && inside(operand))
     })
+}
+
+/// Whether any of `edits`, applied to `text` in order, changes or writes
+/// what may be a scope directive, quotes included.
+fn touches_a_directive(text: &str, edits: &[(std::ops::Range<u32>, String)]) -> bool {
+    let near = |text: &str, range: std::ops::Range<u32>| {
+        ["use tsover", "use gpu"].iter().any(|directive| {
+            text.match_indices(directive).any(|(at, _)| {
+                let (start, end) = (at as u32, (at + directive.len()) as u32);
+                start <= range.end + 1 && range.start <= end + 1
+            })
+        })
+    };
+    let mut text = text.to_string();
+    for (range, inserted) in edits {
+        if near(&text, range.clone()) {
+            return true;
+        }
+        text.replace_range(range.start as usize..range.end as usize, inserted);
+        if near(&text, range.start..range.start + inserted.len() as u32) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Turns a document's virtual text back into what the user wrote.
@@ -5425,6 +5453,46 @@ mod tests {
                 Ok(expected),
                 "{source}"
             );
+        }
+    }
+
+    #[test]
+    fn a_directive_changed_while_the_text_does_not_parse_takes_its_scope_along() {
+        let source =
+            "'use tsover';\nlet a = 1;\nexport const c = a + a;\nfunction g() { 'use tsover'; }\n";
+        let uri = "file:///p/directive.ts";
+        let rewritten = |state: &State| {
+            let document = state.document(&document_key(uri)).unwrap();
+            document.transformed.as_ref().is_some_and(|output| {
+                output.rewrites.iter().any(|rewrite| {
+                    &document.text[rewrite.site.expression.start as usize
+                        ..rewrite.site.expression.end as usize]
+                        == "a + a"
+                })
+            })
+        };
+        let edit = |state: &mut State, version: i64, start: Position, end: Position, text: &str| {
+            from_client(
+                state,
+                change(
+                    uri,
+                    version,
+                    json!([{ "range": range_json(start, end), "text": text }]),
+                ),
+            );
+        };
+        // The scope goes with its directive, replaced or cut into.
+        for (start, end, text) in [
+            (at(0, 0), at(0, 12), "'use strict'"),
+            (at(0, 10), at(0, 11), ""),
+        ] {
+            let mut state = state_with(uri, source);
+            assert!(rewritten(&state));
+            // Unfinished elsewhere, the rewrite is carried along.
+            edit(&mut state, 2, at(4, 0), at(4, 0), "const broken =");
+            assert!(rewritten(&state));
+            edit(&mut state, 3, start, end, text);
+            assert!(!rewritten(&state), "{text}");
         }
     }
 
