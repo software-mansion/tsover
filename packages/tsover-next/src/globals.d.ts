@@ -1001,12 +1001,6 @@ declare namespace __tsover {
       lt: LT & Concrete<LT>,
       rt: unknown,
     ): SameCompute<O, L, LT>;
-    <L, R, RT extends Operand>(
-      lhs: L & NoInfer<R>,
-      rhs: R & NoInfer<L>,
-      lt: unknown,
-      rt: RT & Concrete<RT>,
-    ): SameCompute<O, L, RT>;
     <L, R, LT extends Operand, RT extends Operand>(
       lhs: L,
       rhs: R,
@@ -1025,6 +1019,13 @@ declare namespace __tsover {
       lt?: unknown,
       rt?: RT,
     ): GenericLeft<O, L, Lit<R, RT>, Lit<R, RT>, false>;
+    // After the overload above: `any` passes for the very same type.
+    <L, R, RT extends Operand>(
+      lhs: L & NoInfer<R>,
+      rhs: R & NoInfer<L>,
+      lt: unknown,
+      rt: RT & Concrete<RT>,
+    ): SameCompute<O, L, RT>;
     <L, R, RT extends Operand>(
       lhs: L,
       rhs: R,
