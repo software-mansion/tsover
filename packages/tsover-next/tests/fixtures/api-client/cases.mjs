@@ -1544,6 +1544,42 @@ const cases = {
     return seen;
   },
 
+  // A build orchestrator for an app that references a library: created
+  // when no project has an operator scope, refused with what to do instead
+  // when the library has one.
+  async 'build-orchestrator'() {
+    const seen = {};
+    for (const [label, library] of [
+      ['plain', 'export const v = 1 + 2;\n'],
+      ['scoped', "'use tsover'; export const v = Math.PI + 2;\n"],
+    ]) {
+      const root = path.join(cwd, label);
+      for (const [name, text] of [
+        ['lib/tsconfig.json', '{ "compilerOptions": { "composite": true }, "files": ["v.ts"] }'],
+        ['lib/v.ts', library],
+        ['app/tsconfig.json', '{ "files": ["w.ts"], "references": [{ "path": "../lib" }] }'],
+        ['app/w.ts', 'export const w = 1;\n'],
+      ]) {
+        fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+        fs.writeFileSync(path.join(root, name), text);
+      }
+      const api = new API({ tsserverPath: exe, cwd: root });
+      try {
+        seen[label] = await attempt(async () => {
+          const orchestrator = await api.createBuildOrchestrator([path.join(root, 'app')], {
+            cwd: root,
+            dry: true,
+          });
+          await orchestrator.dispose();
+          return 'created';
+        });
+      } finally {
+        await api.close();
+      }
+    }
+    return seen;
+  },
+
   // Contextual types in and around operator expressions.
   async 'operand-context'() {
     const text =

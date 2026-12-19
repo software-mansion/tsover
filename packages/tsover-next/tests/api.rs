@@ -850,6 +850,27 @@ fn global_members_named_like_helpers_are_not_listed() {
 }
 
 #[test]
+fn builds_without_operator_scopes_get_the_stock_orchestrator() {
+    for mode in MODES {
+        let stock = case_with(mode, stock(), "build-orchestrator");
+        assert_eq!(
+            stock,
+            json!({ "plain": "created", "scoped": "created" }),
+            "{mode}"
+        );
+        let tsover = case(mode, "build-orchestrator");
+        assert_eq!(tsover["plain"], stock["plain"], "{mode}");
+        // A referenced project with a scope is named, with what to do.
+        let error = tsover["scoped"]["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("scoped/lib/tsconfig.json"),
+            "{mode}: {error}"
+        );
+        assert!(error.contains("tsc --build"), "{mode}: {error}");
+    }
+}
+
+#[test]
 fn shutdown_with_a_callback_in_flight_ends_the_server() {
     let seen = same_as_stock("eof-callback", &["async"]);
     assert_eq!(seen["callback"], json!("readFile"));

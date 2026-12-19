@@ -32,6 +32,7 @@ mod helper_file;
 mod helpers;
 mod nodes;
 mod operators;
+mod orchestrator;
 mod output;
 mod paths;
 mod snapshots;
@@ -935,10 +936,7 @@ impl Core {
                 Some(token) => self.next_page(token, &params),
                 None => self.batch(up, params),
             },
-            "createBuildOrchestrator" => Err(RpcError::new(
-                "tsover: build orchestration (tsc --build through the API) is not supported by tsover yet. \
-                 It would build with the stock checker and report every overloaded operator as an error.",
-            )),
+            "createBuildOrchestrator" => self.build_orchestrator(up, params),
             _ => {
                 let plan = self.plan(up, method, params)?;
                 self.execute(up, plan)
