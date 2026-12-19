@@ -92,6 +92,9 @@ pub struct Config {
     pub path: PathBuf,
     pub options: Map<String, Value>,
     pub references: Vec<PathBuf>,
+    /// Whether the config may have sources of its own: all but a solution,
+    /// which names no files and includes none.
+    pub has_sources: bool,
 }
 
 /// Options that name paths, resolved against the config that sets them.
@@ -134,10 +137,16 @@ pub fn read_config(path: &Path) -> Option<Config> {
             .collect::<Option<_>>()?,
         Some(_) => return None,
     };
+    let no_files = value
+        .get("files")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    let has_sources = !no_files || value.get("include").is_some() || value.get("extends").is_some();
     Some(Config {
         path,
         options,
         references,
+        has_sources,
     })
 }
 
@@ -869,6 +878,9 @@ pub fn build(stock: &Stock, line: &CommandLine, flags: &Flags) -> Handover {
         };
         match judge_build_info(&mut files, &path, &verified) {
             BuildInfo::NeedsTsover => return Handover::Takeover,
+            // A solution has no sources to look at: those of its
+            // references are theirs.
+            BuildInfo::Missing if !config.has_sources => {}
             BuildInfo::Missing => {
                 let directory = config.path.parent().unwrap_or(Path::new("."));
                 if mentions_tsover(directory, &output_directories(config), &mut files) == Some(true)
