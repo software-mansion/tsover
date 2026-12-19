@@ -505,6 +505,11 @@ struct Pending {
     tokens: Vec<Option<(Position, Position)>>,
 }
 
+/// A request whose results may come in parts: its method, document, the
+/// documents as they were when it was sent, and its parameters as the editor
+/// sent them.
+type PartialRequest = (String, Option<String>, Arc<Documents>, Option<Value>);
+
 /// The private project formatting requests are answered in.
 #[derive(Default)]
 enum Scratch {
@@ -554,7 +559,7 @@ struct State {
     /// The code lens command was asked for by the proxy, not the editor.
     lens_command_injected: bool,
     /// Partial result tokens, with the request each belongs to.
-    partial: HashMap<String, (String, Option<String>, Arc<Documents>)>,
+    partial: HashMap<String, PartialRequest>,
     /// Set once the workspace should be scanned for files to shadow.
     scan_requested: bool,
     /// Folders the editor added to the workspace, still to be scanned.
@@ -1425,27 +1430,40 @@ fn rewrite_diagnostics(items: &mut Vec<Value>, key: &str, view: &View) {
 }
 
 /// Rewrites one document's diagnostic report. Its result id is tied to the
-/// document state it was mapped with, see [`decode_result_id`].
-fn rewrite_diagnostic_report(report: &mut Value, key: &str, view: &View) {
+/// document state it was mapped with, see [`decode_result_id`]. `previous`
+/// is the result id the editor sent for the document, if any.
+fn rewrite_diagnostic_report(report: &mut Value, key: &str, view: &View, previous: Option<&Value>) {
     if let Some(Value::Array(items)) = report.get_mut("items") {
         rewrite_diagnostics(items, key, view);
     }
-    stamp_result_id(report, key, view);
+    stamp_result_id(report, key, view, previous);
     if let Some(Value::Object(related)) = report.get_mut("relatedDocuments") {
         for (uri, report) in related.iter_mut() {
             let key = document_key(uri);
             if let Some(Value::Array(items)) = report.get_mut("items") {
                 rewrite_diagnostics(items, &key, view);
             }
-            stamp_result_id(report, &key, view);
+            stamp_result_id(report, &key, view, None);
         }
     }
 }
 
 /// Ties a report's result id to the states of the documents its ranges
 /// were mapped with: its own, and those its related information points into.
-fn stamp_result_id(report: &mut Value, key: &str, view: &View) {
+/// An unchanged report has no items: the editor keeps the ones it has, so
+/// they were mapped with what the result id it sent says, which still holds
+/// or the server would not have been asked whether anything changed.
+fn stamp_result_id(report: &mut Value, key: &str, view: &View, previous: Option<&Value>) {
     let own = generation_of(view.documents, key);
+    if report.get("kind").and_then(Value::as_str) == Some("unchanged") {
+        let related = previous
+            .and_then(Value::as_str)
+            .map_or_else(Vec::new, stamped_related);
+        if let Some(Value::String(result_id)) = report.get_mut("resultId") {
+            *result_id = encode_result_id(result_id, own, &related);
+        }
+        return;
+    }
     let mut related: Vec<u64> = report
         .get("items")
         .and_then(Value::as_array)
@@ -2596,6 +2614,19 @@ fn decode_result_id(result_id: &str, own: u64, current: &HashSet<u64>) -> Option
     holds.then(|| server.to_string())
 }
 
+/// The states of other documents a result id this session gave was tied to.
+fn stamped_related(result_id: &str) -> Vec<u64> {
+    result_id
+        .rsplit_once(RESULT_ID_SEPARATOR)
+        .map_or_else(Vec::new, |(_, stamp)| {
+            stamp
+                .split('.')
+                .skip(2)
+                .filter_map(|number| number.parse().ok())
+                .collect()
+        })
+}
+
 fn generation_of(documents: &Documents, key: &str) -> u64 {
     documents.get(key).map_or(0, |document| document.generation)
 }
@@ -3078,7 +3109,10 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
         .cloned()
         .unwrap_or(Value::Null);
 
-    if method == "completionItem/resolve" {
+    if matches!(
+        method.as_str(),
+        "completionItem/resolve" | "textDocument/diagnostic" | "workspace/diagnostic"
+    ) {
         pending.original = message.get("params").cloned();
     }
     if pending.operator.is_none() {
@@ -3154,7 +3188,12 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
     if let Some(token) = message.pointer("/params/partialResultToken") {
         state.partial.insert(
             token.to_string(),
-            (method.clone(), key.clone(), Arc::clone(&state.documents)),
+            (
+                method.clone(),
+                key.clone(),
+                Arc::clone(&state.documents),
+                pending.original.clone(),
+            ),
         );
     }
     if let Some(id) = id {
@@ -3226,18 +3265,35 @@ fn map_result(
         }
         "textDocument/diagnostic" => {
             if let Some(key) = key {
-                rewrite_diagnostic_report(result, key, view);
+                let previous = pending
+                    .original
+                    .as_ref()
+                    .and_then(|params| params.get("previousResultId"));
+                rewrite_diagnostic_report(result, key, view, previous);
             }
             return None;
         }
         "workspace/diagnostic" => {
+            let previous: HashMap<String, &Value> = pending
+                .original
+                .as_ref()
+                .and_then(|params| params.get("previousResultIds"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| {
+                    let uri = entry.get("uri").and_then(Value::as_str)?;
+                    Some((document_key(uri), entry.get("value")?))
+                })
+                .collect();
             if let Some(Value::Array(reports)) = result.get_mut("items") {
                 for report in reports {
                     let Some(key) = report.get("uri").and_then(Value::as_str).map(document_key)
                     else {
                         continue;
                     };
-                    rewrite_diagnostic_report(report, &key, view);
+                    let previous = previous.get(&key).copied();
+                    rewrite_diagnostic_report(report, &key, view, previous);
                 }
             }
             return None;
@@ -3467,12 +3523,13 @@ fn from_server(state: &mut State, mut message: Value) -> Routed {
             "$/progress" => {
                 let token = message.pointer("/params/token").map(Value::to_string);
                 let request = token.and_then(|token| state.partial.get(&token));
-                if let (Some((method, key, documents)), Some(value)) =
+                if let (Some((method, key, documents, original)), Some(value)) =
                     (request, message.pointer_mut("/params/value"))
                 {
                     let pending = Pending {
                         method: method.clone(),
                         key: key.clone(),
+                        original: original.clone(),
                         ..Pending::default()
                     };
                     let view = state.view_of(documents);
@@ -5454,6 +5511,63 @@ mod tests {
         );
         let sent = from_client(&mut state, pull(4, Some(&result_id))).server;
         assert_eq!(previous_of(&sent), None);
+    }
+
+    #[test]
+    fn an_unchanged_report_keeps_what_the_editor_has_tied_to_the_same_mappings() {
+        let mut state = state_with("file:///p/a.ts", "export {};\n");
+        from_client(
+            &mut state,
+            open("file:///p/b.ts", "'use tsover';\naa ** bb; missing;"),
+        );
+        let pull = |id: i64, previous: Option<&Value>| {
+            let mut params = json!({ "textDocument": { "uri": "file:///p/a.ts" } });
+            if let Some(previous) = previous {
+                params["previousResultId"] = previous.clone();
+            }
+            request(json!(id), "textDocument/diagnostic", params)
+        };
+        let answer = |state: &mut State, request: Value, result: Value| {
+            let id = ask(state, request);
+            let reply = from_server(
+                state,
+                json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            )
+            .client
+            .remove(0);
+            reply["result"]["resultId"].clone()
+        };
+        let b = state.document(&document_key("file:///p/b.ts")).unwrap();
+        let missing = b.server_text().find("missing").unwrap() as u32;
+        let range = range_json(b.server_position(missing), b.server_position(missing + 7));
+        let related = json!([{
+            "location": { "uri": "file:///p/b.ts", "range": range },
+            "message": "here",
+        }]);
+        let first = answer(
+            &mut state,
+            pull(1, None),
+            json!({ "kind": "full", "resultId": "36", "items": [{
+                "range": range_json(at(0, 0), at(0, 1)), "message": "m", "relatedInformation": related,
+            }] }),
+        );
+        let second = answer(
+            &mut state,
+            pull(2, Some(&first)),
+            json!({ "kind": "unchanged", "resultId": "36" }),
+        );
+        // The document the related information points into changes: the
+        // ranges the editor kept no longer fit, whichever id it sends.
+        from_client(
+            &mut state,
+            change(
+                "file:///p/b.ts",
+                2,
+                json!([{ "range": range_json(at(1, 3), at(1, 5)), "text": "+" }]),
+            ),
+        );
+        let sent = from_client(&mut state, pull(3, Some(&second))).server;
+        assert_eq!(sent[0]["params"].get("previousResultId"), None);
     }
 
     #[test]
