@@ -29,12 +29,29 @@
 //! bundler loads a file whose extension and syntax do not tell: Rollup and
 //! Vite load every file as an ES module, webpack knows from its rules.
 //!
+//! `lang`, also optional, is the language of a module whose name does not
+//! end in its extension: `ts`, `tsx`, `mts`, `cts`, `js`, `jsx`, `mjs` or
+//! `cjs`, as for the `<script lang="ts">` block of a Vue component
+//! (`Widget.vue?vue&type=script&lang.ts`). `file` stays the module's name,
+//! and the source map's.
+//!
+//! An answer carries a `warning` too when a `'use tsover'` cannot take
+//! effect, so that the operators it was meant for are not left alone
+//! silently: one that is not at the start of its file or function, and so
+//! not a directive, or a file that starts with a byte order mark and then a
+//! hashbang, which tsover does not parse.
+//!
 //! A request that fails, even by a bug in the rewrite, gets an `error` answer
 //! and the server carries on with the next one.
 
 use std::io::{self, BufRead, Write};
 use std::panic::{self, AssertUnwindSafe};
 
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{Expression, ExpressionStatement};
+use oxc_ast_visit::Visit;
+use oxc_parser::Parser;
+use oxc_span::SourceType;
 use serde_json::{json, Map, Value};
 
 use crate::bind::{self, ModuleKind};
@@ -141,7 +158,26 @@ pub fn handle(request: &Value) -> Value {
             }
         },
     };
-    match transform::try_transform(code, file, Mode::Runtime) {
+    // The name that says what the code is: its extension or its `lang`.
+    let name = match request.get("lang").and_then(Value::as_str) {
+        None => file.to_string(),
+        Some(lang) if LANGS.contains(&lang) => format!("{file}.{lang}"),
+        Some(other) => {
+            answer.insert(
+                "error".into(),
+                format!(
+                    "unsupported lang `{other}`: expected one of {}",
+                    LANGS.join(", ")
+                )
+                .into(),
+            );
+            return Value::Object(answer);
+        }
+    };
+    if let Some(warning) = ineffective_scope(code, &name) {
+        answer.insert("warning".into(), warning.into());
+    }
+    match transform::try_transform(code, &name, Mode::Runtime) {
         Outcome::Unchanged => {}
         Outcome::Unparseable => {
             answer.insert(
@@ -151,7 +187,7 @@ pub fn handle(request: &Value) -> Value {
         }
         Outcome::Rewritten(rewritten) => {
             let rewritten = match runtime {
-                Some(module) => match bind::bind_runtime(code, file, rewritten, module, assumed) {
+                Some(module) => match bind::bind_runtime(code, &name, rewritten, module, assumed) {
                     Ok(bound) => bound,
                     Err(error) => {
                         answer.insert("error".into(), error.into());
@@ -166,6 +202,53 @@ pub fn handle(request: &Value) -> Value {
         }
     }
     Value::Object(answer)
+}
+
+/// The languages a request's `lang` may name.
+const LANGS: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
+
+/// Why a `'use tsover'` in `code` has no effect, if one has none.
+fn ineffective_scope(code: &str, file: &str) -> Option<String> {
+    if !code.contains("use tsover") {
+        return None;
+    }
+    if code.starts_with("\u{feff}#!") {
+        return Some(
+            "the file starts with a byte order mark and then a hashbang, which tsover does not \
+             parse, so its operators were not rewritten. Remove the byte order mark."
+                .into(),
+        );
+    }
+    let source_type = SourceType::from_path(file).ok()?;
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, code, source_type).parse();
+    let mut stray = StrayDirective::default();
+    stray.visit_program(&parsed.program);
+    let offset = stray.offset?;
+    let line = LineIndex::new(code).position(code, offset).line + 1;
+    Some(format!(
+        "`'use tsover'` on line {line} is not at the start of its file or function, so it is \
+         not a directive and the operators it was meant for were not rewritten. (A Vue \
+         component's compiler puts imports in front of `<script>`: put it at the start of \
+         `<script setup>` or of a function instead.)"
+    ))
+}
+
+/// The first `'use tsover'` statement that is not a directive. Directives
+/// are not statements in the syntax tree, so every such statement is one.
+#[derive(Default)]
+struct StrayDirective {
+    offset: Option<u32>,
+}
+
+impl<'a> Visit<'a> for StrayDirective {
+    fn visit_expression_statement(&mut self, it: &ExpressionStatement<'a>) {
+        if let Expression::StringLiteral(literal) = &it.expression {
+            if literal.value.as_str() == Some("use tsover") && self.offset.is_none() {
+                self.offset = Some(it.span.start);
+            }
+        }
+    }
 }
 
 /// Byte offsets at which lines start, splitting the way [`LineIndex`] does.
@@ -576,6 +659,82 @@ mod tests {
         let failed = answer(&line.to_string());
         assert_eq!(failed["id"], 4);
         assert!(failed["code"].is_string() || failed["error"].is_string());
+    }
+
+    #[test]
+    fn lang_says_what_a_script_block_is_written_in() {
+        // `<script setup lang="ts">` of a Vue component, as plugin-vue loads
+        // it, which bundlers call `Widget.vue?vue&type=script&setup=true&lang.ts`.
+        let code = "import { ref } from 'vue';\nexport default { setup() {\n'use tsover';\nconst n: number = a + b;\n} };\n";
+        let answer = handle(&json!({
+            "id": 1, "file": "/src/Widget.vue", "code": code, "lang": "ts", "runtime": "tsover-runtime",
+        }));
+        assert_eq!(
+            answer["code"],
+            format!("{IMPORT_ADD}import {{ ref }} from 'vue';\nexport default {{ setup() {{\n'use tsover';\nconst n: number = __tsover_add(a , b);\n}} }};\n")
+        );
+        // The map is still the module's.
+        assert_eq!(answer["map"]["sources"][0], "/src/Widget.vue");
+        assert_eq!(lookup(&answer, 3, "b)", 0), (3, 22));
+        assert!(answer.get("warning").is_none(), "{answer}");
+        // Without `lang` it is not code at all.
+        let untyped = handle(&json!({ "id": 1, "file": "/src/Widget.vue", "code": code }));
+        assert_eq!(untyped, json!({ "id": 1 }));
+        let unknown =
+            handle(&json!({ "id": 1, "file": "/src/a.vue", "code": "", "lang": "coffee" }));
+        assert!(
+            unknown["error"].as_str().unwrap().contains("lang"),
+            "{unknown}"
+        );
+    }
+
+    #[test]
+    fn javascript_is_rewritten_too() {
+        let answer = runtime_request("/src/a.js", "'use tsover';\nexport const c = a + b;\n");
+        assert_eq!(
+            answer["code"],
+            format!("'use tsover';{IMPORT_ADD}\nexport const c = __tsover_add(a , b);\n")
+        );
+        let answer = handle(&json!({
+            "id": 1, "file": "/src/Widget.vue", "code": "'use tsover'; module.exports = a * b;",
+            "lang": "cjs", "runtime": "tsover-runtime",
+        }));
+        assert!(answer["code"]
+            .as_str()
+            .unwrap()
+            .contains("const { __tsover_mul } = require(\"tsover-runtime\");"));
+    }
+
+    #[test]
+    fn a_scope_that_cannot_take_effect_is_reported() {
+        // A byte order mark in front of a hashbang.
+        let answer = request("\u{feff}#!/usr/bin/env node\n'use tsover';\nx = a + b;\n");
+        assert!(answer.get("code").is_none());
+        assert!(
+            answer["warning"]
+                .as_str()
+                .unwrap()
+                .contains("byte order mark"),
+            "{answer}"
+        );
+        // A `'use tsover'` that is not a directive, where it is the only one...
+        let answer = request("import x from 'y';\n'use tsover';\nx = a + b;\n");
+        assert!(answer.get("code").is_none());
+        assert!(
+            answer["warning"].as_str().unwrap().contains("on line 2"),
+            "{answer}"
+        );
+        // ...and next to one that is.
+        let answer = request(
+            "import x from 'y';\n'use tsover';\nfunction f() { 'use tsover'; return a + b; }\n",
+        );
+        assert!(answer["code"].as_str().unwrap().contains("__tsover_add"));
+        assert!(answer["warning"].is_string(), "{answer}");
+        // A string that only mentions it is fine.
+        assert_eq!(
+            request("const s = 'use tsover';\nx = a + b;\n"),
+            json!({ "id": 7 })
+        );
     }
 
     #[test]

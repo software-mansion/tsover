@@ -1390,8 +1390,15 @@ pub enum Outcome {
 
 /// Like [`transform`], but tells a file without operator scopes apart from a
 /// file that cannot be parsed.
+///
+/// Runtime mode adds no type annotations, so it rewrites JavaScript files too.
 pub fn try_transform(source: &str, file_name: &str, mode: Mode) -> Outcome {
-    if !may_contain_scope(source) || !is_supported_file(file_name) {
+    let javascript = [".js", ".jsx", ".mjs", ".cjs"]
+        .iter()
+        .any(|extension| file_name.to_ascii_lowercase().ends_with(extension));
+    if !may_contain_scope(source)
+        || !(is_supported_file(file_name) || mode == Mode::Runtime && javascript)
+    {
         return Outcome::Unchanged;
     }
     match collect(source, file_name, Some(mode)) {
