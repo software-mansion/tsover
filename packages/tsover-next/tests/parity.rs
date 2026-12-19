@@ -165,6 +165,31 @@ fn compound_assignments_type_like_the_stock_checker() {
 }
 
 #[test]
+fn plain_assignments_of_operators_type_like_the_stock_checker() {
+    // `x = a + b` widens a literal target to its base type, compares the
+    // value with that, and neither reads nor counts as a read of `x`.
+    same_as_stock(
+        "parity-compound-like",
+        &declaring(r#", "noUnusedLocals": true"#),
+        &[
+            Case {
+                name: "used",
+                source: "export function f(x: 1 | 2) { const r = x = x + 1; return [x, r] as const; }\n\
+                         export function g(x: 1 | 2) { const r = x = x + 1; const k: 1 | 2 = x; return [k, r]; }\n\
+                         export function h(x: 'a' | 'b', y: 1n | 2n) { return [(x = x + 'c'), x, (y = y * 2n), y] as const; }\n\
+                         export function i(x: 1 | 2) { return ((x = x - 1)); }",
+            },
+            Case {
+                name: "unused",
+                source: "export function f(n: number) { let x: number; x = n + 1; }\n\
+                         export function g(n: number) { let x: 1 | 2 = 1; x = n + 1; x; }\n\
+                         export function h(n: number) { let x: 1; for (x = n + 1; ; ) break; }",
+            },
+        ],
+    );
+}
+
+#[test]
 fn compound_targets_keep_their_reads_apart() {
     // An assertion on the target goes for the read in the expression only.
     same_as_stock(

@@ -1630,9 +1630,13 @@ impl<'s> Collector<'s> {
 
     /// `x = a + b`, rewritten: the checker compares the value with the base
     /// type of the variable's type, and types the variable afterwards by it.
-    /// The rewritten value is a call, so in check mode a statement writes the
-    /// variable once more, `x = __tsover_add(a , b), x += __tsover.any`,
-    /// which leaves the base type behind, as after a compound assignment.
+    /// It does so for an assignment of an arithmetic operator expression
+    /// only (`isCompoundLikeAssignment`), and the rewritten value is a call.
+    /// So in check mode the variable is written once more by such an
+    /// expression, `x = __tsover.any + __tsover.any`, which reads nothing:
+    /// `x = __tsover_add(a , b), x = __tsover.any + __tsover.any` for a
+    /// statement, and `__tsover.widened(x = __tsover_add(a , b), x =
+    /// __tsover.any + __tsover.any)` where the value is used.
     fn compound_like(&mut self, expression: &AssignmentExpression<'_>) {
         let AssignmentTarget::AssignmentTargetIdentifier(_) = &expression.left else {
             return;
@@ -1644,15 +1648,33 @@ impl<'s> Collector<'s> {
             return;
         };
         rewrite.assigned = true;
-        if self.mode == Some(Mode::Check) && self.unused.contains(&key(expression.span)) {
-            let left = expression.left.span();
-            let target = self.copy(left.start, left.end);
-            let any = self.sentinel("any");
+        if self.mode != Some(Mode::Check) {
+            return;
+        }
+        let left = expression.left.span();
+        let target = self.copy(left.start, left.end);
+        let any = self.sentinel("any");
+        let write = format!("{target} = {any} + {any}");
+        if self.unused.contains(&key(expression.span)) {
             self.push(
                 expression.span.end,
                 0,
                 EditKind::Suffix,
-                vec![format!(", {target} += {any}")],
+                vec![format!(", {write}")],
+            );
+        } else if self.sentinels != Sentinels::Asserted {
+            let widened = self.sentinel("widened");
+            self.push(
+                self.front(expression.span.start),
+                0,
+                EditKind::Prefix,
+                vec![format!("{widened}(")],
+            );
+            self.push(
+                expression.span.end,
+                0,
+                EditKind::Suffix,
+                vec![format!(", {write})")],
             );
         }
     }
@@ -3019,7 +3041,7 @@ mod tests {
             // A variable assigned an operator's value is written once more.
             (
                 "x = a * b;",
-                "x = __tsover_mul(a , b , a satisfies unknown , b satisfies unknown).__tsover_mul(), x += __tsover.any;",
+                "x = __tsover_mul(a , b , a satisfies unknown , b satisfies unknown).__tsover_mul(), x = __tsover.any + __tsover.any;",
             ),
             // The syntax error stays the checker's.
             ("o.x = -a ** 2;", "o.x = -a ** 2;"),

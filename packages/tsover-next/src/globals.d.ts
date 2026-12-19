@@ -133,6 +133,13 @@ declare namespace __tsover {
    * checker sees the write and nothing else (see the method below).
    */
   const any: any;
+  /**
+   * `value`, after `write`: a used assignment `x = a + b` is written
+   * `__tsover.widened(x = <call>, x = __tsover.any + __tsover.any)`. The
+   * second write is an arithmetic operator expression, which the checker
+   * types the variable afterwards by as by `x = a + b`, without reading it.
+   */
+  function widened<T>(value: T, write: unknown): T;
 
   // ---- What the middleware reports ----------------------------------------
 
