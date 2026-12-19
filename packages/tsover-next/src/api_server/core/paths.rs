@@ -122,16 +122,6 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
-/// A path `std::fs::canonicalize` returned, without the verbatim prefix it
-/// adds on Windows (`\\?\C:\...`, `\\?\UNC\server\...`), which neither the
-/// compiler nor its clients write.
-pub(super) fn without_verbatim_prefix(path: &str) -> String {
-    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
-        return format!(r"\\{unc}");
-    }
-    path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,15 +173,5 @@ mod tests {
         }
         assert_eq!(file_uri_path("untitled:Untitled-1"), None);
         assert_eq!(file_uri_path("file:a.ts"), None);
-    }
-
-    #[test]
-    fn verbatim_prefixes_are_dropped() {
-        assert_eq!(without_verbatim_prefix(r"\\?\D:\a\lib"), r"D:\a\lib");
-        assert_eq!(
-            without_verbatim_prefix(r"\\?\UNC\server\share\lib"),
-            r"\\server\share\lib"
-        );
-        assert_eq!(without_verbatim_prefix("/a/lib"), "/a/lib");
     }
 }

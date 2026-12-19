@@ -802,6 +802,54 @@ fn the_client_sees_the_stock_lib_es5() {
 }
 
 #[test]
+fn the_stock_lib_es5_listed_as_a_root_is_one_file() {
+    let seen = same_as_stock("lib-root", &MODES);
+    // One file, and a valid project emits; its operators stay overloaded
+    // with no other library.
+    assert_eq!(seen["beside"], json!([1, false, 1, [], [], "number"]));
+    assert_eq!(seen["alone"], json!([1, false, 1, [], [], "number"]));
+}
+
+#[test]
+fn a_lib_es5_the_client_supplies_leaves_the_helpers_in_place() {
+    assert_eq!(
+        same_as_stock("client-lib", &MODES),
+        json!([1, "number", [], []])
+    );
+}
+
+#[test]
+fn libraries_are_what_the_read_callback_answers() {
+    let seen = same_as_stock("lib-callback", &MODES);
+    for label in ["crlf", "appended", "shorter"] {
+        assert_eq!(seen[label][0], json!(true), "{label}");
+    }
+    assert_eq!(seen["appended"][3], json!("FromTheHost"));
+}
+
+#[test]
+fn names_only_newer_libraries_declare_stay_unknown() {
+    let seen = same_as_stock("es5-names", &MODES);
+    assert_eq!(seen[1][0][0][0], json!(2304));
+}
+
+#[test]
+fn helper_names_the_user_writes_are_unknown() {
+    let seen = same_as_stock("written-helpers", &MODES);
+    assert_eq!(seen["types"], json!(["any", "any", "any", "any", "42"]));
+    // A slot for each item asked about.
+    assert_eq!(seen["symbols"], json!([null, null, null, null, "after"]));
+    assert_eq!(seen["symbolsAt"], json!([null, null, null, "after"]));
+    assert_eq!(seen["all"], json!([[7017, 42], [2304, 73], [2304, 104]]));
+}
+
+#[test]
+fn global_members_named_like_helpers_are_not_listed() {
+    let seen = same_as_stock("global-members", &MODES);
+    assert_eq!(seen, json!([[[], []], [[], []]]));
+}
+
+#[test]
 fn shutdown_with_a_callback_in_flight_ends_the_server() {
     let seen = same_as_stock("eof-callback", &["async"]);
     assert_eq!(seen["callback"], json!("readFile"));

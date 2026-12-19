@@ -13,8 +13,10 @@
 //! Positions, node handles and source-file identities of rewritten files are
 //! translated between the two on the way in and out. A snapshot without
 //! rewritten files is not paired, and requests about it pass through untouched.
+//!
+//! What the rewritten files call is declared in a file only the checked
+//! snapshot has (see [`helper_file`]).
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -26,17 +28,17 @@ use super::encoded::{self, Decoded, Offsets, Pairing};
 use super::wire;
 
 mod files;
+mod helper_file;
 mod helpers;
-mod library;
-mod libs;
 mod nodes;
 mod operators;
 mod output;
 mod paths;
 mod snapshots;
+mod written;
 use crate::diagnostics::{self, FileContext, Severity};
 use crate::transform::{self, Mode, Rewrite, Transformed};
-use helpers::SEES_GLOBALS;
+use helper_file::HelperFile;
 
 /// A result as the server produced it: JSON, or an encoded source file (the
 /// synchronous protocol sends those as raw bytes).
@@ -462,9 +464,6 @@ struct Snap {
     /// The paired trees requests about this snapshot used, kept alive as
     /// long as it is (see [`State::pairs`]).
     used: Mutex<Vec<Arc<FilePair>>>,
-    /// Files its programs have in the stock library directory (libraries
-    /// listed as roots), by path key.
-    stock_named: HashSet<String>,
 }
 
 impl Snap {
@@ -479,25 +478,6 @@ impl Snap {
             Some(project) => self.files.get(&handle_key(project))?.get(key),
             None => self.files.values().find_map(|files| files.get(key)),
         }
-    }
-
-    /// Every rewritten file once, with a project whose program has it.
-    fn unique_files(&self) -> Vec<(Value, Arc<PairedFile>)> {
-        let mut seen = HashSet::new();
-        let mut unique = Vec::new();
-        for project in &self.projects {
-            for file in self
-                .files
-                .get(&handle_key(&project.handle))
-                .into_iter()
-                .flat_map(HashMap::values)
-            {
-                if seen.insert(Arc::as_ptr(file)) {
-                    unique.push((project.handle.clone(), file.clone()));
-                }
-            }
-        }
-        unique
     }
 
     /// The checked snapshot's handle for a project the client names.
@@ -529,8 +509,6 @@ struct State {
     callback_files: HashMap<String, Option<Arc<str>>>,
     pages: HashMap<String, VecDeque<Value>>,
     next_token: u64,
-    /// The trees of `lib.es5.d.ts` the client may know.
-    lib_trees: library::LibTrees,
 }
 
 impl State {
@@ -546,19 +524,15 @@ impl State {
             callback_files: HashMap::new(),
             pages: HashMap::new(),
             next_token: 0,
-            lib_trees: library::LibTrees::default(),
         }
     }
 }
 
 pub struct Core {
-    /// The compiler's lib directory (tsover's overlay).
+    /// The compiler's lib directory.
     lib_dir: String,
-    /// The lib directory of the compiler the overlay was made from, which is
-    /// the one clients know.
-    stock_lib_dir: Option<String>,
-    /// The libraries as the client sees them (see [`library`]).
-    libraries: Option<library::Libraries>,
+    /// Where the checked snapshots have tsover's declarations.
+    helpers: HelperFile,
     writer: Writer,
     state: Mutex<State>,
 }
@@ -773,20 +747,19 @@ enum Plan {
 }
 
 impl Core {
+    /// A core for a compiler with its libraries in `lib_dir`. The checked
+    /// snapshots have tsover's declarations in a file in `private_dir`, a
+    /// directory of tsover's.
     pub fn new(
         lib_dir: String,
-        stock_lib_dir: Option<String>,
+        private_dir: &str,
         cwd: String,
         case_sensitive: bool,
         writer: Writer,
     ) -> Self {
-        let libraries = stock_lib_dir
-            .as_deref()
-            .and_then(|stock| library::Libraries::new(&lib_dir, stock, case_sensitive));
         Self {
             lib_dir,
-            stock_lib_dir,
-            libraries,
+            helpers: HelperFile::new(private_dir),
             writer,
             state: Mutex::new(State::new(cwd, case_sensitive)),
         }
@@ -837,9 +810,12 @@ impl Core {
         self.is_lib(name) || name.replace('\\', "/").contains("/node_modules/")
     }
 
-    /// Whether a file is in the compiler's lib directory (tsover's overlay).
+    /// Whether a file is in the compiler's lib directory, or bundled into it.
     fn is_lib(&self, name: &str) -> bool {
         let name = name.replace('\\', "/");
+        if name.starts_with("bundled:///") {
+            return true;
+        }
         name.get(..self.lib_dir.len())
             .is_some_and(|start| start.eq_ignore_ascii_case(&self.lib_dir))
             && name[self.lib_dir.len()..].starts_with('/')
@@ -875,9 +851,6 @@ impl Core {
                     });
                 return if any { Route::Handle } else { Route::Pass };
             }
-            _ if SEES_GLOBALS.contains(&method) => return Route::Handle,
-            _ if self.asks_for_lib_tree(method, params) => return Route::Handle,
-            _ if helpers::asked_helper(method, params).is_some() => return Route::Handle,
             _ => {}
         }
         let state = lock(&self.state);
@@ -980,13 +953,9 @@ impl Core {
                 params,
                 fix,
             } => match up.call(&method, &params)? {
-                Payload::Json(value)
-                    if !fix.is_none() || SEES_GLOBALS.contains(&method.as_str()) =>
-                {
-                    Ok(Payload::Json(
-                        self.finish(up, &method, &params, &fix, value)?,
-                    ))
-                }
+                Payload::Json(value) if !fix.is_none() => Ok(Payload::Json(
+                    self.finish(up, &method, &params, &fix, value)?,
+                )),
                 result => Ok(result),
             },
             Plan::Custom {
@@ -1027,8 +996,7 @@ impl Core {
                     .get("error")
                     .and_then(Value::as_str)
                     .is_some_and(|error| !error.is_empty());
-                let fixed = !fix.is_none() || SEES_GLOBALS.contains(&method.as_str());
-                if !failed && fixed {
+                if !failed && !fix.is_none() {
                     let value = result
                         .get_mut("result")
                         .map(Value::take)
@@ -1270,19 +1238,7 @@ impl Core {
         }
     }
 
-    fn plan(&self, up: &dyn Upstream, method: &str, mut params: Value) -> Result<Plan, RpcError> {
-        if self.asks_for_lib_tree(method, &params) {
-            return Ok(Plan::Answer {
-                method: method.to_string(),
-                value: self.lib_tree(up, method, &params)?.into_json(),
-            });
-        }
-        if let Some(value) = self.hidden_property(up, method, &params)? {
-            return Ok(Plan::Answer {
-                method: method.to_string(),
-                value,
-            });
-        }
+    fn plan(&self, up: &dyn Upstream, method: &str, params: Value) -> Result<Plan, RpcError> {
         let Some(snap) = self.context(method, &params) else {
             return Ok(Plan::Forward {
                 method: method.to_string(),
@@ -1290,6 +1246,29 @@ impl Core {
                 fix: Fix::None,
             });
         };
+        let answered = match self.hidden_property(up, &snap, method, &params)? {
+            Some(value) => Some(value),
+            None => self.written_helper_types(up, &snap, method, &params)?,
+        };
+        if let Some(value) = answered {
+            return Ok(Plan::Answer {
+                method: method.to_string(),
+                value,
+            });
+        }
+        self.plan_paired(up, &snap, method, params)
+    }
+
+    /// The plan for a request about the paired snapshot `snap`, as far as
+    /// the checked program answers it.
+    fn plan_paired(
+        &self,
+        up: &dyn Upstream,
+        snap: &Arc<Snap>,
+        method: &str,
+        mut params: Value,
+    ) -> Result<Plan, RpcError> {
+        let snap = snap.clone();
         let project = params.get("project").cloned();
         if let Some(value) = self.operator_answer(up, &snap, project.as_ref(), method, &params)? {
             return Ok(Plan::Answer {
@@ -1429,8 +1408,17 @@ impl Core {
             }
             Fix::Diagnostics(snap, project) => match value {
                 Value::Array(items) => {
-                    let mut value =
-                        Value::Array(self.rewrite_diagnostics(snap, project.as_ref(), items));
+                    let mut items = self.rewrite_diagnostics(snap, project.as_ref(), items);
+                    if method == "getSemanticDiagnostics" && snap.is_paired() {
+                        self.add_written_helper_diagnostics(
+                            up,
+                            snap,
+                            project.as_ref(),
+                            request,
+                            &mut items,
+                        )?;
+                    }
+                    let mut value = Value::Array(items);
                     if mentions_files(&value, HandleKeys::response(method)) {
                         self.translate_response(up, snap, project.as_ref(), method, &mut value)?;
                     }
@@ -1463,10 +1451,11 @@ impl Core {
                 value
             }
         };
-        if let Some(snap) = fix.snap() {
+        if let Some(snap) = fix.snap().filter(|snap| snap.is_paired()) {
             Self::from_checked(snap, &mut value);
+            self.hide_helpers(up, method, request, &mut value)?;
+            self.hide_helper_file(method, &mut value);
         }
-        self.hide_helpers(up, method, request, &mut value)?;
         Ok(value)
     }
 }
@@ -1589,7 +1578,7 @@ mod tests {
     fn names_alone_hide_nothing() {
         // Helpers are told by where they are declared: a symbol of the
         // user's named like one stays.
-        let core = Core::new("/lib".into(), None, "/w".into(), true, Writer::Disk);
+        let core = Core::new("/lib".into(), "/tsover", "/w".into(), true, Writer::Disk);
         let (_, upstream) = scripted();
         let user = "3.262.#9./w/a.ts";
         let mut symbols = json!([
@@ -1667,7 +1656,7 @@ mod tests {
             "/tests/fixtures/errors/errors.ts"
         )
         .to_string();
-        let core = Core::new("/lib".into(), None, "/".into(), true, Writer::Disk);
+        let core = Core::new("/lib".into(), "/tsover", "/".into(), true, Writer::Disk);
         let upstream = Scripted {
             file,
             next_snapshot: std::cell::Cell::new(0),
