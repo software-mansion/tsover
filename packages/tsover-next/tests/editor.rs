@@ -188,6 +188,35 @@ fn a_code_fix_that_moves_rewritten_code_writes_operators() {
     );
 }
 
+#[test]
+fn a_fix_for_an_operand_is_the_stock_servers() {
+    // The diagnostic is on the left operand, where the helper call begins.
+    let text = "'use tsover';\nimport { Vec2f } from '../shared/vec';\nconst v = new Vec2f(1, 2);\nexport const m = midpoint(v, v) + v;\n";
+    let mut pair = Pair::open(&fixture("editor"), "unsaved-import.ts", text, json!({}));
+    let document = json!({ "textDocument": text_document(&pair.path) });
+    let missing = |editor: &mut Editor| -> Value {
+        let report = editor.request("textDocument/diagnostic", document.clone());
+        report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["code"] == 2304)
+            .unwrap_or_else(|| panic!("{report}"))
+            .clone()
+    };
+    let (ours, stock) = (missing(&mut pair.tsover), missing(&mut pair.stock));
+    assert_eq!(ours, stock);
+    let actions = pair.same(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": text_document(&pair.path),
+            "range": ours["range"],
+            "context": { "diagnostics": [ours], "only": ["quickfix"] },
+        }),
+    );
+    assert!(actions.to_string().contains("./math"), "{actions}");
+}
+
 // --- Features that must look like the stock server's ---------------------------
 
 const SAMPLE: &str = "import { Vec2f } from '../shared/vec';\nimport { midpoint } from './math';\n\nexport function f(a: Vec2f, b: Vec2f) {\n  'use tsover';\n  let c = a + b * 2;\n  c += b;\n  if (c.x > 0) {\n    c = midpoint(c, a * b);\n  }\n  return [c, a ** 2];\n}\n";

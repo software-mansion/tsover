@@ -34,7 +34,7 @@ use serde_json::{json, Map, Value};
 use crate::diagnostics::{self, FileContext, Severity};
 use crate::mapping::{self, Encoding, Inverse, Inverter, LineIndex, Position, SpanMap, TextEdit};
 use crate::rpc;
-use crate::transform::{self, Mode, Outcome, Transformed};
+use crate::transform::{self, Mode, Outcome, Rewrite, Transformed};
 use crate::upstream::Upstream;
 
 /// Directories that never hold a project's own sources.
@@ -272,8 +272,9 @@ impl Document {
         }
     }
 
-    /// Maps a range the editor sent. A non-empty range keeps whole rewritten
-    /// expressions inside it.
+    /// Maps a range the editor sent. A rewritten expression the range covers
+    /// whole is covered whole as the call it became; one it covers only part
+    /// of adds none of its call: a range on an operand is on the operand.
     fn range_to_server(&self, start: Position, end: Position) -> (Position, Position) {
         let Some(output) = &self.transformed else {
             return (start, end);
@@ -282,10 +283,25 @@ impl Document {
             let position = self.to_server(start);
             return (position, position);
         }
-        let map = &output.map;
+        let (start, end) = (self.offset(start), self.offset(end));
+        let covered = || {
+            output.rewrites.iter().filter(|rewrite| {
+                start <= rewrite.site.expression.start && rewrite.site.expression.end <= end
+            })
+        };
+        let virtual_start = covered()
+            .filter(|rewrite| rewrite.site.expression.start == start)
+            .map(|rewrite| call_start(output, rewrite))
+            .min()
+            .unwrap_or_else(|| output.map.to_virtual(start));
+        let virtual_end = covered()
+            .filter(|rewrite| rewrite.site.expression.end == end)
+            .map(|rewrite| call_end(output, rewrite))
+            .max()
+            .unwrap_or_else(|| output.map.to_virtual(end));
         (
-            self.server_position(map.to_virtual_boundary(self.offset(start))),
-            self.server_position(map.to_virtual_boundary(self.offset(end))),
+            self.server_position(virtual_start),
+            self.server_position(virtual_end),
         )
     }
 
@@ -342,6 +358,35 @@ impl Document {
             !output.map.is_clean(offset, offset)
         })
     }
+}
+
+/// What the rewrite puts before a helper's name when a local name could
+/// shadow it.
+const GLOBAL_QUALIFIER: &str = "globalThis.";
+
+/// Where the call a rewrite wrote starts in the virtual text: at its
+/// callee, qualified or not, or for a compound assignment at the target
+/// it assigns to.
+fn call_start(output: &Transformed, rewrite: &Rewrite) -> u32 {
+    if rewrite.site.compound {
+        return output.map.to_virtual(rewrite.site.expression.start);
+    }
+    let before = &output.text[..rewrite.callee.start as usize];
+    let qualifier = if before.ends_with(GLOBAL_QUALIFIER) {
+        GLOBAL_QUALIFIER.len()
+    } else {
+        0
+    };
+    rewrite.callee.start - qualifier as u32
+}
+
+/// Where the call a rewrite wrote ends in the virtual text: after the
+/// arguments of its result read.
+fn call_end(output: &Transformed, rewrite: &Rewrite) -> u32 {
+    let after = rewrite.helper.end as usize;
+    output.text[after..]
+        .find(')')
+        .map_or(rewrite.helper.end, |close| (after + close + 1) as u32)
 }
 
 /// Whether an edit of the original text changes an operand the rewrite
@@ -4529,6 +4574,55 @@ mod tests {
             return Err(reply);
         }
         Ok(apply_rename(source, &reply))
+    }
+
+    #[test]
+    fn a_range_takes_in_the_calls_of_the_expressions_it_covers_whole() {
+        let head = "'use tsover';\nlet a = 1, b = 2, c = 3;\n";
+        for (code, selected, expected) in [
+            ("a * b + c;", "a", "a"),
+            ("a * b + c;", "c", "c"),
+            ("a * b + c;", "a * b", "__tsover_mul(a … .__tsover_mul()"),
+            (
+                "a * b + c;",
+                "a * b + c",
+                "__tsover_add(__tsover_mul(a … .__tsover_add()",
+            ),
+            (
+                "a * b + c;",
+                "b + c",
+                "b , a satisfies … .__tsover_mul() , c",
+            ),
+            ("(a + b) * c;", "a + b", "__tsover_add(a … .__tsover_add()"),
+            (
+                "// __tsover\na + b;",
+                "a + b",
+                "globalThis.__tsover_add(a … .__tsover_add()",
+            ),
+            ("a += b;", "a += b", "a = __tsover_add(a … .__tsover_add(1)"),
+            ("a += b;", "b", "b"),
+        ] {
+            let source = format!("{head}{code}");
+            let document = Document::new(
+                "file:///p/a.ts",
+                "typescript",
+                1,
+                source.clone(),
+                true,
+                Encoding::Utf16,
+            );
+            let start = source.rfind(code).unwrap() + code.find(selected).unwrap();
+            let end = start + selected.len();
+            let position = |offset: usize| document.position(offset as u32);
+            let (from, to) = document.range_to_server(position(start), position(end));
+            let (from, to) = (document.server_offset(from), document.server_offset(to));
+            let text = &document.server_text()[from as usize..to as usize];
+            let shown = match expected.split_once(" … ") {
+                Some((head, tail)) if text.starts_with(head) && text.ends_with(tail) => expected,
+                _ => text,
+            };
+            assert_eq!(shown, expected, "{code} {selected}");
+        }
     }
 
     #[test]
