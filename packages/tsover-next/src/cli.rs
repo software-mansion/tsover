@@ -171,16 +171,14 @@ fn plain_evidence(
 /// Runs `compiler` with `args` in tsover's place.
 ///
 /// On Unix the process becomes the compiler, so that signals and the end of
-/// the process are the compiler's own: a watcher handed over goes when
-/// tsover is stopped. Elsewhere tsover waits for the compiler.
+/// the process are the compiler's own. Elsewhere tsover waits for the
+/// compiler under a guard, which ends it when tsover is stopped.
 pub fn exec_stock(compiler: &Path, args: &[String]) -> i32 {
-    let mut command = Command::new(compiler);
-    command.args(args);
     let _ = io::stdout().flush();
     #[cfg(unix)]
     let result: io::Result<i32> = {
         use std::os::unix::process::CommandExt;
-        Err(command.exec())
+        Err(Command::new(compiler).args(args).exec())
     };
     #[cfg(not(unix))]
     let result = spawn_guard(compiler, args).and_then(|mut guard| {
