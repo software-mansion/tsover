@@ -997,3 +997,80 @@ fn prepared_snapshots_complete_with_symbols() {
     let seen = same_as_stock("prepared-completions", &MODES);
     assert_eq!(seen, json!([[["a", "a"]], [["a", null]]]));
 }
+
+/// Every position of operator expressions, their operands' ends, the
+/// operator, parentheses, space and comments, answers what the stock checker
+/// finds there, never the helper the rewrite reads the result from.
+#[test]
+fn positions_in_operator_expressions_answer_as_stock() {
+    let seen = same_as_stock("operator-positions", &MODES);
+    let text = seen.to_string();
+    assert!(!text.contains("Add<") && !text.contains("Sub<"), "{text}");
+}
+
+/// Calls and variables among operands are used once each, as written.
+#[test]
+fn copied_operands_are_used_once() {
+    let seen = same_as_stock("copied-usages", &MODES);
+    assert_eq!(seen[0].as_array().unwrap().len(), 4);
+    assert!(seen[1]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|usage| usage[1] == 79));
+}
+
+/// The target of a compound assignment has the type it is read with, which
+/// narrowing decides.
+#[test]
+fn compound_targets_are_read_where_narrowed() {
+    let seen = same_as_stock("compound-read", &MODES);
+    // `x` of `x += 1`: its type, that of its symbol there, and at its end.
+    assert_eq!(seen[1], json!([79, 68, "number", "number", "number"]));
+}
+
+/// An operator token looks names up where its expression is.
+#[test]
+fn operator_tokens_have_the_scope_of_their_expression() {
+    let seen = same_as_stock("operator-token-scope", &MODES);
+    assert_eq!(seen[1], "b");
+    assert_eq!(seen[2], json!(["a", "b", "f"]));
+}
+
+/// Names of the user's spelled like a helper stay: a parameter in scope and
+/// completions, an export among a module's members.
+#[test]
+fn own_names_like_a_helpers_stay() {
+    let seen = same_as_stock("own-helper-names", &MODES);
+    assert_eq!(
+        seen,
+        json!([
+            "__tsover_add",
+            ["__tsover_add"],
+            ["__tsover_add"],
+            ["__tsover_add"]
+        ])
+    );
+}
+
+/// An operator expression has the unknown signature, as without tsover,
+/// not the helper's.
+#[test]
+fn operator_expressions_have_no_helper_signature() {
+    let seen = same_as_stock("operator-signature", &MODES);
+    assert_eq!(seen[0], json!(["(): any", null, 0, "any"]));
+}
+
+/// `globalThis.__tsover_add` names nothing, as without tsover.
+#[test]
+fn written_helpers_name_nothing() {
+    let seen = same_as_stock("written-helper", &MODES);
+    assert_eq!(seen[1], Value::Null);
+}
+
+/// Operands of an arithmetic operator have no contextual type; the right
+/// operand of `||` and `??` in one has the type of the left.
+#[test]
+fn operands_have_the_stock_contextual_type() {
+    same_as_stock("operand-context", &MODES);
+}

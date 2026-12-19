@@ -1,6 +1,7 @@
 //! Answers that need more than forwarding: source files and emit taken from
 //! the right snapshot, and diagnostics moved back into the user's text.
 
+use super::operators::{self, Touch};
 use super::*;
 use crate::sourcemap::{self, TextMapping};
 
@@ -174,10 +175,10 @@ impl Core {
     }
 
     /// A position query about a rewritten file with positions in an
-    /// operator expression outside its operands (see
-    /// [`PairedFile::inside_operator`]). Those positions are asked about as
-    /// the nodes that answer for them, the others as positions in the
-    /// rewrite; a list is split into the two queries and merged back.
+    /// operator expression (see [`PairedFile::in_rewrite`]). Those positions
+    /// are asked about as the nodes that answer for them, the others as
+    /// positions in the rewrite; a list is split into the two queries and
+    /// merged back.
     fn positions(
         &self,
         up: &dyn Upstream,
@@ -196,11 +197,16 @@ impl Core {
             .map_or(method, |(_, location)| location);
         // Each position as a node handle of the rewritten tree, or as a
         // position in the rewrite.
+        let role = operators::role(location_method, "location");
         let targets: Vec<Result<String, u32>> = Self::positions_of(&params)
             .into_iter()
             .map(|position| {
-                file.inside_operator(position)
-                    .and_then(|inside| Self::node_for_position(&pair, &inside))
+                file.in_rewrite(position)
+                    .and_then(|at| match pair.touching(at) {
+                        Touch::Node(index) => pair.counterpart(index, role),
+                        Touch::Token => pair.rewritten.end_of_file(),
+                    })
+                    .map(|index| format!("{index}.#{}", pair.rewritten.node_id))
                     .ok_or_else(|| file.virtual_position(position))
             })
             .collect();
@@ -236,7 +242,9 @@ impl Core {
             Value::Array(merged.collect())
         };
         let fix = Fix::Walk(snap.clone(), Some(project));
-        Ok(Payload::Json(self.finish(up, method, &fix, answer)?))
+        Ok(Payload::Json(
+            self.finish(up, method, &params, &fix, answer)?,
+        ))
     }
 
     /// The answers to a query about a list (of positions or nodes), in
@@ -272,7 +280,7 @@ impl Core {
             let items = std::mem::take(diagnostics.as_array_mut().unwrap_or(&mut Vec::new()));
             let fixed = Value::Array(self.rewrite_diagnostics(snap, project, items));
             let fix = Fix::Walk(snap.clone(), project.cloned());
-            *diagnostics = self.finish(up, "", &fix, fixed)?;
+            *diagnostics = self.finish(up, "", &Value::Null, &fix, fixed)?;
         }
         Ok(())
     }

@@ -168,6 +168,18 @@ impl Core {
         Self::key_in(&state, path) == Self::key_in(&state, &lib.overlay_name)
     }
 
+    /// Whether a node handle of an answer names a node of the part of the
+    /// overlay's `lib.es5.d.ts` tsover appended: a declaration of a helper.
+    pub(super) fn is_appended_node(&self, handle: &str) -> bool {
+        let Some(handle) = parse_handle(handle) else {
+            return false;
+        };
+        handle.path.is_some_and(|path| self.is_appended_lib(path))
+            && self
+                .lib_cut(handle.file)
+                .is_some_and(|cut| cut.to_stock(handle.index).is_none())
+    }
+
     /// Whether raw JSON may name a tree of `lib.es5.d.ts` in a request's
     /// node handle (`index.#id`).
     fn may_name_lib_tree(&self, json: &[u8]) -> bool {

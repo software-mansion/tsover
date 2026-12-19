@@ -19,8 +19,30 @@ const NODE_LIST: u32 = u32::MAX;
 /// SyntaxKind values of TypeScript 7.1 (`typescript/enums/syntaxKind`).
 pub const KIND_CALL_EXPRESSION: u32 = 214;
 pub const KIND_BINARY_EXPRESSION: u32 = 227;
+pub const KIND_COMMA_TOKEN: u32 = 27;
+pub const KIND_AMPERSAND_AMPERSAND_TOKEN: u32 = 55;
+pub const KIND_BAR_BAR_TOKEN: u32 = 56;
+pub const KIND_QUESTION_QUESTION_TOKEN: u32 = 60;
+pub const KIND_INSTANCEOF_KEYWORD: u32 = 103;
+pub const KIND_ARRAY_LITERAL_EXPRESSION: u32 = 210;
+pub const KIND_OBJECT_LITERAL_EXPRESSION: u32 = 211;
+pub const KIND_PARENTHESIZED_EXPRESSION: u32 = 218;
+pub const KIND_AWAIT_EXPRESSION: u32 = 224;
+pub const KIND_CONDITIONAL_EXPRESSION: u32 = 228;
+pub const KIND_SPREAD_ELEMENT: u32 = 231;
+pub const KIND_NON_NULL_EXPRESSION: u32 = 236;
+pub const KIND_PROPERTY_ASSIGNMENT: u32 = 303;
+pub const KIND_SHORTHAND_PROPERTY_ASSIGNMENT: u32 = 304;
+pub const KIND_SPREAD_ASSIGNMENT: u32 = 305;
+pub const KIND_NUMERIC_LITERAL: u32 = 8;
+pub const KIND_STRING_LITERAL: u32 = 10;
+pub const KIND_NO_SUBSTITUTION_TEMPLATE_LITERAL: u32 = 14;
+pub const KIND_IDENTIFIER: u32 = 79;
+pub const KIND_PRIVATE_IDENTIFIER: u32 = 80;
+/// `FirstKeyword` to `LastKeyword`.
+pub const KEYWORDS: std::ops::RangeInclusive<u32> = 82..=166;
 const KIND_END_OF_FILE: u32 = 1;
-const KIND_JSX_TEXT: u32 = 12;
+const KIND_JSX_TEXT: u32 = 11;
 /// `FirstPunctuation` to `LastPunctuation`: `{` to `^=`, the operators among them.
 const PUNCTUATION: std::ops::RangeInclusive<u32> = 18..=78;
 const FIRST_JSDOC_NODE: u32 = 308;
@@ -39,6 +61,11 @@ impl Node {
     pub fn is_list(&self) -> bool {
         self.kind == NODE_LIST
     }
+}
+
+/// Whether nodes of a kind are JSDoc, which lives in comments.
+pub fn is_jsdoc(kind: u32) -> bool {
+    (FIRST_JSDOC_NODE..=LAST_JSDOC_NODE).contains(&kind)
 }
 
 /// Whether nodes of a kind are punctuation tokens, such as an operator.
@@ -67,15 +94,32 @@ impl Decoded {
             .map(|index| index as u32)
     }
 
-    /// The node of a kind whose text is the UTF-8 range `start..end` of the
-    /// file, without leading trivia.
-    pub fn find(&self, offsets: &Offsets, start: u32, end: u32, kind: u32) -> Option<u32> {
-        self.nodes
-            .iter()
-            .enumerate()
-            .skip(1)
-            .find(|(_, node)| node.kind == kind && span(node, &self.text, offsets) == (start, end))
-            .map(|(index, _)| index as u32)
+    /// The node a node belongs to, past the node list that holds it.
+    pub fn parent_of(&self, index: u32) -> Option<u32> {
+        let mut parent = self.nodes.get(index as usize)?.parent;
+        while self.nodes.get(parent as usize)?.is_list() {
+            parent = self.nodes[parent as usize].parent;
+        }
+        (parent != 0 && parent != index).then_some(parent)
+    }
+
+    /// The children of a node in order, those in its node lists among them.
+    /// Nodes are in preorder, so a node's subtree follows it, and ends at
+    /// the first node whose parent comes before it.
+    pub fn children(&self, index: u32) -> Vec<u32> {
+        let mut children = Vec::new();
+        for (at, node) in self.nodes.iter().enumerate().skip(index as usize + 1) {
+            if node.parent < index {
+                break;
+            }
+            let parent = node.parent as usize;
+            let child = parent == index as usize
+                || (self.nodes[parent].is_list() && self.nodes[parent].parent == index);
+            if child && !node.is_list() {
+                children.push(at as u32);
+            }
+        }
+        children
     }
 }
 
@@ -369,7 +413,7 @@ impl Offsets {
 
 /// Skips whitespace and comments from `at`, like the scanner does before a
 /// token.
-fn skip_trivia(text: &str, mut at: usize) -> usize {
+pub fn skip_trivia(text: &str, mut at: usize) -> usize {
     let bytes = text.as_bytes();
     loop {
         let Some(rest) = text.get(at..) else {
@@ -396,8 +440,7 @@ fn skip_trivia(text: &str, mut at: usize) -> usize {
 fn span(node: &Node, text: &str, offsets: &Offsets) -> (u32, u32) {
     let pos = offsets.to_utf8(node.pos);
     let end = offsets.to_utf8(node.end).max(pos);
-    let raw =
-        node.kind == KIND_JSX_TEXT || (FIRST_JSDOC_NODE..=LAST_JSDOC_NODE).contains(&node.kind);
+    let raw = node.kind == KIND_JSX_TEXT || is_jsdoc(node.kind);
     let start = if raw {
         pos
     } else {
@@ -413,6 +456,11 @@ pub struct Pairing {
     pub b_to_a: Vec<u32>,
     /// For each node of `a`, its counterpart in `b` (0 when there is none).
     pub a_to_b: Vec<u32>,
+    /// Where each node of `a` starts (past its leading trivia) and ends, in
+    /// UTF-8 offsets of its text.
+    pub a_spans: Vec<(u32, u32)>,
+    /// The same for `b`.
+    pub b_spans: Vec<(u32, u32)>,
 }
 
 impl Pairing {
@@ -422,12 +470,22 @@ impl Pairing {
     pub fn new(a: &Decoded, b: &Decoded, map: &SpanMap) -> Self {
         let a_offsets = Offsets::new(&a.text);
         let b_offsets = Offsets::new(&b.text);
+        let a_spans: Vec<(u32, u32)> = a
+            .nodes
+            .iter()
+            .map(|node| span(node, &a.text, &a_offsets))
+            .collect();
+        let b_spans: Vec<(u32, u32)> = b
+            .nodes
+            .iter()
+            .map(|node| span(node, &b.text, &b_offsets))
+            .collect();
         let mut by_span: HashMap<(u32, u32, u32), Vec<u32>> = HashMap::new();
         for (index, node) in a.nodes.iter().enumerate().skip(1) {
             if node.is_list() {
                 continue;
             }
-            let (start, end) = span(node, &a.text, &a_offsets);
+            let (start, end) = a_spans[index];
             by_span
                 .entry((node.kind, start, end))
                 .or_default()
@@ -439,7 +497,7 @@ impl Pairing {
             if node.is_list() {
                 continue;
             }
-            let (start, end) = span(node, &b.text, &b_offsets);
+            let (start, end) = b_spans[index];
             if map.is_synthesized(start, end) || (start == end && map.is_inside_insertion(start)) {
                 continue;
             }
@@ -469,7 +527,12 @@ impl Pairing {
             b_to_a[1] = 1;
             a_to_b[1] = 1;
         }
-        Self { b_to_a, a_to_b }
+        Self {
+            b_to_a,
+            a_to_b,
+            a_spans,
+            b_spans,
+        }
     }
 
     /// The counterpart of a node of the rewrite. Nodes that only exist in the
@@ -500,6 +563,13 @@ impl Pairing {
             .filter(|found| *found != 0)
     }
 
+    /// Whether a node of the rewrite is the one its counterpart pairs with,
+    /// rather than a copy the rewrite made of it.
+    pub fn is_first_copy(&self, index: u32) -> bool {
+        let original = self.b_to_a.get(index as usize).copied().unwrap_or(0);
+        original != 0 && self.a_to_b.get(original as usize) == Some(&index)
+    }
+
     /// Whether a node of the rewrite has a counterpart of its own, rather
     /// than standing in for an ancestor.
     pub fn has_own_counterpart(&self, index: u32) -> bool {
@@ -512,6 +582,38 @@ impl Pairing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn children_are_found_through_node_lists() {
+        let node = |kind, parent| Node {
+            kind,
+            pos: 0,
+            end: 0,
+            parent,
+        };
+        // A source file with two statements in a list, the first with a
+        // child, and its end-of-file token.
+        let tree = Decoded {
+            node_id: 1,
+            content_hash: String::new(),
+            text: String::new(),
+            nodes: vec![
+                node(0, 0),
+                node(307, 0),
+                node(NODE_LIST, 1),
+                node(245, 2),
+                node(KIND_IDENTIFIER, 3),
+                node(245, 2),
+                node(KIND_END_OF_FILE, 1),
+            ],
+        };
+        assert_eq!(tree.children(1), [3, 5, 6]);
+        assert_eq!(tree.children(3), [4]);
+        assert_eq!(tree.children(5), Vec::<u32>::new());
+        assert_eq!(tree.parent_of(3), Some(1));
+        assert_eq!(tree.parent_of(4), Some(3));
+        assert_eq!(tree.parent_of(1), None);
+    }
 
     #[test]
     fn utf16_offsets_round_trip() {

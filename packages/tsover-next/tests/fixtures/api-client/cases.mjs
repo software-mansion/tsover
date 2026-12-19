@@ -1160,6 +1160,189 @@ const cases = {
       { text, extra: { prepareAutoImports: file } },
     );
   },
+
+  // What every position of operator expressions answers: operands, their
+  // ends, the operator, parentheses, space and comments around them.
+  async 'operator-positions'() {
+    const text =
+      "'use tsover';\ndeclare function f(): number;\nlet y = 2;\n" +
+      'export const s = (y += 1) + f() * (y - f()) /* c */ + -y;\n' +
+      'export const t = `${y + 1}` + (y);\n';
+    return run(
+      async (snapshot, { checker }) => {
+        const positions = Array.from({ length: text.length + 1 }, (_, i) => i);
+        const types = await checker.getTypeAtPosition(file, positions);
+        const symbols = await checker.getSymbolAtPosition(file, positions);
+        const seen = [];
+        for (const position of positions) {
+          seen.push([position, await typeText(checker, types[position]), symbols[position]?.name ?? null]);
+        }
+        return seen;
+      },
+      { text },
+    );
+  },
+
+  // Calls of a function among operands, which the rewrite copies.
+  async 'copied-usages'() {
+    const text =
+      "'use tsover';\nexport function g(n: number) { return n; }\n" +
+      'let t = g(1) + g(2) * g(3);\nt += g(4) + t;\nexport const u = (t -= 1) * t;\nexport { t };\n';
+    return run(
+      async (snapshot, { program, languageService }) => {
+        const sourceFile = await program.getSourceFile(file);
+        const seen = [];
+        // The function, and the variable its results go to.
+        for (const declaration of [nodes(sourceFile, 263)[0], nodes(sourceFile, 261)[0]]) {
+          const usages = await languageService.getSignatureUsage(declaration);
+          seen.push(usages.map((usage) => [usage.name.index, usage.name.kind, usage.call?.index ?? null]));
+        }
+        return seen;
+      },
+      { text },
+    );
+  },
+
+  // The target of a compound assignment, narrowed where it is read.
+  async 'compound-read'() {
+    const text =
+      "'use tsover';\nlet x: number | string = 1;\nif (typeof x === 'number') x += 1;\n" +
+      'const o = { p: 1 as number | undefined };\nif (o.p !== undefined) o.p *= 2;\nexport { x, o };\n';
+    return run(
+      async (snapshot, { program, checker }) => {
+        const sourceFile = await program.getSourceFile(file);
+        const targets = nodes(sourceFile).filter(
+          (node) =>
+            (node.pos === text.indexOf(' x +=') || node.pos === text.indexOf(' o.p *=')) &&
+            node.kind !== BINARY,
+        );
+        const seen = [];
+        for (const node of [...targets, ...targets.flatMap((target) => nodes(target))]) {
+          const symbol = await checker.getSymbolAtLocation(node);
+          seen.push([
+            node.kind,
+            node.pos,
+            await typeText(checker, await checker.getTypeAtLocation(node)),
+            symbol ? await typeText(checker, await checker.getTypeOfSymbolAtLocation(symbol, node)) : null,
+            await typeText(checker, (await checker.getTypeAtPosition(file, [node.end - 1]))[0]),
+          ]);
+        }
+        return seen;
+      },
+      { text },
+    );
+  },
+
+  // Names looked up from an operator token: those of its expression.
+  async 'operator-token-scope'() {
+    const text = "'use tsover';\nexport function f(a: number) { const b = 2; return a + b; }\n";
+    return run(
+      async (snapshot, { program, checker }) => {
+        const sourceFile = await program.getSourceFile(file);
+        const token = nodes(sourceFile, BINARY)[0].operatorToken;
+        const local = (list) =>
+          list
+            .filter((symbol) => symbol.declarations.some((d) => base(d.path ?? '') === 'a.ts'))
+            .map((symbol) => symbol.name)
+            .sort();
+        return [
+          token.kind,
+          (await checker.resolveName('b', SymbolFlags.Value, token))?.name ?? null,
+          local(await checker.getSymbolsInScope(token, SymbolFlags.Value)),
+        ];
+      },
+      { text },
+    );
+  },
+
+  // The user's own names that are spelled like a helper.
+  async 'own-helper-names'() {
+    const text =
+      "'use tsover';\nimport * as rt from 'tsover-runtime';\n" +
+      'export function k(__tsover_add: number) { return __tsover_add + 1; }\nexport const q = rt.';
+    return run(
+      async (snapshot, { checker, languageService }) => {
+        const inBody = text.indexOf('return') + 'return '.length;
+        const at = { document: file, position: inBody };
+        const resolved = await checker.resolveName('__tsover_add', SymbolFlags.Value, at);
+        // The runtime's exports of the other helpers' names are no
+        // completions with tsover (see the sweep's `isShadowedImport`).
+        const names = async (position) =>
+          ((await languageService.getCompletionsAtPosition(file, position))?.entries ?? [])
+            .map((entry) => entry.name)
+            .filter((name) => name === '__tsover_add')
+            .sort();
+        return [
+          resolved?.name ?? null,
+          (await checker.getSymbolsInScope(at, SymbolFlags.Value))
+            .filter((symbol) => symbol.name.startsWith('__tsover'))
+            .map((symbol) => symbol.name),
+          await names(inBody),
+          await names(text.length),
+        ];
+      },
+      { text },
+    );
+  },
+
+  // The signature of an operator expression, which is a call in the rewrite.
+  async 'operator-signature'() {
+    const text = "'use tsover';\nlet y = 1;\nexport const z = y + 2;\nexport const same = y === 1;\n";
+    return run(
+      async (snapshot, { program, checker }) => {
+        const sourceFile = await program.getSourceFile(file);
+        const binary = nodes(sourceFile, BINARY)[0];
+        const describe = async (signature) =>
+          signature && [
+            await checker.signatureToString(signature),
+            signature.declaration?.kind ?? null,
+            signature.parameters.length,
+            await typeText(checker, await checker.getReturnTypeOfSignature(signature)),
+          ];
+        return [
+          await describe(await checker.getResolvedSignature(binary)),
+          await describe(await checker.getSignatureFromDeclaration(binary)),
+          await typeText(checker, await checker.getContextualTypeForArgumentAtIndex(binary, 0)),
+        ];
+      },
+      { text },
+    );
+  },
+
+  // A helper the user names through `globalThis`, which has none.
+  async 'written-helper'() {
+    const text = "'use tsover';\nexport const h = globalThis.__tsover_add;\nexport const s = h + 1;\n";
+    return run(
+      async (snapshot, { program, checker }) => {
+        const sourceFile = await program.getSourceFile(file);
+        const access = nodes(sourceFile, 212)[0];
+        return [
+          (await checker.getSymbolAtLocation(access))?.name ?? null,
+          (await checker.getSymbolAtLocation(access.name))?.name ?? null,
+          (await checker.getSymbolAtPosition(file, text.indexOf('__tsover_add')))?.name ?? null,
+        ];
+      },
+      { text },
+    );
+  },
+
+  // Contextual types in and around operator expressions.
+  async 'operand-context'() {
+    const text =
+      "'use tsover';\nlet y = 1;\nexport const z = y + 2 * (y || 3) - (y ? 4 : y) + (y && 5) + (y ?? 6)!;\n" +
+      'export const w: number = y + 1;\nexport const v: number = (y || 7);\n';
+    return run(
+      async (snapshot, { program, checker }) => {
+        const sourceFile = await program.getSourceFile(file);
+        const seen = [];
+        for (const node of nodes(sourceFile)) {
+          seen.push([node.kind, node.pos, await typeText(checker, await checker.getContextualType(node))]);
+        }
+        return seen;
+      },
+      { text },
+    );
+  },
 };
 
 function frame(message) {
