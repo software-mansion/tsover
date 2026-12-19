@@ -2403,13 +2403,9 @@ mod tests {
             assert_eq!(untransformed(text), expected);
         }
         // Copies of a target that no longer agree cannot be folded up.
-        assert!(untransform(
-            "x = __tsover_add(y, 1).__tsover_add(1);",
-            "file.ts",
-            &[0..39],
-            None
-        )
-        .is_none());
+        let text = "x = __tsover_add(y, 1).__tsover_add(1);";
+        let everything = 0..text.len() as u32;
+        assert!(untransform(text, "file.ts", std::slice::from_ref(&everything), None).is_none());
     }
 
     #[test]
