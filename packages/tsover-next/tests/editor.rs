@@ -1398,3 +1398,70 @@ fn files_spelled_differently_by_the_editor_are_one_file() {
         assert_eq!(report["items"], json!([]), "f{index}.ts: {report}");
     }
 }
+
+// --- Operators themselves ---------------------------------------------------------
+
+#[test]
+fn selections_start_with_the_operator_token_like_the_stock_server() {
+    let text = "'use tsover';\nlet a = 1, b = 2;\na+=b;\na + b;\nconst c = a**b;\nb -= a;\n";
+    let mut pair = Pair::open(&fixture("editor"), "unsaved-selection.ts", text, json!({}));
+    // Every column of every line with an operator, the token's start too.
+    let positions: Vec<Value> = text
+        .lines()
+        .enumerate()
+        .skip(2)
+        .flat_map(|(line, content)| {
+            (0..=content.len())
+                .map(move |character| json!({ "line": line, "character": character }))
+        })
+        .collect();
+    pair.same(
+        "textDocument/selectionRange",
+        json!({ "textDocument": text_document(&pair.path), "positions": positions }),
+    );
+}
+
+#[test]
+fn operator_hovers_show_the_operator_in_the_format_the_editor_reads() {
+    let text = "'use tsover';\nlet a = 1, b = 2;\n({a:1}) + \"x\";\na + b;\n({\n  a: 1,\n  b: [1, 2],\n}) * a;\n";
+    let workspace = fixture("editor");
+    let path = workspace.join("unsaved-hover-format.ts");
+    for format in ["markdown", "plaintext"] {
+        let mut editor = Editor::start_with(
+            &workspace,
+            json!({ "textDocument": { "hover": { "contentFormat": [format] } } }),
+        );
+        editor.open_text(&path, text);
+        let hover = |editor: &mut Editor, line: u32, character: u32| {
+            editor.request(
+                "textDocument/hover",
+                json!({ "textDocument": text_document(&path), "position": { "line": line, "character": character } }),
+            )
+        };
+        // An object type the server prints over several lines.
+        let object = hover(&mut editor, 2, 8);
+        assert_eq!(object["contents"]["kind"], format, "{object}");
+        let shown = object["contents"]["value"].as_str().unwrap();
+        assert!(
+            shown.contains("(operator) +<{ a: number; }, string>: string"),
+            "{object}"
+        );
+        assert!(!shown.contains("__tsover"), "{object}");
+        assert_eq!(object["range"], range((2, 8), (2, 9)));
+        // An operator spread over lines.
+        let spread = hover(&mut editor, 7, 3);
+        let shown = spread["contents"]["value"].as_str().unwrap();
+        assert!(
+            shown.starts_with("(operator) *<") || shown.starts_with("```typescript\n(operator) *<"),
+            "{spread}"
+        );
+        assert!(!shown.contains("__tsover"), "{spread}");
+        let plain = hover(&mut editor, 3, 2);
+        let shown = plain["contents"]["value"].as_str().unwrap();
+        assert_eq!(shown.contains("```"), format == "markdown", "{plain}");
+        assert!(
+            shown.contains("(operator) +<number, number>: number"),
+            "{plain}"
+        );
+    }
+}

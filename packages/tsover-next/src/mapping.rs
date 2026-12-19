@@ -87,6 +87,27 @@ impl SpanMap {
         (i64::from(original) + delta) as u32
     }
 
+    /// Maps an original offset to where the token that starts there starts in
+    /// the virtual text: past anything inserted at the offset, on either
+    /// side. A replaced token is not passed.
+    pub fn to_virtual_token(&self, original: u32) -> u32 {
+        let mut delta: i64 = 0;
+        for segment in &self.segments {
+            if segment.original_start > original {
+                break;
+            }
+            if segment.original_start == original {
+                if segment.original_len > 0 {
+                    break;
+                }
+            } else if original < segment.original_end() {
+                return segment.virtual_start;
+            }
+            delta += i64::from(segment.virtual_len) - i64::from(segment.original_len);
+        }
+        (i64::from(original) + delta) as u32
+    }
+
     /// Maps an original offset that bounds a range into the virtual text. Text
     /// that closes an expression ending here is included in the range, text
     /// that opens one starting here is not, so a range covering an operator
@@ -924,6 +945,13 @@ mod tests {
         assert_eq!(map.to_virtual(1), 3, "end of `a` sits before its suffix");
         assert_eq!(map.to_virtual(2), 22, "start of `b` sits after the comma");
         assert_eq!(map.to_virtual(3), 23, "end of `b` sits before the `)`");
+        assert_eq!(map.to_virtual_token(0), 2, "past the prefix");
+        assert_eq!(
+            map.to_virtual_token(1),
+            21,
+            "past the suffix, onto the comma"
+        );
+        assert_eq!(map.to_virtual_token(3), 24, "past the `)`");
     }
 
     #[test]

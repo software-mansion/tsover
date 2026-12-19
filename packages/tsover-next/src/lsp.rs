@@ -385,7 +385,7 @@ struct Pending {
     scratch: bool,
     /// The parameters as the editor sent them.
     original: Option<Value>,
-    /// Selection ranges: for each position inside a rewritten operator token,
+    /// Selection ranges: for each position at or inside a rewritten operator token,
     /// the token, which is the innermost range there.
     tokens: Vec<Option<(Position, Position)>>,
 }
@@ -1619,24 +1619,34 @@ fn remap_code_lens(result: &mut Value, key: Option<&str>, view: &View, keep_comm
 /// the result from, `__tsover_add<Lhs, Rhs, Resolution>(this: ...): Result`.
 /// Present it as the operator it stands for, `(operator) +<Lhs, Rhs>: Result`,
 /// and say how it was resolved: through an overload, as the builtin operator,
-/// or not at all, when the `this` type is a `Report` of an error.
+/// or not at all, when the `this` type is a `Report` of an error. It keeps
+/// the format the server chose for the editor. An answer that cannot be read
+/// that way is no answer at all, as on an operator the stock server sees.
 fn present_operator_hover(result: &mut Value, token: (Position, Position)) {
     if !result.is_object() {
         return;
     }
-    result["range"] = range_json(token.0, token.1);
-    let text = match result.get("contents") {
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Object(markup)) => markup
-            .get("value")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        _ => return,
+    let (kind, text) = match result.get("contents") {
+        Some(Value::String(text)) => ("markdown", text.clone()),
+        Some(Value::Object(markup)) => (
+            match markup.get("kind").and_then(Value::as_str) {
+                Some("plaintext") => "plaintext",
+                _ => "markdown",
+            },
+            markup
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        ),
+        _ => ("markdown", String::new()),
     };
-    let Some(signature) = text.lines().find_map(parse_operator_signature) else {
+    let code = hover_code(&text);
+    let Some(signature) = parse_operator_signature(&code) else {
+        *result = Value::Null;
         return;
     };
+    result["range"] = range_json(token.0, token.1);
     let OperatorSignature {
         operator,
         lhs,
@@ -1658,10 +1668,31 @@ fn present_operator_hover(result: &mut Value, token: (Position, Position)) {
     } else {
         "Resolved by tsover.".to_string()
     };
-    let presented = format!(
-        "```typescript\n(operator) {operator}<{lhs}, {rhs}>: {result_type}\n```\n{resolved}"
-    );
-    result["contents"] = json!({ "kind": "markdown", "value": presented });
+    let signature = format!("(operator) {operator}<{lhs}, {rhs}>: {result_type}");
+    let presented = if kind == "plaintext" {
+        format!("{signature}\n{resolved}")
+    } else {
+        format!("```typescript\n{signature}\n```\n{resolved}")
+    };
+    result["contents"] = json!({ "kind": kind, "value": presented });
+}
+
+/// The signature in a hover: the first code block of Markdown, or the
+/// first paragraph of plain text, on one line. Types the server prints over
+/// several lines, like object types, are joined back up.
+fn hover_code(text: &str) -> String {
+    let code = match text.split_once("```") {
+        Some((_, fenced)) => {
+            let fenced = fenced.split_once('\n').map_or("", |(_, code)| code);
+            fenced.split("```").next().unwrap_or("")
+        }
+        None => text.split("\n\n").next().unwrap_or(""),
+    };
+    code.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 struct OperatorSignature<'h> {
@@ -2329,6 +2360,15 @@ fn operator_inside(document: &Document, position: Position) -> Option<&transform
         .find(|rewrite| rewrite.site.token.start < offset && offset < rewrite.site.token.end)
 }
 
+/// The rewritten operator whose token starts at or contains `position`:
+/// the token the stock server selects there.
+fn operator_token_at(document: &Document, position: Position) -> Option<&transform::Rewrite> {
+    document
+        .transformed
+        .as_ref()?
+        .rewrite_at_token(document.offset(position))
+}
+
 /// Handles one message from the editor. Returns what to send on.
 fn from_client(state: &mut State, mut message: Value) -> Routed {
     let mut routed = Routed::default();
@@ -2640,15 +2680,29 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
             }
         }
     }
+    let mut selection: Vec<Option<Position>> = Vec::new();
     if method == "textDocument/selectionRange" {
         if let Some(document) = document {
+            // The stock server selects from the token that starts at a
+            // position, which may come after a rewritten expression.
+            if let (Some(output), Some(Value::Array(positions))) =
+                (&document.transformed, message.pointer("/params/positions"))
+            {
+                selection = positions
+                    .iter()
+                    .map(|position| {
+                        let offset = document.offset(as_position(position)?);
+                        Some(document.server_position(output.map.to_virtual_token(offset)))
+                    })
+                    .collect();
+            }
             pending.tokens = message
                 .pointer("/params/positions")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
                 .map(|position| {
-                    let rewrite = operator_inside(document, as_position(position)?)?;
+                    let rewrite = operator_token_at(document, as_position(position)?)?;
                     Some((
                         document.position(rewrite.site.token.start),
                         document.position(rewrite.site.token.end),
@@ -2674,6 +2728,13 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
         let view = state.view();
         if let Some(params) = message.get_mut("params") {
             map_to_server(params, key.as_deref(), &view);
+        }
+    }
+    if let Some(Value::Array(positions)) = message.pointer_mut("/params/positions") {
+        for (position, mapped) in positions.iter_mut().zip(selection) {
+            if let Some(mapped) = mapped {
+                set_position(position, mapped);
+            }
         }
     }
     if let (Some(position), Some(params)) = (inside_token, message.get_mut("params")) {
@@ -3850,7 +3911,7 @@ mod tests {
         let mut data = Vec::new();
         for index in 0..count {
             let mut previous = 0;
-            for (column, _) in line.match_indices(|ch: char| ch == 'a' || ch == 'b') {
+            for (column, _) in line.match_indices(['a', 'b']) {
                 let first = column == line.find(['a', 'b']).unwrap();
                 let delta_line = if first {
                     if index == 0 {
