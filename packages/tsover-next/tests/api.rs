@@ -517,15 +517,14 @@ fn other_spellings_of_a_file_name_replace_it() {
 fn full_file_systems_keep_the_bundled_libraries() {
     for mode in MODES {
         let tsover = case(mode, "full");
-        assert_eq!(tsover["global"], json!([]), "{mode}");
-        assert_eq!(tsover["semantic"], json!([]), "{mode}");
         // On Windows the stock server does not find the libraries its own
-        // client mounts, so there is nothing to compare with there.
+        // client mounts and reports every global type missing. tsover runs
+        // that server with its own libraries, so it answers the same there.
         let stock = case_with(mode, stock(), "full");
-        if stock["global"] == json!([]) {
-            assert_eq!(tsover, stock, "{mode}");
-        } else {
-            assert!(tsover["files"].as_u64() > Some(1), "{mode}: {tsover}");
+        assert_eq!(tsover, stock, "{mode}");
+        if cfg!(not(windows)) {
+            assert_eq!(tsover["global"], json!([]), "{mode}");
+            assert_eq!(tsover["semantic"], json!([]), "{mode}");
         }
     }
 }
@@ -1216,26 +1215,46 @@ fn operands_have_the_stock_contextual_type() {
 fn the_rewrite_is_invisible_to_every_query() {
     for mode in MODES {
         let directory = scratch(&format!("api-sweep-{mode}"));
-        let output = Command::new("node")
-            .arg(fixture("api-client").join("sweep.mjs"))
-            .arg(mode)
-            .arg(stock())
-            .arg(server())
-            .arg(&directory)
-            .output()
-            .expect("node runs");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "sweep ({mode}) failed:\n{stderr}");
-        let report: Value = serde_json::from_slice(&output.stdout)
-            .unwrap_or_else(|error| panic!("sweep ({mode}) printed no JSON ({error}):\n{stderr}"));
-        if let Some(died) = report.get("died") {
-            panic!("sweep ({mode}): {}", death(died, &stderr));
-        }
+        let sweep = || {
+            let output = Command::new("node")
+                .arg(fixture("api-client").join("sweep.mjs"))
+                .arg(mode)
+                .arg(stock())
+                .arg(server())
+                .arg(&directory)
+                .output()
+                .expect("node runs");
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(output.status.success(), "sweep ({mode}) failed:\n{stderr}");
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+                panic!("sweep ({mode}) printed no JSON ({error}):\n{stderr}")
+            });
+            (report, stderr)
+        };
+        // The stock server now and then crashes in its own runtime on
+        // Windows, a few requests in ("exception dispatched below goroutine
+        // stack bottom"). A sweep it ends compared nothing and is run again;
+        // tsover dying is a failure the first time.
+        let mut tries = 0;
+        let report = loop {
+            let (report, stderr) = sweep();
+            let Some(died) = report.get("died") else {
+                break report;
+            };
+            tries += 1;
+            if died["server"] != "the stock server" || tries == STOCK_TRIES {
+                panic!("sweep ({mode}): {}", death(died, &stderr));
+            }
+            eprintln!("sweep ({mode}), try {tries}: {}", death(died, ""));
+        };
         assert_eq!(report["differences"], json!([]), "{mode}");
         assert_eq!(report["problems"], json!([]), "{mode}");
         assert!(report["expected"].as_u64().unwrap() > 0, "{mode}: {report}");
     }
 }
+
+/// How often a sweep is run before a stock server that keeps dying fails it.
+const STOCK_TRIES: u32 = 4;
 
 /// What the sweep says when a server died: which, where, and that nothing
 /// was compared, so a dying stock server reads as no difference of tsover's.
