@@ -2,7 +2,7 @@
 mod common;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use common::*;
@@ -1229,5 +1229,99 @@ fn concurrent_builds_leave_one_mode() {
                 "round {round}, a{index}: {text}"
             );
         }
+    }
+}
+
+// --- The stock compiler first -------------------------------------------------
+
+/// A project in `app` whose only scopes are in a file of it outside its
+/// directory, so that nothing tells before a compilation that it needs
+/// tsover. The stock compiler reports the overloaded operators there
+/// as errors.
+fn scope_outside_the_project(name: &str, composite: bool) -> PathBuf {
+    let vec = fs::read_to_string(fixture("build").join("vec/index.ts")).unwrap();
+    let kind = if composite {
+        "composite"
+    } else {
+        "incremental"
+    };
+    let config = format!(
+        r#"{{ "compilerOptions": {{ "target": "ES2022", "module": "esnext", "moduleResolution": "bundler", "lib": ["ES2022"], "strict": true, "skipLibCheck": true, "types": [], "rootDir": "..", "outDir": "../out", "declaration": true, "{kind}": true }}, "files": ["main.ts", "../lib/vec.ts"] }}"#
+    );
+    project(
+        name,
+        &[
+            ("app/tsconfig.json", &config),
+            (
+                "app/main.ts",
+                "import { Vec2f, double } from '../lib/vec.js';\nexport const doubled: Vec2f = double(new Vec2f(1, 2));\n",
+            ),
+            ("lib/vec.ts", &vec),
+        ],
+    )
+}
+
+fn assert_compiled_by_tsover(output: &Run, directory: &Path) {
+    assert_eq!(
+        (output.code, output.stdout.as_str()),
+        (0, ""),
+        "{}",
+        output.stderr
+    );
+    let build_info = fs::read_to_string(directory.join("out/app/tsconfig.tsbuildinfo")).unwrap();
+    assert!(build_info.contains("+tsover"), "{build_info}");
+    let declarations = fs::read_to_string(directory.join("out/lib/vec.d.ts")).unwrap();
+    assert!(
+        declarations.contains("export declare function double(v: Vec2f): Vec2f;"),
+        "{declarations}"
+    );
+}
+
+#[test]
+fn a_scope_found_only_by_compiling_is_never_reported_by_the_stock_compiler() {
+    let directory = scope_outside_the_project("front-door-compile", false);
+    let output = tsover(&["-p", "app"], &directory);
+    assert_compiled_by_tsover(&output, &directory);
+    let again = tsover(&["-p", "app"], &directory);
+    assert_eq!((again.code, again.stdout.as_str()), (0, ""));
+
+    let directory = scope_outside_the_project("front-door-build", true);
+    let output = tsover(&["-b", "app"], &directory);
+    assert_compiled_by_tsover(&output, &directory);
+    let again = tsover(&["-b", "app", "--verbose"], &directory);
+    assert!(again.stdout.contains("is up to date"), "{}", again.stdout);
+}
+
+#[test]
+fn a_scope_added_to_a_plain_project_is_taken_over() {
+    let plain = "const one = 1;\nexport const x = one + 2;\n";
+    for (name, args) in [
+        ("front-door-added-compile", &["-p", "."][..]),
+        ("front-door-added-build", &["-b"]),
+    ] {
+        let directory = project(
+            name,
+            &[
+                ("tsconfig.json", &options_with(r#", "incremental": true"#)),
+                ("a.ts", plain),
+            ],
+        );
+        // Twice, so that the second run finds the build info it found plain.
+        for _ in 0..2 {
+            assert_eq!(tsover(args, &directory).code, 0);
+        }
+        let build_info = directory.join("out/tsconfig.tsbuildinfo");
+        assert!(!fs::read_to_string(&build_info).unwrap().contains("+tsover"));
+        fs::write(
+            directory.join("a.ts"),
+            "'use tsover';\nimport { Operator } from 'tsover-runtime';\ntype N = number & { [Operator.plus](a: N, b: number): string };\ndeclare const n: N;\nexport const x: string = n + 1;\n",
+        )
+        .unwrap();
+        let output = tsover(args, &directory);
+        assert_eq!((output.code, output.stdout.as_str()), (0, ""), "{name}");
+        assert!(
+            fs::read_to_string(&build_info).unwrap().contains("+tsover"),
+            "{name}"
+        );
     }
 }
