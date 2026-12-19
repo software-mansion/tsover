@@ -814,12 +814,20 @@ declare namespace __tsover {
       mode?: Mode,
     ): T;
   }
-  /** Distributes over operands typed by a type parameter, like `GenericLeft`. */
-  type ProbeOf<O extends Op, L, R, LX = L, RX = R> = LX extends infer A
-    ? RX extends infer B
-      ? Probe<OutsideOf<O, A, B>> & Untail
-      : never
-    : never;
+  /**
+   * Distributes over operands typed by a type parameter, like `GenericLeft`.
+   * An operand typed `never` has no overload, and distributing over it would
+   * leave no probe.
+   */
+  type ProbeOf<O extends Op, L, R, LX = L, RX = R> = [LX] extends [never]
+    ? Probe<never> & Untail
+    : [RX] extends [never]
+      ? Probe<never> & Untail
+      : LX extends infer A
+        ? RX extends infer B
+          ? Probe<OutsideOf<O, A, B>> & Untail
+          : never
+        : never;
   /** Probes an operator outside scopes. */
   function outside<O extends Op, L, R>(operator: O, lhs: L, rhs: R): ProbeOf<O, L, R>;
 

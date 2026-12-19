@@ -1217,3 +1217,63 @@ fn outside_probes_warn_like_the_fork() {
         }
     }
 }
+
+#[test]
+fn probes_keep_what_the_stock_checker_says() {
+    // Where no operand has an overload, the probed text says what the
+    // original says: the same diagnostics and the same declarations.
+    let source = "import 'tsover-runtime';
+export function f(x: 1 | 2) { const r = x = x + 1; return [x, r] as const; }
+export function g(n: number) { let x: number; x = n + 1; }
+export function h(x: number | string) { x = x + '!'; return x; }
+export function k(n: never) { return n * 2; }
+export function m(a: never, b: number) { return [b + a, a ** b] as const; }
+declare let i: number;
+export const e = [1][i++] * 2;
+";
+    let options = declaring(r#", "noUnusedLocals": true"#);
+    let original = project(
+        "ours/parity-probe-stock",
+        &[("x.ts", source), ("tsconfig.json", options.as_str())],
+    );
+    let probed = run(
+        Path::new(common::BINARY),
+        &["transform", "--check", "--outside", "x.ts"],
+        &original,
+    );
+    assert_eq!(probed.code, 0, "{}", probed.stderr);
+    let directory = project(
+        "ours/parity-probe-stock-probed",
+        &[
+            ("x.ts", probed.stdout.as_str()),
+            ("tsconfig.json", options.as_str()),
+        ],
+    );
+    let ours = run(
+        &common::overlay_tsc(),
+        &["-p", ".", "--pretty", "false"],
+        &directory,
+    );
+    let stock = run(
+        &common::stock_tsc(),
+        &["-p", ".", "--pretty", "false"],
+        &original,
+    );
+    let lines = |stdout: &str| -> Vec<(u32, String)> {
+        lines_and_codes(stdout)
+            .into_iter()
+            .map(|(line, code, _)| (line, code))
+            .collect()
+    };
+    // The first write of `x = x + 1` is compared with `1 | 2`, where the
+    // checker compares the value with `number`: the middleware compares it
+    // so (see `compared_with_base_type`), and drops this.
+    let mut expected = lines(&stock.stdout);
+    expected.push((2, "TS2322".to_string()));
+    expected.sort();
+    assert_eq!(lines(&ours.stdout), expected, "{}", ours.stdout);
+    assert_eq!(
+        fs::read_to_string(directory.join("out/x.d.ts")).unwrap(),
+        fs::read_to_string(original.join("out/x.d.ts")).unwrap()
+    );
+}
