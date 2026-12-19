@@ -1685,7 +1685,7 @@ const cases = {
         const direct = [];
         // Its directories, without the locks taken while one is made.
         const dirs = fs.readdirSync(cache).filter((dir) => !dir.startsWith('.'));
-        for (const dir of dirs.sort()) {
+        for (const dir of dirs.toSorted()) {
           const helper = path.join(cache, dir, 'tsover-helpers.d.ts');
           direct.push([
             (await program.getSourceFile(helper))?.text.length ?? null,
@@ -1698,7 +1698,7 @@ const cases = {
             ),
           ]);
         }
-        return scrub(scrub({ asked: [...asked].sort(), direct }), cache, '<cache>');
+        return scrub(scrub({ asked: [...asked].toSorted(), direct }), cache, '<cache>');
       },
       { text: PLAIN, api: { fs: callbacks(given) } },
     );
