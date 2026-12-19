@@ -1489,6 +1489,32 @@ const cases = {
     );
   },
 
+  // The signature of an operator expression in a file with no other binary
+  // expression: the checker's unknown signature, as for any binary.
+  async 'lone-operator-signature'() {
+    const text = "'use tsover';\nlet y = 1;\nexport const z = y + 2;\n";
+    return run(
+      async (snapshot, { program, checker }) => {
+        const sourceFile = await program.getSourceFile(file);
+        const binary = nodes(sourceFile, BINARY)[0];
+        const describe = async (signature) =>
+          signature && [
+            await checker.isUnknownSignature(signature),
+            await checker.signatureToString(signature),
+            signature.declaration ?? null,
+            signature.parameters.length,
+            await typeText(checker, await checker.getReturnTypeOfSignature(signature)),
+          ];
+        return [
+          await describe(await checker.getResolvedSignature(binary)),
+          await describe(await checker.getSignatureFromDeclaration(binary)),
+          await typeText(checker, await checker.getContextualTypeForArgumentAtIndex(binary, 0)),
+        ];
+      },
+      { text },
+    );
+  },
+
   // A helper the user names through `globalThis`, which has none.
   async 'written-helper'() {
     const text =

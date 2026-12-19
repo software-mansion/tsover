@@ -343,27 +343,35 @@ impl Core {
         if by_original.is_empty() {
             return Ok(());
         }
+        // An operator expression whose file has no binary expression to ask
+        // for the unknown signature at.
+        let signature = operators::role(method, "location");
+        let lone = params
+            .get("location")
+            .and_then(Value::as_str)
+            .and_then(parse_handle)
+            .and_then(|handle| Some((by_original.get(&handle.file)?, handle.index)))
+            .is_some_and(|(pair, index)| {
+                pair.rewrite_of(index).is_some() && pair.counterpart(index, signature).is_none()
+            });
+        let stand_in = match signature {
+            Role::Signature if lone => Some(self.unknown_signature_stand_in(up, snap, project)?),
+            _ => None,
+        };
         fn counterpart(
             pair: &FilePair,
             index: u32,
             role: Role,
             text: &str,
         ) -> Result<u32, RpcError> {
-            pair.counterpart(index, role).ok_or_else(|| {
-                if role == Role::Signature && pair.rewrite_of(index).is_some() {
-                    RpcError::new(format!(
-                        "tsover: the signature of operator expression {text} is the checker's unknown signature, \
-                         which tsover asks for at another binary expression of the file, and the file has none."
-                    ))
-                } else {
-                    no_counterpart(text)
-                }
-            })
+            pair.counterpart(index, role)
+                .ok_or_else(|| no_counterpart(text))
         }
         fn handle(
             text: &mut String,
             role: Role,
             by_original: &HashMap<u64, Arc<FilePair>>,
+            stand_in: Option<&str>,
         ) -> Result<(), RpcError> {
             let Some(parsed) = parse_handle(text) else {
                 return Ok(());
@@ -371,6 +379,14 @@ impl Core {
             let Some(pair) = by_original.get(&parsed.file) else {
                 return Ok(());
             };
+            if let Some(stand_in) = stand_in.filter(|_| {
+                role == Role::Signature
+                    && pair.rewrite_of(parsed.index).is_some()
+                    && pair.counterpart(parsed.index, role).is_none()
+            }) {
+                *text = stand_in.to_string();
+                return Ok(());
+            }
             let index = counterpart(pair, parsed.index, role, text)?;
             let id = pair.rewritten.node_id;
             *text = match (parsed.kind, parsed.path) {
@@ -386,11 +402,12 @@ impl Core {
             value: &mut Value,
             method: &str,
             by_original: &HashMap<u64, Arc<FilePair>>,
+            stand_in: Option<&str>,
         ) -> Result<(), RpcError> {
             match value {
                 Value::Array(items) => {
                     for item in items {
-                        walk(item, method, by_original)?;
+                        walk(item, method, by_original, stand_in)?;
                     }
                 }
                 Value::Object(object) => {
@@ -424,25 +441,25 @@ impl Core {
                         if HandleKeys::REQUEST.contains(key) {
                             let role = operators::role(method, key);
                             match item {
-                                Value::String(text) => handle(text, role, by_original)?,
+                                Value::String(text) => handle(text, role, by_original, stand_in)?,
                                 Value::Array(items) => {
                                     for item in items {
                                         if let Value::String(text) = item {
-                                            handle(text, role, by_original)?;
+                                            handle(text, role, by_original, stand_in)?;
                                         }
                                     }
                                 }
                                 _ => {}
                             }
                         }
-                        walk(item, method, by_original)?;
+                        walk(item, method, by_original, stand_in)?;
                     }
                 }
                 _ => {}
             }
             Ok(())
         }
-        walk(params, method, &by_original)
+        walk(params, method, &by_original, stand_in.as_deref())
     }
 
     /// Rewritten trees to user trees, in the answer to `method`.

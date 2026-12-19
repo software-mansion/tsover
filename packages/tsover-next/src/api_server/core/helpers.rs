@@ -26,7 +26,7 @@ const ASKS_BY_NAME: &[(&str, &str)] = &[
     ("isValidPropertyAccess", "propertyName"),
 ];
 
-/// The names `globals.d.ts` declares at its top level: `declare var`,
+/// The names the helper file declares at its top level: `declare var`,
 /// `declare namespace`, ..., and the interfaces it merges with the
 /// libraries' (`SymbolConstructor`, for a program whose library is ES5).
 pub(super) fn helper_names() -> &'static [String] {
@@ -34,7 +34,7 @@ pub(super) fn helper_names() -> &'static [String] {
     NAMES.get_or_init(|| {
         let mut names: Vec<String> = Vec::new();
         // Members of the namespace are indented.
-        for line in crate::upstream::GLOBALS.lines() {
+        for line in HelperFile::text().lines() {
             if line.starts_with(char::is_whitespace) {
                 continue;
             }

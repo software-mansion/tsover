@@ -14,9 +14,16 @@
 
 use super::*;
 use crate::upstream::GLOBALS;
+use std::sync::OnceLock;
 
 /// The name of the file in its directory.
 const NAME: &str = "tsover-helpers.d.ts";
+
+/// A binary expression no rewrite made, where the checker answers its
+/// unknown signature: what the stock checker answers for an operator
+/// expression, whose rewrite is a call. tsover asks here when the file has
+/// no binary expression of its own (see [`FilePair::counterpart`]).
+const UNKNOWN_SIGNATURE: &str = "declare enum __tsover_unknown_signature { at = 0 | 0 }\n";
 
 /// Where the checked snapshots have tsover's declarations.
 pub(super) struct HelperFile {
@@ -41,8 +48,11 @@ impl HelperFile {
         &self.name
     }
 
+    /// [`GLOBALS`], then [`UNKNOWN_SIGNATURE`].
     pub(super) fn text() -> Arc<str> {
-        Arc::from(GLOBALS)
+        static TEXT: OnceLock<Arc<str>> = OnceLock::new();
+        TEXT.get_or_init(|| Arc::from(format!("{GLOBALS}\n{UNKNOWN_SIGNATURE}")))
+            .clone()
     }
 
     /// `transformed`, the rewrite of `original`, with the reference to the
@@ -122,6 +132,29 @@ impl Core {
     pub(super) fn is_helper_file(&self, name: &str) -> bool {
         let state = lock(&self.state);
         Self::key_in(&state, name) == Self::key_in(&state, self.helpers.name())
+    }
+
+    /// The handle a request names the binary expression of
+    /// [`UNKNOWN_SIGNATURE`] by in the checked program of `snap`.
+    pub(super) fn unknown_signature_stand_in(
+        &self,
+        up: &dyn Upstream,
+        snap: &Snap,
+        project: Option<&Value>,
+    ) -> Result<String, RpcError> {
+        let name = self.helpers.name();
+        let mut request = json!({ "snapshot": snap.id, "project": project, "file": name });
+        Self::to_checked(snap, &mut request);
+        let bytes = source_bytes(&up.call("getSourceFile", &request)?)?
+            .ok_or_else(|| RpcError::new(format!("tsover: the server has no tree for {name}")))?;
+        let tree = encoded::decode(&bytes)
+            .map_err(|error| RpcError::new(format!("tsover: {name}: {error}")))?;
+        let index = tree
+            .nodes
+            .iter()
+            .position(|node| node.kind == encoded::KIND_BINARY_EXPRESSION)
+            .ok_or_else(|| RpcError::new(format!("tsover: {name} has no binary expression")))?;
+        Ok(format!("{index}.#{}", tree.node_id))
     }
 
     /// Drops what an answer to `method` says about the helper file: its name
