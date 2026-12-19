@@ -334,24 +334,29 @@ impl Core {
         }
     }
 
-    /// Diagnostics in the helper file, or about a declaration of the user's
-    /// that conflicts with one of the helper file (related information in
-    /// it), wherever lists of them are.
+    /// Diagnostics in the helper file, and what others say about it (their
+    /// related information in it), wherever lists of them are. A
+    /// declaration of the user's that conflicts with one of the helper file
+    /// keeps its diagnostic: the program types the name as the helper file
+    /// does, which the user must learn of.
     fn drop_helper_diagnostics(&self, value: &mut Value) {
+        let in_helpers = |item: &Value| {
+            item.get("fileName")
+                .and_then(Value::as_str)
+                .is_some_and(|name| self.is_helper_file(name))
+        };
         match value {
             Value::Array(items) => {
-                items.retain(|item| {
-                    let in_helpers = |item: &Value| {
-                        item.get("fileName")
-                            .and_then(Value::as_str)
-                            .is_some_and(|name| self.is_helper_file(name))
-                    };
-                    let related = item.get("relatedInformation").and_then(Value::as_array);
-                    !in_helpers(item) && !related.into_iter().flatten().any(in_helpers)
-                });
-                items
-                    .iter_mut()
-                    .for_each(|item| self.drop_helper_diagnostics(item));
+                items.retain(|item| !in_helpers(item));
+                for item in items.iter_mut() {
+                    if let Some(related) = item
+                        .get_mut("relatedInformation")
+                        .and_then(Value::as_array_mut)
+                    {
+                        related.retain(|item| !in_helpers(item));
+                    }
+                    self.drop_helper_diagnostics(item);
+                }
             }
             Value::Object(object) => object
                 .values_mut()

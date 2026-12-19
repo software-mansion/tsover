@@ -893,6 +893,29 @@ fn synthetic_programs_that_do_not_resolve_references_keep_the_operators() {
     assert_eq!(seen[1], json!(["number", [[7017, 63]]]));
 }
 
+/// A global of the user's named like a helper is typed as the helper, which
+/// cannot be helped while the helpers are globals; the conflict is reported
+/// at the user's declaration (stock has none), without the helper file.
+#[test]
+fn globals_named_like_helpers_are_reported() {
+    for mode in MODES {
+        let stock = case_with(mode, stock(), "helper-collisions");
+        let tsover = case(mode, "helper-collisions");
+        for (label, at) in [("module", [92, 104]), ("script", [18, 30])] {
+            assert_eq!(stock[label]["semantic"], json!([]), "{mode}");
+            assert_eq!(
+                tsover[label],
+                json!({
+                    "semantic": [[2403, at[0], at[1], 0]],
+                    "emit": [true, [2403]],
+                    "helperFile": false,
+                }),
+                "{mode}"
+            );
+        }
+    }
+}
+
 /// Helper names written in any file of a project with rewrites are unknown
 /// as without tsover, diagnostics stay inside the files asked about, and
 /// noEmitOnError holds back emit for them.

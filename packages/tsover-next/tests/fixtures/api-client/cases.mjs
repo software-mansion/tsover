@@ -1745,6 +1745,39 @@ const cases = {
     });
   },
 
+  // Globals of the user's named like a helper, in a module's global
+  // augmentation and in a script: the diagnostics and emit, and whether any
+  // of them names the helper file.
+  async 'helper-collisions'() {
+    const seen = {};
+    for (const [label, text, options] of [
+      [
+        'module',
+        `${PLAIN}declare global { var __tsover_add: number; }\nexport const leak = __tsover_add;\n`,
+        {},
+      ],
+      [
+        'script',
+        "'use tsover'; var __tsover_add = 42; const sum = Math.PI + 1; const leak = __tsover_add;\n",
+        { moduleDetection: 'legacy' },
+      ],
+    ]) {
+      seen[label] = await run(
+        async (snapshot, { program }) => {
+          const semantic = await program.getSemanticDiagnostics();
+          const emitted = await program.emitToString();
+          return {
+            semantic: semantic.map((d) => [d.code, d.pos, d.end, d.relatedInformation?.length]),
+            emit: [emitted.emitSkipped, emitted.diagnostics.map((d) => d.code)],
+            helperFile: JSON.stringify([semantic, emitted.diagnostics]).includes('tsover-helpers'),
+          };
+        },
+        { text, options: { ...GATE, ...options } },
+      );
+    }
+    return seen;
+  },
+
   // Helper names written in a rewritten file and in an unscoped one beside
   // it, under ES5 libraries, where `SymbolConstructor` is one of them: the
   // diagnostics of one clean file, of the others and of the project, the
