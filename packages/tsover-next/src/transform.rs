@@ -3142,8 +3142,28 @@ impl Transformed {
     /// [clean](SpanMap::is_clean) virtual range. Keeps the rewritten operators
     /// in place while the file does not parse.
     pub fn edited(&self, original: Range<u32>, text: &str) -> Option<Transformed> {
-        let virtual_start = self.map.to_virtual(original.start);
-        let virtual_end = self.map.to_virtual(original.end).max(virtual_start);
+        self.edited_placed(original, text, false)
+    }
+
+    /// [`edited`](Self::edited) for text inserted at `original` that is no
+    /// part of an expression ending or starting there: it goes after the
+    /// text the rewrite closed such an expression with, and in front of
+    /// what it opened one with, a statement after `a += b` say.
+    pub fn edited_apart(&self, original: u32, text: &str) -> Option<Transformed> {
+        self.edited_placed(original..original, text, true)
+    }
+
+    fn edited_placed(&self, original: Range<u32>, text: &str, apart: bool) -> Option<Transformed> {
+        let virtual_start = if apart {
+            self.map.to_virtual_boundary(original.start)
+        } else {
+            self.map.to_virtual(original.start)
+        };
+        let virtual_end = if apart {
+            virtual_start
+        } else {
+            self.map.to_virtual(original.end).max(virtual_start)
+        };
         // The virtual range must stand for exactly the original one. An edit
         // that takes away part of a replaced token, say, maps to an empty
         // virtual range and would leave the map describing text that is gone.
@@ -3161,7 +3181,13 @@ impl Transformed {
         virtual_text.replace_range(virtual_start as usize..virtual_end as usize, text);
         let shift = |range: &Range<u32>, edit: &Range<u32>| {
             let start = shift_offset(range.start, edit, new_len);
-            start..shift_offset(range.end, edit, new_len).max(start)
+            // What ends where text is inserted apart ends before it.
+            let end = if apart && range.end == edit.start {
+                range.end
+            } else {
+                shift_offset(range.end, edit, new_len)
+            };
+            start..end.max(start)
         };
         let rewrites = self
             .rewrites
@@ -3193,7 +3219,11 @@ impl Transformed {
                     .views
                     .clone()
                     .map(|view| view.map(|view| shift(&view, &virtual_range))),
-                end: shift_offset(rewrite.end, &virtual_range, new_len),
+                end: if apart && rewrite.end == virtual_range.start {
+                    rewrite.end
+                } else {
+                    shift_offset(rewrite.end, &virtual_range, new_len)
+                },
                 names: rewrite.names.clone(),
                 assigned: rewrite.assigned,
                 target: rewrite.target.as_ref().map(|target| Copied {

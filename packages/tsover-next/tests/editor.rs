@@ -1832,6 +1832,28 @@ fn names_inside_nested_operators_are_renamed() {
 }
 
 #[test]
+fn a_statement_typed_after_an_assignment_stays_out_of_its_rewrite() {
+    // At the end of the file, the unfinished line right after the rewrite.
+    for target in ["o.x", "b"] {
+        let text = format!("'use tsover';\nlet o = {{ x: 1 }}, b = 2;\n{target} += 1");
+        let end = text.lines().last().unwrap().len() as u32;
+        let mut pair = Pair::open(&fixture("editor"), "unsaved-boundary.ts", &text, json!({}));
+        let typed = json!([{ "range": { "start": { "line": 2, "character": end }, "end": { "line": 2, "character": end } }, "text": "\nconst y =" }]);
+        for editor in [&mut pair.tsover, &mut pair.stock] {
+            editor.change(&pair.path, 2, typed.clone());
+        }
+        let report = pair.same(
+            "textDocument/diagnostic",
+            json!({ "textDocument": text_document(&pair.path) }),
+        );
+        assert!(report.to_string().contains("1109"), "{report}");
+        let mut rename = pair.at(1, 4);
+        rename["newName"] = json!("renamed");
+        pair.same("textDocument/rename", rename);
+    }
+}
+
+#[test]
 fn a_target_in_parentheses_is_reported_whole() {
     for target in ["(arr[i++] as number)", "(o.x)", "((o).x)", "( o.x )", "o.x"] {
         let text =
@@ -2777,7 +2799,10 @@ fn files_outside_the_workspace_imported_late_or_indirectly_are_shadowed() {
 
 #[test]
 fn a_barrel_changed_on_disk_shadows_what_it_now_imports() {
-    let (first, other) = (common::scratch("barrel-first"), common::scratch("barrel-other"));
+    let (first, other) = (
+        common::scratch("barrel-first"),
+        common::scratch("barrel-other"),
+    );
     std::fs::write(
         first.join("tsconfig.json"),
         r#"{ "extends": "../../../tests/fixtures/tsconfig.base.json", "include": ["*.ts"] }"#,
@@ -2788,10 +2813,16 @@ fn a_barrel_changed_on_disk_shadows_what_it_now_imports() {
     std::fs::write(&user, USE.replace("'./lib'", "'./index'")).unwrap();
     // Told of the change, or left to notice it.
     for notified in [true, false] {
-        std::fs::write(&barrel, "export function double(v: unknown) { return 1; }\n").unwrap();
+        std::fs::write(
+            &barrel,
+            "export function double(v: unknown) { return 1; }\n",
+        )
+        .unwrap();
         let mut editor = Editor::start(&first);
         editor.open(&user);
-        assert!(editor.hover(&user, 3, 27).contains("double(v: unknown): number"));
+        assert!(editor
+            .hover(&user, 3, 27)
+            .contains("double(v: unknown): number"));
         std::fs::write(&barrel, "export { double } from '../barrel-other/lib';\n").unwrap();
         if notified {
             editor.notify(
@@ -2802,7 +2833,10 @@ fn a_barrel_changed_on_disk_shadows_what_it_now_imports() {
         } else {
             // Only the proxy's watcher can notice, whenever it next looks.
             let deadline = Instant::now() + Duration::from_secs(60);
-            while !editor.hover(&user, 3, 27).contains("double(v: Vec2f): Vec2f") {
+            while !editor
+                .hover(&user, 3, 27)
+                .contains("double(v: Vec2f): Vec2f")
+            {
                 assert!(Instant::now() < deadline, "lib.ts never got a shadow");
                 std::thread::sleep(Duration::from_millis(100));
             }

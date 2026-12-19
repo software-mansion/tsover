@@ -33,7 +33,9 @@ use serde_json::{json, Map, Value};
 
 use crate::diagnostics::{self, FileContext, Severity};
 use crate::directives::{Directives, Moved};
-use crate::mapping::{self, Encoding, Inverse, Inverter, LineIndex, Position, SpanMap, TextEdit};
+use crate::mapping::{
+    self, EditKind, Encoding, Inverse, Inverter, LineIndex, Position, SpanMap, TextEdit,
+};
 use crate::rpc;
 use crate::transform::{self, Mode, Outcome, Rewrite, Transformed};
 use crate::unbound::{self, Names};
@@ -316,10 +318,15 @@ impl Document {
         edits
             .iter()
             .try_fold(self.transformed.clone()?, |output, (range, text)| {
-                if edits_a_copy(&output, range.clone()) {
-                    return None;
+                match placement(&output.map, range.clone(), text) {
+                    Placement::Joins if !edits_a_copy(&output, range.clone()) => {
+                        output.edited(range.clone(), text)
+                    }
+                    // Text apart from the expressions around it is in no copy.
+                    Placement::Apart => output.edited_apart(range.start, text),
+                    // The text the file has is all that is known.
+                    Placement::Joins | Placement::Unknown => None,
                 }
-                output.edited(range.clone(), text)
             })
     }
 
@@ -512,6 +519,103 @@ fn edits_a_copy(output: &Transformed, edit: std::ops::Range<u32>) -> bool {
                 .zip(&rewrite.views)
                 .any(|(operand, view)| view.is_some() && inside(operand))
     })
+}
+
+/// Where an edit carried through a rewrite goes, against the text the
+/// rewrite inserted where it starts or ends.
+#[derive(Debug, PartialEq, Eq)]
+enum Placement {
+    /// Into the expression that ends or starts there: `.x` after an operand.
+    Joins,
+    /// Outside of it: a statement after `a += b`, a declaration in front.
+    Apart,
+    /// Either, which only parsing could tell.
+    Unknown,
+}
+
+/// Where `text`, replacing `edit` of the original, goes in a carried
+/// rewrite. Without parsing, a guess is made only where the text says by
+/// how it starts or ends, the way a line break before a declaration does.
+fn placement(map: &SpanMap, edit: std::ops::Range<u32>, text: &str) -> Placement {
+    let (closes, opens) = (
+        map.inserted_at(edit.end)
+            .any(|kind| kind == EditKind::Suffix),
+        map.inserted_at(edit.start)
+            .any(|kind| kind == EditKind::Prefix),
+    );
+    if edit.start != edit.end {
+        let ends_something = text.contains(['\n', '\r', ';', '{', '}', ',', ')', ']']);
+        return if (closes || opens) && ends_something {
+            Placement::Unknown
+        } else {
+            Placement::Joins
+        };
+    }
+    match (closes, opens) {
+        (false, false) => Placement::Joins,
+        (true, false) => after_an_expression(text),
+        (false, true) => before_an_expression(text),
+        (true, true) => Placement::Unknown,
+    }
+}
+
+/// [`Placement`] of text inserted where an expression ends.
+fn after_an_expression(text: &str) -> Placement {
+    let is_name = |ch: char| ch.is_alphanumeric() || ch == '_' || ch == '$';
+    let Some(first) = text.chars().next() else {
+        return Placement::Joins;
+    };
+    let optional_chain =
+        text.starts_with("?.") && !text[2..].starts_with(|ch: char| ch.is_ascii_digit());
+    if is_name(first) || matches!(first, '.' | '[' | '(' | '`') || optional_chain {
+        return Placement::Joins;
+    }
+    let rest = text.trim_start_matches([' ', '\t']);
+    match rest.chars().next() {
+        None | Some(';' | ',' | ')' | ']' | '}') => Placement::Apart,
+        Some('\n' | '\r' | '\u{2028}' | '\u{2029}') => {
+            // A line break ends a statement unless what follows continues it.
+            let next = rest.trim_start();
+            let word: String = next.chars().take_while(|ch| is_name(*ch)).collect();
+            let starts_statement = next.is_empty()
+                || next.starts_with("//")
+                || next.starts_with("/*")
+                || next.starts_with(|ch: char| {
+                    matches!(ch, '{' | '}' | ';' | ')' | ']' | '\'' | '"' | '@' | '#')
+                })
+                || (!word.is_empty() && word != "in" && word != "instanceof");
+            if starts_statement {
+                Placement::Apart
+            } else {
+                Placement::Unknown
+            }
+        }
+        Some(_) => Placement::Unknown,
+    }
+}
+
+/// [`Placement`] of text inserted where an expression starts.
+fn before_an_expression(text: &str) -> Placement {
+    let is_name = |ch: char| ch.is_alphanumeric() || ch == '_' || ch == '$';
+    let Some(last) = text.chars().next_back() else {
+        return Placement::Joins;
+    };
+    // A name or a member access the operand continues, or a unary operator.
+    if is_name(last) || matches!(last, '.' | '!' | '~') {
+        return Placement::Joins;
+    }
+    let rest = text.trim_end_matches([' ', '\t']);
+    // Operators that bind looser than any tsover rewrites, and what opens
+    // or ends a statement.
+    match rest.chars().next_back() {
+        None => Placement::Apart,
+        Some(
+            '\n' | '\r' | '\u{2028}' | '\u{2029}' | ';' | '{' | '}' | '(' | '[' | ',' | '=' | ':'
+            | '?' | '&' | '|' | '^' | ')',
+        ) => Placement::Apart,
+        Some('>') if rest.ends_with("=>") => Placement::Apart,
+        Some(_) => Placement::Unknown,
+    }
 }
 
 /// Whether any of `edits`, applied to `text` in order, changes or writes
@@ -4640,7 +4744,11 @@ fn watch_workspace(session: &Session, mut known: HashMap<PathBuf, Stamp>) {
         for path in &changed {
             refresh_shadow(&mut state, &path_to_uri(path), &mut messages);
         }
-        shadow_imports(&mut state, changed.into_iter().cloned().collect(), &mut messages);
+        shadow_imports(
+            &mut state,
+            changed.into_iter().cloned().collect(),
+            &mut messages,
+        );
         refresh_stale_shadows(&mut state, &mut messages);
         let mut refresh = Vec::new();
         if !messages.is_empty() {
@@ -5723,6 +5831,57 @@ mod tests {
             assert!(rewritten(&state));
             edit(&mut state, 3, start, end, text);
             assert!(!rewritten(&state), "{text}");
+        }
+    }
+
+    #[test]
+    fn text_typed_where_a_rewrite_starts_or_ends_goes_where_it_says() {
+        let source = "'use tsover';\nlet o = { x: 1 };\nlet c = o.x * 2";
+        let uri = "file:///p/boundary.ts";
+        let (start, end) = (at(2, 8), at(2, 15));
+        // `None` where it cannot be told, and the file is given as written.
+        for (at, typed, expected) in [
+            (end, "\nconst y =", Some("\nconst y =")),
+            (end, ";\nlet z: string = 1 +", Some(";\nlet z")),
+            (end, "[", Some("2[")),
+            (end, " *", None),
+            (end, "\n.x +", None),
+            (start, "(", Some("(__tsover_mul(")),
+            (start, "} -", None),
+        ] {
+            let mut state = state_with(uri, source);
+            from_client(
+                &mut state,
+                change(
+                    uri,
+                    2,
+                    json!([{ "range": range_json(at, at), "text": typed }]),
+                ),
+            );
+            let document = state.document(&document_key(uri)).unwrap();
+            match (expected, &document.transformed) {
+                (Some(found), Some(output)) => {
+                    assert!(output.text.contains(found), "{typed:?}: {}", output.text);
+                    assert!(
+                        output.map.describes(&document.text, &output.text),
+                        "{typed:?}"
+                    );
+                    // The call is whole, with no user text inside but the operand's.
+                    let call = output.text.find("__tsover_mul(").unwrap();
+                    let rest = &output.text[call..];
+                    assert!(
+                        !rest.contains("const y")
+                            || rest.find(")").unwrap() < rest.find("const y").unwrap(),
+                        "{typed:?}: {}",
+                        output.text
+                    );
+                }
+                (None, None) => assert_eq!(document.server_text(), document.text),
+                (expected, output) => panic!(
+                    "{typed:?}: {expected:?} {:?}",
+                    output.as_ref().map(|output| &output.text)
+                ),
+            }
         }
     }
 
