@@ -31,6 +31,8 @@ export interface Answer {
   warning?: string;
   /** Why the request failed. */
   error?: string;
+  /** The helpers the rewritten code calls, which the module now binds. */
+  helpers?: string[];
 }
 
 /** How a bundler loads a module, as the server's `moduleKind` names it. */
@@ -62,6 +64,11 @@ export interface Request {
    * say. The server then binds the helpers with an `import` or a `require`.
    */
   moduleKind?: ModuleKind;
+  /**
+   * How the helpers are bound whatever the file says, for code written out
+   * as it is, as esbuild does without bundling.
+   */
+  bindAs?: ModuleKind;
   /**
    * Whether the bundler's TypeScript transform keeps a file whose imports
    * and exports are all type-only an ES module, as Rolldown's does. Then
