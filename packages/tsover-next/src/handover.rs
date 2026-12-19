@@ -454,6 +454,11 @@ fn is_tsover_build_info(head: &str) -> bool {
     head.contains("+tsover")
 }
 
+/// Whether the build info at `path` is tsover's.
+pub fn is_tsover_build_info_file(path: &Path) -> bool {
+    build_info_head(path).is_some_and(|head| is_tsover_build_info(&head))
+}
+
 /// The start of a build info file, where its version is.
 fn build_info_head(path: &Path) -> Option<String> {
     let mut head = Vec::new();

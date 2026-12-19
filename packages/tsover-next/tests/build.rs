@@ -1325,3 +1325,42 @@ fn a_scope_added_to_a_plain_project_is_taken_over() {
         );
     }
 }
+
+#[test]
+fn a_plain_program_handed_to_the_stock_compiler_invalidates_tsovers_build_info() {
+    let config = options_with(
+        r#", "incremental": true, "declaration": true, "sourceMap": true, "declarationMap": true, "inlineSources": true"#,
+    );
+    for (name, plain_args) in [
+        (
+            "handover-not-incremental",
+            &["-p", ".", "--incremental", "false"][..],
+        ),
+        (
+            "handover-other-build-info",
+            &["-p", ".", "--tsBuildInfoFile", "other.tsbuildinfo"],
+        ),
+    ] {
+        let directory = project(
+            name,
+            &[("tsconfig.json", &config), ("a.ts", DEFAULT_SOURCE)],
+        );
+        assert_eq!(tsover(&["-b", "--rewriteOperators"], &directory).code, 0);
+        fs::write(directory.join("a.ts"), "export const x = \"plain\";\n").unwrap();
+        let output = tsover(plain_args, &directory);
+        assert_eq!(output.code, 0, "{name}: {}", output.stdout);
+        fs::write(directory.join("a.ts"), DEFAULT_SOURCE).unwrap();
+        let output = tsover(
+            &["-b", "--rewriteOperators", "--listEmittedFiles"],
+            &directory,
+        );
+        assert_eq!(output.code, 0, "{name}: {}", output.stdout);
+        let javascript = fs::read_to_string(directory.join("out/a.js")).unwrap();
+        assert!(
+            javascript.contains("__tsover_add(one, 2)"),
+            "{name}: {javascript}"
+        );
+        let declarations = fs::read_to_string(directory.join("out/a.d.ts")).unwrap();
+        assert!(declarations.contains("number"), "{name}: {declarations}");
+    }
+}

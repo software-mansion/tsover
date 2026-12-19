@@ -1567,6 +1567,9 @@ pub fn compile(
         && !has_legacy_lib_entry(&config_errors, &mut session.files)
         && !needs_tsover(&mut session.files, &names)
     {
+        if config_file.is_some() {
+            forget_tsover_build_info(session, &[&config_options, &options])?;
+        }
         return Ok(Compilation::Stock);
     }
     if let Some(config) = incremental {
@@ -1854,6 +1857,41 @@ fn forget_build_info(
             match fs::remove_file(&path) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => {
                     return Err(write_error(describe_write_error(&path, &error)));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Before a program that no longer needs tsover goes to the stock compiler,
+/// which writes over the outputs that tsover's build info describes, that
+/// build info goes, so that no later build calls those outputs current.
+/// Stock build info is the stock compiler's own to keep. When it cannot go,
+/// nothing is compiled.
+fn forget_tsover_build_info(
+    session: &mut Session,
+    option_sets: &[&Map<String, Value>],
+) -> Result<(), String> {
+    let tsover_marked = |options: &Map<String, Value>, session: &mut Session| {
+        let mut options = options.clone();
+        options.insert("incremental".to_string(), json!(true));
+        let path = session
+            .api
+            .request(
+                "getTsBuildInfoEmitOutputFilePath",
+                json!({ "compilerOptions": options }),
+            )
+            .ok()?;
+        let path = path.as_str()?;
+        handover::is_tsover_build_info_file(Path::new(path)).then(|| path.to_string())
+    };
+    for options in option_sets {
+        if let Some(path) = tsover_marked(options, session) {
+            match fs::remove_file(&path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(describe_write_error(&path, &error));
                 }
                 _ => {}
             }
