@@ -200,6 +200,18 @@ impl Api {
         self.lookups = Some((observe, BTreeMap::new()));
     }
 
+    /// Records a look at the disk that tsover takes itself on the program's
+    /// behalf, such as looking for a config that is not there, as one of the
+    /// compiler's [`LOOKUPS`], while they are recorded.
+    pub fn note_lookup(&mut self, method: &str, path: &Path) {
+        if let Some((observe, lookups)) = &mut self.lookups {
+            let text = path.to_string_lossy().replace('\\', "/");
+            lookups
+                .entry((method.to_string(), text))
+                .or_insert_with(|| observe(method, path));
+        }
+    }
+
     /// Every lookup recorded since [`Api::record_lookups`], with what it
     /// saw, and no more recording. `None` when nothing was recorded, or was
     /// taken before: what the server knows already, it does not look up

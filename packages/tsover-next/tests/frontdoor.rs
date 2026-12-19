@@ -776,3 +776,45 @@ fn a_program_that_needed_tsover_is_decided_as_it_is_now() {
         assert_eq!(run(), scoped, "{args:?}");
     }
 }
+
+/// A config that starts to apply, nearer the working directory or as a
+/// project of a build that was missing, is decided again: the program it
+/// makes is checked by tsover, which rejects `B`.
+#[test]
+fn a_config_that_starts_to_apply_is_decided_again() {
+    let config = format!(
+        r#"{{ {}, "files": ["b.ts"] }}"#,
+        decided_options(".", r#", "noEmitOnError": true"#)
+    );
+    let files = [
+        (
+            "tsconfig.json",
+            format!(r#"{{ {}, "files": ["a.ts"] }}"#, decided_options(".", "")),
+        ),
+        ("a.ts", PLAIN_SUM.to_string()),
+        ("app/b.ts", B.to_string()),
+    ];
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    for (case, args, at) in [
+        ("nearest", &["--pretty", "false"][..], "app"),
+        ("project", &["-b", ".", "app", "--pretty", "false"], "."),
+    ] {
+        let root = project(&format!("frontdoor-starts-to-apply-{case}"), &files);
+        let directory = root.join(at);
+        for _ in 0..2 {
+            tsover(args, &directory);
+        }
+        fs::write(root.join("app/tsconfig.json"), &config).unwrap();
+        for _ in 0..2 {
+            let run = tsover(args, &directory);
+            assert!(
+                run.stdout.contains("b.ts(1,164): error TS2322"),
+                "{case}: {}{}",
+                run.stdout,
+                run.stderr
+            );
+            assert_ne!(run.code, 0, "{case}");
+            assert!(!root.join("app/out/b.js").exists(), "{case}");
+        }
+    }
+}

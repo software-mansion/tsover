@@ -847,6 +847,19 @@ pub fn find_config(start: &Path) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+/// [`find_config`], with every place it looked noted as a lookup of the
+/// compiler's ([`Api::note_lookup`]): a config that starts to apply nearer
+/// changes the program as much as one the compiler read.
+fn find_config_noted(api: &mut Api, start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .map(|dir| dir.join("tsconfig.json"))
+        .find(|candidate| {
+            api.note_lookup("fileExists", candidate);
+            candidate.is_file()
+        })
+}
+
 pub fn is_true(options: &Map<String, Value>, key: &str) -> bool {
     options.get(key).and_then(Value::as_bool) == Some(true)
 }
@@ -2070,7 +2083,7 @@ pub fn compile(
                 }
             }
             None if files_given && is_true(&options, "ignoreConfig") => None,
-            None => match find_config(Path::new(&session.cwd_text)) {
+            None => match find_config_noted(&mut session.api, Path::new(&session.cwd_text)) {
                 Some(_) if files_given => {
                     config_errors.push(fatal(
                         5112,

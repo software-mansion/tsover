@@ -2195,6 +2195,10 @@ impl Builder {
     }
 
     fn load_project(&mut self, config: &str) -> Result<Project, String> {
+        // A config that appears changes the build as much as one that changed.
+        self.session
+            .api
+            .note_lookup("fileExists", Path::new(config));
         if !Path::new(config).is_file() {
             return Ok(Project {
                 config: config.to_string(),
