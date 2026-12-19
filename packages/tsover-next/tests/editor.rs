@@ -1740,6 +1740,24 @@ fn moved_code_keeps_what_the_user_wrote() {
 }
 
 #[test]
+fn locals_only_written_are_reported_unread_like_the_stock_server() {
+    // The rewrite writes an assigned variable once more; it must not read it.
+    let probing = [("TSOVER_PROBE_OUTSIDE", std::ffi::OsStr::new("1"))];
+    for (text, environment, unread) in [
+        ("'use tsover';\nexport function f(a: number, b: number) { let x = 0;\nx = a + b; }\n", &[][..], true),
+        ("'use tsover';\nexport function f(a: number, b: number) { let x = 0;\nx += a * b; }\n", &[][..], false),
+        ("export function f(a: any, b: any) { let x = 0;\nx = a + b; }\n", &probing[..], true),
+    ] {
+        let mut pair = Pair::open_in(&fixture("editor"), "unsaved-unread.ts", text, json!({}), environment);
+        let report = pair.same(
+            "textDocument/diagnostic",
+            json!({ "textDocument": text_document(&pair.path) }),
+        );
+        assert_eq!(report.to_string().contains("6133"), unread, "{report}");
+    }
+}
+
+#[test]
 fn an_added_assertion_keeps_what_it_asserts() {
     // The quick fix for an export without a declared type asserts the
     // whole operator expression, a compound assignment included.
