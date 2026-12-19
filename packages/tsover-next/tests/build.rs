@@ -2035,7 +2035,11 @@ fn options_that_repeat_the_config_keep_a_compilation_incremental() {
         "repeated-options",
         &[
             ("tsconfig.json", &options_with(r#", "incremental": true"#)),
-            ("a.ts", DEFAULT_SOURCE),
+            // `??=` is downleveled before ES2021.
+            (
+                "a.ts",
+                &format!("{DEFAULT_SOURCE}export let y: number | undefined;\ny ??= 1;\n"),
+            ),
         ],
     );
     assert_eq!(tsover(&["-b"], &directory).code, 0);
@@ -2046,7 +2050,7 @@ fn options_that_repeat_the_config_keep_a_compilation_incremental() {
         );
         assert_eq!((output.code, output.stdout.as_str()), (0, ""), "{flags:?}");
     }
-    // Another value is no repeat.
+    // Another value is no repeat: what it changes is written.
     let output = tsover(
         &["-p", ".", "--listEmittedFiles", "--target", "es2020"],
         &directory,

@@ -1767,7 +1767,10 @@ fn is_on_disk(output: &Output) -> bool {
 }
 
 /// Writes emitted files, reporting failures like the compiler does.
-pub fn write_outputs(outputs: &[Output], diagnostics: &mut Vec<Diagnostic>) -> Vec<String> {
+pub fn write_outputs<'a>(
+    outputs: impl IntoIterator<Item = &'a Output>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<String> {
     let mut written = Vec::new();
     for output in outputs {
         match write_output(output) {
@@ -2128,6 +2131,7 @@ pub fn compile(
     let no_emit_on_error = is_true(&options, "noEmitOnError");
     let declaration_only = is_true(&options, "emitDeclarationOnly");
     let declarations = is_true(&options, "declaration") || is_true(&options, "composite");
+    let incremental_options = is_true(&options, "incremental") || is_true(&options, "composite");
 
     let mut all: Vec<Diagnostic> = Vec::new();
     for error in &config_errors {
@@ -2393,11 +2397,16 @@ pub fn compile(
                             (source, output_kind(&output.file))
                         });
                         // Outputs that are there already leave the build info
-                        // that describes them as true as it was.
+                        // that describes them as true as it was. An
+                        // incremental compilation writes, and lists, only
+                        // what changed; any other writes everything again.
                         if outputs.iter().any(|output| !is_on_disk(output)) {
                             replaced()?;
-                            emitted.extend(write_outputs(&outputs, &mut all));
-                        } else {
+                            let writing = outputs
+                                .iter()
+                                .filter(|output| !incremental_options || !is_on_disk(output));
+                            emitted.extend(write_outputs(writing, &mut all));
+                        } else if !incremental_options {
                             emitted.extend(outputs.iter().map(|output| output.file.clone()));
                         }
                     }

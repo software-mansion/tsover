@@ -725,3 +725,71 @@ fn narrowed_operands_keep_runtime_dispatch() {
         assert_eq!(printed, "[100,100]", "{args:?}");
     }
 }
+
+/// An incremental project compiled with options build mode does not take
+/// lists only what it wrote, as an incremental compilation writes only what
+/// changed: nothing, the second time.
+#[test]
+fn an_unchanged_incremental_compilation_lists_no_writes() {
+    let directory = common::project(
+        "incremental-unchanged-listing",
+        &[
+            (
+                "tsconfig.json",
+                &common::options_with(r#", "incremental": true, "declaration": true"#),
+            ),
+            (
+                "a.ts",
+                "'use tsover';\nimport { Operator } from 'tsover-runtime';\n\
+                 export class V {\n  [Operator.plus](a: V, b: V): V { return a; }\n}\n\
+                 export const v = new V() + new V();\n",
+            ),
+        ],
+    );
+    let args = [
+        "-p",
+        ".",
+        "--listEmittedFiles",
+        "--noUnusedLocals",
+        "--pretty",
+        "false",
+    ];
+    let listed = |output: &common::Run| -> Vec<String> {
+        output
+            .stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("TSFILE: "))
+            .filter_map(|path| {
+                Some(
+                    std::path::Path::new(path)
+                        .file_name()?
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            })
+            .collect()
+    };
+    let first = common::tsover(&args, &directory);
+    assert_eq!(first.code, 0, "{}", first.stdout);
+    assert!(
+        listed(&first).contains(&"a.js".to_string()),
+        "{}",
+        first.stdout
+    );
+    let modified = fs::metadata(directory.join("out/a.js"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let second = common::tsover(&args, &directory);
+    assert_eq!(
+        (second.code, listed(&second)),
+        (0, Vec::<String>::new()),
+        "{}",
+        second.stdout
+    );
+    let again = fs::metadata(directory.join("out/a.js"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(modified, again);
+}
