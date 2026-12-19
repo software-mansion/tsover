@@ -360,3 +360,61 @@ fn maps_of_projects_sharing_an_output_directory_point_at_their_own_sources() {
         }
     }
 }
+
+/// With `--rewriteOperators`, operators of primitives stay as they are:
+/// beside rewritten ones on one line, maps still point at the original
+/// text, and a file with nothing but such operators gets no helpers.
+#[test]
+fn maps_point_at_the_original_text_around_native_operators() {
+    let source = format!(
+        "{SOURCE}// prettier-ignore\nexport const mixed = one + one, n = 1 + 2 * 3, after = n + one.value;\n"
+    );
+    let numbers = "'use tsover';\nexport const lerp = (a: number, b: number, t: number) => a * (1 - t) + b * t;\n";
+    // `--outDir` on the command line keeps the compilation off the build
+    // path.
+    for (name, args) in [
+        (
+            "sourcemaps-native-compile",
+            &["-p", ".", "--outDir", "out", "--rewriteOperators"][..],
+        ),
+        ("sourcemaps-native-build", &["-b", "--rewriteOperators"]),
+    ] {
+        let directory = copy_fixture("sourcemaps", name);
+        fs::write(directory.join("main.ts"), &source).unwrap();
+        fs::write(directory.join("numbers.ts"), numbers).unwrap();
+        let output = tsover(args, &directory);
+        assert_eq!((output.code, output.stdout.as_str()), (0, ""), "{name}");
+
+        let out = directory.join("out");
+        let javascript = fs::read_to_string(out.join("main.js")).unwrap();
+        assert!(
+            javascript
+                .contains("mixed = __tsover_add(one, one), n = 1 + 2 * 3, after = n + one.value;"),
+            "{name}: {javascript}"
+        );
+        let map = read_map(&out.join("main.js.map"));
+        for token in ["n =", "3", "after", "one.value"] {
+            assert_eq!(
+                origin(&javascript, &map, "after =", token),
+                in_text(&source, "after =", token),
+                "{name}: {token}"
+            );
+        }
+
+        let javascript = fs::read_to_string(out.join("numbers.js")).unwrap();
+        assert!(
+            !javascript.contains("tsover-runtime"),
+            "{name}: {javascript}"
+        );
+        assert!(
+            javascript.contains("a * (1 - t) + b * t"),
+            "{name}: {javascript}"
+        );
+        let map = read_map(&out.join("numbers.js.map"));
+        assert_eq!(
+            origin(&javascript, &map, "lerp", "b * t"),
+            in_text(numbers, "lerp", "b * t"),
+            "{name}"
+        );
+    }
+}

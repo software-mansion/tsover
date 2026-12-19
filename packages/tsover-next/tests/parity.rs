@@ -755,10 +755,10 @@ fn overloads_without_strict_null_checks_resolve_like_the_fork() {
 fn compound_targets_are_evaluated_once() {
     let source = "'use tsover';
 export const log: string[] = [];
-const xs = [1, 2, 3];
+const xs: any[] = [1, 2, 3];
 let i = 0;
 const o = {
-  get p() { log.push('get'); return 1; },
+  get p(): any { log.push('get'); return 1; },
   set p(value: number) { log.push(`set ${value}`); },
 };
 function object() { log.push('object'); return o; }
@@ -766,7 +766,7 @@ function key() { log.push('key'); return 'p' as const; }
 xs[i++] += 10;
 object().p += 1;
 object()[key()] *= 3;
-class Base { get q() { log.push('super get'); return 2; } set q(value: number) { log.push(`super set ${value}`); } }
+class Base { get q(): any { log.push('super get'); return 2; } set q(value: number) { log.push(`super set ${value}`); } }
 class Derived extends Base { bump() { super[key() === 'p' ? 'q' : 'q'] -= 1; } }
 new Derived().bump();
 export const result = { xs, i };
@@ -799,32 +799,34 @@ export const result = { xs, i };
 }
 
 /// Every kind of compound assignment target, with receivers and keys that
-/// log their evaluation, in every kind of statement position.
+/// log their evaluation, in every kind of statement position. Their values
+/// are `any`: the runtime rewrite leaves operators of primitives to the
+/// builtin operator.
 const TARGETS: &str = "'use tsover';
 export const log: string[] = [];
 function note<T>(what: string, value: T): T { log.push(what); return value; }
 class Box {
-  #p = 1;
-  n = 1;
+  #p: any = 1;
+  n: any = 1;
   get g() { log.push('get g'); return this.n; }
-  set g(value: number) { log.push(`set g ${value}`); this.n = value; }
+  set g(value: any) { log.push(`set g ${value}`); this.n = value; }
   bump(other: () => Box) { other().#p += 2; this.#p *= 3; (other().#p) -= 1; other().#p! **= 2; return this.#p; }
 }
 const box = new Box();
 const boxes = { inner: box, get current() { log.push('current'); return box; } };
-const xs = [1, 2, 3];
+const xs: any[] = [1, 2, 3];
 let i = 0;
-let n = 1;
-n += 1; (n) += 1; n! += 1; (n as number) += 1; (<number>n) += 1;
+let n: any = 1;
+n += 1; (n) += 1; n! += 1; (n as any) += 1; (<any>n) += 1;
 box.n += 1; box.g += 1; (box).n -= 1; box['n'] += 1;
 boxes.current.n += 1; boxes.current.g *= 2;
 note('o', box).n += 1; note('o', box)['n'] -= 1; note('o', xs)[note('k', 0)] **= 2;
 (note('o', box).n) += 3; (note('o', box)['n']) += 3; (note('o', box)[note('k', 'n')]) += 3;
 ((note('o', box)).n) += 1;
-note('o', box).n! += 2; (note('o', box).g as number) += 2; (note('o', box)['g'] satisfies number) %= 5; (<number>note('o', box).n) /= 2;
+note('o', box).n! += 2; (note('o', box).g as any) += 2; (note('o', box)['g'] satisfies any) %= 5; (<any>note('o', box).n) /= 2;
 note('o', boxes).current.g -= 1; note('o', { a: { b: box } }).a.b.n += 1;
 xs[i++] += 10; xs[(i++, 0)] += 1; xs[note('k', 1)] += 1; xs[i++, 2] += 7;
-class Base { get q() { log.push('super get'); return 2; } set q(value: number) { log.push(`super set ${value}`); } }
+class Base { get q(): any { log.push('super get'); return 2; } set q(value: number) { log.push(`super set ${value}`); } }
 class Derived extends Base { bump() { super.q += 1; super['q'] -= 1; super[note('k', 'q')] *= 3; } }
 new Derived().bump();
 if (n < 0) xs[i++] += 2; else xs[note('k', 2)] += 1;
