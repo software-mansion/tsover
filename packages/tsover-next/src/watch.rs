@@ -358,13 +358,26 @@ pub fn compile(upstream: &Upstream, args: &[String], rewrite_operators: bool) ->
     loop {
         let started = SystemTime::now();
         let timer = Instant::now();
-        let compiled = match cli::compile(&mut session, &compile_args, rewrite_operators, false) {
+        let run = if first {
+            cli::Run::WatchStart
+        } else {
+            cli::Run::Watching
+        };
+        let compiled = match cli::compile(&mut session, &compile_args, rewrite_operators, run) {
             Ok(Compilation::Compiled(compiled)) => compiled,
-            Ok(_) if first => {
+            // A program without operator scopes is the stock compiler's to
+            // watch, and an incremental project build mode's, which keeps
+            // its build info.
+            Ok(Compilation::Stock) => {
                 drop(session);
                 return cli::passthrough(upstream, args);
             }
-            Ok(_) => return failed("nothing to compile any more"),
+            Ok(Compilation::Incremental(config, options)) => {
+                drop(session);
+                let mut build_args = cli::incremental_build_args(&config, &options, rewrite_operators);
+                build_args.push("--watch".to_string());
+                return crate::build::run(upstream, &build_args);
+            }
             Err(error) => return failed(&error),
         };
         first = false;
@@ -513,7 +526,14 @@ fn extends_of(text: &str) -> Vec<String> {
 }
 
 /// `tsc --build --watch`.
-pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operators: bool) -> i32 {
+/// `stock` is the command line the stock compiler would be given.
+pub fn build(
+    upstream: &Upstream,
+    args: &[String],
+    flags: &Flags,
+    rewrite_operators: bool,
+    stock: &[String],
+) -> i32 {
     install_signal_handlers();
     watch_stdin();
     let started = Builder::start_with(
@@ -528,6 +548,15 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
         Ok(builder) => builder,
         Err(error) => return failed(&error),
     };
+    // A build without operator scopes is the stock compiler's to watch.
+    match builder.stock_answers() {
+        Ok(true) => {
+            drop(builder);
+            return cli::passthrough(upstream, stock);
+        }
+        Ok(false) => {}
+        Err(error) => return failed(&error),
+    }
     let pretty = flags.pretty();
     let clear = !(flags.has("--preservewatchoutput")
         || flags.has("--diagnostics")

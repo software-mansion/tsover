@@ -113,15 +113,15 @@ const VALUE_FLAGS: &[&str] = &[
 const NUMBER_FLAGS: &[&str] = &["--checkers", "--builders"];
 
 /// Flags whose output comes from the stock compiler's own command line and
-/// never reaches the API client.
-const STOCK_OUTPUT_FLAGS: &[&str] = &[
-    "--diagnostics",
-    "--extendeddiagnostics",
-    "--explainfiles",
-    "--traceresolution",
-    "--generatetrace",
-    "--generatecpuprofile",
-    "--pprofdir",
+/// never reaches the API client, with the option's name. A build without
+/// operator scopes goes to the stock compiler and gets it; one with scopes
+/// fails instead of leaving it out. (`--generateCpuProfile` writes nothing in
+/// stock 7.1 either, and `--pprofDir` tsover takes through the API.)
+const UNAVAILABLE_FLAGS: &[(&str, &str)] = &[
+    ("--diagnostics", "diagnostics"),
+    ("--extendeddiagnostics", "extendedDiagnostics"),
+    ("--traceresolution", "traceResolution"),
+    ("--generatetrace", "generateTrace"),
 ];
 
 /// The build command line, as far as tsover needs to understand it.
@@ -135,8 +135,10 @@ pub struct Flags {
     compiler_options: Map<String, Value>,
     /// `--locale`, which only the compiler can validate.
     locale: Option<String>,
-    /// Whether output only the stock command line prints was asked for.
-    stock_output: bool,
+    /// An option asked for that only the stock command line produces.
+    pub unavailable: Option<&'static str>,
+    /// `--pprofDir`.
+    pub profile_dir: Option<String>,
     /// A flag tsover does not know, or a flag without a valid value; the
     /// stock compiler reports it.
     pub unknown: bool,
@@ -154,7 +156,9 @@ impl Flags {
                 continue;
             }
             let name = normalized_flag(argument);
-            flags.stock_output |= STOCK_OUTPUT_FLAGS.contains(&name.as_str());
+            if let Some((_, option)) = UNAVAILABLE_FLAGS.iter().find(|(flag, _)| *flag == name) {
+                flags.unavailable.get_or_insert(option);
+            }
             if VALUE_FLAGS.contains(&name.as_str()) {
                 match args.get(index) {
                     Some(value)
@@ -163,6 +167,8 @@ impl Flags {
                     {
                         if name == "--locale" {
                             flags.locale = Some(value.clone());
+                        } else if name == "--pprofdir" {
+                            flags.profile_dir = Some(value.clone());
                         }
                         index += 1
                     }
@@ -253,11 +259,8 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
     if flags.unknown || flags.has("--help") || flags.has("--clean") {
         return passthrough(upstream, &stock);
     }
-    if flags.has("--dry") {
-        return dry_run(upstream, &args, flags, rewrite_operators, &stock);
-    }
     if flags.has("--watch") {
-        return watch::build(upstream, &args, &flags, rewrite_operators);
+        return watch::build(upstream, &args, &flags, rewrite_operators, &stock);
     }
     let mut builder = match Builder::start(upstream, &args, flags, rewrite_operators) {
         Ok(builder) => builder,
@@ -266,14 +269,7 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
             return 1;
         }
     };
-    // What the stock compiler reports and prints on its own, it says best:
-    // an invalid locale, and the output of diagnostic flags for a build
-    // without operator scopes.
-    let stock_answers = builder.rejects_locale().and_then(|rejects| {
-        Ok(rejects
-            || (builder.flags.stock_output && !rewrite_operators && !builder.has_scopes()?))
-    });
-    match stock_answers {
+    match builder.stock_answers() {
         Ok(true) => {
             drop(builder);
             return passthrough(upstream, &stock);
@@ -283,6 +279,9 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
             eprintln!("tsover: {error}");
             return 1;
         }
+    }
+    if builder.flags.has("--dry") {
+        return dry_run(builder, &stock);
     }
     let stdout = io::stdout();
     let mut out = stdout.lock();
@@ -302,26 +301,8 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
 /// `--dry` only looks at timestamps and build info, never at sources, so the
 /// stock compiler answers, in a view of the file system where build info
 /// reads the way tsover reads it.
-fn dry_run(
-    upstream: &Upstream,
-    args: &[String],
-    flags: Flags,
-    rewrite_operators: bool,
-    stock: &[String],
-) -> i32 {
-    let builder =
-        Builder::start(upstream, args, flags, rewrite_operators).and_then(|mut builder| {
-            let order = builder.build_order()?.0;
-            builder.prepare(&order)?;
-            Ok(builder)
-        });
-    let mut builder = match builder {
-        Ok(builder) => builder,
-        Err(error) => {
-            eprintln!("tsover: {error}");
-            return 1;
-        }
-    };
+fn dry_run(mut builder: Builder, stock: &[String]) -> i32 {
+    let compiler = builder.session.compiler.clone();
     let cwd = builder.cwd().to_string();
     let projects: HashSet<String> = builder.flags.projects.iter().cloned().collect();
     let view = builder.status_view();
@@ -332,10 +313,10 @@ fn dry_run(
             _ => argument.clone(),
         })
         .collect();
-    let mut command = Command::new(&upstream.exe);
+    let mut command = Command::new(&compiler);
     command.args(&arguments);
     let Some(output) = run_stock(command, &cwd, view) else {
-        eprintln!("tsover: cannot run {}", upstream.exe.display());
+        eprintln!("tsover: cannot run {}", compiler.display());
         return 1;
     };
     let _ = io::stdout().write_all(output.stdout.as_bytes());
@@ -519,6 +500,15 @@ fn without_tsover_lib(text: &str) -> Option<String> {
         bytes[tokens[index].start..tokens[index].end].fill(b' ');
     }
     String::from_utf8(bytes).ok()
+}
+
+/// A config as the compiler is given it: decoded the way the compiler
+/// decodes it (a byte order mark, UTF-16), and without its legacy lib
+/// entry. `None` when there is no such entry, and the compiler reads the
+/// file itself.
+fn served_config(path: &str) -> Option<String> {
+    let text = report::read_source(path).ok()?;
+    without_tsover_lib(&text)
 }
 
 /// Just enough of a JSON-with-comments reader to find one array in a
@@ -760,10 +750,7 @@ impl Host<'_> {
             };
         }
         if self.config_files.contains(path) {
-            return match fs::read_to_string(path)
-                .ok()
-                .and_then(|text| without_tsover_lib(&text))
-            {
+            return match served_config(path) {
                 Some(text) => value(text),
                 None => use_os(),
             };
@@ -915,6 +902,8 @@ fn is_config_read(path: &str) -> bool {
 /// hiding their legacy lib entry.
 struct ConfigReads<'a> {
     configs: &'a mut HashSet<String>,
+    /// Set once a config with the legacy entry was read.
+    legacy_lib: &'a mut bool,
 }
 
 impl Callbacks for ConfigReads<'_> {
@@ -922,11 +911,11 @@ impl Callbacks for ConfigReads<'_> {
         match (method, params.as_str()) {
             ("readFile", Some(path)) if is_config_read(path) => {
                 self.configs.insert(path.to_string());
-                match fs::read_to_string(path)
-                    .ok()
-                    .and_then(|text| without_tsover_lib(&text))
-                {
-                    Some(text) => value(text),
+                match served_config(path) {
+                    Some(text) => {
+                        *self.legacy_lib = true;
+                        value(text)
+                    }
                     None => use_os(),
                 }
             }
@@ -1267,6 +1256,9 @@ pub struct Builder {
     statistics: Statistics,
     /// Where the stock compiler answers status queries, once one was asked.
     view: Option<status_view::View>,
+    /// Whether a config of the build has the legacy `"tsover"` lib entry,
+    /// which only tsover hides from the compiler.
+    legacy_lib: bool,
 }
 
 impl Builder {
@@ -1328,7 +1320,22 @@ impl Builder {
             writes: Vec::new(),
             statistics: Statistics::default(),
             view: None,
+            legacy_lib: false,
         })
+    }
+
+    /// Whether the stock compiler answers for this build on its own: when
+    /// `--locale` names no locale, which only its command line rejects, and
+    /// when no program of the build needs tsover. Fails for output tsover
+    /// cannot produce for a build that does.
+    pub fn stock_answers(&mut self) -> Result<bool, String> {
+        if self.rejects_locale()? || !self.needs_tsover()? {
+            return Ok(true);
+        }
+        match self.flags.unavailable {
+            Some(option) => Err(cli::unavailable(option)),
+            None => Ok(false),
+        }
     }
 
     pub fn cwd(&self) -> &str {
@@ -1348,26 +1355,54 @@ impl Builder {
         Ok(!api::diagnostics("parseCommandLine", response.get("errors"))?.is_empty())
     }
 
-    /// Whether any project of the build has a source with an operator scope.
-    pub fn has_scopes(&mut self) -> Result<bool, String> {
+    /// Whether any program of the build needs tsover (see
+    /// [`cli::needs_tsover`]), or a config needs its legacy lib entry
+    /// hidden. The programs are made in one request, without being checked.
+    pub fn needs_tsover(&mut self) -> Result<bool, String> {
         let (order, _) = self.build_order()?;
         self.prepare(&order)?;
-        for project in &order {
-            let Some(definition) = &project.definition else {
-                continue;
-            };
-            for name in self.source_order(definition) {
-                let files = &mut self.session.files;
-                if files.is_user_source(&name)
-                    && files
-                        .get(&name)
-                        .is_some_and(|file| file.transformed.is_some())
-                {
-                    return Ok(true);
-                }
-            }
+        if self.legacy_lib {
+            return Ok(true);
         }
-        Ok(false)
+        let definitions: Vec<Value> = order
+            .iter()
+            .filter_map(|project| project.definition.clone())
+            .collect();
+        if definitions.is_empty() {
+            return Ok(false);
+        }
+        let mut scratch = Scratch::default();
+        let (api, mut host) = Self::host(
+            &mut self.session,
+            Phase::Plain,
+            &self.build_infos,
+            &self.config_files,
+            &self.sources,
+            &mut scratch,
+            self.rewrite_operators,
+        );
+        let response = api.request_with(
+            "createSnapshot",
+            json!({ "createPrograms": definitions }),
+            &mut host,
+        )?;
+        let snapshot = response.get("snapshot").cloned().unwrap_or(Value::Null);
+        let handles: Vec<Value> = response
+            .get("projects")
+            .and_then(Value::as_array)
+            .map(|projects| {
+                projects
+                    .iter()
+                    .filter_map(|project| project.get("handle").cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut names = Vec::new();
+        for handle in &handles {
+            names.extend(source_file_names(&mut self.session.api, &snapshot, handle)?);
+        }
+        self.release(snapshot);
+        Ok(cli::needs_tsover(&mut self.session.files, &names))
     }
 
     /// The projects named on the command line, as config files.
@@ -1400,6 +1435,7 @@ impl Builder {
             json!({ "file": config }),
             &mut ConfigReads {
                 configs: &mut self.config_files,
+                legacy_lib: &mut self.legacy_lib,
             },
         )?;
         let parsed = Parsed::from_response("parseConfigFile", &response)?;
@@ -2322,7 +2358,9 @@ mod tests {
         assert!(Flags::parse(&strings(&["--checkers"])).unknown);
         let flags = Flags::parse(&strings(&["--locale", "pl", "--explainFiles"]));
         assert_eq!(flags.locale.as_deref(), Some("pl"));
-        assert!(flags.stock_output && flags.per_project());
+        assert!(flags.per_project());
+        let flags = Flags::parse(&strings(&["--generateTrace", "t", "--diagnostics"]));
+        assert_eq!(flags.unavailable, Some("generateTrace"));
     }
 
     #[test]

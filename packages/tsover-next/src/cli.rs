@@ -20,7 +20,7 @@ use crate::api::{self, Api};
 use crate::report::{self, Diagnostic, Files, Printer};
 use crate::sourcemap::{self, TextMapping};
 use crate::transform::{self, Mode};
-use crate::upstream::Upstream;
+use crate::upstream::{self, Upstream};
 use crate::{build, watch};
 
 /// Flags the stock compiler answers on its own, without building a program.
@@ -52,11 +52,20 @@ pub fn has_flag(args: &[String], names: &[&str]) -> bool {
         .any(|argument| names.contains(&normalized_flag(argument).as_str()))
 }
 
+/// The stock compiler itself, with its own lib files, or the overlay's copy
+/// of it when the original went away.
+pub fn stock_compiler(upstream: &Upstream) -> PathBuf {
+    upstream::stock_compiler(&upstream.lib_dir).unwrap_or_else(|| upstream.exe.clone())
+}
+
+/// Hands the command line to the stock compiler, which then prints and
+/// writes exactly what it would have on its own.
 pub fn passthrough(upstream: &Upstream, args: &[String]) -> i32 {
-    match Command::new(&upstream.exe).args(args).status() {
+    let compiler = stock_compiler(upstream);
+    match Command::new(&compiler).args(args).status() {
         Ok(status) => status.code().unwrap_or(1),
         Err(error) => {
-            eprintln!("tsover: cannot run {}: {error}", upstream.exe.display());
+            eprintln!("tsover: cannot run {}: {error}", compiler.display());
             1
         }
     }
@@ -189,7 +198,7 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
             return 1;
         }
     };
-    match compile(&mut session, &args, rewrite_operators, true) {
+    match compile(&mut session, &args, rewrite_operators, Run::Once) {
         Ok(Compilation::Compiled(compiled)) => {
             let stdout = io::stdout();
             let mut out = stdout.lock();
@@ -205,11 +214,11 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
             drop(session);
             passthrough(upstream, &args)
         }
-        Ok(Compilation::Incremental(config)) => {
+        Ok(Compilation::Incremental(config, options)) => {
             drop(session);
             build::run(
                 upstream,
-                &incremental_build_args(&args, &config, rewrite_operators),
+                &incremental_build_args(&config, &options, rewrite_operators),
             )
         }
         Err(error) => {
@@ -219,16 +228,20 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
     }
 }
 
-/// `tsc -b` arguments that build `config` with the flags of a `tsc -p`
-/// command line made only of `BUILD_COMPATIBLE_OPTIONS`.
-fn incremental_build_args(args: &[String], config: &Path, rewrite_operators: bool) -> Vec<String> {
+/// `tsc -b` arguments that build `config` with `options`, the options of a
+/// `tsc -p` command line made only of `BUILD_COMPATIBLE_OPTIONS`. They are
+/// spelled out in full: a short flag can mean something else in build mode
+/// (`-d` is `--declaration` there and `--dry` here).
+pub fn incremental_build_args(
+    config: &Path,
+    options: &Map<String, Value>,
+    rewrite_operators: bool,
+) -> Vec<String> {
     let mut build_args = vec![config.to_string_lossy().into_owned()];
-    let mut rest = args.iter();
-    while let Some(argument) = rest.next() {
-        if matches!(normalized_flag(argument).as_str(), "-p" | "--project") {
-            rest.next();
-        } else {
-            build_args.push(argument.clone());
+    for (option, value) in options {
+        if let (false, Some(value)) = (option == "project", value.as_bool()) {
+            build_args.push(format!("--{option}"));
+            build_args.push(value.to_string());
         }
     }
     if rewrite_operators {
@@ -240,8 +253,10 @@ fn incremental_build_args(args: &[String], config: &Path, rewrite_operators: boo
 /// One API process, reused across compilations in watch mode.
 pub struct Session {
     pub api: Api,
-    /// The stock compiler, for what only its command line can tell.
+    /// The stock compiler itself, for what only its command line can tell.
     pub compiler: PathBuf,
+    /// Its own lib directory, which listings name instead of the overlay.
+    stock_lib_dir: Option<String>,
     pub cwd_text: String,
     pub files: Files,
     snapshots: Vec<Value>,
@@ -276,11 +291,22 @@ impl Session {
             .unwrap_or_else(|| cwd.to_string_lossy().replace('\\', "/"));
         Ok(Self {
             api,
-            compiler: upstream.exe.clone(),
+            compiler: stock_compiler(upstream),
+            stock_lib_dir: upstream::stock_lib_dir(&upstream.lib_dir)
+                .map(|dir| dir.to_string_lossy().replace('\\', "/")),
             cwd_text,
             files: Files::new(upstream.lib_dir.to_string_lossy().replace('\\', "/")),
             snapshots: Vec::new(),
         })
+    }
+
+    /// A file of a program as the stock compiler names it: a lib file in its
+    /// own directory rather than in tsover's overlay.
+    pub fn stock_name(&self, name: &str) -> String {
+        match (&self.stock_lib_dir, name.strip_prefix(&self.files.lib_dir)) {
+            (Some(dir), Some(rest)) if rest.starts_with('/') => format!("{dir}{rest}"),
+            _ => name.to_string(),
+        }
     }
 
     /// Releases the snapshots of the previous compilation.
@@ -289,6 +315,27 @@ impl Session {
             let _ = self.api.request("release", json!({ "snapshot": snapshot }));
         }
     }
+}
+
+/// Whether a program needs tsover, given the files it is made of. One that
+/// does not is compiled by the stock compiler with its own lib files, so
+/// that what it prints and writes, build info included, is the stock
+/// compiler's by construction.
+///
+/// Today a program needs tsover when one of its sources has an operator
+/// scope (`'use tsover'` or `'use gpu'`) with an operator to rewrite. This is
+/// the one place that decides it: the rule will widen (a program that
+/// includes the `tsover-runtime` declarations will count as well, so that
+/// operators outside scopes can be diagnosed), so nothing else may depend on
+/// what it is.
+pub fn needs_tsover(files: &mut Files, names: &[String]) -> bool {
+    names.iter().any(|name| {
+        files.is_user_source(name)
+            && report::read_source(name).is_ok_and(|text| transform::may_contain_scope(&text))
+            && files
+                .get(name)
+                .is_some_and(|file| file.transformed.is_some())
+    })
 }
 
 pub fn find_config(start: &Path) -> Option<PathBuf> {
@@ -811,6 +858,8 @@ pub struct Compiled {
     pub explanation: Option<String>,
     pub list_emitted_files: bool,
     pub statistics: Vec<(String, String)>,
+    /// What `--pprofDir` wrote, named the way the compiler names it.
+    pub profiles: Vec<(&'static str, String)>,
     /// What a watcher needs to look at.
     pub config_file: Option<PathBuf>,
     pub root_files: Vec<String>,
@@ -828,19 +877,45 @@ pub enum Compilation {
     Stock,
     /// An incremental project. `tsc -b <config>` does the same work, prints
     /// the same thing and keeps the build info the API would otherwise lose.
-    Incremental(PathBuf),
+    Incremental(PathBuf, Map<String, Value>),
 }
 
-/// Flags whose output the API cannot reproduce. When nothing in the project
-/// needs rewriting, a one-shot run hands them to the stock compiler.
-const STOCK_OUTPUT_OPTIONS: &[&str] = &[
-    "explainFiles",
-    "diagnostics",
-    "extendedDiagnostics",
-    "traceResolution",
-    "generateTrace",
-    "generateCpuProfile",
-];
+/// Options whose output only the stock compiler's own command line writes,
+/// and which tsover cannot produce for a program it rewrites. A program
+/// without operator scopes goes to the stock compiler and gets them; for
+/// one with scopes, asking for them is an error rather than silence.
+/// (`--generateCpuProfile` is not among them: stock 7.1 accepts it and
+/// writes nothing either.)
+pub const UNAVAILABLE_OPTIONS: &[&str] = &["generateTrace", "traceResolution", "extendedDiagnostics"];
+
+/// The first option of `options` that tsover cannot honour for a program
+/// with operator scopes.
+/// Watching has no end to write profiles at.
+fn unavailable_option(options: &Map<String, Value>, one_shot: bool) -> Option<&'static str> {
+    UNAVAILABLE_OPTIONS
+        .iter()
+        .copied()
+        .chain((!one_shot).then_some("pprofDir"))
+        .find(|option| is_set(options, option))
+}
+
+/// The error for an option tsover cannot honour for a program with scopes.
+pub fn unavailable(option: &str) -> String {
+    format!(
+        "--{option} is not available for programs with operator scopes: tsover compiles them through the compiler's API, which cannot produce its output. Leave the flag out, or run the stock compiler for it."
+    )
+}
+
+/// Whether config errors include the compiler's complaint about a legacy
+/// `"tsover"` entry in `lib`, which tsover hides and the stock compiler
+/// reports.
+fn has_legacy_lib_entry(errors: &[Value], files: &mut Files) -> bool {
+    errors.iter().any(|error| {
+        let mut converted = Vec::new();
+        report::convert(error, files, false, &mut converted);
+        error.get("code").and_then(Value::as_i64) == Some(6046) && converted.is_empty()
+    })
+}
 
 /// Command line options that `tsc -b` accepts and understands the same way,
 /// so an incremental project given only these can be built instead, which
@@ -856,6 +931,13 @@ const BUILD_COMPATIBLE_OPTIONS: &[&str] = &[
     "declaration",
     "declarationMap",
     "emitDeclarationOnly",
+    "noCheck",
+    "quiet",
+    "listFiles",
+    "explainFiles",
+    "assumeChangesOnlyAffectDirectDependencies",
+    "deduplicatePackages",
+    "singleThreaded",
 ];
 
 /// Options that decide which files a config's `include` matches: the
@@ -919,14 +1001,33 @@ fn discover_files(
     Parsed::from_response("parseJsonConfigFileContent", &response)
 }
 
-/// `one_shot` is false in watch mode, which can neither build nor hand a
-/// project over to the stock compiler.
+/// What a compilation is part of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Run {
+    /// A command line that compiles once.
+    Once,
+    /// The first compilation of a watcher, which can still hand the whole
+    /// watch over to the stock compiler or to build mode.
+    WatchStart,
+    /// A later compilation of a watcher.
+    Watching,
+}
+
+impl Run {
+    /// Whether the compilation may go elsewhere instead of being compiled
+    /// here: to the stock compiler, or to build mode.
+    fn hands_over(self) -> bool {
+        self != Run::Watching
+    }
+}
+
 pub fn compile(
     session: &mut Session,
     args: &[String],
     rewrite_operators: bool,
-    one_shot: bool,
+    run: Run,
 ) -> Result<Compilation, String> {
+    let one_shot = run == Run::Once;
     let started = Instant::now();
     session.release_snapshots();
     session.files.clear();
@@ -942,8 +1043,12 @@ pub fn compile(
     let mut root_files = command_line.file_names;
     let mut project_references = Value::Null;
     let mut config_raw = Value::Null;
+    // The config's own options, whose build info is the one `tsc -b` keeps.
+    let mut config_options = Map::new();
     let mut config_errors = command_line.errors;
     let mut config_file = None;
+    // A config `tsc -b` builds the same way, keeping its build info.
+    let mut incremental = None;
     // Errors that stop stock `tsc` before it builds a program.
     let mut stopped = !config_errors.is_empty();
 
@@ -1026,6 +1131,7 @@ pub fn compile(
             config_raw = parsed.raw;
             config_errors.extend(parsed.errors);
             // Options given on the command line win over the config file's.
+            config_options = parsed.options.clone();
             let mut merged = parsed.options;
             for (key, value) in options {
                 merged.insert(key, value);
@@ -1035,7 +1141,7 @@ pub fn compile(
             let has_references = project_references
                 .as_array()
                 .is_some_and(|references| !references.is_empty());
-            if one_shot
+            if run.hands_over()
                 && (is_true(&options, "incremental") || is_true(&options, "composite"))
                 && !has_references
                 && config_errors.is_empty()
@@ -1043,7 +1149,7 @@ pub fn compile(
                     .keys()
                     .all(|key| BUILD_COMPATIBLE_OPTIONS.contains(&key.as_str()))
             {
-                return Ok(Compilation::Incremental(config));
+                incremental = Some(config.clone());
             }
             config_file = Some(config);
         }
@@ -1065,28 +1171,54 @@ pub fn compile(
     }
 
     let mut emit_skipped = no_emit;
-    // Whether outputs on disk were replaced.
-    let mut wrote_outputs = false;
     let mut explanation = None;
     let mut emitted: Vec<String> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     let mut statistics = Vec::new();
-    if !root_files.is_empty() && !stopped {
-        let mut definition = json!({ "rootFiles": root_files, "compilerOptions": options });
-        if project_references
-            .as_array()
-            .is_some_and(|references| !references.is_empty())
-        {
-            definition["options"] = json!({ "projectReferences": project_references });
-            // Like stock `tsc`, and unlike an editor, read what referenced
-            // projects built, not their sources.
-            definition["compilerOptions"]["disableSourceOfProjectReferenceRedirect"] = json!(true);
-        }
-
-        // The untouched program: it says which files exist, and its JavaScript
-        // is exactly what the stock compiler would have produced.
+    let mut definition = json!({ "rootFiles": root_files, "compilerOptions": options });
+    if project_references
+        .as_array()
+        .is_some_and(|references| !references.is_empty())
+    {
+        definition["options"] = json!({ "projectReferences": project_references });
+        // Like stock `tsc`, and unlike an editor, read what referenced
+        // projects built, not their sources.
+        definition["compilerOptions"]["disableSourceOfProjectReferenceRedirect"] = json!(true);
+    }
+    // The untouched program: it says which files exist, and its JavaScript
+    // is exactly what the stock compiler would have produced.
+    let plain = if !root_files.is_empty() && !stopped {
         let plain = create_program(session, &definition, None)?;
         names = source_file_names(&mut session.api, &plain.snapshot, &plain.project)?;
+        Some(plain)
+    } else {
+        None
+    };
+    if run.hands_over()
+        && !has_legacy_lib_entry(&config_errors, &mut session.files)
+        && !needs_tsover(&mut session.files, &names)
+    {
+        return Ok(Compilation::Stock);
+    }
+    if let Some(config) = incremental {
+        return Ok(Compilation::Incremental(config, command_line_options));
+    }
+    if let Some(option) = unavailable_option(&options, one_shot) {
+        return Err(unavailable(option));
+    }
+    // CPU and memory profiles of the compiler process, which the API takes
+    // the same way the command line does.
+    let profile_dir = options
+        .get("pprofDir")
+        .and_then(Value::as_str)
+        .filter(|dir| !dir.is_empty())
+        .map(str::to_string);
+    if let Some(dir) = &profile_dir {
+        session
+            .api
+            .request("startCPUProfile", json!({ "dir": dir }))?;
+    }
+    if let Some(plain) = plain {
         session.files.disabled = names
             .iter()
             .any(|name| name.contains("tsover-runtime") && name.ends_with("/disable.d.ts"));
@@ -1098,16 +1230,6 @@ pub fn compile(
             Some(create_program(session, &definition, Some(&check_layer))?)
         };
         let program = checked.as_ref().unwrap_or(&plain);
-
-        if one_shot
-            && check_layer.is_empty()
-            && !rewrite_operators
-            && STOCK_OUTPUT_OPTIONS
-                .iter()
-                .any(|option| is_set(&options, option))
-        {
-            return Ok(Compilation::Stock);
-        }
 
         // The order of `GetDiagnosticsOfAnyProgram`: each kind only when the
         // ones before it found nothing.
@@ -1159,15 +1281,19 @@ pub fn compile(
         );
         let has_errors = all.iter().any(Diagnostic::is_error);
         if !no_emit {
+            let invalidated = forget_build_info(session, &[&config_options, &options]);
             if no_emit_on_error && has_errors {
+                emit_skipped = true;
+            } else if let Err(error) = invalidated {
+                // Outputs replaced under build info that still calls the old
+                // ones current would never be rebuilt.
+                all.push(error);
                 emit_skipped = true;
             } else {
                 let mut responses: Vec<(Value, bool)> = Vec::new();
                 match &checked {
                     None => {
                         let response = emit(session, &plain, None)?;
-                        wrote_outputs =
-                            response.get("emitSkipped").and_then(Value::as_bool) != Some(true);
                         let files = api::array_field("emit", &response, "emittedFiles")?;
                         emitted.extend(
                             files
@@ -1232,7 +1358,6 @@ pub fn compile(
                             (source, output_kind(&output.file))
                         });
                         emitted.extend(write_outputs(&outputs, &mut all));
-                        wrote_outputs = !emitted.is_empty();
                     }
                 }
                 for (response, virtual_text) in &responses {
@@ -1259,8 +1384,21 @@ pub fn compile(
         }
     }
 
-    if wrote_outputs {
-        forget_build_info(session, &options);
+    let mut profiles = Vec::new();
+    if let Some(dir) = &profile_dir {
+        let file = |method: &str, answer: Value| {
+            answer
+                .get("file")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| api::malformed(method))
+        };
+        let memory = session
+            .api
+            .request("saveHeapProfile", json!({ "dir": dir }))?;
+        profiles.push(("Memory profile", file("saveHeapProfile", memory)?));
+        let cpu = session.api.request("stopCPUProfile", Value::Null)?;
+        profiles.push(("CPU profile", file("stopCPUProfile", cpu)?));
     }
 
     if config_file.is_none() {
@@ -1287,6 +1425,7 @@ pub fn compile(
         explanation,
         list_emitted_files: is_true(&options, "listEmittedFiles"),
         statistics,
+        profiles,
         watch_directories: config_file
             .as_deref()
             .map(|config| include_directories(config, &config_raw))
@@ -1300,21 +1439,38 @@ pub fn compile(
     })))
 }
 
-/// A compilation the API ran has no build info to write. Build info that
-/// describes the outputs it replaced, whether from an incremental
+/// A compilation the API runs has no build info to write. Build info that
+/// describes the outputs it is about to replace, whether from an incremental
 /// compilation or from `tsc -b` (which keeps build info for every project),
-/// is stale, so it goes: the next build starts over instead of trusting it.
-fn forget_build_info(session: &mut Session, options: &Map<String, Value>) {
-    let mut options = options.clone();
-    options.insert("incremental".to_string(), json!(true));
-    if let Ok(path) = session.api.request(
-        "getTsBuildInfoEmitOutputFilePath",
-        json!({ "compilerOptions": options }),
-    ) {
-        if let Some(path) = path.as_str() {
-            let _ = fs::remove_file(path);
+/// goes first, so that neither an interrupted compilation nor a later build
+/// trusts it. Each of `option_sets` names one: the config's own, which `tsc
+/// -b` uses, and the effective options, which a command line can point
+/// elsewhere (`--tsBuildInfoFile`, `--outDir`).
+fn forget_build_info(
+    session: &mut Session,
+    option_sets: &[&Map<String, Value>],
+) -> Result<(), Diagnostic> {
+    for options in option_sets {
+        let mut options = (*options).clone();
+        options.insert("incremental".to_string(), json!(true));
+        let path = session
+            .api
+            .request(
+                "getTsBuildInfoEmitOutputFilePath",
+                json!({ "compilerOptions": options }),
+            )
+            .ok()
+            .and_then(|path| path.as_str().map(str::to_string));
+        if let Some(path) = path {
+            match fs::remove_file(&path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(write_error(describe_write_error(&path, &error)));
+                }
+                _ => {}
+            }
         }
     }
+    Ok(())
 }
 
 /// What `--explainFiles` prints for the program `args` describe, from the
@@ -1464,7 +1620,7 @@ fn program_statistics(
     };
     let lines: usize = names
         .iter()
-        .filter_map(|name| fs::read(name).ok())
+        .filter_map(|name| fs::read(session.stock_name(name)).ok())
         .map(|bytes| bytes.iter().filter(|byte| **byte == b'\n').count() + 1)
         .sum();
     Ok(vec![
@@ -1502,6 +1658,11 @@ pub fn print(
     compiled: &Compiled,
     out: &mut impl Write,
 ) -> Result<(), String> {
+    let names: Vec<String> = compiled
+        .program_files
+        .iter()
+        .map(|file| session.stock_name(file))
+        .collect();
     let mut printer = Printer {
         files: &mut session.files,
         cwd: &session.cwd_text,
@@ -1517,7 +1678,7 @@ pub fn print(
             }
         }
         if compiled.list_files {
-            for file in &compiled.program_files {
+            for file in &names {
                 writeln!(out, "{file}")?;
             }
         }
@@ -1534,6 +1695,9 @@ pub fn print(
             printer.summary(&errors, out)?;
         }
         print_statistics(&compiled.statistics, out)?;
+        for (kind, file) in &compiled.profiles {
+            writeln!(out, "{kind}: {file}")?;
+        }
         out.flush()
     })();
     result.map_err(|error| error.to_string())

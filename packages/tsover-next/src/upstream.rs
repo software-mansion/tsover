@@ -855,6 +855,16 @@ pub fn stock_lib_dir(overlay: &Path) -> Option<PathBuf> {
     Path::new(compiler).parent().map(Path::to_path_buf)
 }
 
+/// The stock compiler an overlay was made from, as its marker records it:
+/// the unmodified executable, which finds its own unpatched lib files. It
+/// compiles programs that tsover has nothing to rewrite in, so that what
+/// they print and write is the stock compiler's by construction.
+pub fn stock_compiler(overlay: &Path) -> Option<PathBuf> {
+    let marker = fs::read_to_string(overlay.join(MARKER)).ok()?;
+    let compiler = PathBuf::from(marker.lines().nth(1)?);
+    compiler.is_file().then_some(compiler)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
