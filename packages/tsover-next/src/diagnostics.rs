@@ -14,10 +14,11 @@ use std::ops::Range;
 
 use crate::transform::{operators_outside_scopes, Operator, OperatorSite, Rewrite, Transformed};
 
-/// `Variable '{0}' is used before being assigned.`
-const USED_BEFORE_ASSIGNED: i64 = 2454;
-/// `Property '{0}' is used before being assigned.`
-const PROPERTY_USED_BEFORE_ASSIGNED: i64 = 2565;
+/// What the checker reports on a value that does not fit an assignment's
+/// target: TS2322 and its variants for missing properties (TS2739-TS2741),
+/// a weak type (TS2559), a type of the same name (TS2719) and
+/// `exactOptionalPropertyTypes` (TS2375, TS2412).
+const ASSIGNABILITY_ERRORS: [i64; 8] = [2322, 2375, 2412, 2559, 2719, 2739, 2740, 2741];
 /// What the rewrite puts in front of a helper a local name could shadow.
 const QUALIFIER: &str = "globalThis.";
 
@@ -749,21 +750,10 @@ pub fn rewrite(
         }
     }
 
-    // A compound assignment's target is read by a copy of it.
-    if matches!(code, USED_BEFORE_ASSIGNED | PROPERTY_USED_BEFORE_ASSIGNED) {
-        if let Some((rewrite, read)) = transformed.rewrites.iter().find_map(|rewrite| {
-            rewrite
-                .read
-                .as_ref()
-                .filter(|read| read.start <= virtual_range.start && virtual_range.end <= read.end)
-                .map(|read| (rewrite, read))
-        }) {
-            let from = rewrite.site.expression.start + (virtual_range.start - read.start);
-            return Outcome {
-                keep: Some(from..from + (virtual_range.end - virtual_range.start)),
-                added: Vec::new(),
-            };
-        }
+    if let Some(outcome) =
+        on_compound_target(transformed, &virtual_range, &(start..end), code, message)
+    {
+        return outcome;
     }
 
     let marker = find_marker(message);
@@ -813,43 +803,10 @@ pub fn rewrite(
         };
     }
 
-    // The value of a compound assignment is compared with the base type of
-    // the target as read, which the helper does; the assignment the rewrite
-    // writes compares it with the declared type. A target typed by a type
-    // parameter, or by `never`, is left to the compiler: the helpers cannot
-    // tell it from an operand that is no concrete type.
-    if code == NOT_ASSIGNABLE
-        && !message.contains("could be instantiated with")
-        && not_assignable_types(message).is_none_or(|(_, target)| target != "never")
-        && transformed.rewrites.iter().any(|rewrite| {
-            rewrite.site.compound
-                && start == rewrite.site.expression.start
-                && end <= rewrite.site.token.start
-        })
-    {
-        return Outcome::default();
-    }
-
     if code == NOT_ASSIGNABLE
         && assigns_rewritten_operator(context.original, transformed, start..end)
     {
-        if let Some((source, target)) = not_assignable_types(message) {
-            let base = widen_literal(target);
-            if base != target {
-                if fits(source, &base) {
-                    return Outcome::default();
-                }
-                return Outcome {
-                    keep: None,
-                    added: vec![Synthetic {
-                        range: start..end,
-                        severity: Severity::Error,
-                        code,
-                        message: format!("Type '{source}' is not assignable to type '{base}'."),
-                    }],
-                };
-            }
-        }
+        return compared_with_base_type(start..end, message);
     }
 
     let mut outcome = Outcome {
@@ -858,6 +815,85 @@ pub fn rewrite(
     };
     add_out_of_scope_hint(context, &(start..end), code, &mut outcome);
     outcome
+}
+
+/// What becomes of a diagnostic about a compound assignment's target, which
+/// check mode writes where it is, `t += __tsover.any`, reads in a copy (see
+/// [`Rewrite::read`]) and assigns the value to in another (see
+/// [`Rewrite::check`]).
+///
+/// Where it is, the target keeps what the checker says about reading and
+/// writing it, but not what it says about adding `any` to it: that a symbol
+/// cannot be added to (TS2469), or that the sum does not fit (as a string may
+/// not where a setter takes another type). What the operator says about the
+/// target comes from the helpers.
+///
+/// The copy the value is assigned to keeps what the checker says about the
+/// value, mapped by offset: it is the source text of the target. Anything
+/// else on a copy repeats what is reported where the target is.
+fn on_compound_target(
+    transformed: &Transformed,
+    virtual_range: &Range<u32>,
+    original: &Range<u32>,
+    code: i64,
+    message: &str,
+) -> Option<Outcome> {
+    let within =
+        |copy: &&Range<u32>| copy.start <= virtual_range.start && virtual_range.end <= copy.end;
+    transformed.rewrites.iter().find_map(|rewrite| {
+        let site = &rewrite.site;
+        if rewrite.read.as_ref().is_some_and(|copy| within(&copy)) {
+            return Some(Outcome::default());
+        }
+        if let Some(copy) = rewrite.check.as_ref().filter(within) {
+            let from = site.expression.start + (virtual_range.start - copy.start);
+            let range = from..from + (virtual_range.end - virtual_range.start);
+            return Some(if !ASSIGNABILITY_ERRORS.contains(&code) {
+                Outcome::default()
+            } else if code == NOT_ASSIGNABLE {
+                compared_with_base_type(range, message)
+            } else {
+                Outcome {
+                    keep: Some(range),
+                    added: Vec::new(),
+                }
+            });
+        }
+        let at_target = rewrite.read.is_some()
+            && original.start <= site.left.start
+            && site.left.end <= original.end
+            && original.end <= site.token.start;
+        (at_target && (code == SYMBOL_OPERAND || ASSIGNABILITY_ERRORS.contains(&code)))
+            .then(Outcome::default)
+    })
+}
+
+/// TS2322 on a value assigned to a target whose type is a literal type, where
+/// the stock checker compares the value with the base type of it (a compound
+/// assignment, `a += b`, or a compound-like one, `a = a + b`). The complaint
+/// names the base type, and goes if the value fits that.
+fn compared_with_base_type(range: Range<u32>, message: &str) -> Outcome {
+    if let Some((source, target)) = not_assignable_types(message) {
+        let base = widen_literal(target);
+        if base != target {
+            if fits(source, &base) {
+                return Outcome::default();
+            }
+            return Outcome {
+                keep: None,
+                added: vec![Synthetic {
+                    range,
+                    severity: Severity::Error,
+                    code: NOT_ASSIGNABLE,
+                    message: format!("Type '{source}' is not assignable to type '{base}'."),
+                }],
+            };
+        }
+    }
+    Outcome {
+        keep: Some(range),
+        added: Vec::new(),
+    }
 }
 
 /// The variable `target` is assigned the result of a rewritten operator,
@@ -1203,31 +1239,38 @@ mod tests {
         let context = FileContext::new("file.ts", source, Some(&transformed), false);
         // The assignment target on line `line`.
         let at = |line: usize| {
-            let start = transformed
-                .text
-                .match_indices('\n')
-                .nth(line - 1)
-                .unwrap()
-                .0 as u32
-                + 1;
+            let start = source.match_indices('\n').nth(line - 1).unwrap().0 as u32 + 1;
+            let start = transformed.map.to_virtual(start);
             start..start + 1
         };
-        // The helper compares a compound assignment's value with its target;
-        // the plain assignment the rewrite writes is not the stock checker's.
-        for message in [
-            "Type 'number' is not assignable to type '0 | 1'.",
-            "Type 'string' is not assignable to type 'number'.",
+        // Adding `any` to the target where it is says nothing of use.
+        for (code, message) in [
+            (2322, "Type 'string' is not assignable to type 'number'."),
+            (2469, "The '+' operator cannot be applied to type 'symbol'."),
         ] {
-            assert_eq!(rewrite(&context, at(1), 2322, message), Outcome::default());
+            assert_eq!(rewrite(&context, at(1), code, message), Outcome::default());
         }
-        // A target typed by a type parameter or `never` is left to the
-        // compiler.
-        for message in [
-            "Type 'number' is not assignable to type 'T'.\n  'T' could be instantiated with an arbitrary type which could be unrelated to 'number'.",
-            "Type 'number' is not assignable to type 'never'.",
-        ] {
-            assert!(rewrite(&context, at(1), 2322, message).keep.is_some());
-        }
+        // What cannot be written there can not.
+        let outcome = rewrite(
+            &context,
+            at(1),
+            2588,
+            "Cannot assign to 'i' because it is a constant.",
+        );
+        assert_eq!(outcome.keep, Some(14..15));
+        // The value is compared with what the target accepts in a copy of it.
+        let check = transformed.rewrites[0].check.clone().unwrap();
+        let message = "Type 'number' is not assignable to type 'T'.";
+        assert_eq!(
+            rewrite(&context, check.clone(), 2322, message).keep,
+            Some(14..15)
+        );
+        // Anything else said there is said where the target is too.
+        let message = "Cannot assign to 'i' because it is a constant.";
+        assert_eq!(rewrite(&context, check, 2588, message), Outcome::default());
+        let read = transformed.rewrites[0].read.clone().unwrap();
+        let message = "Variable 'i' is used before being assigned.";
+        assert_eq!(rewrite(&context, read, 2454, message), Outcome::default());
         // `let j: 0` takes `j = j * 2`...
         let outcome = rewrite(
             &context,

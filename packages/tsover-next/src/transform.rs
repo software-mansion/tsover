@@ -11,18 +11,21 @@ use std::ops::Range;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget,
-    BinaryExpression, BindingPattern, CallExpression, Directive, Expression, ExpressionStatement,
-    ForStatement, ForStatementInit, Function, LogicalExpression, MemberExpression, Program,
-    SequenceExpression, TSEnumDeclaration, TSEnumMemberName, TSSatisfiesExpression, TSType,
-    VariableDeclaration, VariableDeclarationKind,
+    AwaitExpression, BinaryExpression, BindingPattern, CallExpression, ChainElement, Directive,
+    Expression, ExpressionStatement, ForStatement, ForStatementInit, Function, IdentifierReference,
+    LogicalExpression, MemberExpression, Program, SequenceExpression, TSEnumDeclaration,
+    TSEnumMemberName, TSSatisfiesExpression, TSType, UpdateExpression, VariableDeclaration,
+    VariableDeclarationKind, YieldExpression,
 };
 use oxc_ast::AstKind;
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
+use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::operator::{AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator};
 use oxc_syntax::precedence::{GetPrecedence, Precedence};
 use oxc_syntax::scope::ScopeFlags;
+use oxc_syntax::symbol::SymbolFlags;
 
 use crate::mapping::{shift_offset, EditKind, Inverse, Segment, SpanMap};
 
@@ -130,9 +133,14 @@ pub struct Rewrite {
     pub helper: Range<u32>,
     /// Where the name of the called helper ended up in the virtual text.
     pub callee: Range<u32>,
-    /// Where the copy of a compound assignment's target that reads it ended
-    /// up in the virtual text.
+    /// Where the copy of a compound assignment's target that reads it in
+    /// check mode ended up in the virtual text. It is the source text of the
+    /// target, from the start of the expression, with line breaks and
+    /// comments blanked out.
     pub read: Option<Range<u32>>,
+    /// Where the copy of a compound assignment's target that the value is
+    /// assigned to in a function that never runs, `t = __tsover_w`, ended up.
+    pub check: Option<Range<u32>>,
     /// `entityNameToString` of the left and right operand, where they are
     /// entity names.
     pub names: [Option<String>; 2],
@@ -211,30 +219,9 @@ struct Edit {
     position: u32,
     delete: u32,
     kind: EditKind,
-    text: EditText,
+    /// The inserted text, in pieces that inserted names can be located in.
+    pieces: Vec<String>,
     sequence: u32,
-}
-
-enum EditText {
-    /// Text, and copies of marked ranges of the output written before it.
-    Pieces(Vec<Piece>),
-    /// Marks where a copied range begins in the output.
-    Mark(u32),
-    /// Marks where a copied range ends in the output.
-    MarkEnd(u32),
-}
-
-impl EditText {
-    fn text(text: impl Into<String>) -> Self {
-        EditText::Pieces(vec![Piece::Text(text.into())])
-    }
-}
-
-enum Piece {
-    Text(String),
-    /// The output between `Mark(id)` and `MarkEnd(id)`, or up to this edit
-    /// when the end is not marked.
-    Copy(u32),
 }
 
 /// A name inserted by an edit: its offset inside one piece of the edit's
@@ -261,8 +248,10 @@ struct PendingRewrite {
     callee: Inserted,
     /// The trailing member read in check mode.
     member: Option<Inserted>,
-    /// The copy of a compound assignment's target that reads it.
+    /// The copies of a compound assignment's target that read it, and that
+    /// check the value.
     read: Option<Inserted>,
+    check: Option<Inserted>,
     names: [Option<String>; 2],
     syntactic: Vec<Syntactic>,
 }
@@ -282,6 +271,19 @@ fn collect(source: &str, file_name: &str, mode: Option<Mode>) -> Option<Collecte
         // the text the user actually wrote.
         return None;
     }
+    // Check mode asks what names refer to: the rewrite reads globals that a
+    // binding of the file may shadow.
+    let scoping = (mode == Some(Mode::Check)).then(|| {
+        SemanticBuilder::new()
+            .build(&parsed.program)
+            .semantic
+            .into_scoping()
+    });
+    let declares = |name: &str| {
+        scoping
+            .as_ref()
+            .is_some_and(|scoping| scoping.symbol_names().any(|declared| declared == name))
+    };
     let mut collector = Collector {
         source,
         mode,
@@ -289,12 +291,27 @@ fn collect(source: &str, file_name: &str, mode: Option<Mode>) -> Option<Collecte
         // naming anything like them, so any mention is reason enough. At
         // run time the helpers are bound by name (see `bind`), which refuses
         // a file that declares one.
-        qualify: mode == Some(Mode::Check) && source.contains(SCAFFOLDING_PREFIX),
+        qualify: mode == Some(Mode::Check)
+            && source.contains(SCAFFOLDING_PREFIX)
+            && !declares("globalThis"),
+        sentinels: if !declares(SCAFFOLDING_PREFIX) {
+            Sentinels::Namespace
+        } else if !declares("globalThis") {
+            Sentinels::Global
+        } else {
+            Sentinels::Asserted
+        },
+        comments: parsed
+            .program
+            .comments
+            .iter()
+            .map(|comment| comment.span)
+            .collect(),
+        scoping,
         tsover_depth: 0,
         gpu_depth: 0,
         constant_depth: 0,
         sequence: 0,
-        marks: 0,
         unused: HashSet::new(),
         statements: HashSet::new(),
         syntactic: HashMap::new(),
@@ -315,12 +332,17 @@ struct Collector<'s> {
     mode: Option<Mode>,
     /// Call the helpers as `globalThis.__tsover_add`.
     qualify: bool,
+    /// How the values in the `__tsover` namespace are referred to.
+    sentinels: Sentinels,
+    /// Where the comments are.
+    comments: Vec<Span>,
+    /// What the names in the file refer to, in check mode.
+    scoping: Option<Scoping>,
     tsover_depth: u32,
     gpu_depth: u32,
     /// Inside an expression that must stay a compile-time constant.
     constant_depth: u32,
     sequence: u32,
-    marks: u32,
     /// Expressions whose value is not used, by span.
     unused: HashSet<(u32, u32)>,
     /// Expressions that start an expression statement, by start.
@@ -383,7 +405,7 @@ fn is_reference(expression: &Expression<'_>) -> bool {
 }
 
 /// `entityNameToString` of an operand, if it is an entity name expression:
-/// an identifier, or a property access chain on one.
+/// an identifier, or a property access chain on one, optional or not.
 fn entity_name(expression: &Expression<'_>) -> Option<String> {
     match expression {
         Expression::Identifier(identifier) => Some(identifier.name.to_string()),
@@ -392,6 +414,14 @@ fn entity_name(expression: &Expression<'_>) -> Option<String> {
             entity_name(&member.object)?,
             member.property.name
         )),
+        Expression::ChainExpression(chain) => match &chain.expression {
+            ChainElement::StaticMemberExpression(member) => Some(format!(
+                "{}.{}",
+                entity_name(&member.object)?,
+                member.property.name
+            )),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -493,11 +523,57 @@ fn key(span: Span) -> (u32, u32) {
     (span.start, span.end)
 }
 
-/// The text a check-mode helper call passes as an operand's second view.
-enum Twin {
-    /// A copy of the operand, annotated.
-    Copy(u32),
-    Text(&'static str),
+/// How check mode refers to the values of the `__tsover` namespace, which a
+/// binding of the file may shadow.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sentinels {
+    /// `__tsover.skip`.
+    Namespace,
+    /// `globalThis.__tsover.skip`, where the file declares `__tsover`.
+    Global,
+    /// `(0 as any as __tsover.Skip)`, where the file declares `globalThis`
+    /// too. A type is not shadowed by a value.
+    Asserted,
+}
+
+/// What a compound assignment's target holds that its copies must mind.
+#[derive(Default)]
+struct TargetContents {
+    /// An assignment or increment, which a copy would replay.
+    writes: bool,
+    /// `await`, which only an async function may hold.
+    awaits: bool,
+    /// `yield`, which no arrow function may hold.
+    yields: bool,
+}
+
+impl<'a> Visit<'a> for TargetContents {
+    fn visit_assignment_expression(&mut self, expression: &AssignmentExpression<'a>) {
+        self.writes = true;
+        walk::walk_assignment_expression(self, expression);
+    }
+
+    fn visit_update_expression(&mut self, expression: &UpdateExpression<'a>) {
+        self.writes = true;
+        walk::walk_update_expression(self, expression);
+    }
+
+    fn visit_await_expression(&mut self, expression: &AwaitExpression<'a>) {
+        self.awaits = true;
+        walk::walk_await_expression(self, expression);
+    }
+
+    fn visit_yield_expression(&mut self, expression: &YieldExpression<'a>) {
+        self.yields = true;
+        walk::walk_yield_expression(self, expression);
+    }
+}
+
+/// Bindings that the checker lets a compound assignment write: variables
+/// declared with `var` or `let`, parameters and catch clause variables.
+fn is_writable(flags: SymbolFlags) -> bool {
+    flags.intersects(SymbolFlags::Variable | SymbolFlags::CatchVariable)
+        && !flags.contains(SymbolFlags::ConstVariable)
 }
 
 /// How a compound assignment's target is evaluated once at runtime.
@@ -550,13 +626,13 @@ impl<'s> Collector<'s> {
     }
 
     /// Records an edit and returns its sequence number.
-    fn push(&mut self, position: u32, delete: u32, kind: EditKind, text: EditText) -> u32 {
+    fn push(&mut self, position: u32, delete: u32, kind: EditKind, pieces: Vec<String>) -> u32 {
         self.sequence += 1;
         self.collected.edits.push(Edit {
             position,
             delete,
             kind,
-            text,
+            pieces,
             sequence: self.sequence,
         });
         self.sequence
@@ -567,17 +643,58 @@ impl<'s> Collector<'s> {
             range.start,
             range.end - range.start,
             EditKind::Replace,
-            EditText::text(text),
+            vec![text.to_string()],
         );
     }
 
-    /// Marks `start..end` of the output so that later edits can copy it.
-    fn mark(&mut self, start: u32, end: u32) -> u32 {
-        self.marks += 1;
-        let id = self.marks;
-        self.push(start, 0, EditKind::Prefix, EditText::Mark(id));
-        self.push(end, 0, EditKind::Suffix, EditText::MarkEnd(id));
-        id
+    /// A value of the `__tsover` namespace, by name, or `any`.
+    fn sentinel(&self, name: &str) -> String {
+        match self.sentinels {
+            Sentinels::Namespace => format!("{SCAFFOLDING_PREFIX}.{name}"),
+            Sentinels::Global => format!("globalThis.{SCAFFOLDING_PREFIX}.{name}"),
+            Sentinels::Asserted => match name {
+                "skip" => format!("(0 as any as {SCAFFOLDING_PREFIX}.Skip)"),
+                "nul" => "(0 as any as null)".to_string(),
+                "undef" => "(0 as any as undefined)".to_string(),
+                _ => "(0 as any)".to_string(),
+            },
+        }
+    }
+
+    /// The source text of `start..end` on one line: comments and line
+    /// breaks become spaces, so a copy adds no line, and each offset in it
+    /// is that of the source text.
+    fn copy(&self, start: u32, end: u32) -> String {
+        let mut text = self.source[start as usize..end as usize].to_string();
+        let blank = |text: &mut String, from: usize, to: usize| {
+            let spaces = " ".repeat(to - from);
+            text.replace_range(from..to, &spaces);
+        };
+        for comment in &self.comments {
+            if comment.start < end && start < comment.end {
+                let from = comment.start.max(start) - start;
+                let to = comment.end.min(end) - start;
+                blank(&mut text, from as usize, to as usize);
+            }
+        }
+        let breaks: Vec<(usize, usize)> = text
+            .char_indices()
+            .filter(|&(_, ch)| matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+            .map(|(at, ch)| (at, at + ch.len_utf8()))
+            .collect();
+        for (from, to) in breaks {
+            blank(&mut text, from, to);
+        }
+        text
+    }
+
+    /// The symbol an identifier refers to, if check mode resolved it.
+    fn symbol_flags(&self, identifier: &IdentifierReference<'_>) -> Option<SymbolFlags> {
+        let scoping = self.scoping.as_ref()?;
+        let symbol = scoping
+            .get_reference(identifier.reference_id.get()?)
+            .symbol_id()?;
+        Some(scoping.symbol_flags(symbol))
     }
 
     /// The name a helper is called by, and where the helper's own name
@@ -655,19 +772,25 @@ impl<'s> Collector<'s> {
 
     /// The second view of an operand the check-mode helpers take: a
     /// reference annotated, or a stand-in where the operand's own type is
-    /// widened when inferred from.
-    fn twin(&mut self, operand: &Expression<'_>) -> Option<Twin> {
+    /// widened when inferred from. A copy of a reference that writes would
+    /// replay the write after the operands, so such a reference has none.
+    fn twin(&self, operand: &Expression<'_>) -> Option<String> {
         match strip_parentheses(operand) {
-            Expression::NullLiteral(_) => Some(Twin::Text("__tsover.nul")),
-            Expression::Identifier(identifier) if identifier.name == "undefined" => {
-                Some(Twin::Text("__tsover.undef"))
+            Expression::NullLiteral(_) => Some(self.sentinel("nul")),
+            Expression::Identifier(identifier)
+                if identifier.name == "undefined" && self.symbol_flags(identifier).is_none() =>
+            {
+                Some(self.sentinel("undef"))
             }
             Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::Void => {
-                Some(Twin::Text("__tsover.undef"))
+                Some(self.sentinel("undef"))
             }
             inner if is_reference(inner) => {
+                let mut contents = TargetContents::default();
+                contents.visit_expression(inner);
                 let span = operand.span();
-                Some(Twin::Copy(self.mark(span.start, span.end)))
+                (!contents.writes)
+                    .then(|| format!("{} {OPERAND_ANNOTATION}", self.copy(span.start, span.end)))
             }
             _ => None,
         }
@@ -677,44 +800,48 @@ impl<'s> Collector<'s> {
     /// call also takes the operands' second views, and the result is then
     /// read from a member named like the helper: reading a member is what
     /// makes the checker resolve operands typed by a type parameter through
-    /// their constraint (see `globals.d.ts`). Its argument says what kind of
-    /// operator expression this is.
+    /// their constraint (see `globals.d.ts`). Its first argument says what
+    /// kind of operator expression this is; `tail` holds the pieces of any
+    /// further ones. Returns where the member's name is, and the sequence
+    /// number of the edit with the index of the first piece of `tail`.
     fn close_call(
         &mut self,
         right_end: u32,
         operator: Operator,
-        twins: [Option<Twin>; 2],
+        twins: [Option<String>; 2],
         mode: u8,
-    ) -> Inserted {
+        tail: Vec<String>,
+    ) -> (Inserted, usize) {
         let mut pieces = Vec::new();
         if twins.iter().any(Option::is_some) {
             for twin in twins {
-                pieces.push(Piece::Text(" , ".to_string()));
-                match twin {
-                    Some(Twin::Copy(id)) => {
-                        pieces.push(Piece::Copy(id));
-                        pieces.push(Piece::Text(format!(" {OPERAND_ANNOTATION}")));
-                    }
-                    Some(Twin::Text(text)) => pieces.push(Piece::Text(text.to_string())),
-                    None => pieces.push(Piece::Text("__tsover.skip".to_string())),
-                }
+                pieces.push(" , ".to_string());
+                pieces.push(twin.unwrap_or_else(|| self.sentinel("skip")));
             }
         }
-        pieces.push(Piece::Text(").".to_string()));
+        pieces.push(").".to_string());
         let piece = pieces.len();
-        pieces.push(Piece::Text(operator.helper().to_string()));
+        pieces.push(operator.helper().to_string());
         // A plain binary expression needs no mode.
-        pieces.push(Piece::Text(if mode == 0 {
-            "()".to_string()
-        } else {
-            format!("({mode})")
-        }));
-        let sequence = self.push(right_end, 0, EditKind::Suffix, EditText::Pieces(pieces));
-        Inserted {
-            sequence,
-            piece,
-            offset: 0,
+        pieces.push(match (mode, tail.is_empty()) {
+            (0, true) => "()".to_string(),
+            (_, true) => format!("({mode})"),
+            (_, false) => format!("({mode}, "),
+        });
+        let first = pieces.len();
+        if !tail.is_empty() {
+            pieces.extend(tail);
+            pieces.push(")".to_string());
         }
+        let sequence = self.push(right_end, 0, EditKind::Suffix, pieces);
+        (
+            Inserted {
+                sequence,
+                piece,
+                offset: 0,
+            },
+            first,
+        )
     }
 
     fn binary(&mut self, expression: &BinaryExpression<'_>, operator: Operator) {
@@ -761,7 +888,7 @@ impl<'s> Collector<'s> {
             expression.span.start,
             0,
             EditKind::Prefix,
-            EditText::text(format!("{helper}(")),
+            vec![format!("{helper}(")],
         );
         let syntactic = self
             .syntactic
@@ -779,6 +906,7 @@ impl<'s> Collector<'s> {
             },
             member: None,
             read: None,
+            check: None,
             names: [
                 entity_name(&expression.left),
                 entity_name(&expression.right),
@@ -786,24 +914,19 @@ impl<'s> Collector<'s> {
             syntactic,
         });
 
-        let check = mode == Mode::Check;
-        let left_twin = if check {
-            self.twin(&expression.left)
-        } else {
-            None
-        };
         self.replace(token, ",");
-        if check {
-            let right_twin = self.twin(&expression.right);
-            let member = self.close_call(
+        if mode == Mode::Check {
+            let twins = [self.twin(&expression.left), self.twin(&expression.right)];
+            let (member, _) = self.close_call(
                 right.end,
                 operator,
-                [left_twin, right_twin],
+                twins,
                 if forced { 4 } else { 0 },
+                Vec::new(),
             );
             self.collected.rewrites[rewrite].member = Some(member);
         } else {
-            self.push(right.end, 0, EditKind::Suffix, EditText::text(")"));
+            self.push(right.end, 0, EditKind::Suffix, vec![")".to_string()]);
         }
     }
 
@@ -863,21 +986,21 @@ impl<'s> Collector<'s> {
             .remove(&key(expression.span))
             .into_iter()
             .collect::<Vec<_>>();
-        let rewrite = self.collected.rewrites.len();
-        let shape = if mode == Mode::Runtime {
-            self.target_shape(&expression.left)
-        } else {
-            TargetShape::Repeatable
-        };
         let (helper, callee_offset) = self.helper_name(operator);
         let mut pending = PendingRewrite {
             site,
             callee: Inserted::default(),
             member: None,
             read: None,
+            check: None,
             names: [name, entity_name(&expression.right)],
             syntactic,
         };
+        if mode == Mode::Check {
+            pending.callee.offset = callee_offset;
+            self.check_compound(expression, operator, token, &helper, pending);
+            return;
+        }
         // A call in place of a statement that starts with the target would
         // start with a parenthesis, which may continue the line before. A
         // `void` in front cannot, and keeps the statement one statement.
@@ -886,51 +1009,26 @@ impl<'s> Collector<'s> {
         } else {
             ""
         };
-        match shape {
+        match self.target_shape(&expression.left) {
             TargetShape::Repeatable => {
                 // `a += b` becomes `a = __tsover_add(a, b)`.
                 let target_end = self.after_parentheses(left.end, token.start);
-                let target = self.mark(expression.span.start, target_end);
+                let target =
+                    self.source[expression.span.start as usize..target_end as usize].to_string();
                 let sequence = self.push(
                     target_end,
                     0,
                     EditKind::Suffix,
-                    EditText::Pieces(vec![
-                        Piece::Text(" = ".to_string()),
-                        Piece::Text(format!("{helper}(")),
-                        Piece::Copy(target),
-                    ]),
+                    vec![" = ".to_string(), format!("{helper}("), target],
                 );
                 pending.callee = Inserted {
                     sequence,
                     piece: 1,
                     offset: callee_offset,
                 };
-                pending.read = Some(Inserted {
-                    sequence,
-                    piece: 2,
-                    offset: 0,
-                });
                 self.collected.rewrites.push(pending);
                 self.replace(token, ",");
-                if mode == Mode::Check {
-                    let right_twin = self.twin(&expression.right);
-                    let kind = if self.unused.contains(&key(expression.span)) {
-                        1
-                    } else {
-                        2
-                    };
-                    let forced = !self.collected.rewrites[rewrite].syntactic.is_empty();
-                    let member = self.close_call(
-                        right.end,
-                        operator,
-                        [Some(Twin::Copy(target)), right_twin],
-                        kind + if forced { 4 } else { 0 },
-                    );
-                    self.collected.rewrites[rewrite].member = Some(member);
-                } else {
-                    self.push(right.end, 0, EditKind::Suffix, EditText::text(")"));
-                }
+                self.push(right.end, 0, EditKind::Suffix, vec![")".to_string()]);
             }
             TargetShape::Property { object, property } => {
                 // `o.p += v` becomes a call that evaluates `o`, reads the
@@ -944,7 +1042,7 @@ impl<'s> Collector<'s> {
                     start,
                     object.start - start,
                     EditKind::Prefix,
-                    EditText::text(format!("{head}{helper}(__tsover_r, __tsover_v))(")),
+                    vec![format!("{head}{helper}(__tsover_r, __tsover_v))(")],
                 );
                 pending.callee = Inserted {
                     sequence,
@@ -953,7 +1051,7 @@ impl<'s> Collector<'s> {
                 };
                 self.collected.rewrites.push(pending);
                 self.replace(object.end..token.end, ")(");
-                self.push(right.end, 0, EditKind::Suffix, EditText::text(")"));
+                self.push(right.end, 0, EditKind::Suffix, vec![")".to_string()]);
             }
             TargetShape::Element { object, key } => {
                 // The key is passed in parentheses of its own: it may be a
@@ -972,7 +1070,7 @@ impl<'s> Collector<'s> {
                     start,
                     first - start,
                     EditKind::Prefix,
-                    EditText::text(format!("{head}{helper}(__tsover_r, __tsover_v))({open}")),
+                    vec![format!("{head}{helper}(__tsover_r, __tsover_v))({open}")],
                 );
                 pending.callee = Inserted {
                     sequence,
@@ -984,8 +1082,111 @@ impl<'s> Collector<'s> {
                     self.replace(object.end..key.start, ", (");
                 }
                 self.replace(key.end..token.end, "))(");
-                self.push(right.end, 0, EditKind::Suffix, EditText::text(")"));
+                self.push(right.end, 0, EditKind::Suffix, vec![")".to_string()]);
             }
+        }
+    }
+
+    /// `t += v` in check mode: `__tsover_add((t += __tsover.any, t) , v ,
+    /// <views>).__tsover_add(<mode>, (__tsover_w) => t = __tsover_w)`.
+    ///
+    /// The target stays where it is and is written there. That is where the
+    /// checker reports what is wrong with reading and writing it, and it
+    /// types the target afterwards as after any compound assignment, the base
+    /// type of what it was. Adding `any` has it report nothing else of use. A
+    /// copy then reads the target: as the checker reads a compound
+    /// assignment's target, as that base type. A second copy, in a function
+    /// that never runs, takes the value where the checker compares it with
+    /// what the target accepts itself (see `globals.d.ts`). The copies are
+    /// written out from the source text, so no operator in them is rewritten
+    /// once more.
+    fn check_compound(
+        &mut self,
+        expression: &AssignmentExpression<'_>,
+        operator: Operator,
+        token: Range<u32>,
+        helper: &str,
+        mut pending: PendingRewrite,
+    ) {
+        let start = expression.span.start;
+        let target_end = self.after_parentheses(expression.left.span().end, token.start);
+        pending.callee.sequence =
+            self.push(start, 0, EditKind::Prefix, vec![format!("{helper}((")]);
+        let forced = !pending.syntactic.is_empty();
+        let rewrite = self.collected.rewrites.len();
+        self.collected.rewrites.push(pending);
+
+        // Whatever the operator, `+=` with `any` checks nothing more. The
+        // rest is inserted on its own: no use in it is one of the source.
+        self.replace(token.clone(), "+=");
+        let target = self.copy(start, target_end);
+        let read = self.push(
+            token.end,
+            0,
+            EditKind::Suffix,
+            vec![
+                format!(" {}, ", self.sentinel("any")),
+                target.clone(),
+                ") ,".to_string(),
+            ],
+        );
+        let mut contents = TargetContents::default();
+        contents.visit_assignment_target(&expression.left);
+        let twins = [
+            (!contents.writes).then(|| format!("{target} {OPERAND_ANNOTATION}")),
+            self.twin(&expression.right),
+        ];
+        let mode = if self.unused.contains(&key(expression.span)) {
+            1
+        } else {
+            2
+        } + if forced { 4 } else { 0 }
+            + if self.checked_by_target(expression) {
+                8
+            } else {
+                0
+            };
+        // No arrow function may hold `yield`: the value goes unchecked then.
+        let tail = if contents.yields {
+            Vec::new()
+        } else {
+            let asynchronous = if contents.awaits { "async " } else { "" };
+            vec![
+                format!("{asynchronous}(__tsover_w) => "),
+                target,
+                " = __tsover_w".to_string(),
+            ]
+        };
+        let checked = !tail.is_empty();
+        let right_end = expression.right.span().end;
+        let (member, first) = self.close_call(right_end, operator, twins, mode, tail);
+        let pending = &mut self.collected.rewrites[rewrite];
+        pending.member = Some(member);
+        pending.read = Some(Inserted {
+            sequence: read,
+            piece: 1,
+            offset: 0,
+        });
+        pending.check = checked.then_some(Inserted {
+            sequence: member.sequence,
+            piece: first + 1,
+            offset: 0,
+        });
+    }
+
+    /// The checker compares a compound assignment's value with what its
+    /// target accepts, rather than with the type it reads as: the target is
+    /// a property access, whose setter may take another type, or a binding
+    /// that cannot be assigned, which it compares with nothing.
+    fn checked_by_target(&self, expression: &AssignmentExpression<'_>) -> bool {
+        let parenthesized = expression.span.start < expression.left.span().start;
+        match &expression.left {
+            AssignmentTarget::StaticMemberExpression(_)
+            | AssignmentTarget::PrivateFieldExpression(_) => !parenthesized,
+            AssignmentTarget::AssignmentTargetIdentifier(identifier) => self
+                .symbol_flags(identifier)
+                .is_some_and(|flags| !is_writable(flags)),
+            _ => false,
         }
     }
 
@@ -1261,11 +1462,10 @@ impl<'a> Visit<'a> for Collector<'a> {
 }
 
 fn kind_rank(edit: &Edit) -> u8 {
-    match (&edit.kind, &edit.text) {
-        (EditKind::Suffix, _) => 0,
-        (EditKind::Replace, _) => 1,
-        (EditKind::Prefix, EditText::Mark(_)) => 3,
-        (EditKind::Prefix, _) => 2,
+    match edit.kind {
+        EditKind::Suffix => 0,
+        EditKind::Replace => 1,
+        EditKind::Prefix => 2,
     }
 }
 
@@ -1290,7 +1490,6 @@ fn apply(source: &str, collected: Collected) -> Transformed {
 
     let mut text = String::with_capacity(source.len() + edits.len() * 16);
     let mut segments = Vec::with_capacity(edits.len());
-    let mut marks: HashMap<u32, (usize, Option<usize>)> = HashMap::new();
     let mut pieces_at: HashMap<u32, Vec<Range<u32>>> = HashMap::with_capacity(edits.len());
     let mut cursor = 0usize;
 
@@ -1299,36 +1498,13 @@ fn apply(source: &str, collected: Collected) -> Transformed {
         text.push_str(&source[cursor..position]);
         cursor = position + edit.delete as usize;
         let virtual_start = text.len();
-        match &edit.text {
-            EditText::Mark(id) => {
-                marks.insert(*id, (virtual_start, None));
-                continue;
-            }
-            EditText::MarkEnd(id) => {
-                if let Some(mark) = marks.get_mut(id) {
-                    mark.1 = Some(virtual_start);
-                }
-                continue;
-            }
-            EditText::Pieces(pieces) => {
-                let mut ranges = Vec::with_capacity(pieces.len());
-                for piece in pieces {
-                    let start = text.len();
-                    match piece {
-                        Piece::Text(inserted) => text.push_str(inserted),
-                        Piece::Copy(id) => {
-                            let (from, to) = marks
-                                .get(id)
-                                .map_or((start, start), |&(from, to)| (from, to.unwrap_or(start)));
-                            let copy = text[from..to].to_string();
-                            text.push_str(&copy);
-                        }
-                    }
-                    ranges.push(start as u32..text.len() as u32);
-                }
-                pieces_at.insert(edit.sequence, ranges);
-            }
+        let mut ranges = Vec::with_capacity(edit.pieces.len());
+        for piece in &edit.pieces {
+            let start = text.len() as u32;
+            text.push_str(piece);
+            ranges.push(start..text.len() as u32);
         }
+        pieces_at.insert(edit.sequence, ranges);
         segments.push(Segment {
             kind: edit.kind,
             original_start: edit.position,
@@ -1361,6 +1537,7 @@ fn apply(source: &str, collected: Collected) -> Transformed {
                     .map_or_else(|| callee.clone(), |member| locate(member, len)),
                 callee,
                 read: pending.read.map(piece),
+                check: pending.check.map(piece),
                 names: pending.names,
                 syntactic: pending.syntactic,
                 site: pending.site,
@@ -1451,6 +1628,10 @@ impl Transformed {
                     .read
                     .as_ref()
                     .map(|read| shift(read, &virtual_range)),
+                check: rewrite
+                    .check
+                    .as_ref()
+                    .map(|check| shift(check, &virtual_range)),
                 names: rewrite.names.clone(),
                 syntactic: rewrite
                     .syntactic
@@ -1705,11 +1886,9 @@ impl Untransformer<'_> {
 
     /// The helper call inside `__tsover_add(a, b).__tsover_add(0)`, the shape
     /// check mode writes: the result is read through a member named like the
-    /// helper, which takes what kind of operator expression it is.
+    /// helper, which takes what kind of operator expression it is, and for a
+    /// compound assignment copies of the target.
     fn result_read<'c, 'a>(&self, call: &'c CallExpression<'a>) -> Option<&'c CallExpression<'a>> {
-        if call.arguments.len() > 1 {
-            return None;
-        }
         let Expression::StaticMemberExpression(member) = &call.callee else {
             return None;
         };
@@ -1720,6 +1899,40 @@ impl Untransformer<'_> {
         (member.property.name.as_str() == operator.helper()
             && self.is_scaffold(member.property.span.start))
         .then_some(&**inner)
+    }
+
+    /// The write of the target in front of its copy, if `call` is how check
+    /// mode writes a compound assignment: its left operand is
+    /// `(t += __tsover.any, t)`.
+    fn compound_write<'c, 'a>(
+        &self,
+        call: &'c CallExpression<'a>,
+    ) -> Option<&'c AssignmentExpression<'a>> {
+        let (_, left, _) = self.helper_operands(call)?;
+        let Expression::ParenthesizedExpression(left) = left else {
+            return None;
+        };
+        let Expression::SequenceExpression(sequence) = &left.expression else {
+            return None;
+        };
+        match sequence.expressions.first() {
+            Some(Expression::AssignmentExpression(write))
+                if sequence.expressions.len() == 2
+                    && self.is_scaffold(write.right.span().start) =>
+            {
+                Some(write)
+            }
+            _ => None,
+        }
+    }
+
+    /// How tightly a rewritten operator binds.
+    fn precedence(&self, call: &CallExpression<'_>, operator: Operator) -> Precedence {
+        if self.compound_write(call).is_some() {
+            Precedence::Assign
+        } else {
+            operator.precedence()
+        }
     }
 
     /// The helper a call the rewrite made invokes.
@@ -1758,7 +1971,7 @@ impl Untransformer<'_> {
     fn binding(&self, expression: &Expression<'_>, left: bool) -> Precedence {
         match expression {
             Expression::CallExpression(call) => match self.helper_operands(call) {
-                Some((operator, _, _)) => operator.precedence(),
+                Some((operator, _, _)) => self.precedence(call, operator),
                 None => Precedence::Call,
             },
             Expression::BinaryExpression(binary) => binary.operator.precedence(),
@@ -1866,11 +2079,15 @@ impl Untransformer<'_> {
         let Some((operator, left, right)) = self.helper_operands(call) else {
             return false;
         };
+        if let Some(write) = self.compound_write(call) {
+            return self.compound_call(call, left, write, right);
+        }
         let Some(comma) = self.comma(left.span().end, right.span().start) else {
             return false;
         };
         let slot = self.context.get(&key(call.span)).copied();
-        let wrap = needs_parentheses(operator.precedence(), false, slot);
+        let precedence = self.precedence(call, operator);
+        let wrap = needs_parentheses(precedence, false, slot);
         let (open, close) = if wrap { ("(", ")") } else { ("", "") };
         let kind = |text: &str| {
             if text.is_empty() {
@@ -1880,7 +2097,6 @@ impl Untransformer<'_> {
             }
         };
         self.push(call.span.start..left.span().start, open, kind(open));
-        let precedence = operator.precedence();
         self.operand(
             left,
             Some(Slot::Operand {
@@ -1895,6 +2111,53 @@ impl Untransformer<'_> {
             right,
             Some(Slot::Operand {
                 precedence,
+                left: false,
+            }),
+            false,
+        );
+        self.push(right.span().end..call.span.end, close, EditKind::Suffix);
+        true
+    }
+
+    /// `__tsover_add((t += __tsover.any, t) , x).__tsover_add(1, ...)` is how
+    /// check mode writes `t += x`, and `t -= x` likewise: the target is where
+    /// it was, and the operator token was replaced.
+    fn compound_call(
+        &mut self,
+        call: &CallExpression<'_>,
+        left: &Expression<'_>,
+        write: &AssignmentExpression<'_>,
+        right: &Expression<'_>,
+    ) -> bool {
+        let Some(comma) = self.comma(left.span().end, right.span().start) else {
+            return false;
+        };
+        let target = write.left.span();
+        let Some(token) = self.source[target.end as usize..write.right.span().start as usize]
+            .rfind("+=")
+            .map(|at| target.end + at as u32)
+        else {
+            return false;
+        };
+        let Some((operator, _)) = self.helper(self.result_read(call).unwrap_or(call)) else {
+            return false;
+        };
+        let slot = self.context.get(&key(call.span)).copied();
+        let wrap = needs_parentheses(Precedence::Assign, false, slot);
+        let (open, close) = if wrap { ("(", ")") } else { ("", "") };
+        let kind = if wrap {
+            EditKind::Replace
+        } else {
+            EditKind::Prefix
+        };
+        self.push(call.span.start..target.start, open, kind);
+        self.visit_assignment_target(&write.left);
+        let operator_token = format!("{}=", operator.token());
+        self.push(token..comma + 1, operator_token, EditKind::Replace);
+        self.operand(
+            right,
+            Some(Slot::Operand {
+                precedence: Precedence::Assign,
                 left: false,
             }),
             false,
@@ -2094,7 +2357,7 @@ mod tests {
         );
         assert_eq!(
             check("'use tsover';\nthis.p.v **= 2;"),
-            "'use tsover';\nthis.p.v = __tsover_pow(this.p.v , 2 , this.p.v satisfies unknown , __tsover.skip).__tsover_pow(1);"
+            "'use tsover';\n__tsover_pow((this.p.v += __tsover.any, this.p.v) , 2 , this.p.v satisfies unknown , __tsover.skip).__tsover_pow(9, (__tsover_w) => this.p.v = __tsover_w);"
         );
     }
 
@@ -2116,14 +2379,33 @@ mod tests {
                 "x = __tsover_sub(void 0 , a.b , __tsover.undef , a.b satisfies unknown).__tsover_sub();",
             ),
             ("x = f() % g();", "x = __tsover_mod(f() , g()).__tsover_mod();"),
-            // A compound assignment, its value unused and used.
+            // A compound assignment, its value unused and used. The target
+            // is written where it is, and copies read it and take the value.
             (
-                "a += b;",
-                "a = __tsover_add(a , b , a satisfies unknown , b satisfies unknown).__tsover_add(1);",
+                "let a; a += b;",
+                "let a; __tsover_add((a += __tsover.any, a) , b , a satisfies unknown , b satisfies unknown).__tsover_add(1, (__tsover_w) => a = __tsover_w);",
             ),
             (
                 "y = (a -= b);",
-                "y = (a = __tsover_sub(a , b , a satisfies unknown , b satisfies unknown).__tsover_sub(2));",
+                "y = (__tsover_sub((a += __tsover.any, a) , b , a satisfies unknown , b satisfies unknown).__tsover_sub(2, (__tsover_w) => a = __tsover_w));",
+            ),
+            // A binding that cannot be written, and a target that writes.
+            (
+                "const c = 1; c *= 2;",
+                "const c = 1; __tsover_mul((c += __tsover.any, c) , 2 , c satisfies unknown , __tsover.skip).__tsover_mul(9, (__tsover_w) => c = __tsover_w);",
+            ),
+            (
+                "a[i++] /* i */ += 2;",
+                "__tsover_add((a[i++] /* i */ += __tsover.any, a[i++]) , 2).__tsover_add(1, (__tsover_w) => a[i++] = __tsover_w);",
+            ),
+            (
+                "async function g() { (a[await k]\n) -= 1; }",
+                "async function g() { __tsover_sub(((a[await k]\n) += __tsover.any, (a[await k] )) , 1 , (a[await k] ) satisfies unknown , __tsover.skip).__tsover_sub(1, async (__tsover_w) => (a[await k] ) = __tsover_w); }",
+            ),
+            // A shadowed `undefined` is no literal.
+            (
+                "function u(undefined: any) { return undefined + null; }",
+                "function u(undefined: any) { return __tsover_add(undefined , null , undefined satisfies unknown , __tsover.nul).__tsover_add(); }",
             ),
             // The checker reports on the syntax around the operator.
             (
@@ -2136,6 +2418,15 @@ mod tests {
             (
                 "function g(__tsover_add: number) { return a + 1; }",
                 "function g(__tsover_add: number) { return globalThis.__tsover_add(a , 1 , a satisfies unknown , __tsover.skip).__tsover_add(); }",
+            ),
+            // Nor do locals named `__tsover` and `globalThis` hide the namespace.
+            (
+                "const __tsover = {}; function g(globalThis: {}) { return a + 1; }",
+                "const __tsover = {}; function g(globalThis: {}) { return __tsover_add(a , 1 , a satisfies unknown , (0 as any as __tsover.Skip)).__tsover_add(); }",
+            ),
+            (
+                "const __tsover = {}; x = a + 1;",
+                "const __tsover = {}; x = globalThis.__tsover_add(a , 1 , a satisfies unknown , globalThis.__tsover.skip).__tsover_add();",
             ),
         ] {
             assert_eq!(

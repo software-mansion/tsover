@@ -69,12 +69,11 @@ fn compound_assignments_type_like_the_stock_checker() {
         "parity-compound",
         &declaring(""),
         &[
-            // A compound assignment reads its target first. (The stock
-            // checker also takes `x` for unassigned after it, which the
-            // assignment the rewrite writes does not.)
+            // A compound assignment reads its target first, and leaves it
+            // unassigned.
             Case {
                 name: "unassigned",
-                source: "export function f() { let x: number; x += 1; }",
+                source: "export function f() { let x: number; x += 1; return x; }",
             },
             // The value is compared with the target as narrowed, and the
             // target takes the value's type afterwards.
@@ -114,7 +113,75 @@ fn compound_assignments_type_like_the_stock_checker() {
                 name: "after",
                 source: "export function f(n: number | undefined) { let m = n ?? 0; m += 1; const k = m; return k; }",
             },
+            // A literal type widens afterwards, whatever the value.
+            Case {
+                name: "widened",
+                source: "export function f(x: 1 | 2) { x += 1; return x; }\n\
+                         export function g(x: 1 | 2) { x += 1; const k: 1 | 2 = x; return k; }",
+            },
+            // The value has the operator's type; the target keeps its own.
+            Case {
+                name: "value",
+                source: "export function f(n: number | string) { const r = n += ''; return [n, r] as const; }\n\
+                         export function g(n: number | string) { void (n += ''); return n; }",
+            },
+            // A setter takes the value, whatever the getter returns.
+            Case {
+                name: "setter",
+                source: "export function f(o: { get v(): number; set v(x: string) }) { o.v += 1; }\n\
+                         export function g(o: { get v(): number; set v(x: string) }) { o.v += 's'; }",
+            },
+            // A target that cannot be written takes no value.
+            Case {
+                name: "unwritable",
+                source: "export function f() { const x = 1; x += 's'; }\n\
+                         export function g(o: { readonly r: number }) { o.r -= 1; o.r += 's'; }",
+            },
+            // A key that writes is evaluated once: no copy replays the write.
+            Case {
+                name: "replayed",
+                source: "export function f(x: string | number, a: number[]) { a[x = 1] + (x = 'a'); return x.toFixed(); }\n\
+                         export function g(x: string | number, a: number[]) { a[x = 1] + (x = 'a'); return x; }\n\
+                         export function h(x: string | number, a: number[]) { a[x = 1] += (x = 'a', 1); return x; }",
+            },
+            // A parameter named `undefined` is no literal.
+            Case {
+                name: "shadowed",
+                source: "export function f(undefined: any) { return undefined + 1; }",
+            },
+            // An optional chain names its operand.
+            Case {
+                name: "chained",
+                source: "export function f(x?: { v: number }) { return x?.v + 1; }",
+            },
         ],
+    );
+}
+
+#[test]
+fn compound_targets_keep_their_reads_apart() {
+    // An assertion on the target goes for the read in the expression only.
+    same_as_stock(
+        "parity-compound-reads",
+        &declaring(r#", "exactOptionalPropertyTypes": true, "noUncheckedIndexedAccess": true"#),
+        &[Case {
+            name: "asserted",
+            source: "export function f(o: { v?: number }) { o.v! += 1; return o.v.toFixed(); }\n\
+                     export function g(a: number[]) { a[0]! += 1; return a[0].toFixed(); }",
+        }],
+    );
+}
+
+#[test]
+fn bindings_the_rewrite_reads_through_may_be_shadowed() {
+    // `__tsover` and `globalThis` of the user's own, both unused.
+    same_as_stock(
+        "parity-shadowed",
+        &declaring(r#", "noUnusedLocals": true, "noUnusedParameters": true"#),
+        &[Case {
+            name: "both",
+            source: "const __tsover = {};\nexport function f(globalThis: {}, n: number) { return n + 1; }",
+        }],
     );
 }
 
