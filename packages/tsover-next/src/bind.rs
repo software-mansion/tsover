@@ -73,43 +73,6 @@ const OPERATORS: [Operator; 6] = [
     Operator::Mod,
 ];
 
-/// Adds to `transformed`, the runtime-mode rewrite of `original` (the file
-/// `file`), the binding of every helper it calls, imported from `module`
-/// (normally `"tsover-runtime"`). Returns it with its text, span map and
-/// rewrites updated, so it can be used exactly like the rewrite was: handed
-/// to the compiler or a bundler, and used to map positions and source maps
-/// back to `original`.
-///
-/// The binding is an `import` or a `require` by the file's module kind,
-/// decided the way bundlers and Node decide it: a `.mts`/`.mjs` or
-/// `.cts`/`.cjs` extension first; then the file's own syntax as it is once
-/// its types are stripped (see [`syntax_kind`]); then `assumed`, what the caller
-/// knows about how the file will be loaded (a bundler that treats every file
-/// as an ES module says so here); then the `"type"` of the nearest
-/// `package.json`; and otherwise an ES module.
-///
-/// Fails, with a message for the user, when the file declares a name of a
-/// helper it calls: the rewritten call would reach the file's own binding,
-/// or the two bindings would clash. A file that already imports a helper
-/// from `module` under its own name keeps that import, and is not given a
-/// second one.
-pub fn bind_runtime(
-    original: &str,
-    file: &str,
-    transformed: Transformed,
-    module: &str,
-    assumed: Option<ModuleKind>,
-) -> Result<Transformed, String> {
-    bind_runtime_with(
-        original,
-        file,
-        transformed,
-        module,
-        assumed,
-        Stripping::Erases,
-    )
-}
-
 /// What the tool that strips a file's types makes of a file whose `import`
 /// and `export` declarations are all type-only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,9 +84,28 @@ pub enum Stripping {
     KeepsModule,
 }
 
-/// [`bind_runtime`] for a file whose types are stripped by a tool that
-/// treats type-only module syntax as `stripping` says.
-pub fn bind_runtime_with(
+/// Adds to `transformed`, the runtime-mode rewrite of `original` (the file
+/// `file`), the binding of every helper it calls, imported from `module`
+/// (normally `"tsover-runtime"`). Returns it with its text, span map and
+/// rewrites updated, so it can be used exactly like the rewrite was: handed
+/// to the compiler or a bundler, and used to map positions and source maps
+/// back to `original`.
+///
+/// The binding is an `import` or a `require` by the file's module kind,
+/// decided the way bundlers and Node decide it: a `.mts`/`.mjs` or
+/// `.cts`/`.cjs` extension first; then the file's own syntax as it is once
+/// its types are stripped the way `stripping` says (see [`syntax_kind`]);
+/// then `assumed`, what the caller
+/// knows about how the file will be loaded (a bundler that treats every file
+/// as an ES module says so here); then the `"type"` of the nearest
+/// `package.json`; and otherwise an ES module.
+///
+/// Fails, with a message for the user, when the file declares a name of a
+/// helper it calls: the rewritten call would reach the file's own binding,
+/// or the two bindings would clash. A file that already imports a helper
+/// from `module` under its own name keeps that import, and is not given a
+/// second one.
+pub fn bind_runtime(
     original: &str,
     file: &str,
     transformed: Transformed,
@@ -624,7 +606,14 @@ mod tests {
     /// The rewrite of `code`, bound.
     fn bound(file: &str, code: &str, assumed: Option<ModuleKind>) -> Result<String, String> {
         let transformed = transform(code, file, Mode::Runtime).expect("something to rewrite");
-        let result = bind_runtime(code, file, transformed, RUNTIME_MODULE, assumed)?;
+        let result = bind_runtime(
+            code,
+            file,
+            transformed,
+            RUNTIME_MODULE,
+            assumed,
+            Stripping::Erases,
+        )?;
         assert!(result.map.describes(code, &result.text), "{}", result.text);
         Ok(result.text)
     }
@@ -802,7 +791,7 @@ mod tests {
         let bound = |code: &str, stripping| {
             let transformed = transform(code, "/a.ts", Mode::Runtime).unwrap();
             let assumed = Some(ModuleKind::Esm);
-            bind_runtime_with(
+            bind_runtime(
                 code,
                 "/a.ts",
                 transformed,
@@ -961,7 +950,15 @@ mod tests {
     fn rewrites_still_point_at_their_calls() {
         let code = "'use tsover';x+y;";
         let transformed = transform(code, "/a.ts", Mode::Runtime).unwrap();
-        let result = bind_runtime(code, "/a.ts", transformed, RUNTIME_MODULE, None).unwrap();
+        let result = bind_runtime(
+            code,
+            "/a.ts",
+            transformed,
+            RUNTIME_MODULE,
+            None,
+            Stripping::Erases,
+        )
+        .unwrap();
         let callee = &result.rewrites[0].callee;
         assert_eq!(
             &result.text[callee.start as usize..callee.end as usize],

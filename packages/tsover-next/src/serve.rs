@@ -197,15 +197,15 @@ pub fn handle(request: &Value) -> Value {
         }
         Outcome::Rewritten(rewritten) => {
             let rewritten = match runtime {
-                Some(module) => match bind::bind_runtime_with(
-                    code, &name, rewritten, module, assumed, stripping,
-                ) {
-                    Ok(bound) => bound,
-                    Err(error) => {
-                        answer.insert("error".into(), error.into());
-                        return Value::Object(answer);
+                Some(module) => {
+                    match bind::bind_runtime(code, &name, rewritten, module, assumed, stripping) {
+                        Ok(bound) => bound,
+                        Err(error) => {
+                            answer.insert("error".into(), error.into());
+                            return Value::Object(answer);
+                        }
                     }
-                },
+                }
                 None => rewritten,
             };
             let map = source_map(file, code, &rewritten.text, &rewritten.map);
