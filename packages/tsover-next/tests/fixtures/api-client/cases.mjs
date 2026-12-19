@@ -125,7 +125,9 @@ const PLAIN = "'use tsover'; export const sum = 1 + 2; export const after = 42;\
 function scrub(value) {
   const json = JSON.stringify(value);
   const forward = cwd.split(path.sep).join('/');
-  return JSON.parse(json.split(JSON.stringify(cwd).slice(1, -1)).join('<dir>').split(forward).join('<dir>'));
+  return JSON.parse(
+    json.split(JSON.stringify(cwd).slice(1, -1)).join('<dir>').split(forward).join('<dir>'),
+  );
 }
 
 /** How many requests the server has answered. */
@@ -592,7 +594,12 @@ const cases = {
       },
       {
         text: PLAIN,
-        options: { declaration: true, isolatedDeclarations: true, sourceMap: true, inlineSources: true },
+        options: {
+          declaration: true,
+          isolatedDeclarations: true,
+          sourceMap: true,
+          inlineSources: true,
+        },
         api: { fs: callbacks({ writeFile: (name, text) => void (writes[name] = text) }) },
       },
     );
@@ -605,13 +612,18 @@ const cases = {
         const options = { module: 'nodenext', moduleResolution: 'nodenext' };
         const both = await api.createSnapshot({
           openProjects: [config, second],
-          ...layer({ ...files, [second]: JSON.stringify({ extends: './tsconfig.json', compilerOptions: options }) }),
+          ...layer({
+            ...files,
+            [second]: JSON.stringify({ extends: './tsconfig.json', compilerOptions: options }),
+          }),
         });
         const seen = [];
         for (const { program, checker } of both.getProjects()) {
           const sourceFile = await program.getSourceFile(file);
           const symbol = await checker.getSymbolAtPosition(file, PLAIN.indexOf('after'));
-          const declaration = await attempt(async () => (await symbol.declarations[0].resolve({ program })).pos);
+          const declaration = await attempt(
+            async () => (await symbol.declarations[0].resolve({ program })).pos,
+          );
           seen.push({
             node: sourceFile.nodeId,
             type: await attempt(async () =>
@@ -647,7 +659,10 @@ const cases = {
           seen.push([
             label,
             await attempt(async () => (await program.getSourceFile(id))?.text === PLAIN),
-            await attempt(async () => (await checker.getSymbolAtPosition(id, PLAIN.indexOf('after')))?.name ?? null),
+            await attempt(
+              async () =>
+                (await checker.getSymbolAtPosition(id, PLAIN.indexOf('after')))?.name ?? null,
+            ),
           ]);
         }
         return seen;
@@ -714,7 +729,7 @@ const cases = {
   async between() {
     const text = "'use tsover'; export const sum = 1 + /* c */ 2;\nexport const n = 3 ** 2 * 4;\n";
     return run(
-      async (snapshot, { program, checker }) => {
+      async (snapshot, { checker }) => {
         const positions = Array.from({ length: text.length }, (_, i) => i);
         const types = await checker.getTypeAtPosition(file, positions);
         const symbols = await checker.getSymbolAtPosition(file, positions);
@@ -744,9 +759,16 @@ const cases = {
     return run(
       async (snapshot) => {
         const seen = {};
-        for (const [label, bytes] of [['utf16le', little], ['utf16be', big], ['utf8bom', bom]]) {
+        for (const [label, bytes] of [
+          ['utf16le', little],
+          ['utf16be', big],
+          ['utf8bom', bom],
+        ]) {
           fs.writeFileSync(file, bytes);
-          const next = await snapshot.update({ fileNotifications: { changed: [file] }, ensurePrograms: true });
+          const next = await snapshot.update({
+            fileNotifications: { changed: [file] },
+            ensurePrograms: true,
+          });
           seen[label] = await sum(next.getProjects()[0]);
         }
         return seen;
@@ -763,7 +785,9 @@ const cases = {
         const list = [node.left, node.operatorToken, node.right];
         return {
           types: await attempt(async () =>
-            Promise.all((await checker.getTypeAtLocation(list)).map((type) => typeText(checker, type))),
+            Promise.all(
+              (await checker.getTypeAtLocation(list)).map((type) => typeText(checker, type)),
+            ),
           ),
           symbols: await attempt(async () =>
             (await checker.getSymbolAtLocation(list)).map((symbol) => symbol?.name ?? null),
@@ -788,7 +812,10 @@ const cases = {
       );
       counts[count] = await run(
         async (snapshot, project, api) => {
-          const next = await snapshot.update({ ...layer({ [file]: `${PLAIN}//x\n` }), ensurePrograms: true });
+          const next = await snapshot.update({
+            ...layer({ [file]: `${PLAIN}//x\n` }),
+            ensurePrograms: true,
+          });
           const before = await requestCount(api);
           await next.getProjects()[0].checker.getSymbolAtPosition(file, PLAIN.indexOf('after'));
           return (await requestCount(api)) - before;
@@ -804,7 +831,10 @@ const cases = {
     const text = 'export const __tsoverUser = 42;\n__ts';
     return run(
       async (snapshot, project) => {
-        const completions = await project.languageService.getCompletionsAtPosition(file, text.length);
+        const completions = await project.languageService.getCompletionsAtPosition(
+          file,
+          text.length,
+        );
         const scope = await project.checker.getSymbolsInScope(
           { document: file, position: text.length },
           SymbolFlags.Value,
@@ -830,9 +860,9 @@ const cases = {
         const global = all.find((node) => textOf(node) === 'globalThis');
         const type = await checker.getTypeAtLocation(global);
         const symbol = await checker.resolveName('globalThis', SymbolFlags.Value);
-        const names = [];
+        const asked = [];
         for (const name of ['__tsover_add', '__tsover', '__tsover__enabled', 'Array']) {
-          names.push([
+          asked.push([
             name,
             (await checker.resolveName(name, 0xffffffff))?.name ?? null,
             await checker.isValidPropertyAccess(access, name),
@@ -841,7 +871,7 @@ const cases = {
           ]);
         }
         return {
-          names,
+          names: asked,
           exports: (await checker.getExportsOfModule(symbol)).map((s) => s.name).filter(isHelper),
           properties: (await checker.getPropertiesOfType(type)).map((s) => s.name).filter(isHelper),
         };
@@ -855,7 +885,7 @@ const cases = {
   async 'helpers-walk'() {
     const programs = [
       "export function add<T>(a: T, b: T) { 'use tsover'; const s = a + b; return s; }\n" +
-        "export const n = add(1, 2); let x = 1; x += 2; export const m = 2 ** 3 % 4;\n",
+        'export const n = add(1, 2); let x = 1; x += 2; export const m = 2 ** 3 % 4;\n',
       `${V}export function g<T extends V>(a: T, b: V) { 'use tsover'; let c = a + b; c += a; return [c, b + 1]; }\n`,
     ];
     const leaks = [];
@@ -871,7 +901,8 @@ const cases = {
             const type = await attempt(() => checker.getTypeAtLocation(node));
             if (type && !type.error) {
               await attempt(() => checker.typeToString(type));
-              for (const signature of (await attempt(() => checker.getSignaturesOfType(type, 0))) ?? [])
+              for (const signature of (await attempt(() => checker.getSignaturesOfType(type, 0))) ??
+                [])
                 await attempt(() => checker.signatureToString(signature));
             }
             const symbol = await attempt(() => checker.getSymbolAtLocation(node));
@@ -881,7 +912,8 @@ const cases = {
               if (own && !own.error) await attempt(() => checker.typeToString(own));
             }
             const contextual = await attempt(() => checker.getContextualType(node));
-            if (contextual && !contextual.error) await attempt(() => checker.typeToString(contextual));
+            if (contextual && !contextual.error)
+              await attempt(() => checker.typeToString(contextual));
           }
           const positions = Array.from({ length: text.length }, (_, i) => i);
           for (const type of await checker.getTypeAtPosition(file, positions))
@@ -910,7 +942,10 @@ const cases = {
     const combining = path.join(cwd, 'i̇.ts');
     return run(
       async (snapshot) => {
-        const next = await snapshot.update({ ...layer({ [combining]: `${PLAIN} ` }), ensurePrograms: true });
+        const next = await snapshot.update({
+          ...layer({ [combining]: `${PLAIN} ` }),
+          ensurePrograms: true,
+        });
         return (await next.getProjects()[0].program.getSourceFile(dotted))?.text === PLAIN;
       },
       { text: PLAIN, more: { [dotted]: PLAIN } },
@@ -921,7 +956,9 @@ const cases = {
   async 'lib-paths'() {
     return run(async (snapshot, project) => {
       const { program, checker } = project;
-      const libs = (await program.getSourceFileNames()).filter((name) => /lib\.[^/\\]*\.d\.ts$/.test(name));
+      const libs = (await program.getSourceFileNames()).filter((name) =>
+        /lib\.[^/\\]*\.d\.ts$/.test(name),
+      );
       const es5 = libs.find((name) => name.endsWith('lib.es5.d.ts'));
       const array = await checker.resolveName('Array', SymbolFlags.Value);
       const declaration = await array.declarations[0].resolve(project);
