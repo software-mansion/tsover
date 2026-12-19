@@ -31,6 +31,11 @@
 //! `bindAs`, with the same values, decides it whatever the file says, for
 //! code that is written out as it is, as esbuild does without bundling.
 //!
+//! `keepTargets`, also optional, is `true` for code whose compiler tells
+//! what changed by the assignments it sees, as Svelte's does: a compound
+//! assignment's target stays an assignment's target, written as it was (see
+//! [`transform::Options::keep_targets`]).
+//!
 //! `typeOnlyEsm`, also optional, is `true` when the bundler's TypeScript
 //! transform keeps a file whose `import` and `export` declarations are all
 //! type-only an ES module, as Rolldown's does: then those declarations make
@@ -258,7 +263,11 @@ pub fn handle(request: &Value) -> Value {
     if let Some(warning) = ineffective_scope(&compiled, &name, first_line) {
         answer.insert("warning".into(), warning.into());
     }
-    match transform::try_transform(&compiled, &name, Mode::Runtime) {
+    let options = transform::Options {
+        keep_targets: request.get("keepTargets").and_then(Value::as_bool) == Some(true),
+        ..transform::Options::default()
+    };
+    match transform::try_transform_with(&compiled, &name, Mode::Runtime, &options) {
         Outcome::Unchanged => {}
         Outcome::Unparseable => {
             answer.insert(
@@ -920,6 +929,20 @@ mod tests {
         };
         assert!(typed(false).contains("= require("));
         assert!(typed(true).contains(IMPORT_ADD));
+    }
+
+    #[test]
+    fn keep_targets_keeps_a_compound_assignments_target() {
+        let code = "'use tsover';\ndata.stats.count += 2;\n";
+        let ask = |keep: bool| {
+            handle(&json!({ "id": 1, "file": "/src/a.ts", "code": code, "keepTargets": keep }))
+                ["code"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert!(ask(true).contains("data.stats.count = __tsover_add(data.stats.count , 2)"));
+        assert!(ask(false).contains("__tsover_o"));
     }
 
     #[test]

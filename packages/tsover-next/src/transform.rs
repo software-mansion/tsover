@@ -193,6 +193,15 @@ pub struct Options {
     /// [`crate::builtins`] for how to find the ones the builtin operator
     /// applies to.
     pub native: HashSet<u32>,
+    /// Runtime mode: keep a compound assignment's target an assignment's
+    /// target, written as it was, where it is a chain of members of a
+    /// variable or of `this`. A compiler that follows assignments to tell
+    /// what changed, as Svelte's does, then still sees which variable
+    /// changed. `data.stats.count += 2` becomes `data.stats.count =
+    /// __tsover_add(data.stats.count, 2)`, which reads the objects on the
+    /// way twice; a key that may not read the same twice (`data[next()]`)
+    /// is evaluated once and passed in, and the target is written with it.
+    pub keep_targets: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -490,6 +499,7 @@ fn collect(
         javascript: is_javascript(file_name),
         probes: options.outside && mode == Some(Mode::Check),
         native: options.native.clone(),
+        keep_targets: options.keep_targets && mode == Some(Mode::Runtime),
         sentinels: if !declares(SCAFFOLDING_PREFIX) {
             Sentinels::Namespace
         } else if !declares("globalThis") {
@@ -640,6 +650,8 @@ struct Collector<'s> {
     probes: bool,
     /// Operators to leave as they are (see [`Options::native`]).
     native: HashSet<u32>,
+    /// See [`Options::keep_targets`].
+    keep_targets: bool,
     /// Where the comments are.
     comments: Vec<Span>,
     /// Some comment may be a `@ts-expect-error` or `@ts-ignore` directive.
@@ -991,6 +1003,44 @@ enum TargetShape {
         object: Option<Range<u32>>,
         key: Range<u32>,
     },
+    /// A chain of members of a variable or `this` whose `keys` may not read
+    /// the same twice (see [`Options::keep_targets`]): `target` is the
+    /// chain with each of them named `__tsover_k0`, `__tsover_k1`, ...
+    Kept {
+        target: String,
+        keys: Vec<Range<u32>>,
+    },
+}
+
+/// A key that reads the same however often it is evaluated: a name, a
+/// literal, or operators of those that no overload or rewrite stands for.
+/// The target is written out again as it is in the source, so a key with an
+/// operator the scope rewrites would read differently in the copy.
+fn is_repeatable_key(key: &Expression<'_>) -> bool {
+    match strip_outer(key) {
+        Expression::Identifier(_)
+        | Expression::ThisExpression(_)
+        | Expression::NumericLiteral(_)
+        | Expression::StringLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_) => true,
+        Expression::TemplateLiteral(template) => template.expressions.is_empty(),
+        Expression::UnaryExpression(unary) => {
+            unary.operator != UnaryOperator::Delete && is_repeatable_key(&unary.argument)
+        }
+        Expression::BinaryExpression(binary) => {
+            Operator::from_binary(binary.operator).is_none()
+                && is_repeatable_key(&binary.left)
+                && is_repeatable_key(&binary.right)
+        }
+        Expression::ConditionalExpression(conditional) => {
+            is_repeatable_key(&conditional.test)
+                && is_repeatable_key(&conditional.consequent)
+                && is_repeatable_key(&conditional.alternate)
+        }
+        _ => false,
+    }
 }
 
 /// The member a compound assignment's target names under parentheses and
@@ -2151,7 +2201,12 @@ impl<'s> Collector<'s> {
         } else {
             ""
         };
-        match self.target_shape(&expression.left) {
+        let shape = self
+            .keep_targets
+            .then(|| self.kept_target(&expression.left))
+            .flatten()
+            .unwrap_or_else(|| self.target_shape(&expression.left));
+        match shape {
             TargetShape::Repeatable => {
                 // `a += b` becomes `a = __tsover_add(a, b)`.
                 let target_end = self.after_parentheses(left.end, token.start);
@@ -2226,7 +2281,71 @@ impl<'s> Collector<'s> {
                 pending.end = Some(self.close_runtime(right.end));
                 self.collected.rewrites.push(pending);
             }
+            TargetShape::Kept { target, keys } => {
+                // `o[f()].p += v` becomes `((__tsover_k0, __tsover_r =
+                // o[__tsover_k0].p) => (__tsover_v) => o[__tsover_k0].p =
+                // __tsover_add(__tsover_r, __tsover_v))((f()))(v)`: the keys
+                // are evaluated once, each in parentheses of its own, as it
+                // may be a comma expression.
+                let params: Vec<String> =
+                    (0..keys.len()).map(|n| format!("__tsover_k{n}")).collect();
+                let head = format!(
+                    "{guard}(({}, __tsover_r = {target}) => (__tsover_v) => {target} = ",
+                    params.join(", ")
+                );
+                let start = expression.span.start;
+                let sequence = self.push(
+                    start,
+                    keys[0].start - start,
+                    EditKind::Prefix,
+                    vec![format!("{head}{helper}(__tsover_r, __tsover_v))((")],
+                );
+                pending.callee = Inserted {
+                    sequence,
+                    piece: 0,
+                    offset: head.len() as u32 + callee_offset,
+                };
+                for pair in keys.windows(2) {
+                    self.replace(pair[0].end..pair[1].start, "), (");
+                }
+                self.replace(keys[keys.len() - 1].end..token.end, "))(");
+                pending.end = Some(self.close_runtime(right.end));
+                self.collected.rewrites.push(pending);
+            }
         }
+    }
+
+    /// The shape of a compound assignment's target under
+    /// [`Options::keep_targets`]: `None` for one that is no chain of
+    /// members of a variable or `this`, which no compiler follows anyway.
+    fn kept_target(&self, target: &AssignmentTarget<'_>) -> Option<TargetShape> {
+        let mut member = target_member(target)?;
+        let mut keys = Vec::new();
+        loop {
+            if let MemberExpression::ComputedMemberExpression(computed) = member {
+                if !is_repeatable_key(&computed.expression) {
+                    keys.push(span_range(&computed.expression));
+                }
+            }
+            match strip_outer(member.object()) {
+                Expression::Identifier(_) | Expression::ThisExpression(_) => break,
+                object => member = object.as_member_expression()?,
+            }
+        }
+        if keys.is_empty() {
+            return Some(TargetShape::Repeatable);
+        }
+        keys.reverse();
+        let span = target_member(target)?.span();
+        let mut text = String::new();
+        let mut at = span.start;
+        for (n, key) in keys.iter().enumerate() {
+            text.push_str(&self.source[at as usize..key.start as usize]);
+            text.push_str(&format!("__tsover_k{n}"));
+            at = key.end;
+        }
+        text.push_str(&self.source[at as usize..span.end as usize]);
+        Some(TargetShape::Kept { target: text, keys })
     }
 
     /// `t += v` in check mode: `__tsover_add((t += __tsover.any, t) , v ,
@@ -3002,10 +3121,15 @@ pub enum Outcome {
 ///
 /// Runtime mode adds no type annotations, so it rewrites JavaScript files too.
 pub fn try_transform(source: &str, file_name: &str, mode: Mode) -> Outcome {
+    try_transform_with(source, file_name, mode, &Options::default())
+}
+
+/// [`try_transform`] with [`Options`].
+pub fn try_transform_with(source: &str, file_name: &str, mode: Mode, options: &Options) -> Outcome {
     if !may_contain_scope(source) || !is_supported_file(file_name) {
         return Outcome::Unchanged;
     }
-    match collect(source, file_name, Some(mode), &Options::default()) {
+    match collect(source, file_name, Some(mode), options) {
         None => Outcome::Unparseable,
         Some(collected) if collected.edits.is_empty() => Outcome::Unchanged,
         Some(collected) => Outcome::Rewritten(apply(source, collected)),
@@ -4441,6 +4565,68 @@ mod tests {
             runtime("'use tsover';\nx = a\u{a0}+\u{feff}b;"),
             "'use tsover';\nx = __tsover_add(a\u{a0},\u{feff}b);"
         );
+    }
+
+    /// Svelte tells what changed by the assignments to each variable, so a
+    /// target it can follow stays one: written out again where its keys
+    /// read the same twice, and written with the keys passed in otherwise.
+    #[test]
+    fn kept_targets_stay_assignment_targets() {
+        let options = Options {
+            keep_targets: true,
+            ..Options::default()
+        };
+        let kept = |source: &str| {
+            transform_with(source, "file.ts", Mode::Runtime, &options)
+                .unwrap()
+                .text
+        };
+        let cases = [
+            (
+                "data.stats.count += 2;",
+                "data.stats.count = __tsover_add(data.stats.count , 2);",
+            ),
+            (
+                "$store.a.b -= 1;",
+                "$store.a.b = __tsover_sub($store.a.b , 1);",
+            ),
+            (
+                "this.list[0]['n'] *= k;",
+                "this.list[0]['n'] = __tsover_mul(this.list[0]['n'] , k);",
+            ),
+            (
+                "(data!.rows[i] as any).v += 2;",
+                "(data!.rows[i] as any).v = __tsover_add((data!.rows[i] as any).v , 2);",
+            ),
+            (
+                "data[data.length - 1] += 2;",
+                "void ((__tsover_k0, __tsover_r = data[__tsover_k0]) => (__tsover_v) => data[__tsover_k0] = __tsover_add(__tsover_r, __tsover_v))((__tsover_sub(data.length , 1)))( 2);",
+            ),
+            (
+                "rows[next()].cells[j++].v += x;",
+                "void ((__tsover_k0, __tsover_k1, __tsover_r = rows[__tsover_k0].cells[__tsover_k1].v) => (__tsover_v) => rows[__tsover_k0].cells[__tsover_k1].v = __tsover_add(__tsover_r, __tsover_v))((next()), (j++))( x);",
+            ),
+            // A key with an operator the scope rewrites is evaluated once,
+            // as rewritten.
+            (
+                "m[a + b].v += 1;",
+                "void ((__tsover_k0, __tsover_r = m[__tsover_k0].v) => (__tsover_v) => m[__tsover_k0].v = __tsover_add(__tsover_r, __tsover_v))((__tsover_add(a , b)))( 1);",
+            ),
+            // No variable is written: as without the option.
+            (
+                "f().x += 1;",
+                "void ((__tsover_o, __tsover_r = __tsover_o.x) => (__tsover_v) => __tsover_o.x = __tsover_add(__tsover_r, __tsover_v))(f())( 1);",
+            ),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(
+                kept(&format!("'use tsover';\n{source}")),
+                format!("'use tsover';\n{expected}"),
+                "{source}"
+            );
+        }
+        // Without the option, a chain is evaluated once.
+        assert!(runtime("'use tsover';\ndata.stats.count += 2;").contains("__tsover_o"));
     }
 
     #[test]

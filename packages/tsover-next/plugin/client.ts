@@ -75,6 +75,12 @@ export interface Request {
    * they make the file an ES module, where by default they say nothing.
    */
   typeOnlyEsm?: boolean;
+  /**
+   * Whether a compound assignment's target stays an assignment's target,
+   * written as it was, for a compiler that tells what changed by the
+   * assignments it sees (Svelte's).
+   */
+  keepTargets?: boolean;
 }
 
 /**

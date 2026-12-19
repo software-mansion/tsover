@@ -147,9 +147,9 @@ ${awaits ? 'await Promise.resolve();\n' : ''}const sum = props.a + props.b;
 
 /**
  * A Svelte component in TypeScript or JavaScript, and what renders it; with
- * attributes of its instance script.
+ * attributes of its instance script, and markup in front of it.
  */
-function svelteFiles(lang, attributes = '') {
+function svelteFiles(lang, attributes = '', before = '') {
   const type = (text) => (lang === 'ts' ? text : '');
   return {
     'main.ts': `import { render } from 'svelte/server';
@@ -172,7 +172,7 @@ export function plain(seven${type(': number')}) {
 }
 </script>
 
-<script${type(' lang="ts"')}${attributes}>
+${before}<script${type(' lang="ts"')}${attributes}>
 'use tsover';
 let { a, b } = $props();
 const sum = $derived(a + b);
@@ -218,6 +218,12 @@ ${code}
 });
 
 const vecSum = 'new Vec(1, 2) + new Vec(3, 4)';
+
+/** `files` with the line of `main.ts` that imports `Widget` replaced. */
+const importedAs = (files, line) => ({
+  ...files,
+  'main.ts': files['main.ts'].replace(/^import Widget(?:, \{ \w+ \})? from .*$/m, line),
+});
 
 /** A sum of plain numbers, shown as a `Vec` would be. */
 const numberSum = 'const one = 1;\nconst sum = { x: one + 3, y: one + 5 };\n';
@@ -281,6 +287,23 @@ const result = { plain: __tsover_add(seven, 2), overloaded: [sum.x, sum.y] };
 ${print}
 `;
 
+/** Two entries that share a CommonJS dependency, for esbuild to split. */
+const splitFiles = {
+  'main.ts': importLibrary('./lib.cts'),
+  'other.ts': importLibrary('./lib.cts'),
+  'lib.cts': library(cjsLibrary),
+};
+
+/** An esbuild plugin that leaves every bare import out of the bundle. */
+function bareExternal() {
+  return {
+    name: 'bare-external',
+    setup(build) {
+      build.onResolve({ filter: /^[^./]/ }, (args) => ({ path: args.path, external: true }));
+    },
+  };
+}
+
 /** Vue's plugins: plugin-vue, and vue-loader for webpack and Rspack. */
 const vuePlugins = {
   vite: async () => [(await load('@vitejs/plugin-vue')).default()],
@@ -309,7 +332,8 @@ const moduleWrites = ['cast', 'non-null', 'paren', 'template-key', 'key', 'assig
 /**
  * Each program: its kinds (a directory in a package of the given module
  * type, its files, its entry, the output `format` if not the package's,
- * esbuild options of its own, and options for tsover's esbuild plugin),
+ * esbuild options of its own, esbuild plugins to run before tsover's, more
+ * entries for esbuild, and options for tsover's esbuild plugin),
  * which bundlers build which kinds (`ssr` after a kind is Vite's SSR build
  * of it), Vite options of its own, plugins of its own, what it prints, where
  * its source map must lead, and the substrings tsover's warnings must have,
@@ -441,8 +465,9 @@ ${print}
     },
     expected,
   },
-  // A file that tests for CommonJS, however it spells the test, is not
-  // CommonJS: the module runs as an ES module, where there is no `require`.
+  // A file that tests for CommonJS, however it spells the test, or that
+  // reads `module.hot`, is not CommonJS: the module runs as an ES module,
+  // where there is no `require`.
   guard: {
     kinds: {
       esm: {
@@ -472,11 +497,20 @@ ${print}
         type: 'module',
         files: { 'main.ts': guarded("try {\n  require('node:path');\n} catch {}") },
       },
+      // webpack's and Vite's hot module API, which ES modules have too.
+      hot: {
+        type: 'module',
+        files: {
+          'main.ts': guarded(
+            "if (typeof window !== 'undefined' && module.hot) module.hot.accept();",
+          ),
+        },
+      },
     },
     builds: {
-      vite: ['esm ssr', 'paren ssr', 'exports ssr', 'umd ssr', 'try ssr'],
-      rollup: ['esm', 'paren', 'exports', 'umd', 'try'],
-      webpack: ['esm', 'paren', 'exports', 'umd', 'try'],
+      vite: ['esm ssr', 'paren ssr', 'exports ssr', 'umd ssr', 'try ssr', 'hot ssr'],
+      rollup: ['esm', 'paren', 'exports', 'umd', 'try', 'hot'],
+      webpack: ['esm', 'paren', 'exports', 'umd', 'try', 'hot'],
     },
     // As when it is installed from the registry rather than linked.
     vite: { ssr: { external: ['tsover-runtime'] } },
@@ -553,6 +587,42 @@ ${print}
         format: 'esm',
         esbuild: { bundle: false },
       },
+      // The runtime left out by `packages`, or by a plugin before tsover's
+      // that leaves out every bare import, in one bundle or split across
+      // two entries; and CommonJS output after such a plugin.
+      packages: {
+        type: 'module',
+        files: { 'main.ts': importLibrary('./lib.cts'), 'lib.cts': library(cjsLibrary) },
+        format: 'esm',
+        esbuild: { packages: 'external' },
+      },
+      'bare-first': {
+        type: 'module',
+        files: { 'main.ts': importLibrary('./lib.cts'), 'lib.cts': library(cjsLibrary) },
+        format: 'esm',
+        before: () => [bareExternal()],
+      },
+      split: {
+        type: 'module',
+        files: splitFiles,
+        format: 'esm',
+        esbuild: { external: ['tsover-runtime'], splitting: true },
+        entries: ['other.ts'],
+      },
+      'bare-first-split': {
+        type: 'module',
+        files: splitFiles,
+        format: 'esm',
+        esbuild: { splitting: true },
+        entries: ['other.ts'],
+        before: () => [bareExternal()],
+      },
+      'bare-first-cjs': {
+        type: 'module',
+        files: { 'main.ts': importLibrary('./lib.cts'), 'lib.cts': library(cjsLibrary) },
+        format: 'cjs',
+        before: () => [bareExternal()],
+      },
     },
     builds: {
       esbuild: [
@@ -564,6 +634,11 @@ ${print}
         'cjs',
         'commonjs-package',
         'unbundled',
+        'packages',
+        'bare-first',
+        'split',
+        'bare-first-split',
+        'bare-first-cjs',
       ],
     },
     expected,
@@ -693,6 +768,42 @@ ${print}
   // macros, which go to the component's options. They are rewritten in the
   // component's source, where they are in the directive's scope. And a
   // directive behind another, before a top-level `await`.
+  // A component imported with a query of the project's own, as
+  // `import.meta.glob` adds one, is the component all the same. The first
+  // two in JavaScript, which plugin-vue compiles into the component.
+  'vue-query': {
+    kinds: {
+      glob: {
+        type: 'module',
+        files: importedAs(
+          vueSetup({ lang: 'js', code: `const sum = ${vecSum};` }),
+          "const [Widget] = Object.values(import.meta.glob('./*.vue', { eager: true, import: 'default', query: '?page' }));",
+        ),
+      },
+      direct: {
+        type: 'module',
+        files: importedAs(
+          vueSetup({ lang: 'js', code: `const sum = ${vecSum};` }),
+          "import Widget from './Widget.vue?page';",
+        ),
+      },
+      // A prop default, which only a rewrite of the source takes in.
+      'destructure-default': {
+        type: 'module',
+        files: importedAs(
+          vueSetup({ code: `const { sum = ${vecSum} } = defineProps<{ sum?: object }>();` }),
+          "import Widget from './Widget.vue?page';",
+        ),
+      },
+    },
+    builds: {
+      vite: ['glob ssr', 'direct ssr', 'destructure-default ssr'],
+      webpack: ['direct', 'destructure-default'],
+      rspack: ['direct', 'destructure-default'],
+    },
+    plugins: vuePlugins,
+    expected: { overloaded: [4, 6] },
+  },
   'vue-macros': {
     kinds: {
       'destructure-default': {
@@ -833,9 +944,28 @@ ${print}
         type: 'module',
         files: svelteFiles('ts', " generics='T extends () => number'"),
       },
+      // Markup that shows a `<script>` tag as text, which the render then
+      // leaves out.
+      markup: {
+        type: 'module',
+        files: (({ 'main.ts': main, ...files }) => ({
+          ...files,
+          'main.ts': main.replace(
+            'body.replace(',
+            "body.replace(/<code>.*?<\\/code>/g, '').replace(",
+          ),
+        }))(svelteFiles('ts', '', "<code>{'<script>'}</code>\n")),
+      },
+      query: {
+        type: 'module',
+        files: importedAs(
+          svelteFiles('ts'),
+          "import Widget, { plain } from './Widget.svelte?page';",
+        ),
+      },
     },
     builds: {
-      vite: ['ts ssr', 'js ssr', 'generic ssr', 'generic-arrow ssr'],
+      vite: ['ts ssr', 'js ssr', 'generic ssr', 'generic-arrow ssr', 'markup ssr', 'query ssr'],
     },
     plugins: { vite: async () => [(await load('@sveltejs/vite-plugin-svelte')).svelte()] },
     expected,
@@ -1147,23 +1277,33 @@ const bundlers = {
     async build(program, kind, _ssr, dir) {
       const esbuild = require('esbuild');
       const cjs = isCommonJs(program, kind);
-      const file = join(dir, cjs ? 'bundle.cjs' : 'bundle.mjs');
+      const own = programs[program].kinds[kind];
+      const extension = cjs ? '.cjs' : '.mjs';
+      // Split, each entry is a file of the output directory, by its name.
+      const file = join(dir, own.esbuild?.splitting ? `main${extension}` : `bundle${extension}`);
+      const output = own.esbuild?.splitting
+        ? { outdir: dir, entryNames: '[name]', outExtension: { '.js': extension } }
+        : { outfile: file };
       // esbuild has no transform step, so no plugin can run before or after
-      // tsover on the same module.
+      // tsover on the same module; one before it may resolve what it imports.
       const result = await esbuild.build({
-        entryPoints: [entry(program, kind)],
+        entryPoints: [
+          entry(program, kind),
+          ...(own.entries ?? []).map((name) => join(kindDir(program, kind), name)),
+        ],
         bundle: true,
         platform: 'node',
         format: cjs ? 'cjs' : 'esm',
         minify: true,
         sourcemap: Boolean(programs[program].sourceMap),
-        outfile: file,
+        ...output,
         logLevel: 'silent',
         plugins: [
-          plugin('esbuild')(programs[program].kinds[kind].tsover),
+          ...(own.before?.() ?? []),
+          plugin('esbuild')(own.tsover),
           ...(programs[program].plugins?.esbuild?.() ?? []),
         ],
-        ...programs[program].kinds[kind].esbuild,
+        ...own.esbuild,
       });
       const warnings = result.warnings
         .filter((warning) => warning.pluginName === 'tsover')

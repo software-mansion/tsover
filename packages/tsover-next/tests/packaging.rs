@@ -911,7 +911,17 @@ fn vite_rewrites_component_scripts_or_warns_of_them() {
         &dir,
         "components.mjs",
         r#"import { readFileSync } from 'node:fs';
-import { SourceMap } from 'node:module';
+import nodeModule, { SourceMap } from 'node:module';
+// Svelte is this package's dev dependency, which the project would find:
+// without it, the plugin reads a component's markup itself.
+nodeModule.registerHooks?.({
+  resolve(specifier, context, next) {
+    if (specifier === 'svelte/compiler') {
+      throw Object.assign(new Error(`Cannot find module '${specifier}'`), { code: 'MODULE_NOT_FOUND' });
+    }
+    return next(specifier, context);
+  },
+});
 const { default: vite } = await import('tsover/plugin/vite');
 const cwd = process.cwd();
 const transformed = async (id, code) => {
@@ -925,6 +935,10 @@ const transformed = async (id, code) => {
 const vue = readFileSync('src/Widget.vue', 'utf8');
 const results = {
   svelte: await transformed(cwd + '/src/C.svelte', "<script lang=\"ts\">\n'use tsover';\nlet n = a + b;\n</script>"),
+  // Without Svelte installed, its markup is read past what shows a
+  // `<script>` as text; where it cannot be read to its end, that is said.
+  svelteMarkup: await transformed(cwd + '/src/C.svelte', "<code>{'<script>'}</code>\n<p title=\"<script>\">{`${'}'}`}</p>\n<script>\n'use tsover';\nlet n = a + b;\n</script>"),
+  svelteUnread: await transformed(cwd + '/src/C.svelte', "<p>{'<script>}</p>\n<script>\n'use tsover';\nlet n = a + b;\n</script>"),
   astro: await transformed(cwd + '/src/A.astro', "---\n'use tsover';\nconst n = a + b;\n---\n<p>{n}</p>"),
   astroScript: await transformed(cwd + '/src/A.astro', "---\nconst n = 1;\n---\n<script>\n'use tsover';\nx = a + b;\n</script>"),
   vue: await transformed(cwd + '/src/Widget.vue', vue),
@@ -997,10 +1011,11 @@ process.exit(0);
         );
     };
     warning("astro", "frontmatter");
+    warning("svelteUnread", "did not read to the end");
     for quiet in ["astroScript", "none"] {
         assert_eq!(report[quiet], serde_json::json!([]), "{quiet}");
     }
-    for rewritten in ["svelte", "vue", "vueWithoutLang"] {
+    for rewritten in ["svelte", "svelteMarkup", "vue", "vueWithoutLang"] {
         assert_eq!(report[rewritten], "rewritten", "{rewritten}: {report}");
     }
     assert_eq!(report["excluded"], "excluded");
@@ -1142,16 +1157,19 @@ fn bundled_output_runs_under_every_bundler() {
             "guard: vite exports ssr",
             "guard: vite umd ssr",
             "guard: vite try ssr",
+            "guard: vite hot ssr",
             "guard: rollup esm",
             "guard: rollup paren",
             "guard: rollup exports",
             "guard: rollup umd",
             "guard: rollup try",
+            "guard: rollup hot",
             "guard: webpack esm",
             "guard: webpack paren",
             "guard: webpack exports",
             "guard: webpack umd",
             "guard: webpack try",
+            "guard: webpack hot",
             "esm-output: esbuild plain",
             "esm-output: esbuild classic-jsx",
             "esm-output: esbuild automatic-jsx",
@@ -1160,6 +1178,11 @@ fn bundled_output_runs_under_every_bundler() {
             "esm-output: esbuild cjs",
             "esm-output: esbuild commonjs-package",
             "esm-output: esbuild unbundled",
+            "esm-output: esbuild packages",
+            "esm-output: esbuild bare-first",
+            "esm-output: esbuild split",
+            "esm-output: esbuild bare-first-split",
+            "esm-output: esbuild bare-first-cjs",
             "legacy: vite esm",
             "legacy: rollup esm",
             "legacy: rolldown esm",
@@ -1202,6 +1225,13 @@ fn bundled_output_runs_under_every_bundler() {
             "vue: rspack ts",
             "vue: rspack ts-await",
             "vue: rspack js",
+            "vue-query: vite glob ssr",
+            "vue-query: vite direct ssr",
+            "vue-query: vite destructure-default ssr",
+            "vue-query: webpack direct",
+            "vue-query: webpack destructure-default",
+            "vue-query: rspack direct",
+            "vue-query: rspack destructure-default",
             "vue-macros: vite destructure-default ssr",
             "vue-macros: vite with-defaults ssr",
             "vue-macros: vite runtime-default ssr",
@@ -1246,6 +1276,8 @@ fn bundled_output_runs_under_every_bundler() {
             "svelte: vite js ssr",
             "svelte: vite generic ssr",
             "svelte: vite generic-arrow ssr",
+            "svelte: vite markup ssr",
+            "svelte: vite query ssr",
             "differential: vue vite ssr build",
             "differential: vue vite client build",
             "differential: vue vite ssr dev",

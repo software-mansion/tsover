@@ -17,7 +17,7 @@ import {
   type SourceMap,
 } from './client.ts';
 import { beneath, compose, soleContent } from './compose.ts';
-import { type ScriptBlock, svelteScripts } from './svelte.ts';
+import { type ScriptBlock, type SvelteParse, svelteParser, svelteScripts } from './svelte.ts';
 import { sourceScripts, type VueParse, vueParser } from './vue.ts';
 import type { LoaderOptions } from './loader.ts';
 import type {
@@ -141,7 +141,7 @@ interface Rewritten {
  */
 type Loading = Pick<
   Request,
-  'moduleKind' | 'bindAs' | 'typeOnlyEsm' | 'lang' | 'block' | 'bound' | 'runtime'
+  'moduleKind' | 'bindAs' | 'typeOnlyEsm' | 'lang' | 'block' | 'bound' | 'runtime' | 'keepTargets'
 >;
 
 /** What every bundler's adapter shares. */
@@ -383,13 +383,23 @@ const factory: UnpluginFactory<TsOverPluginOptions | undefined> = (
 };
 
 /**
- * Whether a module id is a component file itself, as a framework's plugin
- * compiles it (`Widget.vue`), rather than one of its blocks
- * (`Widget.vue?vue&type=style&index=0&lang.css`).
+ * Whether a module id is a component, as a framework's plugin compiles it:
+ * the file (`Widget.vue`), with any query of the project's own
+ * (`Widget.vue?page`, as `import.meta.glob` adds), but not one of the
+ * framework's requests of its blocks (`Widget.vue?vue&type=style&index=0`,
+ * `Widget.svelte?svelte&type=style`) nor of the file as text or an asset
+ * (`?raw`, `?url`), which plugin-vue and vite-plugin-svelte do not compile.
  */
 function isComponent(id: string): boolean {
-  return /\.(vue|svelte|astro)$/.test(id);
+  if (!/\.(vue|svelte|astro)$/.test(fileOf(id))) {
+    return false;
+  }
+  const query = new URLSearchParams(/\?([^#]*)/.exec(id)?.[1] ?? '');
+  return !notComponents.some((name) => query.has(name));
 }
+
+/** Query parameters of a component's id that ask for something else of it. */
+const notComponents = ['vue', 'svelte', 'astro', 'raw', 'url', 'inline', 'direct'];
 
 /**
  * Rewrites the scripts of a component that its framework's plugin compiles
@@ -401,6 +411,7 @@ function isComponent(id: string): boolean {
  */
 function components(rewrite: Core['rewrite'], root: string) {
   let parseVue: VueParse | undefined | null = null;
+  let parseSvelte: SvelteParse | undefined | null = null;
   // Every script these frameworks compile is an ES module.
   const loading: Loading = { moduleKind: 'esm' };
   return async (
@@ -415,6 +426,9 @@ function components(rewrite: Core['rewrite'], root: string) {
     const unseen = (reason: string) =>
       warn(`[tsover] ${id}: its 'use tsover' scope is not rewritten: ${reason}`);
     let blocks: ScriptBlock[];
+    // Svelte tells what changed by the assignments to each variable, so an
+    // assignment's target has to stay the user's own expression.
+    const keepTargets = file.endsWith('.svelte');
     if (file.endsWith('.vue')) {
       parseVue ??= vueParser(root);
       if (!parseVue) {
@@ -423,7 +437,16 @@ function components(rewrite: Core['rewrite'], root: string) {
       }
       blocks = sourceScripts(parseVue(code, { filename: file }).descriptor);
     } else if (file.endsWith('.svelte')) {
-      blocks = svelteScripts(code);
+      parseSvelte ??= svelteParser(root);
+      const scripts = svelteScripts(code, parseSvelte);
+      if (scripts.unsure) {
+        unseen(
+          parseSvelte
+            ? 'Svelte cannot parse it, and its markup did not read to the end, so a script after that may be missed.'
+            : 'its markup did not read to the end, so a script after that may be missed. Install svelte, whose svelte/compiler reads components as Svelte does.',
+        );
+      }
+      blocks = scripts.blocks;
     } else {
       const frontmatter = /^\s*---([\s\S]*?)---/.exec(code)?.[1] ?? '';
       if (frontmatter.includes('use tsover')) {
@@ -455,6 +478,7 @@ function components(rewrite: Core['rewrite'], root: string) {
         lang: block.lang,
         block: [start, end] as [number, number],
         bound: [...bound],
+        keepTargets,
       };
       const result = await rewrite(sent, id, request, warn);
       if (result) {
@@ -557,26 +581,17 @@ function esbuildAdapter(options: TsOverPluginOptions = {}): EsbuildPlugin {
     setup(build: EsbuildBuild) {
       const { transformInclude, rewrite, close } = core(options);
       const loading = esbuildLoading(build.initialOptions);
-      if (loading.runtime === esbuildRuntime) {
-        // The helpers of a module that `require`s them, as an ES module of
-        // its own, whose import of the runtime esbuild writes as an import.
-        build.onResolve({ filter: /^tsover:runtime$/ }, (args) => ({
-          path: args.resolveDir,
-          namespace: esbuildRuntime,
-        }));
-        build.onLoad({ filter: /.*/, namespace: esbuildRuntime }, (args) => ({
-          contents: `export { ${helperNames.join(', ')} } from ${JSON.stringify(runtime)};\n`,
-          loader: 'js',
-          resolveDir: args.path,
-        }));
-      }
       build.onLoad({ filter: /.*/, namespace: 'file' }, async (args) => {
         if (args.suffix || !transformInclude(args.path)) {
           return undefined;
         }
         const code = await readFile(args.path, 'utf8');
         const warnings: Array<{ text: string }> = [];
-        const result = await rewrite(code, args.path, loading, (text) => warnings.push({ text }));
+        const bridged =
+          loading.runtime === esbuildRuntime
+            ? { ...loading, runtime: bridgeFrom(args.path) }
+            : loading;
+        const result = await rewrite(code, args.path, bridged, (text) => warnings.push({ text }));
         if (!result) {
           // Contents left unset: the next plugin, or esbuild, loads it.
           return warnings.length > 0 ? { warnings } : undefined;
@@ -608,11 +623,24 @@ const esbuildLoaders: Record<string, string> = {
   '.jsx': 'jsx',
 };
 
-/** The helpers the runtime exports. */
-const helperNames = ['add', 'sub', 'mul', 'div', 'pow', 'mod'].map((name) => `__tsover_${name}`);
+/**
+ * Stands for ./runtime.ts, where esbuild's ES module bundles take the
+ * helpers from: see below and {@link bridgeFrom}.
+ */
+const esbuildRuntime = 'tsover/plugin/runtime';
 
-/** Where esbuild's ES module bundles take the helpers from: see below. */
-const esbuildRuntime = 'tsover:runtime';
+/**
+ * How the module `file` imports ./runtime.ts, as built: by a relative path,
+ * which no plugin that takes bare imports for packages (and leaves them
+ * out) claims, so that esbuild bundles it whatever plugins come first.
+ */
+function bridgeFrom(file: string): string {
+  const manifest = createRequire(import.meta.url).resolve('tsover/package.json');
+  const bridge = join(dirname(manifest), 'dist', 'plugin', 'runtime.mjs');
+  const path = relative(dirname(file), bridge).replaceAll('\\', '/');
+  // On another drive there is no relative path.
+  return isAbsolute(path) || path.startsWith('.') ? path : `./${path}`;
+}
 
 /**
  * How esbuild loads the modules it builds with `options`. Bundling, it takes
@@ -647,10 +675,6 @@ interface EsbuildBuild {
     bundle?: boolean;
     platform?: string;
   };
-  onResolve(
-    options: { filter: RegExp },
-    callback: (args: { resolveDir: string }) => { path: string; namespace: string },
-  ): void;
   onLoad(
     options: { filter: RegExp; namespace?: string },
     callback: (args: {
