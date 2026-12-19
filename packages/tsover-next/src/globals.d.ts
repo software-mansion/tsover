@@ -967,7 +967,8 @@ declare namespace __tsover {
    * looked up on the view), or generic (`G`: overloads are looked up on its
    * constraint, see `GenericLeft`). The overloads are tried in that order,
    * left before right. Two operands of the very same type parameter only
-   * ever pair up member by member.
+   * ever pair up member by member, whichever of them has a second view (an
+   * asserted operand, `x!` or `x as T`, has none).
    */
   interface Helper<O extends Op> {
     <L extends Operand, R extends Operand, LT = Skip, RT = Skip>(
@@ -1000,6 +1001,12 @@ declare namespace __tsover {
       lt: LT & Concrete<LT>,
       rt: unknown,
     ): SameCompute<O, L, LT>;
+    <L, R, RT extends Operand>(
+      lhs: L & NoInfer<R>,
+      rhs: R & NoInfer<L>,
+      lt: unknown,
+      rt: RT & Concrete<RT>,
+    ): SameCompute<O, L, RT>;
     <L, R, LT extends Operand, RT extends Operand>(
       lhs: L,
       rhs: R,

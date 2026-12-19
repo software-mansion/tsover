@@ -469,6 +469,19 @@ fn overloads_resolve_like_the_fork() {
                 "export declare function g(a: V | number): any;",
             ],
         },
+        // An asserted operand of the same type parameter pairs up all the same.
+        Recorded {
+            case: Case {
+                name: "asserted",
+                source: "export function f<T extends V | number>(x: T) { return x! + x; }\nexport function g<T extends V | number>(x: T) { return (x as T) + x; }\nexport function h<T extends V | number>(x: T) { return x + x!; }",
+            },
+            diagnostics: &[],
+            declarations: &[
+                "export declare function f<T extends V | number>(x: T): number | V;",
+                "export declare function g<T extends V | number>(x: T): number | V;",
+                "export declare function h<T extends V | number>(x: T): number | V;",
+            ],
+        },
         // An overload whose result is `unknown` still resolves the pair.
         Recorded {
             case: Case {
@@ -582,7 +595,7 @@ fn overloads_resolve_like_the_fork() {
     let sources: Vec<String> = recorded
         .iter()
         .map(|recorded| {
-            let prelude = if matches!(recorded.case.name, "same" | "defaults" | "targets") {
+            let prelude = if matches!(recorded.case.name, "same" | "asserted" | "defaults" | "targets") {
                 PLUS_V
             } else if recorded.case.source.contains("interface W")
                 || recorded.case.source.contains("interface C0")
