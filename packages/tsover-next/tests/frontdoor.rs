@@ -769,7 +769,11 @@ fn a_program_that_needed_tsover_is_decided_as_it_is_now() {
         fs::write(directory.join("a.ts"), PLAIN_SUM).unwrap();
         assert_eq!(run(), plain, "{args:?}");
         assert_eq!(run(), plain, "{args:?}");
-        assert_eq!(remembered(&cache), ["tsover plain program 2"], "{args:?}");
+        let firsts = remembered(&cache);
+        assert!(
+            firsts.len() == 1 && firsts[0].starts_with("tsover plain program"),
+            "{args:?}: {firsts:?}"
+        );
         assert_eq!(run(), plain, "{args:?}");
         fs::write(directory.join("a.ts"), SCOPED_SUM).unwrap();
         assert_eq!(run(), scoped, "{args:?}");
@@ -916,5 +920,50 @@ fn an_edit_with_its_time_put_back_is_decided_again() {
                 assert_ne!(run.code, 0, "{name}");
             }
         }
+    }
+}
+
+/// The second run of a plain program is answered from what the first
+/// remembered, though the first created the output directory after the
+/// compiler listed the project's.
+#[test]
+fn a_plain_program_is_remembered_from_its_first_run() {
+    for args in [&["-p", "."][..], &["-b"]] {
+        let name = format!("frontdoor-first-run{}", args[0]);
+        let cache = scratch(&format!("{name}-cache"));
+        let directory = project(
+            &name,
+            &[
+                ("tsconfig.json", &options_with(r#", "incremental": true"#)),
+                ("a.ts", PLAIN_SUM),
+            ],
+        );
+        let entry = || {
+            let entries: Vec<PathBuf> = fs::read_dir(cache.join("plain-programs"))
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.path())
+                .collect();
+            assert_eq!(entries.len(), 1, "{name}");
+            (
+                read(&entries[0]),
+                fs::metadata(&entries[0]).unwrap().modified().unwrap(),
+            )
+        };
+        let run = || {
+            let output = std::process::Command::new(BINARY)
+                .arg("tsc")
+                .args(args)
+                .current_dir(&directory)
+                .env("TSOVER_CACHE_DIR", &cache)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{name}: {output:?}");
+        };
+        run();
+        assert!(directory.join("out/a.js").is_file(), "{name}");
+        let first = entry();
+        run();
+        assert_eq!(entry(), first, "{name}: decided again");
     }
 }

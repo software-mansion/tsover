@@ -203,7 +203,7 @@ pub struct Evidence {
 }
 
 /// The first line of what [`Known`] remembers, which changes with its form.
-const KNOWN_HEADER: &str = "tsover plain program 2";
+const KNOWN_HEADER: &str = "tsover plain program 3";
 
 /// All [`Known`] holds for a command line whose program needed tsover.
 const NEEDED: &str = "tsover needed program 1";
@@ -241,9 +241,9 @@ impl Plain {
     /// Whether every look the finding rests on still sees what it saw: what
     /// a run that waited for other writers checks before it writes.
     pub fn still_holds(&self) -> bool {
-        self.rests_on
-            .iter()
-            .all(|((method, path), then)| seen(method, Path::new(path)) == *then)
+        self.rests_on.iter().all(|((method, path), then)| {
+            without_outputs(method, path, seen(method, Path::new(path)), &self.written) == *then
+        })
     }
 }
 
@@ -255,7 +255,10 @@ impl From<&Evidence> for Plain {
             written: evidence.written.clone(),
             rests_on: lookups
                 .filter(|((_, path), _)| !is_build_info(path))
-                .map(|(lookup, then)| (lookup.clone(), then.clone()))
+                .map(|((method, path), then)| {
+                    let then = without_outputs(method, path, then.clone(), &evidence.written);
+                    ((method.clone(), path.clone()), then)
+                })
                 .collect(),
         }
     }
@@ -287,17 +290,23 @@ impl Known {
             return None;
         }
         let mut plain = Plain::default();
+        let mut looks = Vec::new();
         for line in lines {
             let mut fields = line.splitn(3, '\t');
             match (fields.next()?, fields.next()?, fields.next()) {
                 ("lock", path, None) => plain.locks.push(PathBuf::from(path)),
                 ("out", path, None) => plain.written.push(PathBuf::from(path)),
-                (method, then, Some(path)) if seen(method, Path::new(path)) == then => {
-                    let lookup = (method.to_string(), path.to_string());
-                    plain.rests_on.push((lookup, then.to_string()));
-                }
+                (method, then, Some(path)) => looks.push((method, then, path)),
                 _ => return None,
             }
+        }
+        for (method, then, path) in looks {
+            let now = without_outputs(method, path, seen(method, Path::new(path)), &plain.written);
+            if now != then {
+                return None;
+            }
+            let lookup = (method.to_string(), path.to_string());
+            plain.rests_on.push((lookup, then.to_string()));
         }
         Some(plain)
     }
@@ -341,8 +350,10 @@ impl Known {
         }
         let lookups = lookups.iter().filter(|((_, path), _)| !is_build_info(path));
         for ((method, path), then) in lookups {
-            let now = seen(method, Path::new(path));
-            if now != *then {
+            let written = &evidence.written;
+            let then = without_outputs(method, path, then.clone(), written);
+            let now = without_outputs(method, path, seen(method, Path::new(path)), written);
+            if now != then {
                 return;
             }
             text.push_str(&format!("{method}\t{now}\t{path}\n"));
@@ -406,7 +417,7 @@ fn listing(directory: &Path) -> String {
     let Ok(entries) = fs::read_dir(directory) else {
         return "-".to_string();
     };
-    let mut names: Vec<(String, bool)> = entries
+    let (count, sum) = entries
         .flatten()
         .map(|entry| {
             // The kind the directory read gave, with links followed.
@@ -414,13 +425,55 @@ fn listing(directory: &Path) -> String {
                 Ok(kind) if !kind.is_symlink() => kind.is_dir(),
                 _ => entry.path().is_dir(),
             };
-            (entry.file_name().to_string_lossy().into_owned(), is_dir)
+            entry_hash(&entry.file_name().to_string_lossy(), is_dir)
         })
+        .fold((0u64, 0u64), |(count, sum), hash| {
+            (count + 1, sum.wrapping_add(hash))
+        });
+    format!("{count}.{sum:016x}")
+}
+
+/// One name of a listing, with whether it is a directory. A listing sums
+/// them, so that one can be taken out again ([`without_outputs`]).
+fn entry_hash(name: &str, is_dir: bool) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (name, is_dir).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// What a look at `path` saw, `seen`, but for the output directories among
+/// `written` a listing of a directory above them names: a run's outputs
+/// appear there after the compiler looked, and the compiler leaves them out
+/// of the program unless it lists them too, which is a look of its own.
+fn without_outputs(method: &str, path: &str, seen: String, written: &[PathBuf]) -> String {
+    let Some((count, sum)) = (method == "getAccessibleEntries")
+        .then(|| seen.split_once('.'))
+        .flatten()
+        .and_then(|(count, sum)| {
+            Some((
+                count.parse::<u64>().ok()?,
+                u64::from_str_radix(sum, 16).ok()?,
+            ))
+        })
+    else {
+        return seen;
+    };
+    let directory = Path::new(path);
+    let mut names: Vec<String> = written
+        .iter()
+        .filter_map(|root| root.strip_prefix(directory).ok()?.components().next())
+        .map(|name| name.as_os_str().to_string_lossy().into_owned())
+        .filter(|name| directory.join(name).is_dir())
         .collect();
     names.sort();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    names.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+    names.dedup();
+    let (count, sum) = names.iter().fold((count, sum), |(count, sum), name| {
+        (
+            count.saturating_sub(1),
+            sum.wrapping_sub(entry_hash(name, true)),
+        )
+    });
+    format!("{count}.{sum:016x}")
 }
 
 /// A file as a read sees it: which file it is, its size, its modification
