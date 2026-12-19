@@ -1138,7 +1138,7 @@ fn status_queries_follow_absolute_paths_in_configs() {
 }
 
 /// Views of status queries that a process left behind go with the next
-/// query, and terminating a query leaves none.
+/// query, and terminating a query leaves none once their removal ends.
 #[cfg(unix)]
 #[test]
 fn status_views_never_stay_behind() {
@@ -1166,6 +1166,14 @@ fn status_views_never_stay_behind() {
             })
             .count()
     };
+    // A view goes in a process of its own after tsover exits.
+    let gone = || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while views() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        views()
+    };
     // Left by a process that is gone: its lock is free.
     let abandoned = temporary.join("tsover-view-1-0-0");
     fs::create_dir_all(abandoned.join("root/somewhere")).unwrap();
@@ -1185,14 +1193,14 @@ fn status_views_never_stay_behind() {
             .unwrap()
     };
     assert!(dry(&directory).wait().unwrap().success());
-    assert_eq!(views(), 0);
+    assert_eq!(gone(), 0);
 
     for delay in [100, 200, 300] {
         let mut child = dry(&directory);
         std::thread::sleep(std::time::Duration::from_millis(delay));
         run(Path::new("kill"), &[&child.id().to_string()], &directory);
         child.wait().unwrap();
-        assert_eq!(views(), 0, "terminated after {delay} ms");
+        assert_eq!(gone(), 0, "terminated after {delay} ms");
     }
 }
 

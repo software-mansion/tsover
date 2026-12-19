@@ -1722,8 +1722,47 @@ mod status_view {
         fn drop(&mut self) {
             // An open file cannot be removed on Windows.
             drop(self.lock.take());
-            remove_tree(&self.home);
+            if !remove_in_background(&self.home) {
+                remove_tree(&self.home);
+            }
         }
+    }
+
+    /// Removes a view's `home` in a process of its own, so that whoever
+    /// waits for tsover does not wait for that too; `false` when it cannot.
+    /// `rm -rf` removes the view's links without following them. Only a
+    /// directory named like a view is handed to it.
+    #[cfg(unix)]
+    fn remove_in_background(home: &Path) -> bool {
+        use std::process::{Command, Stdio};
+        let named_like_a_view = home
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with(PREFIX));
+        if !named_like_a_view || !home.is_absolute() {
+            return false;
+        }
+        let child = Command::new("/bin/rm")
+            .arg("-rf")
+            .arg("--")
+            .arg(home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        match child {
+            Ok(mut child) => {
+                // Reaped here while tsover runs on, as a watcher does.
+                std::thread::spawn(move || child.wait());
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Windows' own removal of a directory may follow its links.
+    #[cfg(not(unix))]
+    fn remove_in_background(_home: &Path) -> bool {
+        false
     }
 
     /// Removes the views of processes that are gone: their lock is free.
@@ -3598,6 +3637,11 @@ mod tests {
         assert_eq!(fs::read_to_string(&missing).unwrap(), "real");
         assert_eq!(fs::read_to_string(&config).unwrap(), config_text);
         assert_eq!(fs::read_to_string(root.join("a.ts")).unwrap(), "source");
+        // The view goes in a process of its own.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while mirrored.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         assert!(!mirrored.exists());
     }
 
