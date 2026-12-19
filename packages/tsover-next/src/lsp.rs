@@ -186,7 +186,8 @@ impl Document {
     /// were applied.
     fn apply_changes(&mut self, changes: &[Value]) -> usize {
         let mut text = self.text.clone();
-        let mut carried = self.transformed.clone();
+        // The edits in order, to carry the rewrite through if need be.
+        let mut edits: Vec<(std::ops::Range<u32>, String)> = Vec::new();
         let mut applied = 0;
         for change in changes {
             let Some(new_text) = change.get("text").and_then(Value::as_str) else {
@@ -212,27 +213,36 @@ impl Document {
                         let (start, end) = (edit.range.start, edit.range.end);
                         let inserted =
                             &new_text[start as usize..new_text.len() - (text.len() - end as usize)];
-                        carried = carried
-                            .filter(|output| !edits_a_copy(output, start..end))
-                            .and_then(|output| output.edited(start..end, inserted));
+                        edits.push((start..end, inserted.to_string()));
                         text = new_text.to_string();
                         continue;
                     }
                     None => continue,
                 },
             };
-            carried = carried
-                .filter(|output| !edits_a_copy(output, from..to))
-                .and_then(|output| output.edited(from..to, new_text));
+            edits.push((from..to, new_text.to_string()));
             text.replace_range(from as usize..to as usize, new_text);
         }
         let transformed = match transform::try_transform(&text, &self.file_name(), Mode::Check) {
             Outcome::Rewritten(output) => Some(output),
             Outcome::Unchanged => None,
-            Outcome::Unparseable => carried,
+            Outcome::Unparseable => self.carried(&edits),
         };
         self.install(text, transformed);
         applied
+    }
+
+    /// The current rewrite carried through `edits`, applied in order, if it
+    /// can be without parsing the result.
+    fn carried(&self, edits: &[(std::ops::Range<u32>, String)]) -> Option<Transformed> {
+        edits
+            .iter()
+            .try_fold(self.transformed.clone()?, |output, (range, text)| {
+                if edits_a_copy(&output, range.clone()) {
+                    return None;
+                }
+                output.edited(range.clone(), text)
+            })
     }
 
     /// The text the server is given for this document.
@@ -391,9 +401,9 @@ fn call_end(output: &Transformed, rewrite: &Rewrite) -> u32 {
 
 /// Whether an edit of the original text changes an operand the rewrite
 /// copied: a compound assignment's target, read again in the helper call,
-/// or an operand passed again as its second view. Carrying the rewrite
-/// through it would leave the copy as it was. Text added at either end of
-/// the operand may lengthen it, so that counts too.
+/// or an operand passed again as its second view, see [`is_viewed`].
+/// Carrying the rewrite through it would leave the copy as it was. Text
+/// added at either end of the operand may lengthen it, so that counts too.
 fn edits_a_copy(output: &Transformed, edit: std::ops::Range<u32>) -> bool {
     let inside =
         |operand: &std::ops::Range<u32>| operand.start <= edit.end && edit.start <= operand.end;
@@ -402,23 +412,23 @@ fn edits_a_copy(output: &Transformed, edit: std::ops::Range<u32>) -> bool {
         if site.compound && inside(&site.left) {
             return true;
         }
-        // The second views sit between the right operand and the result
-        // read; a copied operand is there followed by its annotation.
-        let views = output.map.to_virtual(site.right.end) as usize..rewrite.helper.start as usize;
-        let Some(views) = output.text.get(views) else {
-            return true;
-        };
-        [&site.left, &site.right].into_iter().any(|operand| {
-            let copied = output
-                .text
-                .get(
-                    output.map.to_virtual(operand.start) as usize
-                        ..output.map.to_virtual(operand.end) as usize,
-                )
-                .is_none_or(|text| views.contains(&format!("{text} satisfies unknown")));
-            copied && inside(operand)
-        })
+        [&site.left, &site.right]
+            .into_iter()
+            .any(|operand| inside(operand) && is_viewed(output, rewrite, operand))
     })
+}
+
+/// Whether an operand of a rewrite is passed again as its second view. The
+/// views sit between the right operand and the result read; a copied
+/// operand is there followed by its annotation.
+fn is_viewed(output: &Transformed, rewrite: &Rewrite, operand: &std::ops::Range<u32>) -> bool {
+    let map = &output.map;
+    let views = map.to_virtual(rewrite.site.right.end) as usize..rewrite.helper.start as usize;
+    let operand = map.to_virtual(operand.start) as usize..map.to_virtual(operand.end) as usize;
+    match (output.text.get(views), output.text.get(operand)) {
+        (Some(views), Some(operand)) => views.contains(&format!("{operand} satisfies unknown")),
+        _ => true,
+    }
 }
 
 /// Turns a document's virtual text back into what the user wrote.
@@ -4192,6 +4202,37 @@ mod tests {
             result["data"],
             json!([1, 6, 1, 0, 0, 0, 4, 1, 2, 0, 0, 4, 1, 2, 0, 1, 0, 1, 0, 0])
         );
+    }
+
+    #[test]
+    fn changes_to_a_large_file_are_carried_in_linear_time() {
+        // Looking for copied operands by mapping every rewrite through the
+        // whole map took about a second a change at 16,000 operators.
+        let (uri, count) = ("file:///p/a.ts", 32_000);
+        let source = format!(
+            "'use tsover';\nlet a = 1, b = 2;\n{}",
+            "a + b;\n".repeat(count)
+        );
+        let mut state = state_with(uri, &source);
+        let end = at(count as u32 + 2, 0);
+        let started = Instant::now();
+        from_client(
+            &mut state,
+            change(
+                uri,
+                2,
+                json!([
+                    { "range": range_json(end, end), "text": "// one\n" },
+                    { "range": range_json(end, end), "text": "// two\n" },
+                    { "range": range_json(end, end), "text": "const broken = ;" },
+                ]),
+            ),
+        );
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        // The file does not parse; its operators are still rewritten.
+        let document = &state.documents[&document_key(uri)];
+        assert_eq!(document.transformed.as_ref().unwrap().rewrites.len(), count);
     }
 
     #[test]
