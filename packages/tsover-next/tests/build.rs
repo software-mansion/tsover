@@ -1369,7 +1369,10 @@ fn a_plain_program_handed_to_the_stock_compiler_invalidates_tsovers_build_info()
 fn a_response_file_starting_with_build_is_not_build_mode() {
     let files = [
         ("tsconfig.json", options_with(r#", "incremental": true"#)),
-        ("a.ts", "const one = 1;\nexport const x = one + 2;\n".to_string()),
+        (
+            "a.ts",
+            "const one = 1;\nexport const x = one + 2;\n".to_string(),
+        ),
         ("args", "-b --clean\n".to_string()),
     ];
     let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (*a, b.as_str())).collect();

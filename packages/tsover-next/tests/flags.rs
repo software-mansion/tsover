@@ -468,3 +468,42 @@ fn reporting_flags_on_scoped_compilations_are_honoured_or_refused() {
         assert!(directory.join("out/a.js").is_file(), "{args:?}");
     }
 }
+
+#[test]
+fn a_flag_given_as_false_is_not_asked_for() {
+    let files = plain_project("", SCOPED);
+    for flag in [
+        "--listFilesOnly",
+        "--showConfig",
+        "--version",
+        "--help",
+        "--all",
+        "--init",
+    ] {
+        let directory = project(
+            &format!("flags-false{}", flag.to_lowercase()),
+            &as_files(&files),
+        );
+        let output = tsover(&[flag, "false", "--rewriteOperators"], &directory);
+        assert_eq!((output.code, output.stdout.as_str()), (0, ""), "{flag}");
+        let javascript = fs::read_to_string(directory.join("out/a.js")).unwrap();
+        assert!(javascript.contains("__tsover_"), "{flag}: {javascript}");
+    }
+    for flag in [
+        "--diagnostics",
+        "--traceResolution",
+        "--extendedDiagnostics",
+    ] {
+        let directory = project(
+            &format!("flags-false-build{}", flag.to_lowercase()),
+            &as_files(&files),
+        );
+        let output = tsover(&["-b", flag, "false"], &directory);
+        assert_eq!(
+            (output.code, output.stdout.as_str(), output.stderr.as_str()),
+            (0, "", ""),
+            "{flag}"
+        );
+        assert!(directory.join("out/a.js").is_file(), "{flag}");
+    }
+}

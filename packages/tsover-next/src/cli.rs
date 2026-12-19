@@ -142,7 +142,11 @@ fn route(args: &[String]) -> Route {
         // what is wrong with it.
         Err(stock) => return Route::Stock(stock),
     };
-    if has_flag(&line.words, PASSTHROUGH_FLAGS) {
+    // A flag given as `false` is not asked for.
+    if PASSTHROUGH_FLAGS
+        .iter()
+        .any(|flag| flag_value(&line.words, &[flag]) == Some(true))
+    {
         return Route::Stock(line.stock);
     }
     // `--watch false` is not watching, and the compiler's own parser takes it

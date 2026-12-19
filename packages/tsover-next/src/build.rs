@@ -176,10 +176,11 @@ impl Flags {
                 continue;
             }
             let name = normalized_flag(argument);
-            if let Some((_, option)) = UNAVAILABLE_FLAGS.iter().find(|(flag, _)| *flag == name) {
-                flags.unavailable.get_or_insert(option);
-            }
             if VALUE_FLAGS.contains(&name.as_str()) {
+                if let Some((_, option)) = UNAVAILABLE_FLAGS.iter().find(|(flag, _)| *flag == name)
+                {
+                    flags.unavailable.get_or_insert(option);
+                }
                 match args.get(index) {
                     Some(value)
                         if !NUMBER_FLAGS.contains(&name.as_str())
@@ -234,6 +235,14 @@ impl Flags {
             } else {
                 flags.set.remove(&long);
             }
+        }
+        // A boolean flag counts as its last value says: given as `false`, it
+        // is not asked for.
+        if flags.unavailable.is_none() {
+            flags.unavailable = UNAVAILABLE_FLAGS
+                .iter()
+                .find(|(flag, _)| flags.set.contains(*flag))
+                .map(|(_, option)| *option);
         }
         flags
     }
