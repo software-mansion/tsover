@@ -8,6 +8,7 @@ use std::io::{self, IsTerminal, Write};
 
 use serde_json::Value;
 
+use crate::diagnostics::directives::{self, Checking, Directives};
 use crate::diagnostics::{self, FileContext, Severity};
 use crate::mapping::Position;
 use crate::transform::{self, Mode, Transformed};
@@ -425,6 +426,46 @@ pub fn convert(raw: &Value, files: &mut Files, virtual_text: bool, out: &mut Vec
             related: Vec::new(),
         });
     }
+}
+
+/// The directives pass over one rewritten file, `path`, with `original`
+/// its text: `unsuppressed` is what the checker reports on it with its
+/// directives neutralized, converted, and what is returned is what it
+/// reports under the directives of the original text, as it applies them
+/// ([`directives`]). This is how the checker's view of the rewritten text
+/// is made the user's in every reader of it: the command line, builds, the
+/// language server and the API.
+pub fn under_directives(
+    path: &str,
+    original: &str,
+    checking: Checking,
+    unsuppressed: Vec<Diagnostic>,
+) -> Vec<Diagnostic> {
+    let Some(mut directives) =
+        Directives::of(original, path).filter(|directives| directives.apply_in(path, checking))
+    else {
+        return unsuppressed;
+    };
+    let mut kept: Vec<Diagnostic> = unsuppressed
+        .into_iter()
+        .filter(|diagnostic| match &diagnostic.location {
+            Some(location) if location.file == path => !directives.hides(location.start),
+            _ => true,
+        })
+        .collect();
+    kept.extend(directives.unused().map(|range| Diagnostic {
+        location: Some(Location {
+            file: path.to_string(),
+            start: range.start,
+            end: range.end,
+        }),
+        severity: Severity::Error,
+        code: directives::UNUSED,
+        message: directives::UNUSED_MESSAGE.to_string(),
+        chain: Vec::new(),
+        related: Vec::new(),
+    }));
+    kept
 }
 
 /// Converts a list of diagnostics, keeping the compiler's order.

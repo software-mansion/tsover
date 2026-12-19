@@ -9,6 +9,8 @@
 //! and produces the familiar operator diagnostics, positioned on the code the
 //! user actually wrote.
 
+pub mod directives;
+
 use std::cell::OnceCell;
 use std::ops::Range;
 

@@ -19,6 +19,7 @@ use serde_json::{json, Map, Value};
 use crate::api::{self, Api};
 use crate::bind;
 use crate::builtins;
+use crate::diagnostics::directives::{self, Checking, Directives};
 use crate::report::{self, Diagnostic, Files, Printer};
 use crate::sourcemap::{self, TextMapping};
 use crate::transform::{self, Mode};
@@ -896,6 +897,105 @@ fn program_diagnostics(
     api::diagnostics(method, Some(&response))
 }
 
+/// The rewritten files of a program that have directives, and what their
+/// diagnostics are under the directives of their original text
+/// ([`report::under_directives`]).
+pub struct Directed<'a> {
+    /// The program's definition, for a check with directives neutralized.
+    pub definition: &'a Value,
+    /// The text the checker was given, by file.
+    pub layer: &'a Map<String, Value>,
+    pub rewritten: &'a Rewritten,
+    pub checking: Checking,
+}
+
+impl Directed<'_> {
+    /// Replaces what `semantic`, the program's converted semantic
+    /// diagnostics, says about each rewritten file with directives with
+    /// what a check of the file with its directives neutralized says, under
+    /// the directives of its original text. Programs without such files
+    /// take no second check.
+    pub fn apply(
+        &self,
+        session: &mut Session,
+        semantic: &mut Vec<Diagnostic>,
+    ) -> Result<(), String> {
+        let directed = self.rewritten.with_directives();
+        if directed.is_empty() {
+            return Ok(());
+        }
+        let mut layer = self.layer.clone();
+        for name in &directed {
+            let neutral = layer
+                .get(name)
+                .and_then(Value::as_str)
+                .and_then(|text| directives::neutralized(text, name));
+            if let Some(text) = neutral {
+                layer.insert(name.clone(), Value::String(text));
+            }
+        }
+        let program = create_program(session, self.definition, Some(&layer))?;
+        let response = session.api.request(
+            "getSemanticDiagnostics",
+            json!({ "snapshot": program.snapshot, "project": program.project, "files": directed }),
+        )?;
+        let raw = api::diagnostics("getSemanticDiagnostics", Some(&response))?;
+        semantic.retain(|diagnostic| !is_in(diagnostic, &directed));
+        semantic.extend(directed_diagnostics(
+            &mut session.files,
+            self.rewritten,
+            &directed,
+            self.checking,
+            &raw,
+        ));
+        Ok(())
+    }
+}
+
+/// What the checker reports about each of `names`, rewritten files with
+/// directives, under the directives of their original text: `raw` is what
+/// it reports about them with the directives neutralized.
+pub fn directed_diagnostics(
+    files: &mut Files,
+    rewritten: &Rewritten,
+    names: &[String],
+    checking: Checking,
+    raw: &[Value],
+) -> Vec<Diagnostic> {
+    let mut unsuppressed = Vec::new();
+    for diagnostic in raw {
+        report::convert(diagnostic, files, true, &mut unsuppressed);
+    }
+    let mut directed = Vec::new();
+    for name in names {
+        let in_file = unsuppressed
+            .iter()
+            .filter(|diagnostic| is_in(diagnostic, [name]))
+            .cloned()
+            .collect();
+        let original = rewritten.original(name).unwrap_or_default();
+        directed.extend(report::under_directives(name, original, checking, in_file));
+    }
+    directed
+}
+
+/// Whether `diagnostic` is about one of `files`.
+pub fn is_in<'a>(diagnostic: &Diagnostic, files: impl IntoIterator<Item = &'a String>) -> bool {
+    let Some(location) = &diagnostic.location else {
+        return false;
+    };
+    files.into_iter().any(|file| *file == location.file)
+}
+
+/// What decides whether the checker applies directives in a file of a
+/// program with `options`.
+pub fn checking_of(options: &Map<String, Value>) -> Checking {
+    Checking {
+        check_js: options.get("checkJs").and_then(Value::as_bool),
+        no_check: is_true(options, "noCheck"),
+    }
+}
+
 /// The files of a program, in the compiler's order.
 pub fn source_file_names(
     api: &mut Api,
@@ -1041,6 +1141,20 @@ impl Rewritten {
     /// The rewritten files.
     pub fn names(&self) -> impl Iterator<Item = &String> {
         self.files.keys()
+    }
+
+    /// The rewritten files whose original text has directives.
+    pub fn with_directives(&self) -> Vec<String> {
+        self.files
+            .iter()
+            .filter(|(name, (original, _))| Directives::of(original, name).is_some())
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// The original text of a rewritten file.
+    pub fn original(&self, file: &str) -> Option<&str> {
+        self.files.get(file).map(|(original, _)| original.as_str())
     }
 
     pub fn insert(&mut self, file: &str, original: String, transformed: transform::Transformed) {
@@ -2081,15 +2195,19 @@ pub fn compile(
             .any(|name| name.contains("tsover-runtime") && name.ends_with("/disable.d.ts"));
 
         let (checked_files, check_layer) = Rewritten::collect(&names, &session.files);
+        // tsover decides from the converted diagnostics whether errors stop
+        // emit: to the compiler, probes of operators outside scopes are
+        // errors, which tsover reports as warnings.
+        let mut check_definition = definition.clone();
+        check_definition["compilerOptions"]["noEmitOnError"] = json!(false);
         let checked = if check_layer.is_empty() {
             None
         } else {
-            // tsover decides from the converted diagnostics whether errors
-            // stop emit: to the compiler, probes of operators outside scopes
-            // are errors, which tsover reports as warnings.
-            let mut definition = definition.clone();
-            definition["compilerOptions"]["noEmitOnError"] = json!(false);
-            Some(create_program(session, &definition, Some(&check_layer))?)
+            Some(create_program(
+                session,
+                &check_definition,
+                Some(&check_layer),
+            )?)
         };
         let program = checked.as_ref().unwrap_or(&plain);
 
@@ -2100,6 +2218,7 @@ pub fn compile(
             report::convert(diagnostic, &mut session.files, true, &mut all);
         }
         let mut raw = program_diagnostics(session, "getSyntacticDiagnostics", program)?;
+        let mut semantic = Vec::new();
         if raw.is_empty() {
             raw = program_diagnostics(session, "getProgramDiagnostics", program)?;
             raw.extend(program_diagnostics(
@@ -2111,29 +2230,37 @@ pub fn compile(
                 locate_option_diagnostics(session, config, &mut raw);
             }
             if raw.is_empty() {
-                raw.extend(program_diagnostics(
-                    session,
-                    "getSemanticDiagnostics",
-                    program,
-                )?);
-                raw.extend(program_diagnostics(
+                let mut found = program_diagnostics(session, "getSemanticDiagnostics", program)?;
+                found.extend(program_diagnostics(
                     session,
                     "getGlobalDiagnostics",
                     program,
                 )?);
-            }
-            // Otherwise emitting reports them, unless errors stop emitting.
-            if raw.is_empty() && (no_emit || no_emit_on_error) && declarations {
-                raw.extend(program_diagnostics(
-                    session,
-                    "getDeclarationDiagnostics",
-                    program,
-                )?);
+                for diagnostic in &found {
+                    report::convert(diagnostic, &mut session.files, true, &mut semantic);
+                }
+                let neutral = Directed {
+                    definition: &check_definition,
+                    layer: &check_layer,
+                    rewritten: &checked_files,
+                    checking: checking_of(&options),
+                };
+                neutral.apply(session, &mut semantic)?;
+                // Otherwise emitting reports them, unless errors stop
+                // emitting.
+                if semantic.is_empty() && (no_emit || no_emit_on_error) && declarations {
+                    raw.extend(program_diagnostics(
+                        session,
+                        "getDeclarationDiagnostics",
+                        program,
+                    )?);
+                }
             }
         }
         for diagnostic in &raw {
             report::convert(diagnostic, &mut session.files, true, &mut all);
         }
+        all.append(&mut semantic);
 
         let mut sources = SourceDirs::default();
         sources.add(

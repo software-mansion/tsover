@@ -42,6 +42,7 @@ use crate::cli::{
     self, normalized_flag, outputs_of, passthrough, source_file_names, without_flag, CommandLine,
     Output, Parsed, Remember, Rewritten, Session, SourceDirs,
 };
+use crate::diagnostics::directives;
 use crate::report::{self, Diagnostic, Files, Printer};
 use crate::transform;
 use crate::upstream::Upstream;
@@ -926,6 +927,9 @@ enum Phase {
     Plain,
     /// JavaScript is re-emitted from the runtime rewrite.
     Runtime,
+    /// A project is checked again with the directives of its checked
+    /// rewrites neutralized ([`directives`]).
+    Unsuppressed,
 }
 
 fn use_os() -> Value {
@@ -974,6 +978,14 @@ struct Host<'a> {
     forced: &'a HashSet<String>,
     /// The operators the runtime rewrite leaves to the builtin operator.
     natives: &'a cli::Natives,
+}
+
+/// What a check with directives neutralized reports
+/// ([`Builder::unsuppressed`]): the rewritten files with directives it
+/// checked, and their semantic diagnostics as the compiler gives them.
+struct Unsuppressed {
+    files: Vec<String>,
+    raw: Vec<Value>,
 }
 
 /// The parts of a [`Host`] that only matter while building.
@@ -1065,6 +1077,11 @@ impl Host<'_> {
                 // The compiler reports it, so it counts like any error.
                 self.files.binding_errors.insert(path.to_string(), why);
                 text.push_str(&format!("\n;{};", report::BINDING_MARKER));
+            }
+        }
+        if self.phase == Phase::Unsuppressed {
+            if let Some(neutral) = directives::neutralized(&text, path) {
+                text = neutral;
             }
         }
         value(text)
@@ -2750,6 +2767,130 @@ impl Builder {
         result
     }
 
+    /// Puts what a request's `diagnostics` say about each rewritten file
+    /// with directives under the directives of its original text
+    /// ([`cli::directed_diagnostics`]), from a check with the directives
+    /// neutralized of each project the request built or reported on. The build itself
+    /// checks the rewrites as they are: to the orchestrator, what a
+    /// directive hides is no error, as it is to the compiler on the
+    /// original text wherever the rewrite keeps the lines. Returns whether
+    /// a failure the build did not count came to light.
+    fn under_directives(
+        &mut self,
+        request: Option<&str>,
+        scratch: &Scratch,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Result<bool, String> {
+        let directed = scratch.checked.with_directives();
+        if directed.is_empty() {
+            return Ok(false);
+        }
+        // Projects built, and projects whose build info told of diagnostics
+        // in those files again.
+        let reported: HashSet<&String> = diagnostics
+            .iter()
+            .filter_map(|diagnostic| diagnostic.location.as_ref())
+            .map(|location| &location.file)
+            .filter(|file| directed.contains(file))
+            .collect();
+        let definitions: Vec<Value> = self
+            .scope(request)
+            .into_iter()
+            .filter(|project| {
+                let built = project
+                    .build_info
+                    .as_ref()
+                    .is_some_and(|info| scratch.staged.iter().any(|(path, _)| path == info));
+                built
+                    || project
+                        .root_files()
+                        .iter()
+                        .any(|file| reported.contains(file))
+            })
+            .filter_map(|project| project.definition)
+            .collect();
+        let mut covered: HashSet<String> = HashSet::new();
+        let mut replacing = Vec::new();
+        for definition in definitions {
+            let checked = self.unsuppressed(&definition, &directed)?;
+            let Some(Unsuppressed { files, raw }) = checked else {
+                continue;
+            };
+            let options = definition["compilerOptions"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            replacing.extend(cli::directed_diagnostics(
+                &mut self.session.files,
+                &scratch.checked,
+                &files,
+                cli::checking_of(&options),
+                &raw,
+            ));
+            covered.extend(files);
+        }
+        let (removed, kept): (Vec<Diagnostic>, Vec<Diagnostic>) = diagnostics
+            .drain(..)
+            .partition(|diagnostic| cli::is_in(diagnostic, &covered));
+        *diagnostics = kept;
+        let revealed = replacing
+            .iter()
+            .any(|diagnostic| diagnostic.fails() && !removed.contains(diagnostic));
+        diagnostics.extend(replacing);
+        Ok(revealed)
+    }
+
+    /// What a check of the program of `definition` with the directives of
+    /// its checked rewrites neutralized reports about those of `directed`
+    /// it has: the files, and their semantic diagnostics as the compiler
+    /// gives them. `None` when the program has syntactic, option or global
+    /// diagnostics, which keep a build from checking it.
+    fn unsuppressed(
+        &mut self,
+        definition: &Value,
+        directed: &[String],
+    ) -> Result<Option<Unsuppressed>, String> {
+        let mut scratch = Scratch::default();
+        let (snapshot, handle) = self.snapshot(definition, Phase::Unsuppressed, &mut scratch)?;
+        let result = match handle {
+            Some(handle) => self.unsuppressed_of(&snapshot, &handle, directed),
+            None => Ok(None),
+        };
+        self.release(snapshot);
+        result
+    }
+
+    fn unsuppressed_of(
+        &mut self,
+        snapshot: &Value,
+        project: &Value,
+        directed: &[String],
+    ) -> Result<Option<Unsuppressed>, String> {
+        let api = &mut self.session.api;
+        let program = json!({ "snapshot": snapshot, "project": project });
+        for method in [
+            "getSyntacticDiagnostics",
+            "getProgramDiagnostics",
+            "getGlobalDiagnostics",
+        ] {
+            if !api::diagnostics(method, Some(&api.request(method, program.clone())?))?.is_empty() {
+                return Ok(None);
+            }
+        }
+        let files: Vec<String> = source_file_names(api, snapshot, project)?
+            .into_iter()
+            .filter(|name| directed.contains(name))
+            .collect();
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let mut params = program;
+        params["files"] = json!(files);
+        let response = api.request("getSemanticDiagnostics", params)?;
+        let raw = api::diagnostics("getSemanticDiagnostics", Some(&response))?;
+        Ok(Some(Unsuppressed { files, raw }))
+    }
+
     fn release(&mut self, snapshot: Value) {
         if !snapshot.is_null() {
             let _ = self
@@ -2831,6 +2972,13 @@ impl Builder {
             .iter()
             .any(|diagnostic| diagnostic.get("category").and_then(Value::as_i64) == Some(1));
         let mut diagnostics = report::convert_all(&raw, &mut self.session.files, true);
+        let revealed = match self.under_directives(project, &scratch, &mut diagnostics) {
+            Ok(revealed) => revealed,
+            Err(error) => {
+                let staged = scratch.staged.into_iter().map(|(path, _)| path);
+                return Err(self.unfinished(staged, error));
+            }
+        };
         report::sort_within_files(&mut diagnostics);
         diagnostics.dedup();
         // Errors about the checked rewrite that tsover explains away.
@@ -2868,7 +3016,9 @@ impl Builder {
         };
         // JavaScript that is not what the user's program means is never
         // written, and neither is build info that would call it current.
-        let mut complete = unwritten.is_empty() && errors.is_empty();
+        // Nor is build info that calls a project free of the errors a
+        // directive in the checked rewrite hid from the compiler.
+        let mut complete = unwritten.is_empty() && errors.is_empty() && !revealed;
         diagnostics.extend(errors);
         let mut removed: Vec<(usize, bool)> = unwritten
             .iter()

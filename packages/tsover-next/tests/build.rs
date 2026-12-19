@@ -2198,3 +2198,55 @@ fn read(path: &Path) -> String {
 fn expect_success(run: &Run) {
     assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
 }
+
+/// Directives apply where the user wrote them, as the fork applies them,
+/// though the rewrite reports what is about an operator on another line:
+/// in a compilation, in a build, and in a build again from its build info.
+#[test]
+fn directives_apply_to_the_text_as_written() {
+    let cases = [
+        // Above the right operand of a multi-line operator expression.
+        (
+            "directive-operand",
+            "'use tsover';\nexport function f(n: number) {\n  return n *\n    // @ts-expect-error\n    's'.toUpperCase(\n    );\n}\n",
+            &[][..],
+        ),
+        // Above a compound assignment whose value is on the next line.
+        (
+            "directive-compound",
+            "'use tsover';\nexport function f(o: { v: number }) {\n  // @ts-expect-error\n  o.v +=\n    's';\n}\n",
+            &[],
+        ),
+        // Above the value of a compound assignment: the error is the
+        // target's, on the line above, which no directive covers.
+        (
+            "directive-value",
+            "'use tsover';\nexport const o = { x: 1 };\no.x +=\n// @ts-ignore\n\"bad\";\n",
+            &["x.ts(3,1): error TS2322"],
+        ),
+        (
+            "directive-value-expected",
+            "'use tsover';\nexport const o = { x: 1 };\no.x +=\n// @ts-expect-error\n\"bad\";\n",
+            &["x.ts(3,1): error TS2322", "x.ts(4,1): error TS2578"],
+        ),
+    ];
+    for (name, source, expected) in cases {
+        for incremental in [false, true] {
+            let extra = match incremental {
+                true => r#", "incremental": true"#,
+                false => "",
+            };
+            let directory = project(
+                &format!("{name}-{incremental}"),
+                &[("tsconfig.json", &options_with(extra)), ("x.ts", source)],
+            );
+            for args in [&["-p", "."][..], &["-b"], &["-b"]] {
+                let mut args = args.to_vec();
+                args.extend(["--pretty", "false"]);
+                let output = tsover(&args, &directory);
+                assert_eq!(reported(&output.stdout), expected, "{name} {args:?}");
+                assert_eq!(output.code == 0, expected.is_empty(), "{name} {args:?}");
+            }
+        }
+    }
+}
