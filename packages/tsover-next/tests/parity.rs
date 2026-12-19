@@ -712,6 +712,27 @@ fn overloads_resolve_like_the_fork() {
             diagnostics: &[],
             declarations: &["export declare function f<T extends W>(g: T, m: T | number): W;"],
         },
+        // An operator in a compound assignment's target: the target is read
+        // and written as its result.
+        Recorded {
+            case: Case {
+                name: "receivers",
+                source: "interface W { [Symbol.operatorPlus](a: W, b: number): { n: number } }\n\
+                         interface K { [Symbol.operatorPlus](a: K, b: number): 'count' }\n\
+                         export function read(v: W) { return (v + 1).n += 1; }\n\
+                         export function bad(v: W) { (v + 1).n += 's'; }\n\
+                         export function key(k: K, o: { count: number }) { return o[k + 1] += 1; }\n\
+                         export function badKey(k: K, o: { count: number }) { o[k + 1] += 's'; }",
+            },
+            diagnostics: &[
+                "(6,29): error TS2322: Type 'string' is not assignable to type 'number'.",
+                "(8,54): error TS2322: Type 'string' is not assignable to type 'number'.",
+            ],
+            declarations: &[
+                "export declare function read(v: W): number;",
+                "export declare function key(k: K, o: {\n    count: number;\n}): number;",
+            ],
+        },
         Recorded {
             case: Case {
                 name: "generic_signatures",
@@ -916,7 +937,9 @@ fn javascript_checks_like_the_fork() {
                   /** @template {import('./v').V} T @param {T} t */\nexport function m(t) { return t * 2; }\n\
                   /** @param {number} n */\nexport function p(n) { return n * 2 + (n ?? 1); }\n\
                   /** @type {unknown} */\nconst z = v;\n\
-                  export const q = /** @type {import('./v').V} */ (z) * 2 * 3;\n";
+                  export const q = /** @type {import('./v').V} */ (z) * 2 * 3;\n\
+                  /** @param {any} x */\nexport function bad(x) { /** @type {{ n: number }} */ (x).n += 's'; }\n\
+                  /** @param {unknown} x */\nexport function good(x) { return /** @type {{ n: number }} */ (x).n += 1; }\n";
     let options = options_with(
         r#", "allowJs": true, "checkJs": true, "declaration": true, "emitDeclarationOnly": true"#,
     );
@@ -931,6 +954,7 @@ fn javascript_checks_like_the_fork() {
         "x.js(10,35): error TS2363: The right-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
         "x.js(11,42): error TS2362: The left-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
         "x.js(11,47): error TS2363: The right-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
+        "x.js(20,55): error TS2322: Type 'string' is not assignable to type 'number'.",
     ];
     let ours = project("ours/parity-javascript", &files);
     let output = tsover(&["-p", ".", "--pretty", "false"], &ours);
@@ -946,6 +970,9 @@ fn javascript_checks_like_the_fork() {
         "export declare function p(n: number): number;",
         // A JSDoc cast stays in front of the operand it applies to.
         "export declare const q: import(\"./v\").V;",
+        // A JSDoc cast in a compound assignment's target stays in front of
+        // what it applies to.
+        "export declare function good(x: unknown): number;",
     ] {
         assert!(declarations.contains(line), "{line}\n{declarations}");
     }

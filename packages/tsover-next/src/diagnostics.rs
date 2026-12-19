@@ -796,9 +796,14 @@ pub fn rewrite(
         }
     }
 
-    if let Some(outcome) =
-        on_compound_target(transformed, &virtual_range, &(start..end), code, message)
-    {
+    if let Some(outcome) = on_compound_target(
+        context.original,
+        transformed,
+        &virtual_range,
+        &(start..end),
+        code,
+        message,
+    ) {
         return outcome;
     }
 
@@ -876,9 +881,12 @@ pub fn rewrite(
 /// target comes from the helpers.
 ///
 /// The copy the value is assigned to keeps what the checker says about the
-/// value, mapped by offset: it is the source text of the target. Anything
-/// else on a copy repeats what is reported where the target is.
+/// value, on the target: the checker says it about the whole of the left
+/// side of `t = __tsover_w`. The copy may differ from the source text, by
+/// what an operator in it was rewritten to or by a JSDoc cast in front of
+/// it. Anything else on a copy repeats what is reported where the target is.
 fn on_compound_target(
+    source: &str,
     transformed: &Transformed,
     virtual_range: &Range<u32>,
     original: &Range<u32>,
@@ -892,9 +900,8 @@ fn on_compound_target(
         if rewrite.read.as_ref().is_some_and(|copy| within(&copy)) {
             return Some(Outcome::default());
         }
-        if let Some(copy) = rewrite.check.as_ref().filter(within) {
-            let from = site.expression.start + (virtual_range.start - copy.start);
-            let range = from..from + (virtual_range.end - virtual_range.start);
+        if rewrite.check.as_ref().is_some_and(|copy| within(&copy)) {
+            let range = site.expression.start..target_end(source, site);
             return Some(if !ASSIGNABILITY_ERRORS.contains(&code) {
                 Outcome::default()
             } else if code == NOT_ASSIGNABLE {
@@ -913,6 +920,23 @@ fn on_compound_target(
         (at_target && (code == SYMBOL_OPERAND || ASSIGNABILITY_ERRORS.contains(&code)))
             .then(Outcome::default)
     })
+}
+
+/// Where the target of a compound assignment ends, with the parentheses
+/// around it: `(t)` of `(t) += 1`.
+fn target_end(original: &str, site: &OperatorSite) -> u32 {
+    let bytes = original.as_bytes();
+    let mut end = site.left.end;
+    let mut index = site.left.end as usize;
+    while index < site.token.start as usize {
+        match bytes[index] {
+            b')' => end = index as u32 + 1,
+            byte if byte.is_ascii_whitespace() => {}
+            _ => break,
+        }
+        index += 1;
+    }
+    end
 }
 
 /// TS2322 on a value assigned to a target whose type is a literal type, where

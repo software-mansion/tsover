@@ -136,7 +136,9 @@ pub struct Rewrite {
     /// Where the copy of a compound assignment's target that reads it in
     /// check mode ended up in the virtual text. It is the source text of the
     /// target, from the start of the expression, with line breaks and
-    /// comments blanked out.
+    /// comments blanked out, unless the target holds an operator, which the
+    /// copy has as rewritten, or in JavaScript has a JSDoc cast in front,
+    /// which the copy starts with. It then differs in length.
     pub read: Option<Range<u32>>,
     /// Where the copy of a compound assignment's target that the value is
     /// assigned to in a function that never runs, `t = __tsover_w`, ended up.
@@ -869,6 +871,55 @@ impl<'s> Collector<'s> {
         text
     }
 
+    /// [`Self::copy`] of `start..end`, after the JSDoc cast in front of it
+    /// if there is one: in JavaScript, `/** @type {T} */ (x).n` casts `(x)`.
+    fn copy_cast(&self, start: u32, end: u32) -> String {
+        let copy = self.copy(start, end);
+        match self.cast_before(start) {
+            Some(cast) => {
+                let front = self.copy(cast.end, start);
+                let comment = self.source[cast.start as usize..cast.end as usize]
+                    .replace(['\n', '\r', '\u{2028}', '\u{2029}'], " ");
+                format!("{comment}{front}{copy}")
+            }
+            None => copy,
+        }
+    }
+
+    /// `start..end` as rewritten so far, on one line like [`Self::copy`],
+    /// after the JSDoc cast in front of it: what an operator in it has
+    /// become, where a copy of the text would type it as the stock checker
+    /// does.
+    fn rewritten_copy(&self, start: u32, end: u32) -> String {
+        let mut inside: Vec<&Edit> = self
+            .collected
+            .edits
+            .iter()
+            .filter(|edit| {
+                start <= edit.position
+                    && edit.position + edit.delete <= end
+                    && !(edit.kind == EditKind::Prefix && edit.position == end)
+                    && !(edit.kind == EditKind::Suffix && edit.position == start)
+            })
+            .collect();
+        if inside.is_empty() {
+            return self.copy_cast(start, end);
+        }
+        inside.sort_by(|a, b| edit_order(a, b));
+        let front = self.copy_cast(start, start);
+        let mut text = front;
+        let mut cursor = start;
+        for edit in inside {
+            text.push_str(&self.copy(cursor, edit.position));
+            for piece in &edit.pieces {
+                text.push_str(&piece.replace(['\n', '\r', '\u{2028}', '\u{2029}'], " "));
+            }
+            cursor = edit.position + edit.delete;
+        }
+        text.push_str(&self.copy(cursor, end));
+        text
+    }
+
     /// The symbol an identifier refers to, if check mode resolved it.
     fn symbol_flags(&self, identifier: &IdentifierReference<'_>) -> Option<SymbolFlags> {
         let scoping = self.scoping.as_ref()?;
@@ -1000,7 +1051,7 @@ impl<'s> Collector<'s> {
                 let mut contents = TargetContents::default();
                 contents.visit_expression(inner);
                 let span = operand.span();
-                (!contents.writes).then(|| self.view(&self.copy(span.start, span.end)))
+                (!contents.writes).then(|| self.view(&self.copy_cast(span.start, span.end)))
             }
             _ => None,
         }
@@ -1478,8 +1529,22 @@ impl<'s> Collector<'s> {
     ) {
         let start = expression.span.start;
         let target_end = self.after_parentheses(expression.left.span().end, token.start);
-        pending.callee.sequence =
-            self.push(start, 0, EditKind::Prefix, vec![format!("{helper}((")]);
+        let mut contents = TargetContents::default();
+        contents.visit_assignment_target(&expression.left);
+        // The copies type an operator in the target as it was rewritten. A
+        // target that writes is copied as written: a copy that writes again
+        // would be typed after the write.
+        let target = if contents.writes {
+            self.copy_cast(start, target_end)
+        } else {
+            self.rewritten_copy(start, target_end)
+        };
+        pending.callee.sequence = self.push(
+            self.front(start),
+            0,
+            EditKind::Prefix,
+            vec![format!("{helper}((")],
+        );
         let forced = !pending.syntactic.is_empty();
         let rewrite = self.collected.rewrites.len();
         self.collected.rewrites.push(pending);
@@ -1487,7 +1552,6 @@ impl<'s> Collector<'s> {
         // Whatever the operator, `+=` with `any` checks nothing more. The
         // rest is inserted on its own: no use in it is one of the source.
         self.replace(token.clone(), "+=");
-        let target = self.copy(start, target_end);
         let read = self.push(
             token.end,
             0,
@@ -1498,8 +1562,6 @@ impl<'s> Collector<'s> {
                 ") ,".to_string(),
             ],
         );
-        let mut contents = TargetContents::default();
-        contents.visit_assignment_target(&expression.left);
         let twins = [
             (!contents.writes).then(|| self.view(&target)),
             self.twin(&expression.right),
@@ -2024,6 +2086,18 @@ fn kind_rank(edit: &Edit) -> u8 {
     }
 }
 
+/// The order edits apply in. At one offset: trailing text of inner
+/// expressions first, then leading text of outer expressions first.
+fn edit_order(a: &Edit, b: &Edit) -> std::cmp::Ordering {
+    a.position
+        .cmp(&b.position)
+        .then(kind_rank(a).cmp(&kind_rank(b)))
+        .then_with(|| match a.kind {
+            EditKind::Prefix => b.sequence.cmp(&a.sequence),
+            _ => a.sequence.cmp(&b.sequence),
+        })
+}
+
 fn apply(source: &str, collected: Collected) -> Transformed {
     let Collected {
         mut edits,
@@ -2031,17 +2105,7 @@ fn apply(source: &str, collected: Collected) -> Transformed {
         ..
     } = collected;
 
-    // At one offset: trailing text of inner expressions first, then leading
-    // text of outer expressions first.
-    edits.sort_by(|a, b| {
-        a.position
-            .cmp(&b.position)
-            .then(kind_rank(a).cmp(&kind_rank(b)))
-            .then_with(|| match a.kind {
-                EditKind::Prefix => b.sequence.cmp(&a.sequence),
-                _ => a.sequence.cmp(&b.sequence),
-            })
-    });
+    edits.sort_by(edit_order);
 
     let mut text = String::with_capacity(source.len() + edits.len() * 16);
     let mut segments = Vec::with_capacity(edits.len());
@@ -3154,7 +3218,23 @@ mod tests {
         let source = "'use tsover';\nconst c = /** @type {V} */ (z) * 2;";
         assert_eq!(
             transform(source, "file.js", Mode::Check).unwrap().text,
-            "'use tsover';\nconst c = __tsover_mul(/** @type {V} */ (z) , 2 , /** @satisfies {unknown} */ ((z)) , __tsover.skip).__tsover_mul();"
+            "'use tsover';\nconst c = __tsover_mul(/** @type {V} */ (z) , 2 , /** @satisfies {unknown} */ (/** @type {V} */ (z)) , __tsover.skip).__tsover_mul();"
+        );
+        // In a compound assignment's target too, and in each copy of it.
+        let source = "'use tsover';\n/** @type {T} */ (z).n += 1;";
+        assert_eq!(
+            transform(source, "file.js", Mode::Check).unwrap().text,
+            "'use tsover';\n__tsover_add((/** @type {T} */ (z).n += __tsover.any, /** @type {T} */ (z).n) , 1 , /** @satisfies {unknown} */ (/** @type {T} */ (z).n) , __tsover.skip).__tsover_add(9, (__tsover_w) => /** @type {T} */ (z).n = __tsover_w);"
+        );
+    }
+
+    #[test]
+    fn copies_targets_as_rewritten() {
+        // An operator in a compound assignment's target is read and written
+        // as what it was rewritten to.
+        assert_eq!(
+            check("'use tsover';\n(v + 1).n -= 2;"),
+            "'use tsover';\n__tsover_sub(((__tsover_add(v , 1 , v satisfies unknown , __tsover.skip).__tsover_add()).n += __tsover.any, (__tsover_add(v , 1 , v satisfies unknown , __tsover.skip).__tsover_add()).n) , 2 , (__tsover_add(v , 1 , v satisfies unknown , __tsover.skip).__tsover_add()).n satisfies unknown , __tsover.skip).__tsover_sub(9, (__tsover_w) => (__tsover_add(v , 1 , v satisfies unknown , __tsover.skip).__tsover_add()).n = __tsover_w);"
         );
     }
 
