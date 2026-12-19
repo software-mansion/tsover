@@ -22,10 +22,11 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { readTarballs } from './tarballs.mjs';
@@ -207,6 +208,19 @@ function bin(pm, dir, name, args) {
 }
 
 /** Where the binary found the stock compiler (the overlay records it). */
+/**
+ * Whether `path` lies in `dir`, compared by real path: the compiler names
+ * the file it runs, while `dir` may reach the scratch directory through a
+ * symlink (as `/tmp` does on macOS).
+ */
+function within(path, dir) {
+  if (!existsSync(path)) {
+    return false;
+  }
+  const inside = relative(realpathSync(dir), realpathSync(path));
+  return inside !== '' && !inside.startsWith('..') && !isAbsolute(inside);
+}
+
 function compilerSource(pm, dir, tsoverBin) {
   let where;
   if (tsoverBin) {
@@ -295,7 +309,7 @@ function swap(pm, form) {
     const source = compilerSource(pm, dir, form !== 'alias');
     check(
       `${label}: the binary runs the stock compiler installed with it`,
-      resolve(source).startsWith(dir),
+      within(source, dir),
       source,
     );
   }
