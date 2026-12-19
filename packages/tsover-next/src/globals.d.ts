@@ -336,7 +336,7 @@ declare namespace __tsover {
    * identical to that, so it stays at the end: the round after it exposes it
    * again. The search then looks one signature further from the end, past
    * the generic ones found so far (`G` counts them). If that is a signature
-   * already seen, it has ended. Up to eleven generic signatures are followed:
+   * already seen, it has ended. Up to 24 generic signatures are followed:
    * signatures declared before more of them are not found.
    */
   type Signatures<F, Seen = unknown, Acc extends unknown[] = [], G extends unknown[] = []> =
@@ -351,7 +351,7 @@ declare namespace __tsover {
       : never;
 
   /** The last signature found was exposed again: it is generic, or the search is over. */
-  type Stalled<F, Seen, Acc extends unknown[], G extends unknown[]> = G['length'] extends 11
+  type Stalled<F, Seen, Acc extends unknown[], G extends unknown[]> = G['length'] extends 24
     ? Generic<Acc>
     : FromEnd<Seen & F, [...G, 0, 0]['length']> extends infer E
       ? [E] extends [never]
@@ -556,7 +556,332 @@ declare namespace __tsover {
                               }
                               ? Found<P, Result>
                               : never
-                            : never;
+                            : N extends 14
+                              ? X extends {
+                                  (...args: infer P): infer Result;
+                                  (...args: never): unknown;
+                                  (...args: never): unknown;
+                                  (...args: never): unknown;
+                                  (...args: never): unknown;
+                                  (...args: never): unknown;
+                                  (...args: never): unknown;
+                                  (...args: never): unknown;
+                                  (...args: never): unknown;
+                                  (...args: never): unknown;
+                                  (...args: never): unknown;
+                                  (...args: never): unknown;
+                                  (...args: never): unknown;
+                                  (...args: never): unknown;
+                                }
+                                ? Found<P, Result>
+                                : never
+                              : N extends 15
+                                ? X extends {
+                                    (...args: infer P): infer Result;
+                                    (...args: never): unknown;
+                                    (...args: never): unknown;
+                                    (...args: never): unknown;
+                                    (...args: never): unknown;
+                                    (...args: never): unknown;
+                                    (...args: never): unknown;
+                                    (...args: never): unknown;
+                                    (...args: never): unknown;
+                                    (...args: never): unknown;
+                                    (...args: never): unknown;
+                                    (...args: never): unknown;
+                                    (...args: never): unknown;
+                                    (...args: never): unknown;
+                                    (...args: never): unknown;
+                                  }
+                                  ? Found<P, Result>
+                                  : never
+                                : N extends 16
+                                  ? X extends {
+                                      (...args: infer P): infer Result;
+                                      (...args: never): unknown;
+                                      (...args: never): unknown;
+                                      (...args: never): unknown;
+                                      (...args: never): unknown;
+                                      (...args: never): unknown;
+                                      (...args: never): unknown;
+                                      (...args: never): unknown;
+                                      (...args: never): unknown;
+                                      (...args: never): unknown;
+                                      (...args: never): unknown;
+                                      (...args: never): unknown;
+                                      (...args: never): unknown;
+                                      (...args: never): unknown;
+                                      (...args: never): unknown;
+                                      (...args: never): unknown;
+                                    }
+                                    ? Found<P, Result>
+                                    : never
+                                  : N extends 17
+                                    ? X extends {
+                                        (...args: infer P): infer Result;
+                                        (...args: never): unknown;
+                                        (...args: never): unknown;
+                                        (...args: never): unknown;
+                                        (...args: never): unknown;
+                                        (...args: never): unknown;
+                                        (...args: never): unknown;
+                                        (...args: never): unknown;
+                                        (...args: never): unknown;
+                                        (...args: never): unknown;
+                                        (...args: never): unknown;
+                                        (...args: never): unknown;
+                                        (...args: never): unknown;
+                                        (...args: never): unknown;
+                                        (...args: never): unknown;
+                                        (...args: never): unknown;
+                                        (...args: never): unknown;
+                                      }
+                                      ? Found<P, Result>
+                                      : never
+                                    : N extends 18
+                                      ? X extends {
+                                          (...args: infer P): infer Result;
+                                          (...args: never): unknown;
+                                          (...args: never): unknown;
+                                          (...args: never): unknown;
+                                          (...args: never): unknown;
+                                          (...args: never): unknown;
+                                          (...args: never): unknown;
+                                          (...args: never): unknown;
+                                          (...args: never): unknown;
+                                          (...args: never): unknown;
+                                          (...args: never): unknown;
+                                          (...args: never): unknown;
+                                          (...args: never): unknown;
+                                          (...args: never): unknown;
+                                          (...args: never): unknown;
+                                          (...args: never): unknown;
+                                          (...args: never): unknown;
+                                          (...args: never): unknown;
+                                        }
+                                        ? Found<P, Result>
+                                        : never
+                                      : N extends 19
+                                        ? X extends {
+                                            (...args: infer P): infer Result;
+                                            (...args: never): unknown;
+                                            (...args: never): unknown;
+                                            (...args: never): unknown;
+                                            (...args: never): unknown;
+                                            (...args: never): unknown;
+                                            (...args: never): unknown;
+                                            (...args: never): unknown;
+                                            (...args: never): unknown;
+                                            (...args: never): unknown;
+                                            (...args: never): unknown;
+                                            (...args: never): unknown;
+                                            (...args: never): unknown;
+                                            (...args: never): unknown;
+                                            (...args: never): unknown;
+                                            (...args: never): unknown;
+                                            (...args: never): unknown;
+                                            (...args: never): unknown;
+                                            (...args: never): unknown;
+                                          }
+                                          ? Found<P, Result>
+                                          : never
+                                        : N extends 20
+                                          ? X extends {
+                                              (...args: infer P): infer Result;
+                                              (...args: never): unknown;
+                                              (...args: never): unknown;
+                                              (...args: never): unknown;
+                                              (...args: never): unknown;
+                                              (...args: never): unknown;
+                                              (...args: never): unknown;
+                                              (...args: never): unknown;
+                                              (...args: never): unknown;
+                                              (...args: never): unknown;
+                                              (...args: never): unknown;
+                                              (...args: never): unknown;
+                                              (...args: never): unknown;
+                                              (...args: never): unknown;
+                                              (...args: never): unknown;
+                                              (...args: never): unknown;
+                                              (...args: never): unknown;
+                                              (...args: never): unknown;
+                                              (...args: never): unknown;
+                                              (...args: never): unknown;
+                                            }
+                                            ? Found<P, Result>
+                                            : never
+                                          : N extends 21
+                                            ? X extends {
+                                                (...args: infer P): infer Result;
+                                                (...args: never): unknown;
+                                                (...args: never): unknown;
+                                                (...args: never): unknown;
+                                                (...args: never): unknown;
+                                                (...args: never): unknown;
+                                                (...args: never): unknown;
+                                                (...args: never): unknown;
+                                                (...args: never): unknown;
+                                                (...args: never): unknown;
+                                                (...args: never): unknown;
+                                                (...args: never): unknown;
+                                                (...args: never): unknown;
+                                                (...args: never): unknown;
+                                                (...args: never): unknown;
+                                                (...args: never): unknown;
+                                                (...args: never): unknown;
+                                                (...args: never): unknown;
+                                                (...args: never): unknown;
+                                                (...args: never): unknown;
+                                                (...args: never): unknown;
+                                              }
+                                              ? Found<P, Result>
+                                              : never
+                                            : N extends 22
+                                              ? X extends {
+                                                  (...args: infer P): infer Result;
+                                                  (...args: never): unknown;
+                                                  (...args: never): unknown;
+                                                  (...args: never): unknown;
+                                                  (...args: never): unknown;
+                                                  (...args: never): unknown;
+                                                  (...args: never): unknown;
+                                                  (...args: never): unknown;
+                                                  (...args: never): unknown;
+                                                  (...args: never): unknown;
+                                                  (...args: never): unknown;
+                                                  (...args: never): unknown;
+                                                  (...args: never): unknown;
+                                                  (...args: never): unknown;
+                                                  (...args: never): unknown;
+                                                  (...args: never): unknown;
+                                                  (...args: never): unknown;
+                                                  (...args: never): unknown;
+                                                  (...args: never): unknown;
+                                                  (...args: never): unknown;
+                                                  (...args: never): unknown;
+                                                  (...args: never): unknown;
+                                                }
+                                                ? Found<P, Result>
+                                                : never
+                                              : N extends 23
+                                                ? X extends {
+                                                    (...args: infer P): infer Result;
+                                                    (...args: never): unknown;
+                                                    (...args: never): unknown;
+                                                    (...args: never): unknown;
+                                                    (...args: never): unknown;
+                                                    (...args: never): unknown;
+                                                    (...args: never): unknown;
+                                                    (...args: never): unknown;
+                                                    (...args: never): unknown;
+                                                    (...args: never): unknown;
+                                                    (...args: never): unknown;
+                                                    (...args: never): unknown;
+                                                    (...args: never): unknown;
+                                                    (...args: never): unknown;
+                                                    (...args: never): unknown;
+                                                    (...args: never): unknown;
+                                                    (...args: never): unknown;
+                                                    (...args: never): unknown;
+                                                    (...args: never): unknown;
+                                                    (...args: never): unknown;
+                                                    (...args: never): unknown;
+                                                    (...args: never): unknown;
+                                                    (...args: never): unknown;
+                                                  }
+                                                  ? Found<P, Result>
+                                                  : never
+                                                : N extends 24
+                                                  ? X extends {
+                                                      (...args: infer P): infer Result;
+                                                      (...args: never): unknown;
+                                                      (...args: never): unknown;
+                                                      (...args: never): unknown;
+                                                      (...args: never): unknown;
+                                                      (...args: never): unknown;
+                                                      (...args: never): unknown;
+                                                      (...args: never): unknown;
+                                                      (...args: never): unknown;
+                                                      (...args: never): unknown;
+                                                      (...args: never): unknown;
+                                                      (...args: never): unknown;
+                                                      (...args: never): unknown;
+                                                      (...args: never): unknown;
+                                                      (...args: never): unknown;
+                                                      (...args: never): unknown;
+                                                      (...args: never): unknown;
+                                                      (...args: never): unknown;
+                                                      (...args: never): unknown;
+                                                      (...args: never): unknown;
+                                                      (...args: never): unknown;
+                                                      (...args: never): unknown;
+                                                      (...args: never): unknown;
+                                                      (...args: never): unknown;
+                                                    }
+                                                    ? Found<P, Result>
+                                                    : never
+                                                  : N extends 25
+                                                    ? X extends {
+                                                        (...args: infer P): infer Result;
+                                                        (...args: never): unknown;
+                                                        (...args: never): unknown;
+                                                        (...args: never): unknown;
+                                                        (...args: never): unknown;
+                                                        (...args: never): unknown;
+                                                        (...args: never): unknown;
+                                                        (...args: never): unknown;
+                                                        (...args: never): unknown;
+                                                        (...args: never): unknown;
+                                                        (...args: never): unknown;
+                                                        (...args: never): unknown;
+                                                        (...args: never): unknown;
+                                                        (...args: never): unknown;
+                                                        (...args: never): unknown;
+                                                        (...args: never): unknown;
+                                                        (...args: never): unknown;
+                                                        (...args: never): unknown;
+                                                        (...args: never): unknown;
+                                                        (...args: never): unknown;
+                                                        (...args: never): unknown;
+                                                        (...args: never): unknown;
+                                                        (...args: never): unknown;
+                                                        (...args: never): unknown;
+                                                        (...args: never): unknown;
+                                                      }
+                                                      ? Found<P, Result>
+                                                      : never
+                                                    : N extends 26
+                                                      ? X extends {
+                                                          (...args: infer P): infer Result;
+                                                          (...args: never): unknown;
+                                                          (...args: never): unknown;
+                                                          (...args: never): unknown;
+                                                          (...args: never): unknown;
+                                                          (...args: never): unknown;
+                                                          (...args: never): unknown;
+                                                          (...args: never): unknown;
+                                                          (...args: never): unknown;
+                                                          (...args: never): unknown;
+                                                          (...args: never): unknown;
+                                                          (...args: never): unknown;
+                                                          (...args: never): unknown;
+                                                          (...args: never): unknown;
+                                                          (...args: never): unknown;
+                                                          (...args: never): unknown;
+                                                          (...args: never): unknown;
+                                                          (...args: never): unknown;
+                                                          (...args: never): unknown;
+                                                          (...args: never): unknown;
+                                                          (...args: never): unknown;
+                                                          (...args: never): unknown;
+                                                          (...args: never): unknown;
+                                                          (...args: never): unknown;
+                                                          (...args: never): unknown;
+                                                          (...args: never): unknown;
+                                                        }
+                                                        ? Found<P, Result>
+                                                        : never
+                                                    : never;
 
   type SameSignature<E, S> = E extends [infer A, infer B, infer R, unknown, infer P]
     ? S extends [infer A0, infer B0, infer R0, unknown, infer P0]

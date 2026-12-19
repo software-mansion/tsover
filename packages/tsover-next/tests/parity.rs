@@ -452,8 +452,9 @@ interface C9 { k: 9; [Symbol.operatorPlus](a: C9, b: U): C9 }
 type U = C0 | C1 | C2 | C3 | C4 | C5 | C6 | C7 | C8 | C9;
 export function f(u: U) { return u + u; }";
 
-/// Twelve generic signatures after a concrete one. (The concrete one is not
-/// found: eleven generic signatures are followed. The fork finds it.)
+/// Twelve generic signatures after a concrete one, which is found behind
+/// them. (A literal reaches an operator as its base type: no generic
+/// signature takes `w + 3`.)
 const GENERIC_SIGNATURES: &str = "interface W {
   [Symbol.operatorPlus](a: W, b: 0): 'zero';
   [Symbol.operatorPlus]<T extends 1>(a: W, b: T): T;
@@ -470,7 +471,8 @@ const GENERIC_SIGNATURES: &str = "interface W {
   [Symbol.operatorPlus]<T extends 12>(a: W, b: T): T;
 }
 declare const w: W;
-export const x = w + 3;";
+export const x = w + 3;
+export const y = w + 0;";
 
 /// What the fork says about each case: its diagnostics, without the
 /// directory, and its declarations.
@@ -758,7 +760,10 @@ fn overloads_resolve_like_the_fork() {
             diagnostics: &[
                 "(19,18): error TS2365: Operator '+' cannot be applied to types 'W' and 'number'.",
             ],
-            declarations: &["export declare const x: any;"],
+            declarations: &[
+                "export declare const x: any;",
+                "export declare const y: \"zero\";",
+            ],
         },
     ];
     let sources: Vec<String> = recorded
