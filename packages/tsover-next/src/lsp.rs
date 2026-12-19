@@ -212,14 +212,18 @@ impl Document {
                         let (start, end) = (edit.range.start, edit.range.end);
                         let inserted =
                             &new_text[start as usize..new_text.len() - (text.len() - end as usize)];
-                        carried = carried.and_then(|output| output.edited(start..end, inserted));
+                        carried = carried
+                            .filter(|output| !edits_a_copy(output, start..end))
+                            .and_then(|output| output.edited(start..end, inserted));
                         text = new_text.to_string();
                         continue;
                     }
                     None => continue,
                 },
             };
-            carried = carried.and_then(|output| output.edited(from..to, new_text));
+            carried = carried
+                .filter(|output| !edits_a_copy(output, from..to))
+                .and_then(|output| output.edited(from..to, new_text));
             text.replace_range(from as usize..to as usize, new_text);
         }
         let transformed = match transform::try_transform(&text, &self.file_name(), Mode::Check) {
@@ -338,6 +342,38 @@ impl Document {
             !output.map.is_clean(offset, offset)
         })
     }
+}
+
+/// Whether an edit of the original text changes an operand the rewrite
+/// copied: a compound assignment's target, read again in the helper call,
+/// or an operand passed again as its second view. Carrying the rewrite
+/// through it would leave the copy as it was. Text added at either end of
+/// the operand may lengthen it, so that counts too.
+fn edits_a_copy(output: &Transformed, edit: std::ops::Range<u32>) -> bool {
+    let inside =
+        |operand: &std::ops::Range<u32>| operand.start <= edit.end && edit.start <= operand.end;
+    output.rewrites.iter().any(|rewrite| {
+        let site = &rewrite.site;
+        if site.compound && inside(&site.left) {
+            return true;
+        }
+        // The second views sit between the right operand and the result
+        // read; a copied operand is there followed by its annotation.
+        let views = output.map.to_virtual(site.right.end) as usize..rewrite.helper.start as usize;
+        let Some(views) = output.text.get(views) else {
+            return true;
+        };
+        [&site.left, &site.right].into_iter().any(|operand| {
+            let copied = output
+                .text
+                .get(
+                    output.map.to_virtual(operand.start) as usize
+                        ..output.map.to_virtual(operand.end) as usize,
+                )
+                .is_none_or(|text| views.contains(&format!("{text} satisfies unknown")));
+            copied && inside(operand)
+        })
+    })
 }
 
 /// Turns a document's virtual text back into what the user wrote.

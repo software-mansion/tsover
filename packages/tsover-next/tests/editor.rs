@@ -1100,6 +1100,37 @@ fn sequential_changes_next_to_a_rewritten_operator() {
 }
 
 #[test]
+fn a_changed_operand_is_not_read_as_it_was() {
+    // A line that does not parse keeps the rewrite from being made again, so
+    // it is carried through the change; the copy of the changed operand, the
+    // target read again or the operand's second view, must not stay `x`.
+    for (statement, at) in [
+        ("x += y;", 0),
+        ("const r: number = (x += y);", 19),
+        ("const r: number = x + y;", 18),
+        ("const r: number = (x **= y);", 19),
+    ] {
+        // Replaced, and lengthened at its end.
+        for (from, to) in [(at, at + 1), (at + 1, at + 1)] {
+            let text = format!("'use tsover';\nlet x = 'a', z = 1, xz = 1, y = 2;\n{statement}\n");
+            let mut pair = Pair::open(&fixture("editor"), "unsaved-copied.ts", &text, json!({}));
+            for editor in [&mut pair.tsover, &mut pair.stock] {
+                editor.change(
+                    &pair.path,
+                    2,
+                    json!([
+                        { "range": range((2, from), (2, to)), "text": "z" },
+                        { "range": range((3, 0), (3, 0)), "text": "const broken = ;" },
+                    ]),
+                );
+            }
+            let document = json!({ "textDocument": text_document(&pair.path) });
+            pair.same("textDocument/diagnostic", document);
+        }
+    }
+}
+
+#[test]
 fn an_answer_is_about_the_text_it_was_asked_about() {
     let workspace = fixture("editor");
     let path = workspace.join("unsaved-in-flight.ts");
