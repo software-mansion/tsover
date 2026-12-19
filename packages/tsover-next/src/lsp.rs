@@ -2299,19 +2299,160 @@ fn scan_workspace(
     (shadows, files)
 }
 
-/// Opens shadows found by a scan, unless the editor got there first.
+/// Opens shadows found by a scan, unless the editor got there first, and
+/// for the files outside the workspace they import.
 fn install_shadows(state: &mut State, shadows: Vec<Document>) -> Vec<Value> {
     let mut messages = Vec::new();
+    let mut files = Vec::new();
     for mut document in shadows {
         let key = document_key(&document.uri);
         if state.documents.contains_key(&key) {
             continue;
         }
+        files.extend(uri_to_path(&document.uri).map(PathBuf::from));
         document.uri = state.server_uri(&key, &document.uri);
         messages.push(did_open(&document));
         state.insert_document(key, document);
     }
+    shadow_imports(state, files, &mut messages);
     messages
+}
+
+/// The files a text imports by a relative path that exist: `from './x'`,
+/// `import './x'`, `import('./x')` and `require('./x')`.
+fn relative_imports(text: &str, file: &Path) -> Vec<PathBuf> {
+    let Some(directory) = file.parent() else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    let mut index = 0;
+    while let Some(offset) = text[index..].find(['\'', '"']) {
+        let start = index + offset;
+        let quote = &text[start..start + 1];
+        let Some(length) = text[start + 1..].find([quote.chars().next().unwrap_or('"'), '\n'])
+        else {
+            break;
+        };
+        let end = start + 1 + length;
+        index = end + 1;
+        let specifier = &text[start + 1..end];
+        if !(specifier.starts_with("./") || specifier.starts_with("../")) {
+            continue;
+        }
+        let before = text[..start].trim_end();
+        let before = before.strip_suffix('(').map_or(before, str::trim_end);
+        let imports = ["from", "import", "require"]
+            .iter()
+            .any(|word| before.ends_with(word));
+        if let Some(path) = imports
+            .then(|| resolve_relative(directory, specifier))
+            .flatten()
+        {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// The file a relative module specifier names, as the compiler resolves it:
+/// as written, with `.js` standing for `.ts`, with an extension added, or a
+/// directory's index.
+fn resolve_relative(directory: &Path, specifier: &str) -> Option<PathBuf> {
+    // `a/../b` is `b`, so it can be compared with the roots.
+    let mut base = PathBuf::new();
+    for component in directory.join(specifier).components() {
+        match component {
+            std::path::Component::ParentDir => {
+                base.pop();
+            }
+            std::path::Component::CurDir => {}
+            component => base.push(component),
+        }
+    }
+    let named = base.to_string_lossy().into_owned();
+    let mut candidates = vec![base.clone()];
+    for (javascript, typescript) in [
+        (".js", ".ts"),
+        (".jsx", ".tsx"),
+        (".mjs", ".mts"),
+        (".cjs", ".cts"),
+    ] {
+        if let Some(stem) = named.strip_suffix(javascript) {
+            candidates.push(PathBuf::from(format!("{stem}{typescript}")));
+        }
+    }
+    for extension in SCRATCH_EXTENSIONS {
+        candidates.push(PathBuf::from(format!("{named}.{extension}")));
+    }
+    for extension in SCRATCH_EXTENSIONS {
+        candidates.push(base.join(format!("index.{extension}")));
+    }
+    candidates.into_iter().find(|candidate| {
+        candidate.is_file() && transform::is_supported_file(&candidate.to_string_lossy())
+    })
+}
+
+/// Opens shadows for the files outside the workspace roots that `files`
+/// import, and that those import in turn. Inside the roots the scan finds
+/// them; outside, a file that imports one is the only way to know of it.
+fn shadow_imports(state: &mut State, files: Vec<PathBuf>, messages: &mut Vec<Value>) {
+    let mut queue = files;
+    let mut seen: HashSet<PathBuf> = queue.iter().cloned().collect();
+    // Without roots, everything is outside them: as many as a scan reads.
+    while let Some(file) = queue.pop().filter(|_| seen.len() <= MAX_SCANNED_FILES) {
+        let key = document_key(&path_to_uri(&file));
+        let text = match state.document(&key) {
+            Some(document) => document.text.clone(),
+            None => match fs::read_to_string(&file) {
+                Ok(text) => text,
+                Err(_) => continue,
+            },
+        };
+        for imported in relative_imports(&text, &file) {
+            let outside = !state.roots.iter().any(|root| imported.starts_with(root));
+            if outside && seen.insert(imported.clone()) {
+                refresh_shadow(state, &path_to_uri(&imported), messages);
+                queue.push(imported);
+            }
+        }
+    }
+}
+
+/// Closes the shadows under folders taken out of the workspace that no
+/// file still in it imports, directly or through another.
+fn close_unreachable_shadows(state: &mut State, removed: &[PathBuf], messages: &mut Vec<Value>) {
+    let path_of = |document: &Document| uri_to_path(&document.uri).map(PathBuf::from);
+    let under_removed = |path: &Path| removed.iter().any(|root| path.starts_with(root));
+    let (mut kept, mut candidates): (Vec<PathBuf>, HashSet<PathBuf>) = (Vec::new(), HashSet::new());
+    for document in state.documents.values() {
+        let Some(path) = path_of(document) else {
+            continue;
+        };
+        if !document.client_open && under_removed(&path) {
+            candidates.insert(path);
+        } else {
+            kept.push(path);
+        }
+    }
+    // What the files that stay import, and what that imports in turn.
+    let mut queue = kept;
+    while let Some(file) = queue.pop() {
+        let key = document_key(&path_to_uri(&file));
+        let Some(text) = state.document(&key).map(|document| document.text.clone()) else {
+            continue;
+        };
+        for imported in relative_imports(&text, &file) {
+            if candidates.remove(&imported) {
+                queue.push(imported);
+            }
+        }
+    }
+    for path in candidates {
+        let key = document_key(&path_to_uri(&path));
+        if let Some(shadow) = state.remove_document(&key) {
+            messages.push(did_close(&shadow.uri));
+        }
+    }
 }
 
 /// Brings the shadow of a file that is not open in the editor up to date.
@@ -2851,6 +2992,9 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
             };
             let (added, removed) = (folders("added"), folders("removed"));
             state.roots.retain(|root| !removed.contains(root));
+            update_shadows(state, &mut routed, |state, messages| {
+                close_unreachable_shadows(state, &removed, messages);
+            });
             for root in added {
                 if !state.roots.contains(&root) {
                     state.roots.push(root.clone());
@@ -2891,7 +3035,11 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
                     set_member(text_document, "text", json!(document.server_text()));
                 }
             }
+            let file = uri_to_path(&uri).map(PathBuf::from);
             state.insert_document(key, document);
+            if let Some(file) = file {
+                shadow_imports(state, vec![file], &mut routed.server);
+            }
             routed.server.push(message);
             return routed;
         }
@@ -4213,8 +4361,14 @@ mod tests {
 
     const SOURCE: &str = "'use tsover';\nconst c = a + b;\nc.x;";
 
+    /// A state with `text` open at `uri`. Formatting and the structure of
+    /// code fall back to mapping the rewritten file's answers: a test that
+    /// wants a scratch project sets one up.
     fn state_with(uri: &str, text: &str) -> State {
-        let mut state = State::default();
+        let mut state = State {
+            scratch: Scratch::Failed,
+            ..State::default()
+        };
         from_client(
             &mut state,
             json!({ "jsonrpc": "2.0", "method": "textDocument/didOpen", "params": { "textDocument": {
@@ -5773,6 +5927,52 @@ mod tests {
         );
         let sent = from_client(&mut state, pull(4, Some(&result_id))).server;
         assert_eq!(previous_of(&sent), None);
+    }
+
+    #[test]
+    fn a_folder_taken_out_keeps_the_shadows_the_workspace_still_imports() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/lsp-unit/folders");
+        let (kept, removed) = (root.join("kept"), root.join("removed"));
+        for directory in [&kept, &removed] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        let scoped = "'use tsover';\nlet a = 1;\nexport const x = a + a;\n";
+        let importing = scoped.replace("let a", "import './deeper';\nlet a");
+        fs::write(removed.join("imported.ts"), importing).unwrap();
+        fs::write(removed.join("deeper.ts"), scoped).unwrap();
+        fs::write(removed.join("alone.ts"), scoped).unwrap();
+        let user = kept.join("use.ts");
+        let text = "import { x } from '../removed/imported';\nx;\n";
+        fs::write(&user, text).unwrap();
+
+        let mut state = State {
+            roots: vec![kept.clone(), removed.clone()],
+            ..State::default()
+        };
+        from_client(&mut state, open(&path_to_uri(&user), text));
+        let mut messages = Vec::new();
+        for name in ["imported.ts", "deeper.ts", "alone.ts"] {
+            refresh_shadow(&mut state, &path_to_uri(&removed.join(name)), &mut messages);
+            let key = document_key(&path_to_uri(&removed.join(name)));
+            assert!(state.document(&key).is_some(), "{name}");
+        }
+        let routed = from_client(
+            &mut state,
+            json!({ "jsonrpc": "2.0", "method": "workspace/didChangeWorkspaceFolders", "params": {
+                "event": { "added": [], "removed": [{ "uri": path_to_uri(&removed), "name": "removed" }] },
+            } }),
+        );
+        let closed: Vec<&str> = routed
+            .server
+            .iter()
+            .filter(|message| message["method"] == "textDocument/didClose")
+            .filter_map(|message| message.pointer("/params/textDocument/uri")?.as_str())
+            .collect();
+        assert_eq!(closed, [path_to_uri(&removed.join("alone.ts"))]);
+        for name in ["imported.ts", "deeper.ts"] {
+            let key = document_key(&path_to_uri(&removed.join(name)));
+            assert!(state.document(&key).is_some(), "{name}");
+        }
     }
 
     #[test]

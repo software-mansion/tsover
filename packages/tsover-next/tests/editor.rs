@@ -305,6 +305,18 @@ fn open_in_language(editor: &mut Editor, path: &Path, text: &str) {
     );
 }
 
+/// Both servers are ended the way an editor ends them, so the proxy
+/// removes the scratch project it may have made, which killing it leaves.
+impl Drop for Pair {
+    fn drop(&mut self) {
+        for editor in [&mut self.tsover, &mut self.stock] {
+            editor.start_request("shutdown", Value::Null);
+            editor.send(json!({ "jsonrpc": "2.0", "method": "exit" }));
+            editor.wait_exit(Duration::from_secs(5));
+        }
+    }
+}
+
 fn semantic_token_capabilities() -> Value {
     json!({ "textDocument": { "semanticTokens": {
         "requests": { "full": true, "range": true },
@@ -2076,5 +2088,45 @@ fn selections_and_folds_follow_the_code_the_user_wrote() {
         let mut selection = document;
         selection["positions"] = json!(positions);
         pair.same("textDocument/selectionRange", selection);
+    }
+}
+
+#[test]
+fn files_outside_the_workspace_that_it_imports_are_shadowed() {
+    // The same answers whether the folder with the library was never in the
+    // workspace, or was and has been taken out of it.
+    let (first, other) = (
+        common::scratch("imports-first"),
+        common::scratch("imports-other"),
+    );
+    std::fs::write(
+        first.join("tsconfig.json"),
+        r#"{ "extends": "../../../tests/fixtures/tsconfig.base.json", "include": ["*.ts"] }"#,
+    )
+    .unwrap();
+    let user = first.join("use.ts");
+    std::fs::write(&user, USE.replace("'./lib'", "'../imports-other/lib'")).unwrap();
+    std::fs::write(other.join("lib.ts"), LIBRARY).unwrap();
+    let folder = json!([{ "uri": uri(&other), "name": "other" }]);
+    for removed in [false, true] {
+        let mut editor = Editor::start(&first);
+        if removed {
+            editor.notify(
+                "workspace/didChangeWorkspaceFolders",
+                json!({ "event": { "added": folder, "removed": [] } }),
+            );
+        }
+        editor.open(&user);
+        if removed {
+            assert_eq!(double_returns(&mut editor, &user), "Vec2f");
+            editor.notify(
+                "workspace/didChangeWorkspaceFolders",
+                json!({ "event": { "added": [], "removed": folder } }),
+            );
+        }
+        assert_eq!(double_returns(&mut editor, &user), "Vec2f", "{removed}");
+        let diagnostics = editor.diagnostics(&user);
+        let codes: Vec<&Value> = diagnostics.iter().map(|item| &item["code"]).collect();
+        assert_eq!(codes, [&json!(2322)], "{removed}: {diagnostics:?}");
     }
 }
