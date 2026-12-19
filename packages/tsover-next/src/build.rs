@@ -972,6 +972,11 @@ struct Host<'a> {
     /// JavaScript emitted once a checked rewrite was read, held back until
     /// it is known which of it was emitted from one.
     held: &'a mut Vec<Output>,
+    /// Other outputs, declarations above all, written once a checked
+    /// rewrite was read, each with what its file held before (`None` when
+    /// there was none): what tsover finds under the directives of the text
+    /// as written decides whether they stay ([`Builder::withhold_on_errors`]).
+    overwritten: &'a mut Vec<(String, Option<Vec<u8>>)>,
     /// Build info the compiler wrote, with tsover's mark, until everything it
     /// describes is written. `None` for build info that cannot be marked.
     staged: &'a mut Vec<(String, Option<String>)>,
@@ -1009,6 +1014,7 @@ struct Scratch {
     checked: Rewritten,
     runtime: Rewritten,
     held: Vec<Output>,
+    overwritten: Vec<(String, Option<Vec<u8>>)>,
     staged: Vec<(String, Option<String>)>,
     written: Vec<String>,
     reads: Vec<String>,
@@ -1130,6 +1136,10 @@ impl Host<'_> {
             return json!({ "kind": "noop" });
         }
         self.checked.remap(&mut output, self.sources);
+        if !self.checked.is_empty() {
+            let before = fs::read(&output.file).ok();
+            self.overwritten.push((output.file.clone(), before));
+        }
         match cli::write_output(&output) {
             Ok(()) => {
                 self.written.push(output.file);
@@ -2722,6 +2732,7 @@ impl Builder {
                 checked: &mut scratch.checked,
                 runtime: &mut scratch.runtime,
                 held: &mut scratch.held,
+                overwritten: &mut scratch.overwritten,
                 staged: &mut scratch.staged,
                 written: &mut scratch.written,
                 reads: &mut scratch.reads,
@@ -2837,6 +2848,10 @@ impl Builder {
             })
             .filter_map(|project| project.definition)
             .collect();
+        // What the second check can say again: the semantic diagnostics of
+        // the text with directives neutralized, which include every
+        // semantic diagnostic the build reported about these files.
+        let mut replaceable = Vec::new();
         let mut covered: HashSet<String> = HashSet::new();
         let mut replacing = Vec::new();
         for definition in definitions {
@@ -2848,6 +2863,8 @@ impl Builder {
                 .as_object()
                 .cloned()
                 .unwrap_or_default();
+            replaceable.extend(report::convert_all(&raw, &mut self.session.files, true));
+            covered.extend(files.iter().cloned());
             replacing.extend(cli::directed_diagnostics(
                 &mut self.session.files,
                 &scratch.checked,
@@ -2855,17 +2872,67 @@ impl Builder {
                 cli::checking_of(&options),
                 &raw,
             ));
-            covered.extend(files);
         }
-        let (removed, kept): (Vec<Diagnostic>, Vec<Diagnostic>) = diagnostics
-            .drain(..)
-            .partition(|diagnostic| cli::is_in(diagnostic, &covered));
+        // So do the compiler's unused directives in the checked rewrite,
+        // which the second check finds in the text as written instead.
+        // Declaration and other diagnostics it does not give stay as the
+        // build reported them.
+        let (removed, kept): (Vec<Diagnostic>, Vec<Diagnostic>) =
+            diagnostics.drain(..).partition(|diagnostic| {
+                replaceable.contains(diagnostic)
+                    || (diagnostic.code == directives::UNUSED && cli::is_in(diagnostic, &covered))
+            });
         *diagnostics = kept;
         let revealed = replacing
             .iter()
             .any(|diagnostic| diagnostic.fails() && !removed.contains(diagnostic));
         diagnostics.extend(replacing);
         Ok(revealed)
+    }
+
+    /// Drops the held JavaScript of every project of the request with
+    /// `noEmitOnError` that `diagnostics` find errors in, and puts back
+    /// what its other outputs replaced, as the compiler would have had it
+    /// seen the errors. Whether any project was withheld.
+    fn withhold_on_errors(
+        &self,
+        request: Option<&str>,
+        diagnostics: &[Diagnostic],
+        held: &mut Vec<Output>,
+        overwritten: &[(String, Option<Vec<u8>>)],
+        written: &mut Vec<String>,
+    ) -> bool {
+        let failing: HashSet<&String> = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.fails())
+            .filter_map(|diagnostic| Some(&diagnostic.location.as_ref()?.file))
+            .collect();
+        let roots: Vec<PathBuf> = self
+            .scope(request)
+            .into_iter()
+            .filter(|project| cli::is_true(&project.options(), "noEmitOnError"))
+            .filter(|project| {
+                project
+                    .root_files()
+                    .iter()
+                    .any(|file| failing.contains(file))
+            })
+            .flat_map(|project| project.output_roots())
+            .collect();
+        let inside = |file: &str| roots.iter().any(|root| Path::new(file).starts_with(root));
+        held.retain(|output| !inside(&output.file));
+        // The first write of a file found what was there before tsover.
+        let mut restored: HashSet<&str> = HashSet::new();
+        for (file, before) in overwritten.iter().filter(|(file, _)| inside(file)) {
+            if restored.insert(file) {
+                let _ = match before {
+                    Some(bytes) => fs::write(file, bytes),
+                    None => fs::remove_file(file),
+                };
+            }
+        }
+        written.retain(|file| !restored.contains(file.as_str()));
+        !roots.is_empty()
     }
 
     /// What a check of the program of `definition` with the directives of
@@ -3019,11 +3086,24 @@ impl Builder {
         let Scratch {
             checked,
             mut held,
+            overwritten,
             staged,
             mut written,
             reads,
             ..
         } = scratch;
+        // What tsover found under the directives decides, where it reveals
+        // errors, that a project that emits nothing on errors emits nothing.
+        let withheld = match revealed {
+            true => self.withhold_on_errors(
+                project,
+                &diagnostics,
+                &mut held,
+                &overwritten,
+                &mut written,
+            ),
+            false => false,
+        };
 
         let replaced = if checked.is_empty() || held.is_empty() {
             Ok(Replaced::default())
@@ -3106,6 +3186,7 @@ impl Builder {
         // succeeded, and one with errors tsover found itself failed. A build
         // whose outputs were skipped stays failed.
         let status = match status {
+            _ if withheld && has_errors => 1,
             2 if explained_away && !has_errors => 0,
             0 if has_errors => 2,
             status => status,

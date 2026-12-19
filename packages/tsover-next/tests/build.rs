@@ -2254,3 +2254,71 @@ fn directives_apply_to_the_text_as_written() {
         }
     }
 }
+
+/// A directive in a checked rewrite takes away no diagnostic but the ones it
+/// covers: an error in a declaration elsewhere in the file is still
+/// reported, by builds and incremental compilations, on every run.
+#[test]
+fn directives_leave_declaration_errors_alone() {
+    let source = "'use tsover';\nexport const x=Number(1)+2;\n// @ts-expect-error\nconst z:string=1;\nexport const fail = class {private x = 1};\n";
+    for (args, incremental) in [(&["-b"][..], false), (&["-p", "."], true)] {
+        let name = format!("directives-declaration{}", args[0]);
+        let directory = project(
+            &name,
+            &[
+                (
+                    "tsconfig.json",
+                    &options_with(&format!(
+                        r#", "declaration": true, "noEmitOnError": true, "incremental": {incremental}"#
+                    )),
+                ),
+                ("a.ts", source),
+            ],
+        );
+        for _ in 0..2 {
+            let run = tsover(args, &directory);
+            assert!(
+                run.stdout.contains("a.ts(5,14): error TS4094"),
+                "{name}: {}{}",
+                run.stdout,
+                run.stderr
+            );
+            assert_ne!(run.code, 0, "{name}");
+        }
+    }
+}
+
+/// An error tsover finds under the directives of the text as written, which
+/// a directive hid from the compiler in the checked rewrite, keeps a
+/// project with `noEmitOnError` from emitting, as the fork does.
+#[test]
+fn an_error_a_directive_hid_from_the_compiler_stops_the_emit() {
+    let source = "'use tsover';\nexport const o = { x: 1 };\no.x +=\n// @ts-ignore\n\"bad\";\n";
+    for (args, incremental) in [(&["-b"][..], false), (&["-p", "."], true)] {
+        let name = format!("directives-revealed{}", args[0]);
+        let directory = project(
+            &name,
+            &[
+                (
+                    "tsconfig.json",
+                    &options_with(&format!(
+                        r#", "declaration": true, "noEmitOnError": true, "incremental": {incremental}"#
+                    )),
+                ),
+                ("a.ts", source),
+            ],
+        );
+        for _ in 0..2 {
+            let run = tsover(args, &directory);
+            assert!(
+                run.stdout.contains("a.ts(3,1): error TS2322"),
+                "{name}: {}{}",
+                run.stdout,
+                run.stderr
+            );
+            assert_eq!(run.code, 1, "{name}");
+            assert!(!directory.join("out/a.js").exists(), "{name}");
+            assert!(!directory.join("out/a.d.ts").exists(), "{name}");
+        }
+    }
+}
