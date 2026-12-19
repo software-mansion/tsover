@@ -21,7 +21,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire, SourceMap } from 'node:module';
-import { basename, dirname, join, relative } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
 
@@ -294,12 +294,19 @@ const splitFiles = {
   'lib.cts': library(cjsLibrary),
 };
 
-/** An esbuild plugin that leaves every bare import out of the bundle. */
+/**
+ * An esbuild plugin that leaves every bare import out of the bundle. An entry
+ * point on Windows starts with a drive letter, which is no bare import.
+ */
 function bareExternal() {
   return {
     name: 'bare-external',
     setup(build) {
-      build.onResolve({ filter: /^[^./]/ }, (args) => ({ path: args.path, external: true }));
+      build.onResolve({ filter: /^[^./]/ }, (args) =>
+        args.kind === 'entry-point' || isAbsolute(args.path)
+          ? undefined
+          : { path: args.path, external: true },
+      );
     },
   };
 }
