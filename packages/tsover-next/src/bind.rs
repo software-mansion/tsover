@@ -185,7 +185,8 @@ fn insert(transformed: Transformed, at: u32, text: &str) -> Transformed {
         .map(|rewrite| Rewrite {
             helper: shift(rewrite.helper),
             callee: shift(rewrite.callee),
-            site: rewrite.site,
+            read: rewrite.read.map(shift),
+            ..rewrite
         })
         .collect();
     Transformed {
@@ -428,8 +429,8 @@ mod tests {
     fn never_lands_inside_the_first_rewrite() {
         // The directive ends where the rewritten call starts.
         assert_eq!(
-            esm("/a.ts", "'use tsover';1+2;"),
-            format!("'use tsover';{IMPORT_ADD}__tsover_add(1,2);")
+            esm("/a.ts", "'use tsover';x+y;"),
+            format!("'use tsover';{IMPORT_ADD}__tsover_add(x,y);")
         );
     }
 
@@ -505,10 +506,10 @@ mod tests {
         .contains(IMPORT_ADD));
         // ...then the file's syntax...
         for code in [
-            "'use tsover'; module.exports = 7 + 2;",
-            "'use tsover'; exports.val = 7 + 2;",
-            "'use tsover'; const fs = require('fs'); fs.x = 7 + 2;",
-            "'use tsover'; export = 7 + 2;",
+            "'use tsover'; module.exports = a + b;",
+            "'use tsover'; exports.val = a + b;",
+            "'use tsover'; const fs = require('fs'); fs.x = a + b;",
+            "'use tsover'; export = a + b;",
         ] {
             assert!(
                 bound("/a.ts", code, Some(ModuleKind::Esm))
@@ -519,7 +520,7 @@ mod tests {
         }
         assert!(bound(
             "/a.ts",
-            "'use tsover'; export const v = 7 + 2; module.exports = v;",
+            "'use tsover'; export const v = a + b; module.exports = v;",
             None
         )
         .unwrap()
@@ -527,7 +528,7 @@ mod tests {
         // ...then what the caller assumes.
         assert!(bound(
             "/a.ts",
-            "'use tsover'; x = 7 + 2;",
+            "'use tsover'; x = a + b;",
             Some(ModuleKind::CommonJs)
         )
         .unwrap()
@@ -545,7 +546,7 @@ mod tests {
             r#"{"type":"commonjs"}"#,
         )
         .unwrap();
-        let script = "'use tsover'; x = 7 + 2;";
+        let script = "'use tsover'; x = a + b;";
         let commonjs = nested.join("a.ts");
         let module = dir.join("a.ts");
         assert_eq!(package_type(&commonjs), Some(ModuleKind::CommonJs));
@@ -594,7 +595,7 @@ mod tests {
 
     #[test]
     fn rewrites_still_point_at_their_calls() {
-        let code = "'use tsover';1+2;";
+        let code = "'use tsover';x+y;";
         let transformed = transform(code, "/a.ts", Mode::Runtime).unwrap();
         let result = bind_runtime(code, "/a.ts", transformed, RUNTIME_MODULE, None).unwrap();
         let callee = &result.rewrites[0].callee;
@@ -604,7 +605,7 @@ mod tests {
         );
         // The binding maps to where it was inserted, the code after it to itself.
         assert_eq!(result.map.to_original(14), 13);
-        let one = result.text.find("(1").unwrap() as u32 + 1;
+        let one = result.text.find("(x").unwrap() as u32 + 1;
         assert_eq!(result.map.to_original(one), 13);
     }
 }

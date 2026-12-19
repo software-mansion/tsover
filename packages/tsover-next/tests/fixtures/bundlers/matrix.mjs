@@ -36,7 +36,8 @@ class Vec {
   }
 }
 const sum = new Vec(1, 2) + new Vec(3, 4);
-const result = { plain: 7 + 2, overloaded: [sum.x, sum.y] };
+const seven = 7;
+const result = { plain: seven + 2, overloaded: [sum.x, sum.y] };
 ${exportResult}
 console.log(JSON.stringify(result));
 `;

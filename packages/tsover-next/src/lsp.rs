@@ -2613,8 +2613,8 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
     }
     // Inside an operator token, the stock server finds no symbol. The
     // rewritten text has none there either, but the comma standing in for a
-    // compact `a+=b` touches the names on both sides of it. The empty
-    // argument list of the result read touches nothing.
+    // compact `a+=b` touches the names on both sides of it. The argument
+    // list of the result read, empty or a number, touches no symbol.
     let mut inside_token = None;
     if !matches!(
         method.as_str(),
@@ -3593,7 +3593,7 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(
             sent[0]["params"]["textDocument"]["text"],
-            "'use tsover';\nconst c = __tsover_add(a satisfies unknown , b satisfies unknown).__tsover_add();\nc.x;"
+            "'use tsover';\nconst c = __tsover_add(a , b , a satisfies unknown , b satisfies unknown).__tsover_add();\nc.x;"
         );
     }
 
@@ -3613,7 +3613,7 @@ mod tests {
         .server;
         assert_eq!(
             sent[0]["params"]["contentChanges"],
-            json!([{ "text": "'use tsover';\nconst c = __tsover_mul(a satisfies unknown , b satisfies unknown).__tsover_mul();\nc.x;" }])
+            json!([{ "text": "'use tsover';\nconst c = __tsover_mul(a , b , a satisfies unknown , b satisfies unknown).__tsover_mul();\nc.x;" }])
         );
     }
 
@@ -3715,7 +3715,7 @@ mod tests {
                 "uri": "file:///p/a.ts",
                 "diagnostics": [{
                     "range": range, "severity": 1, "code": 2741, "source": "ts",
-                    "message": "Property '__tsover_report' is missing in type 'Add<A, B, any, Report<[[\"operands\", A, B, \"base\"]]>, \"builtin\">' but required in type 'Report<[[\"operands\", A, B, \"base\"]]>'.",
+                    "message": "Property '__tsover_report' is missing in type 'Add<A, B, any, [\"operands\", A, B, \"base\"], \"builtin\">' but required in type 'Report<[\"operands\", A, B, \"base\"]>'.",
                 }],
             } }),
         )
@@ -3784,7 +3784,7 @@ mod tests {
             "```typescript\n(operator) *<number, number>: number\n```\nThe builtin '*' operator."
         );
         assert_eq!(
-            present("(method) __tsover.Sub<Vec2f, string, number, Report<[[\"arithmetic\", \"left\"], [\"arithmetic\", \"right\"]]>, \"builtin\">.__tsover_sub<Vec2f, string, \"builtin\">(this: Report<[[\"arithmetic\", \"left\"], [\"arithmetic\", \"right\"]]>): number"),
+            present("(method) __tsover.Sub<Vec2f, string, number, [\"arithmetic\", \"left\"] | [\"arithmetic\", \"right\"], \"builtin\">.__tsover_sub<Vec2f, string, \"builtin\", 0>(this: Report<[\"arithmetic\", \"left\"] | [\"arithmetic\", \"right\"]>, mode?: 0 | undefined): number"),
             "```typescript\n(operator) -<Vec2f, string>: number\n```\nOperator '-' cannot be applied to types 'Vec2f' and 'string'."
         );
         // A union of methods prints them with their defaults.
@@ -3793,7 +3793,7 @@ mod tests {
             "```typescript\n(operator) +<Vec2f | Vec3f, Vec2f>: Vec2f\n```\nResolved by tsover."
         );
         // Possibly null operands are reported, but the operator applies.
-        assert!(present("(method) __tsover_add<number | null, 1, \"builtin\">(this: Report<[[\"nullish\", \"left\", \"null\"]]>): number")
+        assert!(present("(method) __tsover_add<number | null, 1, \"builtin\", 0>(this: Report<[\"nullish\", \"left\", \"null\"]>, mode?: 0 | undefined): number")
             .ends_with("The builtin '+' operator."));
     }
 
@@ -3803,12 +3803,15 @@ mod tests {
         let document = &state.documents[&document_key("file:///p/a.ts")];
         let text = document.server_text();
         let at = |needle: &str| document.server_position(text.find(needle).unwrap() as u32);
-        let (helper, a, b) = (at("__tsover_add"), at("a satisfies"), at("b satisfies"));
+        let (helper, a, b) = (at("__tsover_add"), at("a , b ,"), at("b , a"));
+        let (a_view, b_view) = (at("a satisfies"), at("b satisfies"));
         let mut result = json!({ "data": [
             1, 6, 1, 0, 0,                                      // c
             0, helper.character - 6, 12, 1, 0,                  // __tsover_add
             0, a.character - helper.character, 1, 2, 0,         // a
             0, b.character - a.character, 1, 2, 0,              // b
+            0, a_view.character - b.character, 1, 2, 0,         // a, read again
+            0, b_view.character - a_view.character, 1, 2, 0,    // b, read again
             1, 0, 1, 0, 0,                                      // c on the next line
         ] });
         remap_semantic_tokens(&mut result, document);
@@ -3863,7 +3866,7 @@ mod tests {
         for file in files {
             let path = root.join(file);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(&path, "'use tsover';\nexport const x = 1 + 2;\n").unwrap();
+            fs::write(&path, "'use tsover';\nexport const x = a + b;\n").unwrap();
         }
         fs::write(
             root.join(".gitignore"),
@@ -4357,7 +4360,8 @@ mod tests {
                 })
             })
             .collect();
-        assert_eq!(edits.len(), 3);
+        // The second view of `b` is one more, which is no edit of the user's text.
+        assert_eq!(edits.len(), 4);
         let reply = from_server(
             &mut state,
             json!({ "jsonrpc": "2.0", "id": id, "result": { "changes": { "file:///p/a.ts": edits } } }),
@@ -4371,7 +4375,7 @@ mod tests {
 
         // References too: every answer is about the text it was asked of.
         let mut state = state_with("file:///p/a.ts", source);
-        let b = text.find("b satisfies").unwrap() as u32;
+        let b = text.find("b , a satisfies").unwrap() as u32;
         let id = ask(
             &mut state,
             request(
@@ -4615,11 +4619,9 @@ mod tests {
             .server;
             let position = as_position(&sent[0]["params"]["position"]).unwrap();
             let offset = document.server_offset(position) as usize;
-            assert_eq!(
-                &document.server_text()[offset - 1..=offset],
-                "()",
-                "{source}"
-            );
+            // The argument list of the result read: empty, or a number.
+            let around = &document.server_text()[offset - 1..=offset];
+            assert!(around == "()" || around == "(1", "{source}: {around}");
 
             // Selection ranges there start with the token.
             let id = ask(

@@ -520,19 +520,19 @@ mod tests {
 
     #[test]
     fn the_binding_goes_before_a_rewrite_where_the_directive_ends() {
-        let answer = runtime_request("x.ts", "'use tsover';1+2;");
+        let answer = runtime_request("x.ts", "'use tsover';x+y;");
         assert_eq!(
             answer["code"],
-            format!("'use tsover';{IMPORT_ADD}__tsover_add(1,2);")
+            format!("'use tsover';{IMPORT_ADD}__tsover_add(x,y);")
         );
-        assert_eq!(lookup(&answer, 0, "1", 0), (0, 13));
+        assert_eq!(lookup(&answer, 0, "x", 0), (0, 13));
     }
 
     #[test]
     fn the_bundler_says_how_it_loads_a_file_without_module_syntax() {
         let request = |kind: &str| {
             handle(&json!({
-                "id": 1, "file": "/nowhere/a.ts", "code": "'use tsover'; x = 7 + 2;",
+                "id": 1, "file": "/nowhere/a.ts", "code": "'use tsover'; x = a + b;",
                 "runtime": "tsover-runtime", "moduleKind": kind,
             }))
         };

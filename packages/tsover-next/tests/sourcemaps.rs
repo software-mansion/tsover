@@ -229,7 +229,7 @@ fn maps_count_columns_in_utf16() {
 #[test]
 fn maps_embed_the_source_they_name() {
     let root = "export const unmodified = 123;\n";
-    let nested = "'use tsover';\nexport const x = 1 + 2;\n";
+    let nested = "'use tsover';\nconst one = 1; export const x = one + 2;\n";
     let config = options_with(
         r#", "composite": true, "sourceMap": true, "inlineSources": true, "sourceRoot": "https://example.net/src""#,
     );
@@ -284,7 +284,7 @@ fn maps_embed_the_source_they_name() {
 #[test]
 fn maps_belong_to_the_project_that_emitted_them() {
     // One project's output directory is inside the other's.
-    let source = "'use tsover'; export const x = 1 + 2, marker = 2;";
+    let source = "'use tsover'; const one = 1; export const x = one + 2, marker = 2;";
     let options = |out: &str| {
         options_with(&format!(
             r#", "outDir": "{out}", "composite": true, "sourceMap": true, "declarationMap": true, "inlineSources": true, "sourceRoot": "https://example.net/src""#

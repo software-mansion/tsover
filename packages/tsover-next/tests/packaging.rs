@@ -477,7 +477,7 @@ const { default: vite } = await import('tsover/plugin/vite');
 const plugin = vite();
 const id = process.cwd() + '/src/probe.ts';
 // Nothing else in the program imports tsover-runtime.
-const { code } = await plugin.transform.call({ warn() {} }, "'use tsover';\nexport const val = 7 + 2;\n", id);
+const { code } = await plugin.transform.call({ warn() {} }, "'use tsover';\nconst seven = 7;\nexport const val = seven + 2;\n", id);
 plugin.buildEnd();
 writeFileSync('probe.mjs', code);
 const { val } = await import('./probe.mjs');

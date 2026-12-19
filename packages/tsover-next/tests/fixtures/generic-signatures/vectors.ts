@@ -1,5 +1,5 @@
-// Operator methods with generic signatures. The result reflects the type
-// arguments inferred for the operands, like a call of the method would.
+// Operator methods with generic signatures. Operators resolve them like the
+// patched checker does: see `resolve.ts`.
 import { Operator } from 'tsover-runtime';
 
 export class V2 {
