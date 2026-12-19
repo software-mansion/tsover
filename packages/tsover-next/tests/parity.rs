@@ -1517,6 +1517,48 @@ export function walk(v?:V){
 }
 
 #[test]
+fn targets_that_write_and_overload_check_like_the_fork() {
+    // The copies of a target read what its writes give, `v + i` of
+    // `v + i++`, with the operator rewritten: the value is compared with
+    // what the operator gives, and the target is read as that.
+    forked_files(
+        "parity-writing-targets",
+        &declaring(""),
+        &[Recorded {
+            case: Case {
+                name: "writing",
+                source: "'use tsover';
+import 'tsover-runtime';
+
+interface V { [Symbol.operatorPlus](a:V,b:number):{n:number} }
+interface K { [Symbol.operatorPlus](a:K,b:number):'count' }
+export function read(v:V[],i:number){return (v[i++]+1).n+=1;}
+export function bad(v:V[],i:number){(v[i++]+1).n+='s';}
+export function a(v:V,i:number){return (v+i++).n+=1;}
+export function b(v:V,i:number){(v+i++).n+='s';}
+export function c(v:K,i:number,o:{count:number}){o[v+i++]+='s';}
+export function d(v:K,i:number,o:{count:number}[]){o[i++][v+1]+='s';}
+export function e(v:V,i:number){(v+(i=2)).n+='s';}
+export function g(v:V,i:number){(v+i).n+='s';}
+",
+            },
+            diagnostics: &[
+                "(7,37): error TS2322: Type 'string' is not assignable to type 'number'.",
+                "(9,33): error TS2322: Type 'string' is not assignable to type 'number'.",
+                "(10,50): error TS2322: Type 'string' is not assignable to type 'number'.",
+                "(11,52): error TS2322: Type 'string' is not assignable to type 'number'.",
+                "(12,33): error TS2322: Type 'string' is not assignable to type 'number'.",
+                "(13,33): error TS2322: Type 'string' is not assignable to type 'number'.",
+            ],
+            declarations: &[
+                "export declare function read(v: V[], i: number): number;",
+                "export declare function a(v: V, i: number): number;",
+            ],
+        }],
+    );
+}
+
+#[test]
 fn grouped_values_of_literal_variables_check_like_the_fork() {
     // The value of `x = (x + y) * 2` starts at a parenthesis, after a
     // comment, or inside parentheses: wherever it does, it is compared with

@@ -1147,6 +1147,107 @@ impl<'s> Collector<'s> {
         text
     }
 
+    /// [`Self::rewritten_copy`] of `start..end` with the writes in it
+    /// replaced by what they give, as [`Self::read_only_copy`] does them:
+    /// what a copy of a target that writes can be typed as without writing
+    /// again. None if one of them gives what nothing that only reads does,
+    /// or if an operator was rewritten inside an assignment in it, whose
+    /// edits at its ends cannot be told from those of what holds it.
+    /// `whole` is the target itself; otherwise `start..end` is what an
+    /// increment or decrement in it writes, whose edits at its ends are of
+    /// what holds it.
+    fn rewritten_read_only_copy(
+        &self,
+        start: u32,
+        end: u32,
+        writes: &[Write],
+        whole: bool,
+    ) -> Option<String> {
+        // The outermost writes in the range, in source order.
+        let mut outer: Vec<&Write> = Vec::new();
+        for write in writes {
+            let within = start <= write.span.start && write.span.end <= end;
+            if within
+                && outer
+                    .last()
+                    .is_none_or(|last| last.span.end <= write.span.start)
+            {
+                outer.push(write);
+            }
+        }
+        let mut inside: Vec<&Edit> = Vec::new();
+        for edit in &self.collected.edits {
+            let (position, last) = (edit.position, edit.position + edit.delete);
+            let insertion = edit.kind != EditKind::Replace;
+            let at_ends = insertion && (position == start || position == end);
+            if position < start
+                || end < last
+                || at_ends && !whole
+                || whole && edit.kind == EditKind::Prefix && position == end
+                || whole && edit.kind == EditKind::Suffix && position == start
+            {
+                continue;
+            }
+            let write = outer
+                .iter()
+                .find(|write| write.span.start <= position && last <= write.span.end);
+            if let Some(write) = write {
+                // An assignment is parenthesized where it is copied; an
+                // increment holds nothing rewritten at its ends.
+                let assignment = write.parenthesize;
+                let before = position == write.span.start
+                    && (edit.kind == EditKind::Suffix
+                        || edit.kind == EditKind::Prefix && !assignment);
+                let after =
+                    position == write.span.end && (edit.kind != EditKind::Suffix || !assignment);
+                if !before && !after {
+                    if assignment {
+                        return None;
+                    }
+                    continue;
+                }
+            }
+            inside.push(edit);
+        }
+        inside.sort_by(|a, b| edit_order(a, b));
+        let mut text = if whole {
+            self.copy_cast(start, start)
+        } else {
+            String::new()
+        };
+        let mut cursor = start;
+        let mut pending = outer.into_iter().peekable();
+        let given = |text: &mut String, cursor: &mut u32, write: &Write| -> Option<()> {
+            text.push_str(&self.copy(*cursor, write.span.start));
+            let gives = write.gives?;
+            let inner = self.rewritten_read_only_copy(gives.start, gives.end, writes, false)?;
+            if write.parenthesize {
+                text.push('(');
+                text.push_str(&inner);
+                text.push(')');
+            } else {
+                text.push_str(&inner);
+            }
+            *cursor = write.span.end;
+            Some(())
+        };
+        for edit in inside {
+            while let Some(write) = pending.next_if(|write| write.span.start < edit.position) {
+                given(&mut text, &mut cursor, write)?;
+            }
+            text.push_str(&self.copy(cursor, edit.position));
+            for piece in &edit.pieces {
+                text.push_str(&piece.replace(['\n', '\r', '\u{2028}', '\u{2029}'], " "));
+            }
+            cursor = edit.position + edit.delete;
+        }
+        for write in pending {
+            given(&mut text, &mut cursor, write)?;
+        }
+        text.push_str(&self.copy(cursor, end));
+        Some(text)
+    }
+
     /// The symbol an identifier refers to, if check mode resolved it.
     fn symbol_flags(&self, identifier: &IdentifierReference<'_>) -> Option<SymbolFlags> {
         let scoping = self.scoping.as_ref()?;
@@ -2047,13 +2148,18 @@ impl<'s> Collector<'s> {
         let mut contents = TargetContents::default();
         contents.visit_assignment_target(&expression.left);
         // The copies type an operator in the target as it was rewritten. A
-        // target that writes is copied as written: a copy that writes again
-        // would be typed after the write.
-        let target = if contents.writes {
-            self.copy_cast(start, target_end)
+        // write in the target is copied as what it gives: a copy that writes
+        // again would be typed after the write. One that gives nothing a
+        // read can is copied as written.
+        let read_only = if contents.writes {
+            let mut writes = Writes::default();
+            writes.visit_assignment_target(&expression.left);
+            self.rewritten_read_only_copy(start, target_end, &writes.found, true)
         } else {
-            self.rewritten_copy(start, target_end)
+            Some(self.rewritten_copy(start, target_end))
         };
+        let copied = read_only.is_some();
+        let target = read_only.unwrap_or_else(|| self.copy_cast(start, target_end));
         pending.callee.sequence = self.push(
             self.front(start),
             0,
@@ -2078,7 +2184,7 @@ impl<'s> Collector<'s> {
             ],
         );
         let twins = [
-            (!contents.writes).then(|| self.view(&target)),
+            copied.then(|| self.view(&target)),
             self.twin(&expression.right),
         ];
         let mode = if self.unused.contains(&key(expression.span)) {
@@ -4120,14 +4226,24 @@ mod tests {
                 "y = (a -= b);",
                 "y = (__tsover_sub((a += __tsover.any, a) , b , a satisfies unknown , b satisfies unknown).__tsover_sub(2, (__tsover_w) => a = __tsover_w));",
             ),
-            // A binding that cannot be written, and a target that writes.
+            // A binding that cannot be written, and a target that writes,
+            // copied as what its writes give.
             (
                 "const c = 1; c *= 2;",
                 "const c = 1; __tsover_mul((c += __tsover.any, c) , 2 , c satisfies unknown , __tsover.skip).__tsover_mul(9, (__tsover_w) => c = __tsover_w);",
             ),
             (
                 "a[i++] /* i */ += 2;",
-                "__tsover_add((a[i++] /* i */ += __tsover.any, a[i++]) , 2).__tsover_add(9, (__tsover_w) => a[i++] = __tsover_w);",
+                "__tsover_add((a[i++] /* i */ += __tsover.any, a[i]) , 2 , a[i] satisfies unknown , __tsover.skip).__tsover_add(9, (__tsover_w) => a[i] = __tsover_w);",
+            ),
+            (
+                "(v + i++).n += 1;",
+                "__tsover_add(((__tsover_add(v , i++ , v satisfies unknown , __tsover.skip).__tsover_add()).n += __tsover.any, (__tsover_add(v , i , v satisfies unknown , __tsover.skip).__tsover_add()).n) , 1 , (__tsover_add(v , i , v satisfies unknown , __tsover.skip).__tsover_add()).n satisfies unknown , __tsover.skip).__tsover_add(9, (__tsover_w) => (__tsover_add(v , i , v satisfies unknown , __tsover.skip).__tsover_add()).n = __tsover_w);",
+            ),
+            // An assignment rewritten inside is copied as written.
+            (
+                "o[(k = a * b)] += 1;",
+                "__tsover_add((o[(__tsover.widened(k = __tsover_mul(a , b , a satisfies unknown , b satisfies unknown).__tsover_mul(), k += __tsover.any))] += __tsover.any, o[(k = a * b)]) , 1).__tsover_add(9, (__tsover_w) => o[(k = a * b)] = __tsover_w);",
             ),
             (
                 "async function g() { (a[await k]\n) -= 1; }",
