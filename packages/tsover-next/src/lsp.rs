@@ -2929,7 +2929,7 @@ fn map_result(
                     !item
                         .get("label")
                         .and_then(Value::as_str)
-                        .is_some_and(|label| is_tsover_name(label))
+                        .is_some_and(is_tsover_name)
                 });
             }
         }
