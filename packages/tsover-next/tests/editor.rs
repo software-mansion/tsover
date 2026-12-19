@@ -1465,3 +1465,46 @@ fn operator_hovers_show_the_operator_in_the_format_the_editor_reads() {
         );
     }
 }
+
+#[test]
+fn names_that_only_start_like_the_helpers_are_the_users() {
+    let text = "export function __tsover_test(n: number) { return n; }\n__tsover_test(1);\nexport let x = 1;\nx++;\ndeclare const __tsover__user: number;\n__tsover\n";
+    let mut pair = Pair::open(&fixture("editor"), "unsaved-names.ts", text, json!({}));
+    // The runtime declares the helpers too, which the stock server lists.
+    let symbols = pair.same("workspace/symbol", json!({ "query": "__tsover" }));
+    for name in ["__tsover_test", "__tsover__user"] {
+        assert!(symbols.to_string().contains(name), "{symbols}");
+    }
+    let help = pair.same("textDocument/signatureHelp", pair.at(1, 14));
+    assert!(!help.is_null());
+    let items = pair.same("textDocument/prepareCallHierarchy", pair.at(0, 18));
+    assert_eq!(items.as_array().unwrap().len(), 1, "{items}");
+    let completions = pair
+        .tsover
+        .request("textDocument/completion", pair.at(5, 8));
+    let labels: Vec<&str> = completions["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["label"].as_str())
+        .collect();
+    for label in ["__tsover_test", "__tsover__user"] {
+        assert!(labels.contains(&label), "{label}: {labels:?}");
+    }
+    for label in ["__tsover_add", "__tsover", "__tsover__enabled"] {
+        assert!(!labels.contains(&label), "{label}: {labels:?}");
+    }
+
+    // Renamed to exactly a helper's name, with and without an operator scope.
+    let scoped = "'use tsover';\nlet x = 1, y = 2;\nx + y;\nx += y;\n";
+    for (text, line, character) in [(text, 2, 11), (scoped, 1, 4)] {
+        let mut pair = Pair::open(&fixture("editor"), "unsaved-names.ts", text, json!({}));
+        let mut params = pair.at(line, character);
+        params["newName"] = json!("__tsover_add");
+        let (edit, stock) = pair.ask("textDocument/rename", params);
+        let path = pair.path.clone();
+        let renamed = apply(text, &edits_for(&edit, &path));
+        assert_eq!(renamed, apply(text, &edits_for(&stock, &path)));
+        assert!(renamed.contains("__tsover_add"), "{renamed}");
+    }
+}

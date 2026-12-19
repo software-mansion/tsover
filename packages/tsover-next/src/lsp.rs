@@ -331,11 +331,13 @@ impl Document {
 struct DocumentInverter<'a> {
     document: &'a Document,
     file_name: String,
+    /// A name the user chose, which is theirs wherever it appears.
+    new_name: Option<&'a str>,
 }
 
 impl Inverter for DocumentInverter<'_> {
     fn scaffolding(&self, text: &str) -> usize {
-        transform::scaffolding(text)
+        scaffolding_in(text, self.new_name)
     }
 
     fn invert(
@@ -378,6 +380,9 @@ struct Pending {
     /// Signature help: where else to ask, innermost first, in the server's
     /// coordinates.
     retry: Vec<Position>,
+    /// Signature help was asked for inside a rewritten operator expression,
+    /// where it may be about a helper.
+    inside_rewrite: bool,
     /// Code actions: each diagnostic as sent to the server and as the editor
     /// sent it, so the actions can refer to the editor's own objects.
     diagnostics: Vec<(Value, Value)>,
@@ -453,6 +458,9 @@ struct View<'a> {
     documents: &'a Documents,
     scratch: Option<&'a str>,
     encoding: Encoding,
+    /// The new name of a rename: the user's own text wherever the server
+    /// writes it, even when it is spelled like one of the helpers.
+    new_name: Option<&'a str>,
 }
 
 impl State {
@@ -469,6 +477,7 @@ impl State {
                 _ => None,
             },
             encoding: self.encoding,
+            new_name: None,
         }
     }
 
@@ -868,7 +877,11 @@ fn map_to_client(value: &mut Value, context: Option<&str>, view: &View) -> bool 
 
 /// Carries LSP text edits the server made to a document over to the text the
 /// user sees. `None` if they cannot be expressed there.
-fn map_text_edits(document: &Document, edits: &[Value]) -> Option<Vec<Value>> {
+fn map_text_edits(
+    document: &Document,
+    edits: &[Value],
+    new_name: Option<&str>,
+) -> Option<Vec<Value>> {
     let mut plain = Vec::with_capacity(edits.len());
     for edit in edits {
         let (start, end) = as_range(edit.get("range")?)?;
@@ -883,7 +896,7 @@ fn map_text_edits(document: &Document, edits: &[Value]) -> Option<Vec<Value>> {
     if document.transformed.is_none()
         && plain
             .iter()
-            .all(|edit| transform::scaffolding(&edit.text) == 0)
+            .all(|edit| scaffolding_in(&edit.text, new_name) == 0)
     {
         return Some(edits.to_vec());
     }
@@ -906,6 +919,7 @@ fn map_text_edits(document: &Document, edits: &[Value]) -> Option<Vec<Value>> {
     let inverter = DocumentInverter {
         document,
         file_name: document.file_name(),
+        new_name,
     };
     let mapped = mapping::map_edits(
         &document.text,
@@ -936,15 +950,24 @@ fn map_text_edits(document: &Document, edits: &[Value]) -> Option<Vec<Value>> {
 
 /// Like [`map_text_edits`], but every given edit must survive as itself.
 fn map_text_edits_one_to_one(document: &Document, edits: &[Value]) -> Option<Vec<Value>> {
-    let mapped = map_text_edits(document, edits)?;
+    let mapped = map_text_edits(document, edits, None)?;
     (mapped.len() == edits.len()).then_some(mapped)
 }
 
-fn has_scaffolding(edits: &[Value]) -> bool {
+/// How much of the rewrite's scaffolding a text contains, leaving out a
+/// name the user chose.
+fn scaffolding_in(text: &str, new_name: Option<&str>) -> usize {
+    let own = new_name
+        .filter(|name| transform::is_scaffolding_name(name))
+        .map_or(0, |name| words(text).filter(|word| *word == name).count());
+    transform::scaffolding(text).saturating_sub(own)
+}
+
+fn has_scaffolding(edits: &[Value], new_name: Option<&str>) -> bool {
     edits.iter().any(|edit| {
         edit.get("newText")
             .and_then(Value::as_str)
-            .is_some_and(|text| transform::scaffolding(text) > 0)
+            .is_some_and(|text| scaffolding_in(text, new_name) > 0)
     })
 }
 
@@ -955,7 +978,7 @@ fn map_document_edits(uri: &str, edits: &mut Value, view: &View) -> bool {
     };
     let key = document_key(uri);
     match view.source(&key, uri) {
-        Some(document) => match map_text_edits(&document, list) {
+        Some(document) => match map_text_edits(&document, list, view.new_name) {
             Some(mapped) => {
                 *edits = Value::Array(mapped);
                 true
@@ -963,7 +986,7 @@ fn map_document_edits(uri: &str, edits: &mut Value, view: &View) -> bool {
             None => false,
         },
         // Nothing to compare with; only edits without scaffolding are safe.
-        None => !has_scaffolding(list),
+        None => !has_scaffolding(list, view.new_name),
     }
 }
 
@@ -1032,7 +1055,7 @@ fn map_item_edits(item: &mut Map<String, Value>, key: Option<&str>, view: &View)
             main.and_then(|edit| edit.get("newText").cloned())
                 .map(|text| json!({ "newText": text })),
         );
-        return !has_scaffolding(&all);
+        return !has_scaffolding(&all, None);
     };
     let count = additional.len();
     let split = |mut mapped: Vec<Value>| {
@@ -1123,7 +1146,7 @@ fn map_result_edits(value: &mut Value, key: Option<&str>, view: &View) -> bool {
             if let Some(Value::Array(edits)) = object.get("textEdits").cloned() {
                 // Inlay hints: a hint without its edit is still a hint.
                 match key.and_then(|key| view.document(key)) {
-                    Some(document) => match map_text_edits(document, &edits) {
+                    Some(document) => match map_text_edits(document, &edits, None) {
                         Some(mapped) => {
                             object.insert("textEdits".to_string(), Value::Array(mapped));
                         }
@@ -1131,7 +1154,7 @@ fn map_result_edits(value: &mut Value, key: Option<&str>, view: &View) -> bool {
                             object.remove("textEdits");
                         }
                     },
-                    None if has_scaffolding(&edits) => {
+                    None if has_scaffolding(&edits, None) => {
                         object.remove("textEdits");
                     }
                     None => {}
@@ -1482,8 +1505,25 @@ fn remap_folding_ranges(result: &mut Value, document: &Document) {
     });
 }
 
+/// Globals `globals.d.ts` declares besides the helpers and the `__tsover`
+/// namespace. No program has them without tsover.
+const MARKERS: &[&str] = &["__tsover__enabled"];
+
+/// Whether a name is one of the declarations tsover adds to every program.
+/// `__tsover_test` is the user's own.
+fn is_tsover_name(name: &str) -> bool {
+    transform::is_scaffolding_name(name) || MARKERS.contains(&name)
+}
+
+/// The identifiers in a text.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$'))
+        .filter(|word| !word.is_empty())
+}
+
+/// Whether a label, a signature say, names one of tsover's declarations.
 fn is_helper_label(label: &str) -> bool {
-    label.contains(transform::SCAFFOLDING_PREFIX)
+    words(label).any(is_tsover_name)
 }
 
 /// Signature help inside an operator expression would show the helper.
@@ -1557,13 +1597,6 @@ fn remap_calls(result: &mut Value, incoming: bool, key: Option<&str>, view: &Vie
         let Some(item) = call.get_mut(item_field) else {
             return false;
         };
-        if item
-            .get("name")
-            .and_then(Value::as_str)
-            .is_some_and(is_helper_label)
-        {
-            return false;
-        }
         if map_to_client(item, None, view) {
             return false;
         }
@@ -2714,6 +2747,7 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
     if method == "textDocument/signatureHelp" {
         if let (Some(document), Some(position)) = (document, position) {
             pending.retry = signature_help_fallbacks(document, position);
+            pending.inside_rewrite = !pending.retry.is_empty();
         }
     }
     let client_diagnostics = message
@@ -2889,15 +2923,13 @@ fn map_result(
         }
         "textDocument/completion" => {
             // The helpers and markers are an implementation detail. A name of
-            // the user's own that merely starts with `__tsover_` stays.
+            // the user's own that merely starts with `__tsover` stays.
             if let Some(items) = completion_items(result) {
                 items.retain(|item| {
                     !item
                         .get("label")
                         .and_then(Value::as_str)
-                        .is_some_and(|label| {
-                            transform::is_scaffolding_name(label) || label.starts_with("__tsover__")
-                        })
+                        .is_some_and(|label| is_tsover_name(label))
                 });
             }
         }
@@ -2926,7 +2958,9 @@ fn map_result(
             }
             return None;
         }
-        "workspace/symbol" | "textDocument/prepareCallHierarchy" => {
+        // Workspace symbols come from declarations, which the rewrite adds
+        // none of; the helpers' own are in a library file.
+        "textDocument/prepareCallHierarchy" => {
             if let Value::Array(items) = result {
                 items.retain(|item| {
                     !item
@@ -3180,7 +3214,9 @@ fn from_server(state: &mut State, mut message: Value) -> Routed {
             routed.client.push(message);
             return routed;
         }
-        "textDocument/signatureHelp" if !result.is_null() && !present_signature_help(result) => {
+        "textDocument/signatureHelp"
+            if pending.inside_rewrite && !result.is_null() && !present_signature_help(result) =>
+        {
             // The active call is a helper: ask again in front of it, unless
             // the document changed in the meantime.
             let unchanged = pending.key.as_ref().is_some_and(|key| {
@@ -3227,7 +3263,14 @@ fn from_server(state: &mut State, mut message: Value) -> Routed {
 
     // Mapped with the documents the request was about, which is what the
     // server answered about.
-    let view = state.view_of(&pending.documents);
+    let mut view = state.view_of(&pending.documents);
+    if pending.method == "textDocument/rename" {
+        view.new_name = pending
+            .params
+            .as_ref()
+            .and_then(|params| params.get("newName"))
+            .and_then(Value::as_str);
+    }
     if let Some(problem) = map_result(result, &pending, &view, !state.lens_command_injected) {
         match pending.method.as_str() {
             "textDocument/rename" => message = error_response(client_id, &problem),
@@ -4823,9 +4866,18 @@ mod tests {
             renamed("let c = 1;\nc++;", "c", "__tsover_test").unwrap(),
             "let __tsover_test = 1;\n__tsover_test++;"
         );
-        // The helpers' own names are not.
-        let refused = renamed(SOURCE, "c", "__tsover_add").unwrap_err();
-        assert_eq!(refused["error"]["code"], REQUEST_FAILED);
+        // So is a helper's own name, when the user chooses it: the rewrite
+        // then calls the helpers through `globalThis`.
+        assert_eq!(
+            renamed(SOURCE, "c", "__tsover_add").unwrap(),
+            SOURCE
+                .replace("c ", "__tsover_add ")
+                .replace("c.x", "__tsover_add.x")
+        );
+        assert_eq!(
+            renamed("let c = 1;\nc++;", "c", "__tsover_add").unwrap(),
+            "let __tsover_add = 1;\n__tsover_add++;"
+        );
     }
 
     #[test]
