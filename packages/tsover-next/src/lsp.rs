@@ -4905,6 +4905,40 @@ mod tests {
     }
 
     #[test]
+    fn a_helper_call_the_user_may_have_written_is_not_turned_into_an_operator() {
+        // Code the server moves is written afresh, and a helper call in it
+        // is taken for one the rewrite made, unless the user writes such
+        // calls themselves: then it may be a copy of theirs, which is not
+        // an operator, and the edit is declined.
+        let own = "function __tsover_add(x: number, y: number) { return { __tsover_add: () => x - y }; }\n";
+        for (helper, expected) in [(own, None), ("", Some("export default a + b;"))] {
+            let source = format!("'use tsover';\n{helper}let a = 1, b = 2;\n");
+            let uri = "file:///p/a.ts";
+            let mut state = state_with(uri, &source);
+            let document = state.document(&document_key(uri)).unwrap();
+            let end = document.server_position(document.server_text().len() as u32);
+            let edit = json!({
+                "range": range_json(end, end),
+                "newText": "export default __tsover_add(a , b).__tsover_add();",
+            });
+            let routed = from_server(
+                &mut state,
+                json!({ "jsonrpc": "2.0", "id": "s1", "method": "workspace/applyEdit", "params": {
+                    "edit": { "changes": { uri: [edit] } },
+                } }),
+            );
+            let applied = routed
+                .client
+                .first()
+                .map(|message| apply_lsp(&source, &message["params"]["edit"]["changes"][uri]));
+            assert_eq!(
+                applied,
+                expected.map(|expected| format!("{source}{expected}"))
+            );
+        }
+    }
+
+    #[test]
     fn a_rename_that_cannot_be_mapped_is_an_error() {
         let mut state = state_with("file:///p/a.ts", SOURCE);
         let sent = from_client(
