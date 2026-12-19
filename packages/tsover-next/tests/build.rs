@@ -1384,3 +1384,47 @@ fn a_response_file_starting_with_build_is_not_build_mode() {
     assert!(ours_dir.join("out/a.js").is_file());
     assert!(ours_dir.join("out/tsconfig.tsbuildinfo").is_file());
 }
+
+#[test]
+fn a_build_without_javascript_keeps_the_mode_of_the_javascript_there() {
+    for (name, quiet) in [
+        ("modes-no-emit", &["--noEmit"][..]),
+        (
+            "modes-declarations-only",
+            &["--declaration", "--emitDeclarationOnly"],
+        ),
+    ] {
+        // Not incremental: its build info records no pending output.
+        let directory = project(
+            name,
+            &[
+                ("tsconfig.json", &options_with("")),
+                ("a.ts", DEFAULT_SOURCE),
+            ],
+        );
+        for (first, then, expected) in [
+            (true, false, "one + 2"),
+            (false, true, "__tsover_add(one, 2)"),
+        ] {
+            let with_mode = |rewrite: bool, extra: &[&str]| {
+                let mut args = vec!["-b"];
+                args.extend_from_slice(extra);
+                if rewrite {
+                    args.push("--rewriteOperators");
+                }
+                let output = tsover(&args, &directory);
+                assert_eq!(output.code, 0, "{name} {args:?}: {}", output.stdout);
+                output
+            };
+            with_mode(first, &["--force"]);
+            with_mode(then, quiet);
+            let output = with_mode(then, &["--listEmittedFiles"]);
+            let javascript = fs::read_to_string(directory.join("out/a.js")).unwrap();
+            assert!(
+                javascript.contains(expected),
+                "{name}, {first} then {then}: {}{javascript}",
+                output.stdout
+            );
+        }
+    }
+}

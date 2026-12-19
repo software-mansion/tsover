@@ -1652,6 +1652,8 @@ pub struct Builder {
     /// The build order and whether it has a cycle, as read to decide
     /// whether the build needs tsover, for the build that follows at once.
     decided: Option<(Vec<Project>, bool)>,
+    /// Build info this build removed that tsover wrote in the other mode.
+    other_mode: HashSet<String>,
 }
 
 impl Builder {
@@ -1714,6 +1716,7 @@ impl Builder {
             statistics: Statistics::default(),
             legacy_lib: false,
             decided: None,
+            other_mode: HashSet::new(),
         })
     }
 
@@ -2081,16 +2084,19 @@ impl Builder {
     /// halfway it must not call them up to date. The orchestrator rebuilds
     /// such projects either way. Build info that cannot be removed fails the
     /// build before anything is replaced.
-    fn forget_foreign_build_info(&self, projects: &[Project]) -> Result<(), Diagnostic> {
+    fn forget_foreign_build_info(&mut self, projects: &[Project]) -> Result<(), Diagnostic> {
         for path in projects
             .iter()
             .filter_map(|project| project.build_info.as_ref())
         {
-            let own = fs::read_to_string(path)
-                .map(|text| is_own(&text, self.rewrite_operators))
-                .unwrap_or(true);
-            if own {
+            let Ok(text) = fs::read_to_string(path) else {
                 continue;
+            };
+            if is_own(&text, self.rewrite_operators) {
+                continue;
+            }
+            if is_own(&text, !self.rewrite_operators) {
+                self.other_mode.insert(path.clone());
             }
             match fs::remove_file(path) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => {
@@ -2256,6 +2262,34 @@ impl Builder {
             status,
             diagnostics: reported,
         })
+    }
+
+    /// Build info `text` for `path`, marked with the mode of the JavaScript
+    /// it calls current. A project that writes no JavaScript (`--noEmit`,
+    /// `--emitDeclarationOnly`) leaves what an earlier build in the other
+    /// mode wrote, so its build info keeps that build's mark, and only a
+    /// build in that mode takes it. Declarations do not depend on the mode.
+    fn mark_of_outputs(&self, path: &str, text: String) -> String {
+        let writes_javascript = self
+            .order
+            .iter()
+            .find(|project| project.build_info.as_deref() == Some(path))
+            .and_then(|project| project.definition.as_ref()?.get("compilerOptions"))
+            .and_then(Value::as_object)
+            .is_none_or(|options| {
+                !cli::is_true(options, "noEmit") && !cli::is_true(options, "emitDeclarationOnly")
+            });
+        let other = mark(!self.rewrite_operators);
+        if writes_javascript || !self.other_mode.contains(path) {
+            return text;
+        }
+        with_version(&text, |version| {
+            let unmarked = version
+                .strip_suffix(mark(self.rewrite_operators))
+                .unwrap_or(version);
+            format!("{unmarked}{other}")
+        })
+        .unwrap_or(text)
     }
 
     /// What `--explainFiles` prints for one project, from the stock
@@ -2476,6 +2510,7 @@ impl Builder {
         // Build info that cannot be written stays as it was, like the
         // compiler leaves it: it describes an older state of the sources.
         for (path, text) in latest(staged) {
+            let text = text.map(|text| self.mark_of_outputs(&path, text));
             match text.filter(|_| complete) {
                 Some(text) => match commit_build_info(&path, &text) {
                     Ok(()) => written.push(path),
