@@ -1861,11 +1861,6 @@ fn in_tsovers_lib(location: &Value) -> bool {
 /// The file a `file:` URI from the server names.
 fn path_of(uri: &str) -> std::path::PathBuf {
     let path = uri.strip_prefix("file://").unwrap();
-    // `file:///C:/dir` is `C:/dir`.
-    let path = match path.as_bytes() {
-        [b'/', _, b':', ..] => &path[1..],
-        _ => path,
-    };
     let mut bytes = Vec::new();
     let mut rest = path.as_bytes();
     while let Some((&byte, tail)) = rest.split_first() {
@@ -1878,7 +1873,26 @@ fn path_of(uri: &str) -> std::path::PathBuf {
             rest = tail;
         }
     }
+    // `file:///C:/dir` is `C:/dir`, and the server writes it
+    // `file:///c%3A/dir`.
+    if let [b'/', _, b':', ..] = bytes[..] {
+        bytes.remove(0);
+    }
     std::path::PathBuf::from(String::from_utf8(bytes).unwrap())
+}
+
+#[test]
+fn uris_of_either_platform_name_their_files() {
+    for (uri, path) in [
+        (
+            "file:///c%3A/Users/a%20b/lib.es5.d.ts",
+            "c:/Users/a b/lib.es5.d.ts",
+        ),
+        ("file:///D:/a/lib.es5.d.ts", "D:/a/lib.es5.d.ts"),
+        ("file:///home/a/lib.es5.d.ts", "/home/a/lib.es5.d.ts"),
+    ] {
+        assert_eq!(path_of(uri), std::path::Path::new(path), "{uri}");
+    }
 }
 
 #[test]
