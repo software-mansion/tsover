@@ -672,11 +672,15 @@ function watch(api, leaks, text) {
     }
   };
   let watched = null;
-  let reject;
-  const death = new Promise((_, fail) => (reject = fail));
-  death.catch(() => {});
+  // What fails each request in flight. A race of every answer with one
+  // promise of the death would keep every answer for as long as the server
+  // lives.
+  const inFlight = new Set();
   const lost = (code, signal) => {
-    if (!api.closing) reject(died(`exit ${signal ?? code}`));
+    if (api.closing) return;
+    const error = died(`exit ${signal ?? code}`);
+    for (const fail of inFlight) fail(error);
+    inFlight.clear();
   };
   // The client starts the process while it sends the first request, and
   // the process may be gone by the time it is found.
@@ -704,7 +708,21 @@ function watch(api, leaks, text) {
     }
     if (result instanceof Promise) {
       watchProcess();
-      return Promise.race([result, death]).then((value) => (see(method, value), value));
+      return new Promise((resolve, fail) => {
+        if (progress.died) return fail(died());
+        inFlight.add(fail);
+        result.then(
+          (value) => {
+            inFlight.delete(fail);
+            see(method, value);
+            resolve(value);
+          },
+          (error) => {
+            inFlight.delete(fail);
+            fail(error);
+          },
+        );
+      });
     }
     see(method, result);
     return result;
