@@ -473,7 +473,8 @@ fn lib_entry(path: &Path, name: &str) -> io::Result<String> {
 /// whose [`file_stamp`] was `stamp`: of that size and, while the compiler is
 /// unchanged, the same file (a hard link) or a copy that starts and ends with
 /// the same bytes. An emptied, truncated or replaced executable gets the
-/// overlay rebuilt.
+/// overlay rebuilt, and so does a copy that cannot be run while the compiler
+/// can (one restored from a cache without its permissions).
 fn executable_intact(overlay: &Path, compiler: &Path, stamp: &str) -> bool {
     let exe = overlay.join(EXE_NAME);
     let Ok(copy) = fs::metadata(&exe) else {
@@ -482,6 +483,14 @@ fn executable_intact(overlay: &Path, compiler: &Path, stamp: &str) -> bool {
     let size = stamp.split(':').next().and_then(|size| size.parse().ok());
     if !copy.is_file() || size != Some(copy.len()) {
         return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let runnable = |metadata: &fs::Metadata| metadata.permissions().mode() & 0o111 != 0;
+        if !runnable(&copy) && fs::metadata(compiler).is_ok_and(|original| runnable(&original)) {
+            return false;
+        }
     }
     if file_stamp(compiler) != stamp {
         // Upgraded since: an overlay a running process still uses.
@@ -1244,6 +1253,27 @@ mod tests {
             assert_eq!(fs::read_to_string(&upstream.exe).unwrap(), "v1");
             assert!(is_complete(&overlay, &key));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_without_its_execute_bit_is_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp("exe-mode");
+        let compiler = platform_package_at(&root.join("compiler"), "v1");
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
+        let cache = root.join("cache");
+        let key = overlay_key(&compiler).unwrap();
+        let overlay = prepare_in(&cache, &compiler, &key).unwrap().lib_dir;
+        // An identical copy, restored without its permissions.
+        fs::remove_file(overlay.join(EXE_NAME)).unwrap();
+        fs::write(overlay.join(EXE_NAME), "v1").unwrap();
+        fs::set_permissions(overlay.join(EXE_NAME), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_complete(&overlay, &key));
+        let upstream = prepare_in(&cache, &compiler, &key).unwrap();
+        let mode = fs::metadata(&upstream.exe).unwrap().permissions().mode();
+        assert_eq!(mode & 0o111, 0o111, "{mode:o}");
+        assert!(is_complete(&overlay, &key));
     }
 
     #[test]
