@@ -205,6 +205,13 @@ fn constant_expressions_stay_constant() {
                 name: "enum",
                 source: "const k = 2 ** 3;\nexport enum E { A = k - 1, B = E.A + 1, C = A % 3 }",
             },
+            // Constants of constants, and members of another enum.
+            Case {
+                name: "named",
+                source: "const base = 1, scale = base + 1;\nexport const enum Kind { One = scale }\n\
+                         export enum A { First = 1 }\nexport enum B { First = A.First + 1, Second }\n\
+                         export enum C { X = Math.random(), Y = C.X + 1, Z = base << 2 }",
+            },
             Case {
                 name: "literals",
                 source: "export const x = 1 + 2 * 3;\nexport const y = `${1 + 1}` + 'a';",
@@ -616,6 +623,18 @@ fn overloads_resolve_like_the_fork() {
             },
             diagnostics: &[],
             declarations: &["export declare function f(x?: V): V;"],
+        },
+        // A parameter may shadow a constant.
+        Recorded {
+            case: Case {
+                name: "shadowed_constant",
+                source: "const base = 1;\nexport function f(base: V) { const s = base + 1; return s; }\nexport const g = base * 3;",
+            },
+            diagnostics: &[],
+            declarations: &[
+                "export declare function f(base: V): V;",
+                "export declare const g: number;",
+            ],
         },
         // An overloaded operator is no constant expression.
         Recorded {

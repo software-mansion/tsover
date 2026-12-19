@@ -25,7 +25,7 @@ use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::operator::{AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator};
 use oxc_syntax::precedence::{GetPrecedence, Precedence};
 use oxc_syntax::scope::ScopeFlags;
-use oxc_syntax::symbol::SymbolFlags;
+use oxc_syntax::symbol::{SymbolFlags, SymbolId};
 
 use crate::mapping::{shift_offset, EditKind, Inverse, Segment, SpanMap};
 
@@ -332,6 +332,8 @@ fn collect(source: &str, file_name: &str, mode: Option<Mode>) -> Option<Collecte
         statements: HashSet::new(),
         syntactic: HashMap::new(),
         constants: HashSet::new(),
+        constant_symbols: HashSet::new(),
+        enums: HashSet::new(),
         collected: Collected {
             edits: Vec::new(),
             rewrites: Vec::new(),
@@ -368,8 +370,12 @@ struct Collector<'s> {
     /// What the stock checker says about the syntax of an operator
     /// expression, by span.
     syntactic: HashMap<(u32, u32), Vec<Syntactic>>,
-    /// Names of constants initialized with literals only.
+    /// Names of constants initialized with literals only, where names are
+    /// not resolved, and their symbols where they are (check mode).
     constants: HashSet<&'s str>,
+    constant_symbols: HashSet<SymbolId>,
+    /// Names of the enums declared so far, where names are not resolved.
+    enums: HashSet<&'s str>,
     collected: Collected,
 }
 
@@ -691,6 +697,36 @@ impl<'s> Collector<'s> {
         Some(scoping.symbol_flags(symbol))
     }
 
+    /// `expression` names a constant initialized with literals only: its
+    /// type is a literal's, which no overload is declared on, and it may
+    /// stand in a constant expression.
+    fn is_constant(&self, expression: &Expression<'_>) -> bool {
+        let Expression::Identifier(identifier) = expression else {
+            return false;
+        };
+        match &self.scoping {
+            Some(scoping) => identifier
+                .reference_id
+                .get()
+                .and_then(|reference| scoping.get_reference(reference).symbol_id())
+                .is_some_and(|symbol| self.constant_symbols.contains(&symbol)),
+            None => self.constants.contains(identifier.name.as_str()),
+        }
+    }
+
+    /// `expression` names an enum.
+    fn is_enum(&self, expression: &Expression<'_>) -> bool {
+        let Expression::Identifier(identifier) = expression else {
+            return false;
+        };
+        match &self.scoping {
+            Some(_) => self
+                .symbol_flags(identifier)
+                .is_some_and(|flags| flags.intersects(SymbolFlags::Enum)),
+            None => self.enums.contains(identifier.name.as_str()),
+        }
+    }
+
     /// The name a helper is called by, and where the helper's own name
     /// starts in it.
     fn helper_name(&self, operator: Operator) -> (String, u32) {
@@ -852,10 +888,12 @@ impl<'s> Collector<'s> {
             token: token.clone(),
             right: right.start..right.end,
         };
-        let literal = |_: &Expression<'_>| false;
+        // Only where names are resolved: a parameter may shadow a constant.
+        let constant =
+            |operand: &Expression<'_>| self.scoping.is_some() && self.is_constant(operand);
         if self.constant_depth > 0
-            || is_literal_only(&expression.left, &literal)
-                && is_literal_only(&expression.right, &literal)
+            || is_literal_only(&expression.left, &constant)
+                && is_literal_only(&expression.right, &constant)
         {
             return;
         }
@@ -1490,10 +1528,12 @@ impl<'a> Visit<'a> for Collector<'a> {
                 if let (BindingPattern::BindingIdentifier(id), Some(init)) =
                     (&declarator.id, &declarator.init)
                 {
-                    let constants = &self.constants;
-                    let constant = |expression: &Expression<'_>| matches!(expression, Expression::Identifier(it) if constants.contains(it.name.as_str()));
+                    let constant = |operand: &Expression<'_>| self.is_constant(operand);
                     if is_literal_only(init, &constant) {
-                        self.constants.insert(id.name.as_str());
+                        match id.symbol_id.get().filter(|_| self.scoping.is_some()) {
+                            Some(symbol) => self.constant_symbols.insert(symbol),
+                            None => self.constants.insert(id.name.as_str()),
+                        };
                     }
                 }
             }
@@ -1515,13 +1555,15 @@ impl<'a> Visit<'a> for Collector<'a> {
                 _ => None,
             })
             .collect();
-        let constants = &self.constants;
+        // A member of an enum is typed by its enum, which no overload is
+        // declared on.
         let constant = |expression: &Expression<'_>| match expression {
             Expression::Identifier(it) => {
-                constants.contains(it.name.as_str()) || members.contains(&it.name.as_str())
+                self.is_constant(expression) || members.contains(&it.name.as_str())
             }
             Expression::StaticMemberExpression(member) => {
                 matches!(&member.object, Expression::Identifier(object) if object.name == enum_name)
+                    || self.is_enum(&member.object)
             }
             _ => false,
         };
@@ -1537,6 +1579,7 @@ impl<'a> Visit<'a> for Collector<'a> {
                         .is_none_or(|init| is_literal_only(init, &constant))
             })
             .collect();
+        self.enums.insert(enum_name);
         self.visit_binding_identifier(&declaration.id);
         for (member, fixed) in declaration.body.members.iter().zip(fixed) {
             self.constant_depth += u32::from(fixed);
