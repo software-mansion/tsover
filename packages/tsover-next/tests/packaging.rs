@@ -1229,6 +1229,8 @@ fn bundled_output_runs_under_every_bundler() {
             "vue-map: webpack js",
             "vue-map: rspack ts",
             "vue-map: rspack js",
+            "vue-map-twice: webpack js",
+            "vue-map-twice: rspack js",
             "helper-name: vite vue-comment ssr",
             "helper-name: vite vue-string ssr",
             "helper-name: vite vue-ts-comment ssr",

@@ -760,6 +760,21 @@ ${print}
     sourceMap: { marker: 'after-compound', line: vueMarkerLine, file: 'Widget.vue', shift: false },
     expected: { overloaded: [4, 6] },
   },
+  // Vue's compiler names a component twice in a block's map on Windows, once
+  // with each kind of slash. A loader after vue-loader does that everywhere.
+  'vue-map-twice': {
+    kinds: { js: { type: 'module', files: vueMap('js') } },
+    builds: { webpack: ['js'], rspack: ['js'] },
+    plugins: {
+      webpack: () => {
+        const own = vuePlugins.webpack();
+        const twice = { resourceQuery: /type=script/, use: [join(root, 'twice-loader.cjs')] };
+        return { ...own, rules: [twice, ...own.rules] };
+      },
+    },
+    sourceMap: { marker: 'after-compound', line: vueMarkerLine, file: 'Widget.vue', shift: false },
+    expected: { overloaded: [4, 6] },
+  },
   // A helper's name in a component that is no call of it, in a comment or a
   // string, does not stand for the helper's import. Nothing else loads the
   // runtime, whose helpers would otherwise be globals.
@@ -903,6 +918,23 @@ function writeSources() {
 module.exports = function (code) {
   const { code: shifted, map } = shift(code, this.resourcePath);
   this.callback(null, shifted, map);
+};
+`,
+  );
+  writeFileSync(
+    join(root, 'twice-loader.cjs'),
+    `module.exports = function (code, map) {
+  const one = typeof map === 'string' ? JSON.parse(map) : map;
+  if (one?.sources?.length !== 1) {
+    return this.callback(null, code, map);
+  }
+  const [source] = one.sources;
+  const other = source.includes('/') ? source.replaceAll('/', '\\\\') : source.replaceAll('\\\\', '/');
+  this.callback(null, code, {
+    ...one,
+    sources: [source, other],
+    sourcesContent: [one.sourcesContent[0], one.sourcesContent[0]],
+  });
 };
 `,
   );

@@ -16,7 +16,7 @@ import {
   type Request,
   type SourceMap,
 } from './client.ts';
-import { beneath, compose } from './compose.ts';
+import { beneath, compose, soleContent } from './compose.ts';
 import { type ScriptBlock, svelteScripts } from './svelte.ts';
 import { sourceScripts, type VueParse, vueParser } from './vue.ts';
 import type { LoaderOptions } from './loader.ts';
@@ -672,18 +672,6 @@ function webpackModuleKind(type: string | undefined): ModuleKind | undefined {
     return 'esm';
   }
   return type === 'javascript/dynamic' ? 'commonjs' : undefined;
-}
-
-/** The code `map` (an object, or JSON text) is a map into, if it has one source. */
-function soleContent(map: unknown): string | undefined {
-  if (map === undefined || map === null || map === '') {
-    return undefined;
-  }
-  const parsed = (typeof map === 'string' ? JSON.parse(map) : map) as {
-    sourcesContent?: unknown[];
-  } | null;
-  const content = parsed?.sourcesContent?.length === 1 ? parsed.sourcesContent[0] : undefined;
-  return typeof content === 'string' ? content : undefined;
 }
 
 /** plugin-vue's `load` hook. */
