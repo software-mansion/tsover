@@ -779,7 +779,7 @@ pub fn rewrite(
     let mut outcome = rewritten(context, virtual_range, code, message);
     // Whatever the rewrite made the compiler say about its own scaffolding
     // means nothing to the user, and is never reported as it is.
-    if names_scaffolding(code, message) {
+    if names_scaffolding(context.original, code, message) {
         outcome.keep = None;
     }
     outcome
@@ -788,10 +788,26 @@ pub fn rewrite(
 /// A complaint that names something the rewrite declares: a helper's
 /// report or result type, a sentinel, the parameter of a write callback.
 /// That the compiler cannot find a helper at all says the lib overlay is
-/// not in use, which is worth saying.
-fn names_scaffolding(code: i64, message: &str) -> bool {
+/// not in use, which is worth saying. A name the user wrote is theirs.
+fn names_scaffolding(original: &str, code: i64, message: &str) -> bool {
     const CANNOT_FIND_NAME: [i64; 2] = [2304, 2552];
-    message.contains(SCAFFOLDING) && !CANNOT_FIND_NAME.contains(&code)
+    fn part(ch: char) -> bool {
+        ch.is_alphanumeric() || ch == '_' || ch == '$'
+    }
+    fn word(text: &str, at: usize) -> &str {
+        let rest = &text[at..];
+        &rest[..rest.find(|ch: char| !part(ch)).unwrap_or(rest.len())]
+    }
+    let written = |name: &str| {
+        original.match_indices(name).any(|(at, _)| {
+            let before = original[..at].chars().next_back();
+            !before.is_some_and(part) && word(original, at) == name
+        })
+    };
+    !CANNOT_FIND_NAME.contains(&code)
+        && message
+            .match_indices(SCAFFOLDING)
+            .any(|(at, _)| !written(word(message, at)))
 }
 
 fn rewritten(
@@ -934,7 +950,8 @@ fn on_compound_target(
             // operands, which in the function may have lost a narrowing,
             // is said where the target is.
             return Some(
-                if !ASSIGNABILITY_ERRORS.contains(&code) || names_scaffolding(code, message) {
+                if !ASSIGNABILITY_ERRORS.contains(&code) || names_scaffolding(source, code, message)
+                {
                     Outcome::default()
                 } else if code == NOT_ASSIGNABLE {
                     compared_with_base_type(range, message)
@@ -1608,6 +1625,24 @@ mod tests {
         // Without the lib overlay, the helpers are missing.
         let outcome = rewrite(&context, t..t + 1, 2304, "Cannot find name '__tsover_add'.");
         assert!(outcome.keep.is_some());
+        // A name the user wrote is theirs, even one the rewrite also uses.
+        let source = "'use tsover';\nconst __tsover = {};\nconst __tsover_wx = a + b;";
+        let transformed = transform(source, "file.ts", Mode::Check).unwrap();
+        let context = FileContext::new("file.ts", source, Some(&transformed), false);
+        for name in ["__tsover", "__tsover_wx"] {
+            let start = source.find(&format!("{name} ")).unwrap() as u32;
+            let virtual_start = transformed.text.find(&format!("{name} ")).unwrap() as u32;
+            let range = virtual_start..virtual_start + name.len() as u32;
+            let message = format!("'{name}' is declared but its value is never read.");
+            let outcome = rewrite(&context, range, 6133, &message);
+            assert_eq!(
+                outcome.keep,
+                Some(start..start + name.len() as u32),
+                "{name}"
+            );
+        }
+        let message = "Parameter '__tsover_w' implicitly has an 'any' type.";
+        assert_eq!(rewrite(&context, 0..1, 7006, message).keep, None);
     }
 
     #[test]
