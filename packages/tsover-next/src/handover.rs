@@ -12,7 +12,7 @@
 //! The stock compiler never writes for a program that needs tsover, so
 //! nothing it wrote has to be taken back.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -278,16 +278,13 @@ pub enum Kind {
 /// What a finding that a program does not need tsover rests on.
 pub struct Evidence {
     /// Every look the compiler took at the disk to make the program, from
-    /// parsing its configs on: `None` when that is not known.
-    pub lookups: Option<BTreeSet<Lookup>>,
+    /// parsing its configs on, with what it saw ([`seen`]) as the compiler
+    /// asked: `None` when that is not known.
+    pub lookups: Option<BTreeMap<Lookup, String>>,
     /// Where the stock compiler writes for it ([`crate::build::output_roots`]).
     pub written: Vec<PathBuf>,
     /// What the stock compiler's run locks ([`cli::lock_projects`]).
     pub locks: Vec<PathBuf>,
-    /// When the finding started. Anything looked at that changed since may
-    /// have been seen before the change or after it, so then nothing is
-    /// remembered.
-    pub since: SystemTime,
 }
 
 /// The first line of what [`Known`] remembers, which changes with its form.
@@ -355,7 +352,7 @@ impl Known {
             match (fields.next()?, fields.next()?, fields.next()) {
                 ("lock", path, None) => plain.locks.push(PathBuf::from(path)),
                 ("out", path, None) => plain.written.push(PathBuf::from(path)),
-                (method, seen, Some(path)) if look(method, Path::new(path)).0 == seen => {}
+                (method, then, Some(path)) if seen(method, Path::new(path)) == then => {}
                 _ => return None,
             }
         }
@@ -363,7 +360,8 @@ impl Known {
     }
 
     /// Remembers that the program `evidence` describes does not need tsover,
-    /// unless something it rests on changed while it was found.
+    /// unless something it rests on changed since the compiler looked: then
+    /// the program may have been made of what was there before and after.
     pub fn remember(&self, evidence: &Evidence) {
         let (Some(entry), Some(lookups)) = (&self.entry, &evidence.lookups) else {
             return;
@@ -373,23 +371,18 @@ impl Known {
             std::env::current_exe().ok(),
             upstream::find_stock_compiler().ok(),
         ];
-        let programs = programs.into_iter().flatten().map(|program| {
-            (
-                "readFile".to_string(),
-                program.to_string_lossy().into_owned(),
-            )
-        });
-        let lookups = lookups
-            .iter()
-            .filter(|(_, path)| !is_build_info(path))
-            .cloned()
-            .chain(programs);
-        for (method, path) in lookups {
-            let (seen, changed) = look(&method, Path::new(&path));
-            if changed.is_none_or(|changed| changed >= evidence.since) {
+        for program in programs.into_iter().flatten() {
+            let path = program.to_string_lossy();
+            let now = seen("readFile", &program);
+            text.push_str(&format!("readFile\t{now}\t{path}\n"));
+        }
+        let lookups = lookups.iter().filter(|((_, path), _)| !is_build_info(path));
+        for ((method, path), then) in lookups {
+            let now = seen(method, Path::new(path));
+            if now != *then {
                 return;
             }
-            text.push_str(&format!("{method}\t{seen}\t{path}\n"));
+            text.push_str(&format!("{method}\t{now}\t{path}\n"));
         }
         for lock in &evidence.locks {
             text.push_str(&format!("lock\t{}\n", lock.to_string_lossy()));
@@ -416,51 +409,22 @@ fn is_build_info(path: &str) -> bool {
     path.to_ascii_lowercase().ends_with(".tsbuildinfo")
 }
 
-/// What one of the compiler's lookups of `path` sees now, as text, and when
-/// that could last have changed: `None` when that cannot be told. A read
-/// sees a file's identity, size and change time; on Unix that time counts a
-/// change of status, which a rename sets, so a file renamed over another
-/// with an older modification time is a change. Whether a file or directory
-/// is there changes with its directory; a listing is of names and kinds; a
-/// real path changes with the links on the way.
-fn look(method: &str, path: &Path) -> (String, Option<SystemTime>) {
-    // The nearest directory that is there changes when something appears in
-    // it or goes, on the way to `path` too.
-    let directory_changed = || {
-        path.parent()
-            .unwrap_or(path)
-            .ancestors()
-            .find_map(|directory| fs::metadata(directory).ok())
-            .and_then(|metadata| changed_time(&metadata))
-    };
+/// What one of the compiler's lookups of `path` sees now, as text: for a
+/// read, a file's identity, size and change time, which on Unix counts a
+/// change of status, so that a file renamed over another with an older
+/// modification time is a change; whether a file or directory is there; the
+/// names in a directory, with their kinds; where links lead.
+pub fn seen(method: &str, path: &Path) -> String {
     match method {
-        "fileExists" => (path.is_file().to_string(), directory_changed()),
-        "directoryExists" => (path.is_dir().to_string(), directory_changed()),
-        "getAccessibleEntries" => {
-            let changed = fs::metadata(path)
-                .ok()
-                .and_then(|metadata| changed_time(&metadata));
-            (listing(path), changed.or_else(directory_changed))
-        }
-        "realpath" => {
-            let real = fs::canonicalize(path).map_or_else(
-                |_| "-".to_string(),
-                |real| real.to_string_lossy().into_owned(),
-            );
-            let link = fs::symlink_metadata(path)
-                .ok()
-                .and_then(|metadata| changed_time(&metadata));
-            let changed = match (link, directory_changed()) {
-                (Some(link), Some(directory)) => Some(link.max(directory)),
-                (link, directory) => link.or(directory),
-            };
-            (real, changed)
-        }
+        "fileExists" => path.is_file().to_string(),
+        "directoryExists" => path.is_dir().to_string(),
+        "getAccessibleEntries" => listing(path),
+        "realpath" => fs::canonicalize(path).map_or_else(
+            |_| "-".to_string(),
+            |real| real.to_string_lossy().into_owned(),
+        ),
         // A read, or a look at a file's times.
-        _ => match fs::metadata(path) {
-            Ok(metadata) => (identity(&metadata), changed_time(&metadata)),
-            Err(_) => ("-".to_string(), directory_changed()),
-        },
+        _ => fs::metadata(path).map_or_else(|_| "-".to_string(), |metadata| identity(&metadata)),
     }
 }
 
@@ -493,14 +457,15 @@ fn identity(metadata: &fs::Metadata) -> String {
     format!("{}.{}.{nanos}", inode(metadata), metadata.len())
 }
 
+/// Which file `metadata` is of, where the system tells.
 #[cfg(unix)]
-fn inode(metadata: &fs::Metadata) -> u64 {
+pub fn inode(metadata: &fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
     metadata.ino()
 }
 
 #[cfg(not(unix))]
-fn inode(_metadata: &fs::Metadata) -> u64 {
+pub fn inode(_metadata: &fs::Metadata) -> u64 {
     0
 }
 
@@ -589,16 +554,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_look_can_be_timed_up_to_the_root() {
-        let root = Path::new("/");
-        for method in ["fileExists", "directoryExists", "realpath", "readFile"] {
-            assert!(look(method, root).1.is_some(), "{method}");
-            assert!(
-                look(method, &root.join("tsover-surely-missing/a/b"))
-                    .1
-                    .is_some(),
-                "{method}"
-            );
-        }
+    fn every_look_sees_what_changes() {
+        let directory = std::env::temp_dir().join(format!("tsover-seen-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("a.ts");
+        let looks = || {
+            [
+                "fileExists",
+                "directoryExists",
+                "getAccessibleEntries",
+                "readFile",
+            ]
+            .map(|method| {
+                seen(
+                    method,
+                    if method.ends_with("Entries") {
+                        &directory
+                    } else {
+                        &file
+                    },
+                )
+            })
+        };
+        let before = looks();
+        fs::write(&file, "").unwrap();
+        let after = looks();
+        assert_ne!(before[0], after[0]);
+        assert_eq!(before[1], after[1]);
+        assert_ne!(before[2], after[2]);
+        assert_ne!(before[3], after[3]);
+        fs::remove_dir_all(directory).unwrap();
     }
 }

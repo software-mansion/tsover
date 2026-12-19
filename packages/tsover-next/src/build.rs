@@ -1897,8 +1897,6 @@ pub struct Builder {
     decided: Option<(Vec<Project>, bool)>,
     /// Build info this build rebuilds that tsover wrote in the other mode.
     other_mode: HashSet<String>,
-    /// When the build started, for what [`Builder::plain_evidence`] vouches.
-    since: SystemTime,
     /// The files of the build's programs, once they were found not to need
     /// tsover.
     plain_names: Option<Vec<String>>,
@@ -1929,7 +1927,6 @@ impl Builder {
         started: impl FnOnce(api::Stopper),
         cancelled: api::Cancelled,
     ) -> Result<Self, String> {
-        let since = SystemTime::now();
         let mut session =
             Session::start_with(upstream, &["readFile", "writeFile"], started, cancelled)?;
         // The orchestrator parses the command line itself. Watching is done
@@ -1973,7 +1970,6 @@ impl Builder {
             decided: None,
             other_mode: HashSet::new(),
             file_options: HashMap::new(),
-            since,
             plain_names: None,
             probes: false,
         })
@@ -2155,7 +2151,6 @@ impl Builder {
             lookups: self.session.api.take_lookups(),
             written,
             locks,
-            since: self.since,
         })
     }
 
@@ -2426,14 +2421,19 @@ impl Builder {
         rebuilt
     }
 
-    /// Notes that the build info at `path` no longer describes the outputs
-    /// of its project, which this build began to replace.
-    fn unfinished(&self, paths: impl IntoIterator<Item = String>) {
+    /// Notes that the build info at `paths` no longer describes the outputs
+    /// of its project, which this build began to replace and then failed
+    /// with `error`; the error, with why that could not be noted if so.
+    fn unfinished(&self, paths: impl IntoIterator<Item = String>, error: String) -> String {
         for path in paths {
-            if let Some(project) = self.project_of(&path) {
-                writers::unfinished(&project.output_roots(), &path);
+            let Some(project) = self.project_of(&path) else {
+                continue;
+            };
+            if let Err(note) = writers::unfinished(&project.output_roots(), &path) {
+                return format!("{error}\n{note}");
             }
         }
+        error
     }
 
     /// The project whose build info is at `path`.
@@ -2818,8 +2818,8 @@ impl Builder {
         let (status, raw, statistics) = match answer {
             Ok(answer) => answer,
             Err(error) => {
-                self.unfinished(scratch.staged.into_iter().map(|(path, _)| path));
-                return Err(error);
+                let staged = scratch.staged.into_iter().map(|(path, _)| path);
+                return Err(self.unfinished(staged, error));
             }
         };
         self.statistics.add(statistics.as_ref());
@@ -2859,8 +2859,8 @@ impl Builder {
         } = match replaced {
             Ok(replaced) => replaced,
             Err(error) => {
-                self.unfinished(staged.into_iter().map(|(path, _)| path));
-                return Err(error);
+                let staged = staged.into_iter().map(|(path, _)| path);
+                return Err(self.unfinished(staged, error));
             }
         };
         // JavaScript that is not what the user's program means is never
@@ -2906,7 +2906,11 @@ impl Builder {
                 (Ok(()), Some(project)) => {
                     writers::committed(&project.output_roots(), &path, &project.root_files())
                 }
-                (Err(()), Some(project)) => writers::unfinished(&project.output_roots(), &path),
+                (Err(()), Some(project)) => {
+                    if let Err(error) = writers::unfinished(&project.output_roots(), &path) {
+                        diagnostics.push(cli::write_error(error));
+                    }
+                }
                 _ => {}
             }
             if committed.is_ok() {

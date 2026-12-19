@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 use serde_json::{json, Map, Value};
 
@@ -94,7 +94,10 @@ pub fn exec_plain(compiler: &Path, args: &[String], plain: &handover::Plain) -> 
     for lock in &locks {
         keep_across_exec(lock);
     }
-    build::writers::overwritten(&plain.written);
+    if let Err(error) = build::writers::replaced(&plain.written) {
+        eprintln!("tsover: {error}");
+        return 1;
+    }
     let code = exec_stock(compiler, args);
     drop(locks);
     code
@@ -147,14 +150,12 @@ fn absolute_paths(options: &Map<String, Value>, cwd: &Path) -> Map<String, Value
 }
 
 /// What the finding that the program of `config` does not need tsover
-/// rests on: every look the compiler took at the disk to make it. `since`
-/// is when the compilation started.
+/// rests on: every look the compiler took at the disk to make it.
 fn plain_evidence(
     session: &mut Session,
     config: &Path,
     root_files: &[String],
     options: &Map<String, Value>,
-    since: SystemTime,
 ) -> handover::Evidence {
     let cwd = Path::new(&session.cwd_text);
     let project = config.parent().unwrap_or(cwd).to_path_buf();
@@ -164,7 +165,6 @@ fn plain_evidence(
         lookups: session.api.take_lookups(),
         written,
         locks,
-        since,
     }
 }
 
@@ -597,7 +597,7 @@ impl Session {
                 .filter(|callback| !api::LOOKUPS.contains(callback)),
         );
         let mut api = Api::spawn(upstream, &cwd, &all, cancelled)?;
-        api.record_lookups();
+        api.record_lookups(handover::seen);
         started(api.stopper());
         let initialized = api.request("initialize", Value::Null)?;
         let cwd_text = initialized
@@ -1797,7 +1797,6 @@ pub fn compile(
 ) -> Result<Compilation, String> {
     let one_shot = run == Run::Once;
     let started = Instant::now();
-    let since = SystemTime::now();
     session.release_snapshots();
     session.files.clear();
 
@@ -1974,7 +1973,7 @@ pub fn compile(
         let evidence = config_file
             .as_deref()
             .filter(|_| !stopped)
-            .map(|config| plain_evidence(session, config, &root_files, &options, since));
+            .map(|config| plain_evidence(session, config, &root_files, &options));
         return Ok(Compilation::Stock(evidence));
     }
     if let Some(config) = incremental {
@@ -2108,7 +2107,7 @@ pub fn compile(
                 let mut responses: Vec<(Value, bool)> = Vec::new();
                 match &checked {
                     None => {
-                        replaced();
+                        replaced()?;
                         let response = emit(session, &plain, None)?;
                         let files = api::array_field("emit", &response, "emittedFiles")?;
                         emitted.extend(
@@ -2189,7 +2188,7 @@ pub fn compile(
                         // Outputs that are there already leave the build info
                         // that describes them as true as it was.
                         if outputs.iter().any(|output| !is_on_disk(output)) {
-                            replaced();
+                            replaced()?;
                             emitted.extend(write_outputs(&outputs, &mut all));
                         } else {
                             emitted.extend(outputs.iter().map(|output| output.file.clone()));

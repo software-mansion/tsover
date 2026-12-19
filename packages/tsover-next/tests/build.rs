@@ -2091,3 +2091,110 @@ fn a_failed_build_keeps_its_errors_in_build_info() {
     assert!(retry.stdout.contains("error TS2322"), "{}", retry.stdout);
     assert!(!retry.stdout.contains("TSFILE"), "{}", retry.stdout);
 }
+
+/// `tsover tsc <args>` in `directory`, with its state in `cache`.
+fn tsover_with_cache(args: &[&str], directory: &Path, cache: &Path) -> Run {
+    let output = Command::new(BINARY)
+        .arg("tsc")
+        .args(args)
+        .current_dir(directory)
+        .env("TSOVER_CACHE_DIR", cache)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    Run {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// An overloaded sum, which the runtime rewrite calls a helper for.
+const OVERLOADED: &str = "'use tsover'; import {Operator} from 'tsover-runtime'; type N=number & {[Operator.plus](a:N,b:number):string}; declare const a:N; export const x=a+1;\n";
+
+/// Build info is trusted only where tsover noted, as it now reaches the
+/// outputs, that it describes them: once a compilation replaced the
+/// rewritten JavaScript, a build from a moved project or with its state
+/// elsewhere builds again rather than keep it.
+#[test]
+fn replaced_outputs_are_built_again_from_anywhere() {
+    let config = options_with(r#", "incremental": true, "declaration": true"#);
+    let files = [("tsconfig.json", config.as_str()), ("a.ts", OVERLOADED)];
+    let cache = scratch("build-ledger-anywhere-cache");
+    let other_cache = scratch("build-ledger-anywhere-other-cache");
+    let moved = scratch("build-ledger-anywhere-moved");
+    for case in ["moved", "other state"] {
+        let directory = project("build-ledger-anywhere", &files);
+        let build = ["-b", "--rewriteOperators"];
+        expect_success(&tsover_with_cache(&build, &directory, &cache));
+        let javascript = directory.join("out/a.js");
+        assert!(read(&javascript).contains("__tsover_add"));
+        let compile = ["-p", ".", "--incremental", "false"];
+        expect_success(&tsover_with_cache(&compile, &directory, &cache));
+        assert!(!read(&javascript).contains("__tsover_add"));
+        let (directory, cache) = match case {
+            "moved" => {
+                fs::remove_dir_all(&moved).unwrap();
+                fs::rename(&directory, &moved).unwrap();
+                (moved.clone(), cache.clone())
+            }
+            _ => (directory, other_cache.clone()),
+        };
+        expect_success(&tsover_with_cache(&build, &directory, &cache));
+        assert!(
+            read(&directory.join("out/a.js")).contains("__tsover_add"),
+            "{case}"
+        );
+    }
+}
+
+/// Notes of an output directory reached through a link are the notes of
+/// the directory itself, and notes that cannot be kept trust nothing.
+#[cfg(unix)]
+#[test]
+fn the_ledger_holds_through_links_and_failures() {
+    let options = |name: &str, out_dir: &str| {
+        options_with(&format!(
+            r#", "incremental": true, "rootDir": "..", "outDir": "../{out_dir}", "tsBuildInfoFile": "../out/{name}.tsbuildinfo""#
+        ))
+        .replace(r#""rootDir": ".", "outDir": "out", "#, "")
+        .replacen('{', r#"{ "files": ["../a.ts"], "#, 1)
+    };
+    let x = options("x", "alias");
+    let y = options("y", "out");
+    let directory = project(
+        "build-ledger-links",
+        &[
+            ("x/tsconfig.json", &x),
+            ("y/tsconfig.json", &y),
+            ("a.ts", OVERLOADED),
+        ],
+    );
+    fs::create_dir_all(directory.join("out")).unwrap();
+    std::os::unix::fs::symlink("out", directory.join("alias")).unwrap();
+    let cache = scratch("build-ledger-links-cache");
+    let javascript = directory.join("out/a.js");
+    let run = |args: &[&str]| expect_success(&tsover_with_cache(args, &directory, &cache));
+    run(&["-b", "y", "--rewriteOperators"]);
+    assert!(read(&javascript).contains("__tsover_add"));
+    run(&["-b", "x", "--force"]);
+    assert!(!read(&javascript).contains("__tsover_add"));
+    run(&["-b", "y", "--rewriteOperators"]);
+    assert!(read(&javascript).contains("__tsover_add"), "through a link");
+
+    // Notes that cannot be kept: a file where they go.
+    let writers = cache.join("writers");
+    fs::remove_dir_all(&writers).unwrap();
+    fs::write(&writers, "").unwrap();
+    let _ = tsover_with_cache(&["-b", "x", "--force"], &directory, &cache);
+    run(&["-b", "y", "--rewriteOperators"]);
+    assert!(read(&javascript).contains("__tsover_add"), "without notes");
+}
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+fn expect_success(run: &Run) {
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+}
