@@ -1744,16 +1744,48 @@ fn locals_only_written_are_reported_unread_like_the_stock_server() {
     // The rewrite writes an assigned variable once more; it must not read it.
     let probing = [("TSOVER_PROBE_OUTSIDE", std::ffi::OsStr::new("1"))];
     for (text, environment, unread) in [
-        ("'use tsover';\nexport function f(a: number, b: number) { let x = 0;\nx = a + b; }\n", &[][..], true),
-        ("'use tsover';\nexport function f(a: number, b: number) { let x = 0;\nx += a * b; }\n", &[][..], false),
-        ("export function f(a: any, b: any) { let x = 0;\nx = a + b; }\n", &probing[..], true),
+        (
+            "'use tsover';\nexport function f(a: number, b: number) { let x = 0;\nx = a + b; }\n",
+            &[][..],
+            true,
+        ),
+        (
+            "'use tsover';\nexport function f(a: number, b: number) { let x = 0;\nx += a * b; }\n",
+            &[][..],
+            false,
+        ),
+        (
+            "export function f(a: any, b: any) { let x = 0;\nx = a + b; }\n",
+            &probing[..],
+            true,
+        ),
     ] {
-        let mut pair = Pair::open_in(&fixture("editor"), "unsaved-unread.ts", text, json!({}), environment);
+        let mut pair = Pair::open_in(
+            &fixture("editor"),
+            "unsaved-unread.ts",
+            text,
+            json!({}),
+            environment,
+        );
         let report = pair.same(
             "textDocument/diagnostic",
             json!({ "textDocument": text_document(&pair.path) }),
         );
         assert_eq!(report.to_string().contains("6133"), unread, "{report}");
+    }
+}
+
+#[test]
+fn a_target_in_parentheses_is_reported_whole() {
+    for target in ["(arr[i++] as number)", "(o.x)", "((o).x)", "( o.x )", "o.x"] {
+        let text =
+            format!("'use tsover';\nlet arr = [1], i = 0, o = {{ x: 1 }};\n{target} += \"bad\";\n");
+        let mut pair = Pair::open(&fixture("editor"), "unsaved-target.ts", &text, json!({}));
+        let report = pair.same(
+            "textDocument/diagnostic",
+            json!({ "textDocument": text_document(&pair.path) }),
+        );
+        assert!(report.to_string().contains("2322"), "{report}");
     }
 }
 

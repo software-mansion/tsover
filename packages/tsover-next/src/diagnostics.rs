@@ -512,6 +512,27 @@ fn token_text(site: &OperatorSite) -> String {
     }
 }
 
+/// Where the checker reports a value not assignable to the target of a
+/// compound assignment: the target with the parentheses around it, `(o.x)`
+/// of `(o.x) += 1`.
+fn assigned_target(original: &str, site: &OperatorSite) -> Range<u32> {
+    if !site.compound {
+        return site.left.clone();
+    }
+    let after = original
+        .get(site.left.end as usize..site.token.start as usize)
+        .unwrap_or("");
+    let mut end = site.left.end;
+    for (at, ch) in after.char_indices() {
+        match ch {
+            ')' => end = site.left.end + at as u32 + 1,
+            ch if ch.is_whitespace() => {}
+            _ => break,
+        }
+    }
+    site.expression.start.min(site.left.start)..end
+}
+
 /// What the stock checker reports for one `Report` entry about a rewritten
 /// operator, if anything.
 fn report_entry(original: &str, rewrite: &Rewrite, entry: &Entry<'_>) -> Option<Synthetic> {
@@ -636,7 +657,7 @@ fn report_entry(original: &str, rewrite: &Rewrite, entry: &Entry<'_>) -> Option<
             )
         }
         Entry::Assign(types) => error(
-            site.left.clone(),
+            assigned_target(original, site),
             NOT_ASSIGNABLE,
             match types {
                 Some((value, target)) => {
