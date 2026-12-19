@@ -1364,3 +1364,20 @@ fn a_plain_program_handed_to_the_stock_compiler_invalidates_tsovers_build_info()
         assert!(declarations.contains("number"), "{name}: {declarations}");
     }
 }
+
+#[test]
+fn a_response_file_starting_with_build_is_not_build_mode() {
+    let files = [
+        ("tsconfig.json", options_with(r#", "incremental": true"#)),
+        ("a.ts", "const one = 1;\nexport const x = one + 2;\n".to_string()),
+        ("args", "-b --clean\n".to_string()),
+    ];
+    let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (*a, b.as_str())).collect();
+    let (stock_dir, ours_dir) = same_as_stock_for("response-build-first", &files, &["-b"]);
+    let stock = run(&stock_tsc(), &["@args"], &stock_dir);
+    let ours = tsover(&["@args"], &ours_dir);
+    assert_ne!(stock.code, 0, "{}", stock.stdout);
+    assert_eq!((ours.code, &ours.stdout), (stock.code, &stock.stdout));
+    assert!(ours_dir.join("out/a.js").is_file());
+    assert!(ours_dir.join("out/tsconfig.tsbuildinfo").is_file());
+}
