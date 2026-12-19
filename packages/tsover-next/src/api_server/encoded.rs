@@ -27,6 +27,17 @@ pub const KIND_INSTANCEOF_KEYWORD: u32 = 103;
 pub const KIND_ARRAY_LITERAL_EXPRESSION: u32 = 210;
 pub const KIND_OBJECT_LITERAL_EXPRESSION: u32 = 211;
 pub const KIND_PARENTHESIZED_EXPRESSION: u32 = 218;
+pub const KIND_FUNCTION_EXPRESSION: u32 = 219;
+pub const KIND_ARROW_FUNCTION: u32 = 220;
+pub const KIND_RETURN_STATEMENT: u32 = 254;
+pub const KIND_FUNCTION_DECLARATION: u32 = 263;
+/// `MethodDeclaration`, `Constructor`, `GetAccessor`, `SetAccessor`.
+pub const KINDS_METHOD_LIKE: std::ops::RangeInclusive<u32> = 175..=179;
+/// `FirstTypeNode` to `LastTypeNode`.
+pub const TYPE_NODES: std::ops::RangeInclusive<u32> = 183..=206;
+/// Keywords that are types: `void`, `any`, `boolean`, `intrinsic`, `never`,
+/// `number`, `object`, `string`, `symbol`, `undefined`, `unknown`, `bigint`.
+pub const TYPE_KEYWORDS: &[u32] = &[115, 132, 135, 140, 145, 149, 150, 153, 154, 156, 158, 162];
 pub const KIND_AWAIT_EXPRESSION: u32 = 224;
 pub const KIND_CONDITIONAL_EXPRESSION: u32 = 228;
 pub const KIND_SPREAD_ELEMENT: u32 = 231;

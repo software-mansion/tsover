@@ -1330,7 +1330,10 @@ const cases = {
   async 'operand-context'() {
     const text =
       "'use tsover';\nlet y = 1;\nexport const z = y + 2 * (y || 3) - (y ? 4 : y) + (y && 5) + (y ?? 6)!;\n" +
-      'export const w: number = y + 1;\nexport const v: number = (y || 7);\n';
+      'export const w: number = y + 1;\nexport const v: number = (y || 7);\n' +
+      // What functions among operands return.
+      'export const q = ({ a: 1, m() { return 2; } }).a + (async () => y)() + ((): number => 3)();\n' +
+      'export const r = (() => { return 5; })() + (function () { return 6; })() + (() => 1);\n';
     return run(
       async (snapshot, { program, checker }) => {
         const sourceFile = await program.getSourceFile(file);

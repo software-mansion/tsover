@@ -211,6 +211,69 @@ impl FilePair {
         })
     }
 
+    /// The contextual return type of a function (`getContextualReturnType`):
+    /// its annotation, or the return type of its contextual signature,
+    /// which a function called where it is written has from the call.
+    fn return_context(&self, function: u32) -> Contextual {
+        if self.declares_return_type(function) {
+            return Contextual::Same;
+        }
+        match self.contextual(function) {
+            Contextual::Same => match self.invoked_by(function) {
+                Some(call) => self.contextual(call),
+                None => Contextual::Same,
+            },
+            Contextual::Nothing => Contextual::Nothing,
+            // A signature of the left operand's type: the rewrite has the
+            // same one.
+            Contextual::TypeOf(_) => Contextual::Same,
+        }
+    }
+
+    /// The function-like node a node is in.
+    fn containing_function(&self, index: u32) -> Option<u32> {
+        let tree = &self.user.tree;
+        let mut current = tree.parent_of(index)?;
+        loop {
+            let kind = tree.nodes[current as usize].kind;
+            if matches!(
+                kind,
+                KIND_FUNCTION_EXPRESSION | KIND_ARROW_FUNCTION | KIND_FUNCTION_DECLARATION
+            ) || KINDS_METHOD_LIKE.contains(&kind)
+            {
+                return Some(current);
+            }
+            current = tree.parent_of(current)?;
+        }
+    }
+
+    /// Whether a function has a return type annotation: a type among its
+    /// own children rather than in one of its lists.
+    fn declares_return_type(&self, function: u32) -> bool {
+        let tree = &self.user.tree;
+        tree.children(function).iter().any(|child| {
+            let node = tree.nodes[*child as usize];
+            node.parent == function
+                && (TYPE_NODES.contains(&node.kind) || TYPE_KEYWORDS.contains(&node.kind))
+        })
+    }
+
+    /// The call that calls a function where it is written, if one does.
+    fn invoked_by(&self, function: u32) -> Option<u32> {
+        let tree = &self.user.tree;
+        let mut callee = function;
+        loop {
+            let parent = tree.parent_of(callee)?;
+            match tree.nodes[parent as usize].kind {
+                KIND_PARENTHESIZED_EXPRESSION => callee = parent,
+                KIND_CALL_EXPRESSION if tree.children(parent).first() == Some(&callee) => {
+                    return Some(parent);
+                }
+                _ => return None,
+            }
+        }
+    }
+
     /// The contextual type of the user's node at `index`, where the rewrite
     /// would give it another one.
     pub(super) fn contextual(&self, index: u32) -> Contextual {
@@ -234,6 +297,17 @@ impl FilePair {
                 }
                 node = parent;
                 continue;
+            }
+            // What a function returns has the return type of its
+            // contextual signature.
+            if kind == KIND_ARROW_FUNCTION {
+                return self.return_context(parent);
+            }
+            if kind == KIND_RETURN_STATEMENT {
+                return match self.containing_function(parent) {
+                    Some(function) => self.return_context(function),
+                    None => Contextual::Same,
+                };
             }
             if kind != KIND_BINARY_EXPRESSION {
                 return Contextual::Same;
