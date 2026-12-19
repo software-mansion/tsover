@@ -624,6 +624,22 @@ fn overloads_resolve_like_the_fork() {
             diagnostics: &[],
             declarations: &["export declare function f(x?: V): V;"],
         },
+        // More failing pairs than the compiler prints of a union.
+        Recorded {
+            case: Case {
+                name: "pairs",
+                source: "export function f(y: number | boolean | bigint | symbol | undefined | null, x: V) { return y + x; }",
+            },
+            diagnostics: &[
+                "(4,92): error TS18047: 'y' is possibly 'null'.",
+                "(4,92): error TS18048: 'y' is possibly 'undefined'.",
+                "(4,92): error TS2365: Operator '+' cannot be applied to types 'bigint' and 'V'.",
+                "(4,92): error TS2365: Operator '+' cannot be applied to types 'boolean' and 'V'.",
+                "(4,92): error TS2365: Operator '+' cannot be applied to types 'number' and 'V'.",
+                "(4,92): error TS2365: Operator '+' cannot be applied to types 'symbol' and 'V'.",
+            ],
+            declarations: &["x: V): any;"],
+        },
         // A parameter may shadow a constant.
         Recorded {
             case: Case {
@@ -687,7 +703,7 @@ fn overloads_resolve_like_the_fork() {
         .map(|recorded| {
             let prelude = if matches!(
                 recorded.case.name,
-                "same" | "asserted" | "defaults" | "targets"
+                "same" | "asserted" | "defaults" | "targets" | "pairs"
             ) {
                 PLUS_V
             } else if recorded.case.source.contains("interface W")

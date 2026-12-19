@@ -389,6 +389,34 @@ fn parse_side(text: &str) -> Option<Side> {
     }
 }
 
+/// The entries `text` stands for: one, or one for each pair of a `pairs`
+/// entry.
+fn parse_entries(text: &str) -> Vec<Entry<'_>> {
+    let text = text.trim();
+    let items = text
+        .strip_prefix('[')
+        .and_then(|_| bracketed(text))
+        .map(|list| split_top_level(list, b','));
+    if let Some(items) = items.filter(|items| items.len() == 4 && unquote(items[0]) == "pairs") {
+        let widen = unquote(items[3]) == "base";
+        let (lefts, rights) = (items[1].trim(), items[2].trim());
+        if is_truncated(lefts) || is_truncated(rights) {
+            return vec![Entry::Operands { types: None, widen }];
+        }
+        let rights = split_top_level(rights, b'|');
+        return split_top_level(lefts, b'|')
+            .into_iter()
+            .flat_map(|left| {
+                rights.iter().map(move |right| Entry::Operands {
+                    types: Some((left.trim(), right.trim())),
+                    widen,
+                })
+            })
+            .collect();
+    }
+    parse_entry(text).into_iter().collect()
+}
+
 fn parse_entry(text: &str) -> Option<Entry<'_>> {
     let text = text.trim();
     if !text.starts_with('[') {
@@ -441,7 +469,7 @@ fn find_report(message: &str) -> Option<Vec<Entry<'_>>> {
         }
         let entries: Vec<Entry<'_>> = split_top_level(list, b'|')
             .into_iter()
-            .filter_map(parse_entry)
+            .flat_map(parse_entries)
             .collect();
         let complete = !is_truncated(list);
         if complete {
@@ -1046,6 +1074,29 @@ mod tests {
                 types: Some(("1 | Vec3f", "Vec2f")),
                 widen: true
             }]
+        );
+
+        // A `pairs` entry stands for each pair of its two unions.
+        let entries = find_report(
+            "'Report<[\"pairs\", number | (() => 1 | 2), V | W, \"base\"] | [\"pairs\", ... 2 more ..., V, \"base\"]>'",
+        )
+        .unwrap();
+        let pair = |left, right| Entry::Operands {
+            types: Some((left, right)),
+            widen: true,
+        };
+        assert_eq!(
+            entries,
+            vec![
+                pair("number", "V"),
+                pair("number", "W"),
+                pair("(() => 1 | 2)", "V"),
+                pair("(() => 1 | 2)", "W"),
+                Entry::Operands {
+                    types: None,
+                    widen: true
+                },
+            ]
         );
 
         assert!(find_report("Type 'string' is not assignable to type 'number'.").is_none());

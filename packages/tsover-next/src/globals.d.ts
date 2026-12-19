@@ -149,6 +149,8 @@ declare namespace __tsover {
    * - `['symbol', side]`: `+` on a symbol (TS2469).
    * - `['operands', left, right, 'as-is' | 'base']`: the operator does not
    *   apply to the two types, printed as they are or widened (TS2365).
+   * - `['pairs', lefts, rights, 'as-is' | 'base']`: nor to any pair of a
+   *   member of the one union and a member of the other (see `Compact`).
    * - `['assign', value, target]`: a compound assignment's value does not fit
    *   the type its target is read as (TS2322).
    * - `['disabled']`: overloading is turned off by `tsover-runtime/disable`
@@ -704,8 +706,34 @@ declare namespace __tsover {
   /** Each pair resolved through its overload or, failing that, the builtin operator. */
   type Mixed<O extends Op, L, R, P, LG, Via> =
     PairOutcome<O, P> extends infer X
-      ? Done<O, L, R, ResultOf<X>, EntriesOf<X>, Via, Base<L>, LG>
+      ? Done<O, L, R, ResultOf<X>, Compact<EntriesOf<X>>, Via, Base<L>, LG>
       : never;
+
+  /**
+   * The entries about pairs the operator does not apply to, as few as they
+   * can be: the compiler leaves out members of a long union it prints.
+   * Pairs with the same right operand become one entry with a union of left
+   * operands, and entries with the same left operands one with a union of
+   * right operands. `['pairs', lefts, rights, how]` stands for every pair of
+   * a left and a right operand.
+   */
+  type Compact<E> = ByLeft<ByRight<E>>;
+  type ByRight<E, All = E> = E extends ['operands', unknown, infer RD, infer F]
+    ? ['pairs', LeftsOf<All, RD, F>, RD, F]
+    : E;
+  type LeftsOf<All, RD, F> = All extends ['operands', infer LD, infer R, F]
+    ? Equals<R, RD> extends true
+      ? LD
+      : never
+    : never;
+  type ByLeft<E, All = E> = E extends ['pairs', infer LD, unknown, infer F]
+    ? ['pairs', LD, RightsOf<All, LD, F>, F]
+    : E;
+  type RightsOf<All, LD, F> = All extends ['pairs', infer L, infer RD, F]
+    ? Equals<L, LD> extends true
+      ? RD
+      : never
+    : never;
 
   type DisabledWarning<O extends Op, L, R> =
     HasOverload<L, R, Operators[O]> extends true
