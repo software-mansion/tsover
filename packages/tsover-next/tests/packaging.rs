@@ -975,6 +975,37 @@ fn bundled_output_runs_under_every_bundler() {
     );
 }
 
+/// `tsover transform FILE` prints the rewrite for reading. Its helpers are
+/// not bound, which it says, on stderr so the code stays as it is.
+#[test]
+fn transform_command_says_its_output_does_not_run_alone() {
+    let dir = project("packaging-transform");
+    let launcher = dir.join("node_modules/tsover/bin/tsover.js");
+    let rewritten = run(
+        &node(),
+        &[launcher.to_str().unwrap(), "transform", "src/main.ts"],
+        &dir,
+    );
+    assert_eq!(rewritten.code, 0, "{}", rewritten.stderr);
+    assert!(
+        rewritten.stdout.contains("__tsover_add("),
+        "{}",
+        rewritten.stdout
+    );
+    assert!(!rewritten.stdout.contains("tsover-runtime\";"));
+    assert!(
+        rewritten.stderr.contains("without importing them"),
+        "{}",
+        rewritten.stderr
+    );
+    let untouched = run(
+        &node(),
+        &[launcher.to_str().unwrap(), "transform", "src/vec.ts"],
+        &dir,
+    );
+    assert_eq!(untouched.stderr, "");
+}
+
 /// Node 18 has no `String.prototype.isWellFormed`, and the plugin supports it.
 #[test]
 fn plugin_works_without_newer_string_methods() {
