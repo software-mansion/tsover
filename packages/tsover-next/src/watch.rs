@@ -9,20 +9,16 @@
 //! New files are found by listing the directories they could appear in,
 //! whenever one of those directories changes.
 //!
-//! A program without operator scopes is watched by the stock compiler,
-//! under supervision: each of its compilations is held back until the files
-//! it loaded show that the program still does without tsover. Once a scope
-//! or a `tsover-runtime` import appears, the stock watcher goes, unshown,
-//! and tsover watches from there.
+//! Every program is watched here, with or without operator scopes: the
+//! stock compiler's watcher would write each change's outputs before tsover
+//! could tell whether the change made the program need tsover, and what it
+//! wrote could not be told apart from what others wrote in the meantime.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -30,7 +26,6 @@ use serde_json::Value;
 
 use crate::api::Stopper;
 use crate::build::{Builder, Flags, Inputs};
-use crate::cli::handover;
 use crate::cli::{self, Compilation, Compiled, Session};
 use crate::report::{self, Diagnostic, CLEAR_SCREEN};
 use crate::upstream::Upstream;
@@ -393,40 +388,18 @@ fn status(out: &mut impl Write, message: &str, pretty: bool, clear: bool) {
     let _ = out.flush();
 }
 
-/// How a tsover watcher starts.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Start {
-    /// Afresh: a program without operator scopes still goes to the stock
-    /// compiler.
-    Fresh,
-    /// After a stock watcher was stopped for a program that came to need
-    /// tsover. `shown` says whether any of its compilations were shown, so
-    /// that this one follows on as a change.
-    Resumed { shown: bool },
-}
-
-impl Start {
-    fn after(supervised: Supervised) -> Result<Self, i32> {
-        match supervised {
-            Supervised::Exited(code) => Err(code),
-            Supervised::TakenOver { shown } => Ok(Start::Resumed { shown }),
-        }
-    }
-
-    fn message(self) -> &'static str {
-        match self {
-            Start::Resumed { shown: true } => CHANGE_DETECTED,
-            _ => STARTING,
-        }
-    }
-}
-
 /// `tsc --watch`.
-pub fn compile(upstream: &Upstream, line: &cli::CommandLine, start: Start) -> i32 {
+pub fn compile(upstream: &Upstream, line: &cli::CommandLine) -> i32 {
     let (args, rewrite_operators) = (&line.words, line.rewrite_operators);
     install_signal_handlers();
     watch_stdin();
-    let mut session = match Session::start_with(upstream, &[], stop_compiler_on_stop, stopped) {
+    let mut session = match Session::start_with(
+        upstream,
+        &[],
+        cli::Remember::No,
+        stop_compiler_on_stop,
+        stopped,
+    ) {
         Ok(session) => session,
         Err(error) => return failed(&error),
     };
@@ -435,40 +408,28 @@ pub fn compile(upstream: &Upstream, line: &cli::CommandLine, start: Start) -> i3
     let compile_args = cli::without_flag(args, &["--watch", "-w"]);
     let stdout = io::stdout();
     let mut first = true;
-    let mut message = start.message();
+    let mut message = STARTING;
     let mut before: Option<Before> = None;
     loop {
         let started = SystemTime::now();
         let timer = Instant::now();
-        let run = match (first, start) {
-            (true, Start::Fresh) => cli::Run::WatchStart,
-            (true, Start::Resumed { .. }) => cli::Run::WatchResumed,
-            (false, _) => cli::Run::Watching,
+        let run = match first {
+            true => cli::Run::WatchStart,
+            false => cli::Run::Watching,
         };
         let compiled = match cli::compile(&mut session, &compile_args, rewrite_operators, run) {
             Ok(Compilation::Compiled(compiled)) => compiled,
-            // A program without operator scopes is the stock compiler's to
-            // watch, and an incremental project build mode's, which keeps
-            // its build info.
-            Ok(Compilation::Stock(evidence)) => {
-                drop(session);
-                let known = handover::Known::new(handover::Kind::Watch, &line.words);
-                let plain = cli::remember_plain(&known, evidence);
-                let supervised = match handover::Stock::find() {
-                    Ok(stock) => supervise(&stock, &line.words, &line.stock, &plain),
-                    Err(error) => return failed(&error),
-                };
-                return match Start::after(supervised) {
-                    Ok(start) => compile(upstream, line, start),
-                    Err(code) => code,
-                };
+            Ok(Compilation::Stock(_)) => {
+                unreachable!("only a compilation that runs once goes to the stock compiler")
             }
+            // An incremental project is build mode's, which keeps its build
+            // info.
             Ok(Compilation::Incremental(config, options)) => {
                 drop(session);
                 let mut build_args =
                     cli::incremental_build_args(&config, &options, rewrite_operators);
                 build_args.push("--watch".to_string());
-                return crate::build::run(upstream, &build_args, start);
+                return crate::build::run(upstream, &build_args);
             }
             Err(error) => return failed(&error),
         };
@@ -665,15 +626,7 @@ fn extends_of(text: &str) -> Vec<String> {
 }
 
 /// `tsc --build --watch`.
-/// `stock` is the command line the stock compiler would be given.
-pub fn build(
-    upstream: &Upstream,
-    args: &[String],
-    flags: &Flags,
-    rewrite_operators: bool,
-    stock: &[String],
-    start: Start,
-) -> i32 {
+pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operators: bool) -> i32 {
     install_signal_handlers();
     watch_stdin();
     let started = Builder::start_with(
@@ -681,6 +634,7 @@ pub fn build(
         args,
         flags.clone(),
         rewrite_operators,
+        cli::Remember::No,
         stop_compiler_on_stop,
         stopped,
     );
@@ -688,33 +642,17 @@ pub fn build(
         Ok(builder) => builder,
         Err(error) => return failed(&error),
     };
-    // A build without operator scopes is the stock compiler's to watch,
-    // unless it just came from there.
-    match builder.stock_answers() {
-        Ok(true) if start == Start::Fresh => {
-            let plain = builder
-                .plain_evidence()
-                .map(|evidence| handover::Plain::from(&evidence))
-                .unwrap_or_default();
-            drop(builder);
-            let supervised = match handover::Stock::find() {
-                Ok(found) => supervise(&found, args, stock, &plain),
-                Err(error) => return failed(&error),
-            };
-            return match Start::after(supervised) {
-                Ok(start) => build(upstream, args, flags, rewrite_operators, stock, start),
-                Err(code) => code,
-            };
-        }
-        Ok(_) => {}
-        Err(error) => return failed(&error),
+    // Whether the build needs tsover decides how it is checked; it is
+    // built here either way.
+    if let Err(error) = builder.stock_answers() {
+        return failed(&error);
     }
     let pretty = flags.pretty();
     let clear = !(flags.has("--preservewatchoutput")
         || flags.has("--diagnostics")
         || flags.has("--extendeddiagnostics"));
     let stdout = io::stdout();
-    let mut message = start.message();
+    let mut message = STARTING;
     let mut before: Option<Before> = None;
     loop {
         let started = SystemTime::now();
@@ -768,463 +706,9 @@ pub fn build(
     }
 }
 
-// --- The stock compiler's watcher, supervised ------------------------------------
-
-/// The flag that makes tsover the guard of a stock watcher: the first word
-/// after it is the compiler, the rest its arguments.
-pub const GUARD_FLAG: &str = "--tsoverGuard";
-
-/// The status line that ends a compilation of a watcher, in English.
-const WATCHING: &str = "Watching for file changes.";
-
-/// What became of a supervised stock watcher.
-pub enum Supervised {
-    /// It ended, with this exit code, or tsover was asked to stop.
-    Exited(i32),
-    /// The program came to need tsover, and the stock watcher is gone.
-    /// `shown` says whether any of its compilations were shown.
-    TakenOver { shown: bool },
-}
-
-/// Watches with the stock compiler, `stock_args` its command line and
-/// `words` the same expanded, for as long as the program does without
-/// tsover. Each compilation it prints is held back, with the files it
-/// loaded and wrote listed, until those files show that no program that
-/// needs tsover is reported by the stock compiler, not even once. What the
-/// compilation that showed otherwise wrote is put back as it was, so that
-/// tsover takes over from the outputs of the last compilation it accepted;
-/// `plain` says where the program writes.
-pub fn supervise(
-    stock: &handover::Stock,
-    words: &[String],
-    stock_args: &[String],
-    plain: &handover::Plain,
-) -> Supervised {
-    install_signal_handlers();
-    watch_stdin();
-    let configured = handover::compile_config(words)
-        .and_then(|config| handover::config_options(&config))
-        .unwrap_or_default();
-    let asked = |flag: &str, option: &str| {
-        cli::flag_value(words, &[flag]).unwrap_or_else(|| cli::is_true(&configured, option))
-    };
-    let keep = Listings {
-        files: asked("--listfiles", "listFiles"),
-        emitted: asked("--listemittedfiles", "listEmittedFiles"),
-    };
-    let roots: Vec<PathBuf> = plain.written.iter().chain(&plain.locks).cloned().collect();
-    let mut kept = Kept::before(&roots);
-    let args = watcher_args(words, stock_args, keep);
-    let mut guard = match spawn_guard(&stock.compiler, &args) {
-        Ok(guard) => guard,
-        Err(error) => {
-            eprintln!("tsover: cannot run {}: {error}", stock.compiler.display());
-            return Supervised::Exited(1);
-        }
-    };
-    let lines = lines_of(guard.stdout.take());
-    let mut block = Block::default();
-    let mut plain_files = PlainFiles::default();
-    let mut shown = false;
-    loop {
-        if stopped() {
-            end_guard(guard);
-            return Supervised::Exited(0);
-        }
-        let ended = match lines.recv_timeout(Duration::from_millis(50)) {
-            Ok(line) => {
-                if !block.push(line, keep) {
-                    continue;
-                }
-                false
-            }
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => true,
-        };
-        // A compilation that loaded nothing, over something it says about
-        // tsover (the legacy `"tsover"` lib entry), is tsover's to report.
-        let needs_tsover = match block.names.is_empty() {
-            true => String::from_utf8_lossy(&block.bytes).contains("tsover"),
-            false => plain_files.needs_tsover(stock, &block.names),
-        };
-        if needs_tsover {
-            end_guard(guard);
-            // What the compiler wrote before it was stopped goes too.
-            let mut written = block.emitted;
-            for line in lines.iter() {
-                let mut rest = Block::default();
-                rest.push(line, keep);
-                written.extend(rest.emitted);
-            }
-            kept.restore(&written);
-            return Supervised::TakenOver { shown };
-        }
-        kept.accept(&block.emitted);
-        let mut out = io::stdout();
-        let _ = out.write_all(&block.bytes);
-        let _ = out.flush();
-        shown |= !block.bytes.is_empty();
-        block = Block::default();
-        if ended {
-            let code = guard.wait().ok().and_then(|status| status.code());
-            return Supervised::Exited(if stopped() { 0 } else { code.unwrap_or(1) });
-        }
-    }
-}
-
-/// Which listings the user asked for, which are shown as they come; those
-/// tsover adds for itself are not.
-#[derive(Clone, Copy)]
-struct Listings {
-    /// `--listFiles`.
-    files: bool,
-    /// `--listEmittedFiles`.
-    emitted: bool,
-}
-
-/// What the files a stock watcher may write were like before it wrote
-/// them, or after it last wrote them for a compilation that was accepted.
-#[derive(Default)]
-struct Kept {
-    /// Their contents, or `None` for files that were not there.
-    files: HashMap<PathBuf, Option<Vec<u8>>>,
-    /// Directories all of whose output-like files were kept: a file in one
-    /// that is not kept was not there.
-    complete: HashSet<PathBuf>,
-}
-
-/// The most bytes kept of what was there before a stock watcher started.
-const KEPT_LIMIT: usize = 256 << 20;
-
-impl Kept {
-    /// What is there now in `roots` and the directories under them, but for
-    /// dependencies and hidden directories: files a compiler writes, build
-    /// info among them.
-    fn before(roots: &[PathBuf]) -> Self {
-        let mut kept = Self::default();
-        let mut pending: Vec<PathBuf> = roots.to_vec();
-        let mut size = 0;
-        while let Some(directory) = pending.pop() {
-            if kept.complete.contains(&directory) {
-                continue;
-            }
-            let Ok(entries) = fs::read_dir(&directory) else {
-                continue;
-            };
-            let mut complete = true;
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let path = entry.path();
-                match entry.file_type() {
-                    Ok(kind) if kind.is_dir() => {
-                        if !name.starts_with('.') && name != "node_modules" {
-                            pending.push(path);
-                        }
-                    }
-                    Ok(_) if is_output_like(&name) => match fs::read(&path) {
-                        Ok(bytes) if size + bytes.len() <= KEPT_LIMIT => {
-                            size += bytes.len();
-                            kept.files.insert(path, Some(bytes));
-                        }
-                        _ => complete = false,
-                    },
-                    _ => {}
-                }
-            }
-            if complete {
-                kept.complete.insert(directory);
-            }
-        }
-        kept
-    }
-
-    /// Keeps `written` as an accepted compilation left them.
-    fn accept(&mut self, written: &[PathBuf]) {
-        for path in written {
-            self.files.insert(path.clone(), fs::read(path).ok());
-        }
-    }
-
-    /// Puts `written` back as they were kept. A file that was not there
-    /// goes; one that is not known is left as it is.
-    fn restore(&self, written: &[PathBuf]) {
-        for path in written {
-            let was_absent = || {
-                path.parent()
-                    .is_some_and(|directory| self.complete.contains(directory))
-            };
-            match self.files.get(path) {
-                Some(Some(bytes)) => {
-                    let _ = fs::write(path, bytes);
-                }
-                Some(None) => {
-                    let _ = fs::remove_file(path);
-                }
-                None if was_absent() => {
-                    let _ = fs::remove_file(path);
-                }
-                None => {}
-            }
-        }
-    }
-}
-
-/// Whether a file is of a kind compilers write: JavaScript, declarations,
-/// maps, JSON and build info.
-fn is_output_like(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [
-        ".js",
-        ".jsx",
-        ".mjs",
-        ".cjs",
-        ".d.ts",
-        ".d.mts",
-        ".d.cts",
-        ".map",
-        ".json",
-        ".tsbuildinfo",
-    ]
-    .iter()
-    .any(|extension| lower.ends_with(extension))
-}
-
-/// The stock watcher's command line: `stock_args`, the user's, with the
-/// listings of the files each compilation loads and writes that `keep`
-/// says the user did not ask for, and colour as tsover decides it. tsover's
-/// flags go first (after `--build`), so that an option the user left
-/// without its value cannot take one of them for it. A listing the user
-/// turned off would turn tsover's off, so then the words go instead,
-/// without it.
-fn watcher_args(words: &[String], stock_args: &[String], keep: Listings) -> Vec<String> {
-    let build = stock_args
-        .first()
-        .is_some_and(|first| matches!(cli::normalized_flag(first).as_str(), "--build" | "-b"));
-    let (prefix, rest) = stock_args.split_at(usize::from(build));
-    let mut args = prefix.to_vec();
-    let listings = [
-        (keep.files, "--listfiles", "--listFiles"),
-        (keep.emitted, "--listemittedfiles", "--listEmittedFiles"),
-    ];
-    let mut added = Vec::new();
-    for (kept, normalized, flag) in listings {
-        if !kept {
-            added.push(normalized);
-            args.push(flag.to_string());
-        }
-    }
-    if !cli::has_flag(words, &["--pretty"]) {
-        args.push("--pretty".to_string());
-        args.push(report::default_pretty().to_string());
-    }
-    match cli::has_flag(words, &added) {
-        true => args.extend(cli::without_flag(words, &added)),
-        false => args.extend_from_slice(rest),
-    }
-    args
-}
-
-/// One compilation of a stock watcher, as it prints it.
-#[derive(Default)]
-struct Block {
-    /// What the user sees.
-    bytes: Vec<u8>,
-    /// The files the compiler loaded.
-    names: Vec<String>,
-    /// The files it wrote.
-    emitted: Vec<PathBuf>,
-    /// Its status lines so far.
-    statuses: usize,
-}
-
-impl Block {
-    /// Adds a line, keeping it from the user if it lists a file tsover asked
-    /// for. Returns whether the compilation is complete: at its closing
-    /// status line, told by its words in English and by being the second
-    /// status line in any language.
-    fn push(&mut self, line: Vec<u8>, keep: Listings) -> bool {
-        let text = String::from_utf8_lossy(&line).into_owned();
-        let text = text.trim_end_matches(['\r', '\n']);
-        if let Some(file) = text.strip_prefix("TSFILE: ") {
-            self.emitted.push(PathBuf::from(file));
-            if !keep.emitted {
-                return false;
-            }
-        } else if handover::is_listed_file(text) {
-            self.names.push(text.to_string());
-            if !keep.files {
-                return false;
-            }
-        }
-        self.bytes.extend_from_slice(&line);
-        let visible = without_escapes(text);
-        if is_status_line(&visible) {
-            self.statuses += 1;
-        }
-        visible.contains(WATCHING) || self.statuses >= 2
-    }
-}
-
-/// `text` without terminal escape sequences.
-fn without_escapes(text: &str) -> String {
-    let mut visible = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\u{1b}' {
-            visible.push(c);
-            continue;
-        }
-        if chars.next_if_eq(&'[').is_some() {
-            // Parameters and intermediates up to the final byte.
-            for next in chars.by_ref() {
-                if ('@'..='~').contains(&next) {
-                    break;
-                }
-            }
-        } else {
-            chars.next();
-        }
-    }
-    visible
-}
-
-/// Whether a line is a watcher's status line, which starts with the time.
-fn is_status_line(visible: &str) -> bool {
-    let time = visible.strip_prefix('[').unwrap_or(visible);
-    let mut parts = time.splitn(3, ':');
-    let digits = |part: Option<&str>, all: bool| {
-        part.is_some_and(|part| {
-            let digits = part.chars().take_while(char::is_ascii_digit).count();
-            (1..=2).contains(&digits) && (!all || digits == part.len())
-        })
-    };
-    digits(parts.next(), true) && digits(parts.next(), true) && digits(parts.next(), false)
-}
-
-/// Files found to need no tsover, with their size and modification time
-/// then, so that unchanged ones are not read again for every compilation.
-#[derive(Default)]
-struct PlainFiles(HashMap<String, (u64, Option<SystemTime>)>);
-
-impl PlainFiles {
-    fn stamp(name: &str) -> Option<(u64, Option<SystemTime>)> {
-        let metadata = fs::metadata(name).ok()?;
-        Some((metadata.len(), metadata.modified().ok()))
-    }
-
-    /// Whether the program of `names` needs tsover. The files are stamped
-    /// before they are read, so that one saved while they are read keeps
-    /// the stamp from before and is read again next time.
-    fn needs_tsover(&mut self, stock: &handover::Stock, names: &[String]) -> bool {
-        let stamps: HashMap<String, (u64, Option<SystemTime>)> = names
-            .iter()
-            .filter_map(|name| Some((name.clone(), Self::stamp(name)?)))
-            .collect();
-        let mut files = stock.files();
-        for (name, stamp) in &stamps {
-            if self.0.get(name) == Some(stamp) {
-                files.without_scopes.insert(name.clone());
-            }
-        }
-        if cli::needs_tsover(&mut files, names) {
-            return true;
-        }
-        self.0 = stamps;
-        false
-    }
-}
-
-/// Starts the stock compiler with `args` under a guard: a tsover process
-/// that ends the compiler once its standard input closes, which happens
-/// when tsover is done with the watcher and also when tsover is killed.
-fn spawn_guard(compiler: &Path, args: &[String]) -> io::Result<Child> {
-    let exe = std::env::current_exe()?;
-    let named_tsc = exe.file_stem().is_some_and(|stem| {
-        let stem = stem.to_string_lossy().to_ascii_lowercase();
-        stem == "tsc" || stem == "tsgo"
-    });
-    let mut command = Command::new(exe);
-    if !named_tsc {
-        command.arg("tsc");
-    }
-    command
-        .arg(GUARD_FLAG)
-        .arg(compiler)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-}
-
-/// Ends a guard and its compiler.
-fn end_guard(mut guard: Child) {
-    drop(guard.stdin.take());
-    let _ = guard.wait();
-}
-
-/// The lines `pipe` gives, each with its line ending, as they come.
-fn lines_of(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let Some(pipe) = pipe else { return };
-        let mut reader = io::BufReader::new(pipe);
-        loop {
-            let mut line = Vec::new();
-            match io::BufRead::read_until(&mut reader, b'\n', &mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    if sender.send(line).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-    receiver
-}
-
-/// The guard of a stock watcher: runs the compiler `args` name with the rest
-/// of `args`, and ends it once standard input closes. Its exit code is the
-/// compiler's.
-pub fn guard(args: &[String]) -> i32 {
-    let Some((compiler, rest)) = args.split_first() else {
-        return 1;
-    };
-    let child = Command::new(compiler)
-        .args(rest)
-        .stdin(Stdio::null())
-        .spawn();
-    let child = match child {
-        Ok(child) => Arc::new(Mutex::new(child)),
-        Err(error) => {
-            eprintln!("tsover: cannot run {compiler}: {error}");
-            return 1;
-        }
-    };
-    let watched = Arc::clone(&child);
-    thread::spawn(move || {
-        let _ = io::copy(&mut io::stdin(), &mut io::sink());
-        if let Ok(mut child) = watched.lock() {
-            let _ = child.kill();
-        }
-    });
-    loop {
-        let status = child
-            .lock()
-            .ok()
-            .and_then(|mut child| child.try_wait().ok());
-        match status {
-            Some(Some(status)) => return status.code().unwrap_or(1),
-            Some(None) => thread::sleep(Duration::from_millis(50)),
-            None => return 1,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{extends_of, is_status_line, without_escapes, Watched};
+    use super::{extends_of, Watched};
     use std::collections::HashSet;
     use std::fs;
     use std::path::PathBuf;
@@ -1243,21 +727,6 @@ mod tests {
         assert!(extends_of("{}").is_empty());
     }
 
-    #[test]
-    fn status_lines_start_with_the_time() {
-        assert!(is_status_line(
-            "[1:24:24 PM] Found 1 error. Watching for file changes."
-        ));
-        assert!(is_status_line(
-            "13:24:24 - Starting compilation in watch mode..."
-        ));
-        assert!(!is_status_line("Found 1 error in a.ts:1"));
-        assert!(!is_status_line("a.ts:1:14 - error TS2322: nope"));
-        let pretty = "\u{1b}[2J\u{1b}[3J\u{1b}[H[\u{1b}[90m1:24:24 PM\u{1b}[0m] Starting";
-        assert!(is_status_line(&without_escapes(pretty)));
-    }
-
-    /// A directory of its own for a test, empty.
     fn scratch(name: &str) -> PathBuf {
         let directory =
             std::env::temp_dir().join(format!("tsover-watch-{}-{name}", std::process::id()));

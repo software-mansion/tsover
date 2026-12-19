@@ -40,7 +40,7 @@ use crate::api::{self, Callbacks};
 use crate::cli::handover::{self, Handover};
 use crate::cli::{
     self, normalized_flag, outputs_of, passthrough, source_file_names, without_flag, CommandLine,
-    Output, Parsed, Rewritten, Session, SourceDirs,
+    Output, Parsed, Remember, Rewritten, Session, SourceDirs,
 };
 use crate::report::{self, Diagnostic, Files, Printer};
 use crate::transform;
@@ -381,19 +381,13 @@ pub fn front_door(stock: &handover::Stock, args: &[String]) -> Handover {
     }
 }
 
-/// Runs a build command line the front door left to tsover; a watcher
-/// starts as `start` says.
-pub fn run(upstream: &Upstream, args: &[String], start: watch::Start) -> i32 {
+/// Runs a build command line the front door left to tsover.
+pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
     match route(args) {
         Route::Stock(args) => passthrough(upstream, &args),
-        Route::Watch(line, flags) => watch::build(
-            upstream,
-            &line.words,
-            &flags,
-            line.rewrite_operators,
-            &line.stock,
-            start,
-        ),
+        Route::Watch(line, flags) => {
+            watch::build(upstream, &line.words, &flags, line.rewrite_operators)
+        }
         Route::Build(line, flags) => build_through_tsover(
             upstream,
             &line.words,
@@ -1914,7 +1908,15 @@ impl Builder {
         flags: Flags,
         rewrite_operators: bool,
     ) -> Result<Self, String> {
-        Self::start_with(upstream, args, flags, rewrite_operators, |_| {}, api::never)
+        Self::start_with(
+            upstream,
+            args,
+            flags,
+            rewrite_operators,
+            Remember::Yes,
+            |_| {},
+            api::never,
+        )
     }
 
     /// [`Builder::start`], calling `started` as soon as the compiler runs and
@@ -1924,11 +1926,12 @@ impl Builder {
         args: &[String],
         flags: Flags,
         rewrite_operators: bool,
+        remember: Remember,
         started: impl FnOnce(api::Stopper),
         cancelled: api::Cancelled,
     ) -> Result<Self, String> {
-        let mut session =
-            Session::start_with(upstream, &["readFile", "writeFile"], started, cancelled)?;
+        let callbacks = ["readFile", "writeFile"];
+        let mut session = Session::start_with(upstream, &callbacks, remember, started, cancelled)?;
         // The orchestrator parses the command line itself. Watching is done
         // here: the orchestrator's own watch loop would never return. When
         // projects are built one request at a time, each request would force

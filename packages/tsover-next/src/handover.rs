@@ -10,42 +10,34 @@
 //! file times. Otherwise tsover decides through the API, and hands a program
 //! that does not need it to the stock compiler only then, remembering it.
 //! The stock compiler never writes for a program that needs tsover, so
-//! nothing it wrote has to be taken back.
+//! nothing it wrote has to be taken back. Watchers are never handed over:
+//! a watched program can come to need tsover with any change, and the stock
+//! compiler's watcher would write that change's outputs before tsover could
+//! tell.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::api::Lookup;
 use crate::cli::{self, CommandLine};
-use crate::report::{self, Files};
+use crate::report;
 use crate::upstream;
 
 /// The stock compiler, found without preparing tsover's overlay, which a
 /// program that does not need tsover never uses.
 pub struct Stock {
     pub compiler: PathBuf,
-    /// Its lib directory, where the files it lists for a program's libs are.
-    lib_dir: String,
 }
 
 impl Stock {
     pub fn find() -> Result<Self, String> {
         let compiler = upstream::find_stock_compiler()?;
-        let lib_dir = compiler
-            .parent()
-            .map(|dir| dir.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        Ok(Self { compiler, lib_dir })
-    }
-
-    /// Files as the stock compiler names them.
-    pub fn files(&self) -> Files {
-        Files::new(self.lib_dir.clone())
+        Ok(Self { compiler })
     }
 }
 
@@ -55,16 +47,9 @@ pub enum Handover {
     Answered(i32),
     /// tsover compiles.
     Takeover,
-    /// tsover watches, after the stock compiler's watcher was stopped for a
-    /// program that came to need tsover. `shown` says whether any of its
-    /// compilations were shown.
-    Resumed { shown: bool },
 }
 
 // --- Configs, read without the compiler --------------------------------------
-
-/// Options that name paths, resolved against the config that sets them.
-const PATH_OPTIONS: &[&str] = &["outDir", "rootDir", "tsBuildInfoFile", "declarationDir"];
 
 /// A config file named by a project argument: a directory means its
 /// `tsconfig.json`.
@@ -74,75 +59,6 @@ pub fn config_file(project: &Path) -> PathBuf {
     } else {
         project.to_path_buf()
     }
-}
-
-/// The compiler options of a config with those of the configs it extends,
-/// with paths absolute. Only configs the reader fully understands are read;
-/// anything else is `None`.
-pub fn config_options(path: &Path) -> Option<Map<String, Value>> {
-    let path = std::env::current_dir().ok()?.join(path);
-    let directory = path.parent()?.to_path_buf();
-    let value = read_jsonc(&path)?;
-    let mut options = Map::new();
-    let mut seen = HashSet::new();
-    merge_extended(&value, &directory, &mut options, &mut seen, 0)?;
-    own_options(&value, &directory, &mut options)?;
-    let config_dir = directory.to_string_lossy().replace('\\', "/");
-    for key in PATH_OPTIONS {
-        if let Some(Value::String(text)) = options.get_mut(*key) {
-            *text = text.replace("${configDir}", &config_dir);
-        }
-    }
-    Some(options)
-}
-
-/// The options of the configs `value` extends, in order, into `options`.
-fn merge_extended(
-    value: &Value,
-    directory: &Path,
-    options: &mut Map<String, Value>,
-    seen: &mut HashSet<PathBuf>,
-    depth: usize,
-) -> Option<()> {
-    let extends = match value.get("extends") {
-        None => return Some(()),
-        Some(Value::String(single)) => vec![single.as_str()],
-        Some(Value::Array(items)) => items.iter().map(Value::as_str).collect::<Option<_>>()?,
-        Some(_) => return None,
-    };
-    if depth > 32 {
-        return None;
-    }
-    for reference in extends {
-        let path = resolve_extends(directory, reference)?;
-        if !seen.insert(path.clone()) {
-            return None;
-        }
-        let base = read_jsonc(&path)?;
-        let base_directory = path.parent()?;
-        merge_extended(&base, base_directory, options, seen, depth + 1)?;
-        own_options(&base, base_directory, options)?;
-    }
-    Some(())
-}
-
-/// The `compilerOptions` of one config, over `options`.
-fn own_options(value: &Value, directory: &Path, options: &mut Map<String, Value>) -> Option<()> {
-    let own = match value.get("compilerOptions") {
-        None => return Some(()),
-        Some(Value::Object(own)) => own,
-        Some(_) => return None,
-    };
-    for (key, option) in own {
-        let resolved = match (PATH_OPTIONS.contains(&key.as_str()), option) {
-            (true, Value::String(text)) if !text.starts_with("${configDir}") => {
-                Value::String(cli::normalize_path(&directory.join(text)))
-            }
-            _ => option.clone(),
-        };
-        options.insert(key.clone(), resolved);
-    }
-    Some(())
 }
 
 /// The config an `extends` entry names: a path, or a config in a package
@@ -271,7 +187,6 @@ fn without_comments(text: &str) -> String {
 #[derive(Clone, Copy)]
 pub enum Kind {
     Compile,
-    Watch,
     Build,
 }
 
@@ -485,15 +400,6 @@ fn changed_time(metadata: &fs::Metadata) -> Option<SystemTime> {
     metadata.modified().ok()
 }
 
-/// Whether a line of output is a file `--listFiles` named: an absolute path
-/// of a file, alone on its line.
-pub fn is_listed_file(line: &str) -> bool {
-    let bytes = line.as_bytes();
-    let absolute = bytes.first() == Some(&b'/')
-        || (bytes.len() > 2 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":/");
-    absolute && Path::new(line).is_file()
-}
-
 // --- Front doors --------------------------------------------------------------
 
 /// `tsc` without `--build` or `--watch`, and `tsc --build` without
@@ -506,22 +412,6 @@ pub fn answer(stock: &Stock, line: &CommandLine, kind: Kind) -> Handover {
     match Known::new(kind, &line.words).recall() {
         Some(plain) => Handover::Answered(cli::exec_plain(&stock.compiler, &line.stock, &plain)),
         None => Handover::Takeover,
-    }
-}
-
-/// `tsc --watch` without `--build`: the stock compiler's watcher, under
-/// supervision, for a program known not to need tsover.
-pub fn watch(stock: &Stock, line: &CommandLine) -> Handover {
-    let plain = match line.rewrite_operators {
-        true => None,
-        false => Known::new(Kind::Watch, &line.words).recall(),
-    };
-    let Some(plain) = plain else {
-        return Handover::Takeover;
-    };
-    match crate::watch::supervise(stock, &line.words, &line.stock, &plain) {
-        crate::watch::Supervised::Exited(code) => Handover::Answered(code),
-        crate::watch::Supervised::TakenOver { shown } => Handover::Resumed { shown },
     }
 }
 

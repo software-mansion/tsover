@@ -183,11 +183,85 @@ pub fn exec_stock(compiler: &Path, args: &[String]) -> i32 {
         Err(command.exec())
     };
     #[cfg(not(unix))]
-    let result = command.status().map(|status| status.code().unwrap_or(1));
+    let result = spawn_guard(compiler, args).and_then(|mut guard| {
+        // The guard ends the compiler when this pipe closes, also when
+        // tsover is killed.
+        let _pipe = guard.stdin.take();
+        guard.wait().map(|status| status.code().unwrap_or(1))
+    });
     result.unwrap_or_else(|error| {
         eprintln!("tsover: cannot run {}: {error}", compiler.display());
         1
     })
+}
+
+/// The flag that makes tsover the guard of the stock compiler: the first
+/// word after it is the compiler, the rest its arguments.
+pub const GUARD_FLAG: &str = "--tsoverGuard";
+
+/// Starts `compiler` with `args` under a guard: a tsover process that ends
+/// the compiler once its standard input closes, which happens when tsover
+/// is done with it and also when tsover is killed. Where tsover cannot
+/// become the compiler, that keeps a compiler from writing on after tsover
+/// is stopped.
+#[cfg(not(unix))]
+fn spawn_guard(compiler: &Path, args: &[String]) -> io::Result<std::process::Child> {
+    use std::process::Stdio;
+    let exe = std::env::current_exe()?;
+    let named_tsc = exe.file_stem().is_some_and(|stem| {
+        let stem = stem.to_string_lossy().to_ascii_lowercase();
+        stem == "tsc" || stem == "tsgo"
+    });
+    let mut command = Command::new(exe);
+    if !named_tsc {
+        command.arg("tsc");
+    }
+    command
+        .arg(GUARD_FLAG)
+        .arg(compiler)
+        .args(args)
+        .stdin(Stdio::piped())
+        .spawn()
+}
+
+/// The guard of the stock compiler: runs the compiler `args` name with the
+/// rest of `args`, and ends it once standard input closes. Its exit code is
+/// the compiler's.
+pub fn guard(args: &[String]) -> i32 {
+    use std::process::Stdio;
+    use std::sync::{Arc, Mutex};
+    let Some((compiler, rest)) = args.split_first() else {
+        return 1;
+    };
+    let child = Command::new(compiler)
+        .args(rest)
+        .stdin(Stdio::null())
+        .spawn();
+    let child = match child {
+        Ok(child) => Arc::new(Mutex::new(child)),
+        Err(error) => {
+            eprintln!("tsover: cannot run {compiler}: {error}");
+            return 1;
+        }
+    };
+    let watched = Arc::clone(&child);
+    std::thread::spawn(move || {
+        let _ = io::copy(&mut io::stdin(), &mut io::sink());
+        if let Ok(mut child) = watched.lock() {
+            let _ = child.kill();
+        }
+    });
+    loop {
+        let status = child
+            .lock()
+            .ok()
+            .and_then(|mut child| child.try_wait().ok());
+        match status {
+            Some(Some(status)) => return status.code().unwrap_or(1),
+            Some(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            None => return 1,
+        }
+    }
 }
 
 /// Locks that keep two writers (tsover's builds and compilations, and the
@@ -434,8 +508,8 @@ fn response_file_words(text: &str) -> Result<Vec<String>, BadResponseFile> {
 /// compiler answers what does not need tsover before tsover prepares
 /// anything of its own ([`handover`]).
 pub fn main(args: &[String], locate: impl FnOnce() -> Result<Upstream, String>) -> i32 {
-    if args.first().map(String::as_str) == Some(watch::GUARD_FLAG) {
-        return watch::guard(&args[1..]);
+    if args.first().map(String::as_str) == Some(GUARD_FLAG) {
+        return guard(&args[1..]);
     }
     let stock = match handover::Stock::find() {
         Ok(stock) => stock,
@@ -444,13 +518,11 @@ pub fn main(args: &[String], locate: impl FnOnce() -> Result<Upstream, String>) 
             return 1;
         }
     };
-    let start = match front_door(&stock, args) {
-        Handover::Answered(code) => return code,
-        Handover::Takeover => watch::Start::Fresh,
-        Handover::Resumed { shown } => watch::Start::Resumed { shown },
-    };
+    if let Handover::Answered(code) = front_door(&stock, args) {
+        return code;
+    }
     match locate() {
-        Ok(upstream) => run(&upstream, args, start),
+        Ok(upstream) => run(&upstream, args),
         Err(error) => {
             eprintln!("tsover: {error}");
             1
@@ -467,21 +539,21 @@ fn front_door(stock: &handover::Stock, args: &[String]) -> Handover {
     match route(args) {
         Route::Stock(args) => Handover::Answered(exec_stock(&stock.compiler, &args)),
         Route::Inspect(line) => Handover::Answered(build::inspect(&stock.compiler, &line)),
-        Route::Watch(line) => handover::watch(stock, &line),
+        Route::Watch(_) => Handover::Takeover,
         Route::Compile(line) => handover::answer(stock, &line, handover::Kind::Compile),
     }
 }
 
 /// Runs a command line the front door left to tsover; a watcher starts as
 /// `start` says.
-fn run(upstream: &Upstream, args: &[String], start: watch::Start) -> i32 {
+fn run(upstream: &Upstream, args: &[String]) -> i32 {
     if is_build(args) {
-        return build::run(upstream, &args[1..], start);
+        return build::run(upstream, &args[1..]);
     }
     match route(args) {
         Route::Stock(args) => passthrough(upstream, &args),
         Route::Inspect(line) => build::inspect(&stock_compiler(upstream), &line),
-        Route::Watch(line) => watch::compile(upstream, &line, start),
+        Route::Watch(line) => watch::compile(upstream, &line),
         Route::Compile(line) => compile_through_tsover(upstream, &line),
     }
 }
@@ -520,7 +592,6 @@ fn compile_through_tsover(upstream: &Upstream, line: &CommandLine) -> i32 {
             build::run(
                 upstream,
                 &incremental_build_args(&config, &options, rewrite_operators),
-                watch::Start::Fresh,
             )
         }
         Err(error) => {
@@ -569,35 +640,53 @@ pub struct Session {
     snapshots: Vec<Value>,
 }
 
+/// Whether a session's programs may be remembered as plain
+/// ([`handover::Known`]), which takes seeing every look the compiler takes.
+/// A watcher never hands its program over, so it remembers none.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Remember {
+    Yes,
+    No,
+}
+
 impl Session {
     /// Starts the compiler, which looks at the disk through tsover, so that
-    /// what its first programs rest on is known ([`Api::take_lookups`]).
-    /// Starting gives up once `cancelled` says so.
+    /// what its first programs rest on is known ([`Api::take_lookups`]) and
+    /// a plain one can be remembered. Starting gives up once `cancelled` says
+    /// so.
     pub fn start(
         upstream: &Upstream,
         callbacks: &[&str],
         cancelled: api::Cancelled,
     ) -> Result<Self, String> {
-        Self::start_with(upstream, callbacks, |_| {}, cancelled)
+        Self::start_with(upstream, callbacks, Remember::Yes, |_| {}, cancelled)
     }
 
     /// [`Session::start`], calling `started` as soon as the compiler runs.
+    /// Without [`Remember::Yes`], the compiler looks at the disk itself,
+    /// which saves a round trip for each look.
     pub fn start_with(
         upstream: &Upstream,
         callbacks: &[&str],
+        remember: Remember,
         started: impl FnOnce(api::Stopper),
         cancelled: api::Cancelled,
     ) -> Result<Self, String> {
         let cwd = std::env::current_dir()
             .map_err(|error| format!("cannot read the working directory: {error}"))?;
-        let mut all = api::LOOKUPS.to_vec();
-        all.extend(
-            callbacks
-                .iter()
-                .filter(|callback| !api::LOOKUPS.contains(callback)),
-        );
+        let mut all = match remember {
+            Remember::Yes => api::LOOKUPS.to_vec(),
+            Remember::No => Vec::new(),
+        };
+        for callback in callbacks {
+            if !all.contains(callback) {
+                all.push(callback);
+            }
+        }
         let mut api = Api::spawn(upstream, &cwd, &all, cancelled)?;
-        api.record_lookups(handover::seen);
+        if remember == Remember::Yes {
+            api.record_lookups(handover::seen);
+        }
         started(api.stopper());
         let initialized = api.request("initialize", Value::Null)?;
         let cwd_text = initialized
@@ -1766,12 +1855,9 @@ fn discover_files(
 pub enum Run {
     /// A command line that compiles once.
     Once,
-    /// The first compilation of a watcher, which can still hand the whole
-    /// watch over to the stock compiler or to build mode.
+    /// The first compilation of a watcher, which can still hand the watch
+    /// over to build mode.
     WatchStart,
-    /// The first compilation of a watcher that takes over from the stock
-    /// compiler's, which can still hand the watch over to build mode.
-    WatchResumed,
     /// A later compilation of a watcher.
     Watching,
 }
@@ -1781,11 +1867,6 @@ impl Run {
     /// compiled here.
     fn hands_over(self) -> bool {
         self != Run::Watching
-    }
-
-    /// Whether the compilation may go to the stock compiler.
-    fn hands_to_stock(self) -> bool {
-        matches!(self, Run::Once | Run::WatchStart)
     }
 }
 
@@ -1969,7 +2050,7 @@ pub fn compile(
     if needed {
         session.api.take_lookups();
         session.files.probe_outside();
-    } else if run.hands_to_stock() {
+    } else if one_shot {
         let evidence = config_file
             .as_deref()
             .filter(|_| !stopped)
