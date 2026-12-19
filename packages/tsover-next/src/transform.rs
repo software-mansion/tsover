@@ -529,6 +529,7 @@ fn collect(
             quiet: HashSet::new(),
         },
         primitives: HashSet::new(),
+        literal_typed: HashSet::new(),
     };
     collector.visit_program(&parsed.program);
     Some(collector.collected)
@@ -676,6 +677,9 @@ struct Collector<'s> {
     /// Variables and parameters declared so far whose declared type is a
     /// primitive's (see [`Self::cannot_overload`]).
     primitives: HashSet<SymbolId>,
+    /// Variables and parameters declared so far with literal types (see
+    /// [`Self::compound_like`]).
+    literal_typed: HashSet<SymbolId>,
 }
 
 fn directive_scopes(directives: &[Directive<'_>]) -> (u32, u32) {
@@ -767,6 +771,30 @@ fn is_primitive_type(annotation: &TSType<'_>) -> bool {
         TSType::TSParenthesizedType(inner) => is_primitive_type(&inner.type_annotation),
         _ => false,
     }
+}
+
+/// A type annotation that names literal types, whose base types are not
+/// themselves: `1 | 2`, or `'a' | V`.
+fn names_literal_types(annotation: &TSType<'_>) -> bool {
+    match annotation {
+        TSType::TSLiteralType(_) | TSType::TSTemplateLiteralType(_) => true,
+        TSType::TSUnionType(union) => union.types.iter().any(names_literal_types),
+        TSType::TSParenthesizedType(inner) => names_literal_types(&inner.type_annotation),
+        _ => false,
+    }
+}
+
+/// An initializer that declares the variable without a type annotation
+/// with literal types: `1 as 1 | 2`, `<1 | 2>1`, or `1 as const`.
+fn asserts_literal_types(init: &Expression<'_>) -> bool {
+    let annotation = match strip_parentheses(init) {
+        Expression::TSAsExpression(it) => &it.type_annotation,
+        Expression::TSTypeAssertion(it) => &it.type_annotation,
+        _ => return false,
+    };
+    let is_const = matches!(annotation, TSType::TSTypeReference(reference)
+        if matches!(&reference.type_name, oxc_ast::ast::TSTypeName::IdentifierReference(name) if name.name == "const"));
+    is_const || names_literal_types(annotation)
 }
 
 /// An operator expression of literals only. It types the same with or
@@ -1132,6 +1160,107 @@ impl<'s> Collector<'s> {
         text
     }
 
+    /// [`Self::rewritten_copy`] of `start..end` with the writes in it
+    /// replaced by what they give, as [`Self::read_only_copy`] does them:
+    /// what a copy of a target that writes can be typed as without writing
+    /// again. None if one of them gives what nothing that only reads does,
+    /// or if an operator was rewritten inside an assignment in it, whose
+    /// edits at its ends cannot be told from those of what holds it.
+    /// `whole` is the target itself; otherwise `start..end` is what an
+    /// increment or decrement in it writes, whose edits at its ends are of
+    /// what holds it.
+    fn rewritten_read_only_copy(
+        &self,
+        start: u32,
+        end: u32,
+        writes: &[Write],
+        whole: bool,
+    ) -> Option<String> {
+        // The outermost writes in the range, in source order.
+        let mut outer: Vec<&Write> = Vec::new();
+        for write in writes {
+            let within = start <= write.span.start && write.span.end <= end;
+            if within
+                && outer
+                    .last()
+                    .is_none_or(|last| last.span.end <= write.span.start)
+            {
+                outer.push(write);
+            }
+        }
+        let mut inside: Vec<&Edit> = Vec::new();
+        for edit in &self.collected.edits {
+            let (position, last) = (edit.position, edit.position + edit.delete);
+            let insertion = edit.kind != EditKind::Replace;
+            let at_ends = insertion && (position == start || position == end);
+            if position < start
+                || end < last
+                || at_ends && !whole
+                || whole && edit.kind == EditKind::Prefix && position == end
+                || whole && edit.kind == EditKind::Suffix && position == start
+            {
+                continue;
+            }
+            let write = outer
+                .iter()
+                .find(|write| write.span.start <= position && last <= write.span.end);
+            if let Some(write) = write {
+                // An assignment is parenthesized where it is copied; an
+                // increment holds nothing rewritten at its ends.
+                let assignment = write.parenthesize;
+                let before = position == write.span.start
+                    && (edit.kind == EditKind::Suffix
+                        || edit.kind == EditKind::Prefix && !assignment);
+                let after =
+                    position == write.span.end && (edit.kind != EditKind::Suffix || !assignment);
+                if !before && !after {
+                    if assignment {
+                        return None;
+                    }
+                    continue;
+                }
+            }
+            inside.push(edit);
+        }
+        inside.sort_by(|a, b| edit_order(a, b));
+        let mut text = if whole {
+            self.copy_cast(start, start)
+        } else {
+            String::new()
+        };
+        let mut cursor = start;
+        let mut pending = outer.into_iter().peekable();
+        let given = |text: &mut String, cursor: &mut u32, write: &Write| -> Option<()> {
+            text.push_str(&self.copy(*cursor, write.span.start));
+            let gives = write.gives?;
+            let inner = self.rewritten_read_only_copy(gives.start, gives.end, writes, false)?;
+            if write.parenthesize {
+                text.push('(');
+                text.push_str(&inner);
+                text.push(')');
+            } else {
+                text.push_str(&inner);
+            }
+            *cursor = write.span.end;
+            Some(())
+        };
+        for edit in inside {
+            while let Some(write) = pending.next_if(|write| write.span.start < edit.position) {
+                given(&mut text, &mut cursor, write)?;
+            }
+            text.push_str(&self.copy(cursor, edit.position));
+            for piece in &edit.pieces {
+                text.push_str(&piece.replace(['\n', '\r', '\u{2028}', '\u{2029}'], " "));
+            }
+            cursor = edit.position + edit.delete;
+        }
+        for write in pending {
+            given(&mut text, &mut cursor, write)?;
+        }
+        text.push_str(&self.copy(cursor, end));
+        Some(text)
+    }
+
     /// The symbol an identifier refers to, if check mode resolved it.
     fn symbol_flags(&self, identifier: &IdentifierReference<'_>) -> Option<SymbolFlags> {
         let scoping = self.scoping.as_ref()?;
@@ -1162,9 +1291,44 @@ impl<'s> Collector<'s> {
     /// enum, `E.A`, which a constant expression may count on too.
     fn is_constant_operand(&self, expression: &Expression<'_>) -> bool {
         match expression {
-            Expression::StaticMemberExpression(member) => self.is_enum(&member.object),
-            _ => self.is_constant(expression),
+            Expression::StaticMemberExpression(member) => self.may_name_enum(&member.object),
+            _ => self.is_constant(expression) || self.is_imported(expression),
         }
+    }
+
+    /// `expression` names an enum, or may, which only the checker knows: an
+    /// import, or a member of an import or a namespace, `X.E`. A constant
+    /// expression may count on a member of it as on one of a local enum.
+    fn may_name_enum(&self, expression: &Expression<'_>) -> bool {
+        match expression {
+            Expression::StaticMemberExpression(member) => {
+                let mut object = &member.object;
+                while let Expression::StaticMemberExpression(inner) = object {
+                    object = &inner.object;
+                }
+                self.is_imported(object) || self.is_namespace(object)
+            }
+            _ => self.is_enum(expression) || self.is_imported(expression),
+        }
+    }
+
+    /// `expression` names an import, which may be a constant or an enum of
+    /// the module it is imported from.
+    fn is_imported(&self, expression: &Expression<'_>) -> bool {
+        let Expression::Identifier(identifier) = expression else {
+            return false;
+        };
+        self.symbol_flags(identifier)
+            .is_some_and(|flags| flags.intersects(SymbolFlags::Import))
+    }
+
+    /// `expression` names a namespace.
+    fn is_namespace(&self, expression: &Expression<'_>) -> bool {
+        let Expression::Identifier(identifier) = expression else {
+            return false;
+        };
+        self.symbol_flags(identifier)
+            .is_some_and(|flags| flags.intersects(SymbolFlags::ValueModule))
     }
 
     /// `expression` names an enum.
@@ -1324,6 +1488,79 @@ impl<'s> Collector<'s> {
         }
     }
 
+    /// The variable `identifier` names is declared with literal types.
+    fn names_literal_typed(&self, identifier: &IdentifierReference<'_>) -> bool {
+        let Some(scoping) = &self.scoping else {
+            return false;
+        };
+        identifier
+            .reference_id
+            .get()
+            .and_then(|reference| scoping.get_reference(reference).symbol_id())
+            .is_some_and(|symbol| self.literal_typed.contains(&symbol))
+    }
+
+    /// The variable `identifier` names is read somewhere, or named in a type,
+    /// or is not declared in the file.
+    fn is_read(&self, identifier: &IdentifierReference<'_>) -> bool {
+        let Some(scoping) = &self.scoping else {
+            return true;
+        };
+        let Some(symbol) = identifier
+            .reference_id
+            .get()
+            .and_then(|reference| scoping.get_reference(reference).symbol_id())
+        else {
+            return true;
+        };
+        scoping
+            .get_resolved_reference_ids(symbol)
+            .iter()
+            .any(|reference| {
+                let reference = scoping.get_reference(*reference);
+                reference.is_read() || reference.is_type()
+            })
+    }
+
+    /// `expression` is `null` or `undefined` by its syntax: a variable it
+    /// initializes takes the type of what it is assigned later.
+    fn is_nullish(&self, expression: &Expression<'_>) -> bool {
+        match strip_parentheses(expression) {
+            Expression::NullLiteral(_) => true,
+            Expression::Identifier(identifier) => {
+                identifier.name == "undefined" && self.names_primitive(identifier)
+            }
+            Expression::UnaryExpression(unary) => unary.operator == UnaryOperator::Void,
+            Expression::ConditionalExpression(conditional) => {
+                self.is_nullish(&conditional.consequent) && self.is_nullish(&conditional.alternate)
+            }
+            Expression::LogicalExpression(logical) => {
+                self.is_nullish(&logical.left) && self.is_nullish(&logical.right)
+            }
+            Expression::SequenceExpression(sequence) => sequence
+                .expressions
+                .last()
+                .is_some_and(|last| self.is_nullish(last)),
+            Expression::AssignmentExpression(assignment) => {
+                assignment.operator == AssignmentOperator::Assign
+                    && self.is_nullish(&assignment.right)
+            }
+            _ => false,
+        }
+    }
+
+    /// `symbol` is written somewhere besides its declaration, or check
+    /// mode did not resolve its references.
+    fn is_written(&self, symbol: SymbolId) -> bool {
+        let Some(scoping) = &self.scoping else {
+            return true;
+        };
+        scoping
+            .get_resolved_reference_ids(symbol)
+            .iter()
+            .any(|reference| scoping.get_reference(*reference).is_write())
+    }
+
     /// `identifier` names a variable or parameter declared with a primitive
     /// type, or `undefined`.
     fn names_primitive(&self, identifier: &IdentifierReference<'_>) -> bool {
@@ -1342,7 +1579,8 @@ impl<'s> Collector<'s> {
 
     /// Records a variable or parameter whose declared type is a
     /// primitive's: its type annotation names primitives only, or, without
-    /// one, its initializer is an operand that cannot overload. JavaScript
+    /// one, its initializer is an operand that cannot overload, and not
+    /// `null` or `undefined` if anything assigns to it again. JavaScript
     /// may declare any type in a JSDoc comment, so is left out.
     fn declare(
         &mut self,
@@ -1356,11 +1594,39 @@ impl<'s> Collector<'s> {
         if self.javascript {
             return;
         }
+        if let Some(symbol) = id.symbol_id.get().filter(|_| match annotation {
+            Some(annotation) => names_literal_types(annotation),
+            None => init.is_some_and(asserts_literal_types),
+        }) {
+            self.literal_typed.insert(symbol);
+        }
+        // Without an annotation, what is assigned later narrows a variable
+        // to the members of the type of its initializer, which are all
+        // primitives, unless that is `null` or `undefined`: `let x = null`
+        // takes the type of whatever it is assigned.
         let primitive = match annotation {
             Some(annotation) => is_primitive_type(annotation),
-            None => init.is_some_and(|init| self.cannot_overload(init)),
+            None => init.is_some_and(|init| {
+                self.cannot_overload(init)
+                    && !(self.is_nullish(init)
+                        && id
+                            .symbol_id
+                            .get()
+                            .is_none_or(|symbol| self.is_written(symbol)))
+            }),
         };
-        if let Some(symbol) = id.symbol_id.get().filter(|_| primitive) {
+        // A declaration again may declare another type, which the checker
+        // takes from the first.
+        let redeclared = |symbol: SymbolId| {
+            self.scoping
+                .as_ref()
+                .is_none_or(|scoping| !scoping.symbol_redeclarations(symbol).is_empty())
+        };
+        if let Some(symbol) = id
+            .symbol_id
+            .get()
+            .filter(|&symbol| primitive && !redeclared(symbol))
+        {
             self.primitives.insert(symbol);
         }
     }
@@ -1991,13 +2257,18 @@ impl<'s> Collector<'s> {
         let mut contents = TargetContents::default();
         contents.visit_assignment_target(&expression.left);
         // The copies type an operator in the target as it was rewritten. A
-        // target that writes is copied as written: a copy that writes again
-        // would be typed after the write.
-        let target = if contents.writes {
-            self.copy_cast(start, target_end)
+        // write in the target is copied as what it gives: a copy that writes
+        // again would be typed after the write. One that gives nothing a
+        // read can is copied as written.
+        let read_only = if contents.writes {
+            let mut writes = Writes::default();
+            writes.visit_assignment_target(&expression.left);
+            self.rewritten_read_only_copy(start, target_end, &writes.found, true)
         } else {
-            self.rewritten_copy(start, target_end)
+            Some(self.rewritten_copy(start, target_end))
         };
+        let copied = read_only.is_some();
+        let target = read_only.unwrap_or_else(|| self.copy_cast(start, target_end));
         pending.callee.sequence = self.push(
             self.front(start),
             0,
@@ -2022,7 +2293,7 @@ impl<'s> Collector<'s> {
             ],
         );
         let twins = [
-            (!contents.writes).then(|| self.view(&target)),
+            copied.then(|| self.view(&target)),
             self.twin(&expression.right),
         ];
         let mode = if self.unused.contains(&key(expression.span)) {
@@ -2157,16 +2428,21 @@ impl<'s> Collector<'s> {
     /// type of the variable's type, and narrows that base type by the value.
     /// It does so for an assignment of an arithmetic operator expression
     /// only (`isCompoundLikeAssignment`), and the rewritten value is a call.
-    /// So in check mode the variable is written once more by such an
-    /// expression, which reads nothing but what the call gave (see
-    /// `globals.d.ts`): `x = __tsover.value = __tsover_add(a , b), x =
-    /// __tsover.base(__tsover.value) + __tsover.base(__tsover.value)` for a
-    /// statement, and
-    /// the two writes are the arguments of `__tsover.widened` where the value
-    /// is used. Where the namespace cannot be named, a statement gets `x =
-    /// any + any` instead, which narrows to the base type itself.
+    /// The diagnostics compare the value with the base type (see
+    /// `compared_with_base_type`), and in check mode the variable is then
+    /// written once more by a compound assignment, which narrows it to the
+    /// base type of what the first write narrowed it to: `x = __tsover_add(a
+    /// , b), x += __tsover.any` for a statement, and the two writes are the
+    /// arguments of `__tsover.widened` where the value is used. That is the
+    /// operator's result where it is an object (`let x;` or `x?: V`, which
+    /// a write of `any` would leave as they were declared), and its base type
+    /// where it is a primitive of a literal-typed variable.
+    ///
+    /// A compound assignment reads the variable too, so a variable nothing
+    /// else reads gets no second write: what it narrows to does not matter,
+    /// and the checker still says that its value is never read.
     fn compound_like(&mut self, expression: &AssignmentExpression<'_>) {
-        let AssignmentTarget::AssignmentTargetIdentifier(_) = &expression.left else {
+        let AssignmentTarget::AssignmentTargetIdentifier(variable) = &expression.left else {
             return;
         };
         let value = strip_parentheses(&expression.right).span();
@@ -2176,7 +2452,7 @@ impl<'s> Collector<'s> {
             return;
         };
         rewrite.assigned = true;
-        if self.mode != Some(Mode::Check) {
+        if self.mode != Some(Mode::Check) || !self.is_read(variable) {
             return;
         }
         let left = expression.left.span();
@@ -2184,22 +2460,32 @@ impl<'s> Collector<'s> {
         let unused = self.unused.contains(&key(expression.span));
         // The second write: `, x = ...` after a statement, `, x = ...)` as
         // the second argument of `widened`.
+        let literal = self.names_literal_typed(variable);
+        let any = self.sentinel("any");
         let (prefix, write, suffix) = if self.sentinels == Sentinels::Asserted {
             if !unused {
                 return;
             }
-            let any = self.sentinel("any");
-            (", ", format!(" = {any} + {any}"), "")
+            let write = if literal {
+                format!(" = {any} + {any}")
+            } else {
+                format!(" += {any}")
+            };
+            (", ", write, "")
         } else {
-            let slot = self.sentinel("value");
-            self.push(
-                self.front(expression.right.span().start),
-                0,
-                EditKind::Prefix,
-                vec![format!("{slot} = ")],
-            );
-            let base = self.sentinel("base");
-            let write = format!(" = {base}({slot}) + {base}({slot})");
+            let write = if literal {
+                let slot = self.sentinel("value");
+                self.push(
+                    self.front(expression.right.span().start),
+                    0,
+                    EditKind::Prefix,
+                    vec![format!("{slot} = ")],
+                );
+                let base = self.sentinel("base");
+                format!(" = {base}({slot}) + {base}({slot})")
+            } else {
+                format!(" += {any}")
+            };
             if unused {
                 (", ", write, "")
             } else {
@@ -2489,11 +2775,13 @@ impl<'a> Visit<'a> for Collector<'a> {
         // declared on.
         let constant = |expression: &Expression<'_>| match expression {
             Expression::Identifier(it) => {
-                self.is_constant(expression) || members.contains(&it.name.as_str())
+                self.is_constant(expression)
+                    || self.is_imported(expression)
+                    || members.contains(&it.name.as_str())
             }
             Expression::StaticMemberExpression(member) => {
                 matches!(&member.object, Expression::Identifier(object) if object.name == enum_name)
-                    || self.is_enum(&member.object)
+                    || self.may_name_enum(&member.object)
             }
             _ => false,
         };
@@ -4060,14 +4348,24 @@ mod tests {
                 "y = (a -= b);",
                 "y = (__tsover_sub((a += __tsover.any, a) , b , a satisfies unknown , b satisfies unknown).__tsover_sub(2, (__tsover_w) => a = __tsover_w));",
             ),
-            // A binding that cannot be written, and a target that writes.
+            // A binding that cannot be written, and a target that writes,
+            // copied as what its writes give.
             (
                 "const c = 1; c *= 2;",
                 "const c = 1; __tsover_mul((c += __tsover.any, c) , 2 , c satisfies unknown , __tsover.skip).__tsover_mul(9, (__tsover_w) => c = __tsover_w);",
             ),
             (
                 "a[i++] /* i */ += 2;",
-                "__tsover_add((a[i++] /* i */ += __tsover.any, a[i++]) , 2).__tsover_add(9, (__tsover_w) => a[i++] = __tsover_w);",
+                "__tsover_add((a[i++] /* i */ += __tsover.any, a[i]) , 2 , a[i] satisfies unknown , __tsover.skip).__tsover_add(9, (__tsover_w) => a[i] = __tsover_w);",
+            ),
+            (
+                "(v + i++).n += 1;",
+                "__tsover_add(((__tsover_add(v , i++ , v satisfies unknown , __tsover.skip).__tsover_add()).n += __tsover.any, (__tsover_add(v , i , v satisfies unknown , __tsover.skip).__tsover_add()).n) , 1 , (__tsover_add(v , i , v satisfies unknown , __tsover.skip).__tsover_add()).n satisfies unknown , __tsover.skip).__tsover_add(9, (__tsover_w) => (__tsover_add(v , i , v satisfies unknown , __tsover.skip).__tsover_add()).n = __tsover_w);",
+            ),
+            // An assignment rewritten inside is copied as written.
+            (
+                "o[(k = a * b)] += 1;",
+                "__tsover_add((o[(__tsover.widened(k = __tsover_mul(a , b , a satisfies unknown , b satisfies unknown).__tsover_mul(), k += __tsover.any))] += __tsover.any, o[(k = a * b)]) , 1).__tsover_add(9, (__tsover_w) => o[(k = a * b)] = __tsover_w);",
             ),
             (
                 "async function g() { (a[await k]\n) -= 1; }",
@@ -4086,7 +4384,17 @@ mod tests {
             // A variable assigned an operator's value is written once more.
             (
                 "x = a * b;",
-                "x = __tsover.value = __tsover_mul(a , b , a satisfies unknown , b satisfies unknown).__tsover_mul(), x = __tsover.base(__tsover.value) + __tsover.base(__tsover.value);",
+                "x = __tsover_mul(a , b , a satisfies unknown , b satisfies unknown).__tsover_mul(), x += __tsover.any;",
+            ),
+            // One declared with literal types, by an annotation or an
+            // assertion, is written its base type.
+            (
+                "let y = 1 as 1 | 2; y = y + 1;",
+                "let y = 1 as 1 | 2; y = __tsover.value = __tsover_add(y , 1 , y satisfies unknown , __tsover.skip).__tsover_add(), y = __tsover.base(__tsover.value) + __tsover.base(__tsover.value);",
+            ),
+            (
+                "let z = <const>'a'; z = z + b;",
+                "let z = <const>'a'; z = __tsover.value = __tsover_add(z , b , z satisfies unknown , b satisfies unknown).__tsover_add(), z = __tsover.base(__tsover.value) + __tsover.base(__tsover.value);",
             ),
             // The syntax error stays the checker's.
             ("o.x = -a ** 2;", "o.x = -a ** 2;"),
@@ -4576,14 +4884,12 @@ t = t * 2;
             "f(x = a + b);"
         );
         assert_eq!(
-            untransformed(
-                "x = __tsover.value = __tsover_add(a , b).__tsover_add(), x = __tsover.base(__tsover.value) + __tsover.base(__tsover.value);"
-            ),
+            untransformed("x = __tsover_add(a , b).__tsover_add(), x += __tsover.any;"),
             "x = a + b;"
         );
         assert_eq!(
             untransformed(
-                "f(__tsover.widened(x = globalThis.__tsover.value = __tsover_add(a , b).__tsover_add(), x = globalThis.__tsover.base(globalThis.__tsover.value) + globalThis.__tsover.base(globalThis.__tsover.value)));"
+                "f(__tsover.widened(x = __tsover_add(a , b).__tsover_add(), x += globalThis.__tsover.any));"
             ),
             "f(x = a + b);"
         );
@@ -4850,8 +5156,8 @@ t = t * 2;
         assert!(edit_in(compound, "q satisfies", "z").is_none());
         assert!(edit_in(compound, "q = __tsover_w", "z").is_none());
         assert!(edit_in(compound, "q) ,", "z").is_none());
-        let assigned = "'use tsover';\nlet q = 1;\nq = a * b;";
-        assert!(edit_in(assigned, "q = __tsover.base", "z").is_none());
+        let assigned = "'use tsover';\nlet q = 1;\nq = a * b;\nf(q);";
+        assert!(edit_in(assigned, "q += __tsover.any", "z").is_none());
         // Every copy at once is a change of the operand.
         assert_eq!(
             mapped(compound, ("q", "y")).as_deref(),
@@ -4859,7 +5165,7 @@ t = t * 2;
         );
         assert_eq!(
             mapped(assigned, ("q", "y")).as_deref(),
-            Some("'use tsover';\nlet y = 1;\ny = a * b;")
+            Some("'use tsover';\nlet y = 1;\ny = a * b;\nf(y);")
         );
     }
 

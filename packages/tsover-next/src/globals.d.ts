@@ -138,12 +138,20 @@ declare namespace __tsover {
    * checker calls compound-like: it compares the value with the base type
    * of the variable's type, and narrows that base type by the value. The
    * rewritten value is a call, so the rewrite writes the variable once more
-   * by such an expression, which does not read it:
-   * `x = __tsover.value = <call>, x = __tsover.base(__tsover.value) +
-   * __tsover.base(__tsover.value)`. `value` is narrowed to what the call
-   * gives, and the sum of its `base` is that as a primitive, or `any` for
-   * an object (whose type is no literal's). Where the assignment is used,
-   * both writes are the arguments of `widened`, which gives the first.
+   * by a compound assignment, which narrows it to the base type of what the
+   * first write narrowed it to: `x = <call>, x += __tsover.any`.
+   *
+   * A plain write narrows a type with literal members by a primitive to the
+   * type itself, `1 | 2 | string` by `number`, which the checker narrows
+   * from its base type to `number`. Where the variable is declared with
+   * literal types, the second write is a compound-like one instead, which
+   * reads nothing but what the call gave: `x = __tsover.value = <call>, x =
+   * __tsover.base(__tsover.value) + __tsover.base(__tsover.value)`. `value`
+   * is narrowed to what the call gives, and the sum of its `base` is that as
+   * a primitive, or `any` for an object (whose type is no literal's).
+   *
+   * Where the assignment is used, both writes are the arguments of
+   * `widened`, which gives the first.
    */
   let value: string | number | bigint | boolean | symbol | object | null | undefined;
   function base<T>(
@@ -1020,7 +1028,7 @@ declare namespace __tsover {
       ? [Overloaded<P>] extends [never]
         ? PairWise<O, LS, RS, P> extends true
           ? Mixed<O, L, R, P, LG, 'builtin'>
-          : Builtin<O, L, R, LS, RS, LG, RG, []>
+          : WithoutOverload<O, L, R, LS, RS, LG, RG, P>
         : Mixed<O, L, R, P, LG, 'overload'>
       : never;
 
@@ -1030,7 +1038,7 @@ declare namespace __tsover {
       ? [Overloaded<P>] extends [never]
         ? PairWise<O, S, S, P> extends true
           ? Mixed<O, T, T, P, true, 'builtin'>
-          : Builtin<O, T, T, S, S, true, true, []>
+          : WithoutOverload<O, T, T, S, S, true, true, P>
         : Mixed<O, T, T, P, true, 'overload'>
       : never;
 
@@ -1041,6 +1049,26 @@ declare namespace __tsover {
   type PairWise<O extends Op, L, R, P> =
     HasOverload<L, R, Operators[O]> extends true ? (true extends IsUnion<P> ? true : false) : false;
   type IsUnion<T, All = T> = T extends unknown ? ([All] extends [T] ? false : true) : never;
+
+  /**
+   * No operand has an overload: the builtin operator on the operands. In a
+   * scope the patched checker applies it to each pair of members of a
+   * union, and only where a pair fails to the union as a whole: what it
+   * rejects of a union, it accepts where it accepts every pair, as the union
+   * of what they give. `(number | string) + 1` is `string | number`.
+   */
+  type WithoutOverload<O extends Op, L, R, LS, RS, LG, RG, P> =
+    Stock<O, L, R, LS, RS, LG, RG> extends [infer T, infer D extends unknown[]]
+      ? D extends []
+        ? Done<O, L, R, T, never, 'builtin', Assignee<O, L, R, LS, RS>, LG>
+        : (true extends IsUnion<P> ? PairOutcome<O, P> : never) extends infer X
+          ? [X] extends [never]
+            ? Done<O, L, R, T, D[number], 'builtin', Assignee<O, L, R, LS, RS>, LG>
+            : [EntriesOf<X>] extends [never]
+              ? Done<O, L, R, ResultOf<X>, never, 'builtin', Assignee<O, L, R, LS, RS>, LG>
+              : Done<O, L, R, T, D[number], 'builtin', Assignee<O, L, R, LS, RS>, LG>
+          : never
+      : never;
 
   type Builtin<O extends Op, L, R, LS, RS, LG, RG, Extra extends unknown[]> =
     Stock<O, L, R, LS, RS, LG, RG> extends [infer T, infer D extends unknown[]]

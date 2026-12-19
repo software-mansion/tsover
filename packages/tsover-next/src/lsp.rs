@@ -5729,14 +5729,16 @@ mod tests {
 
     #[test]
     fn a_rename_of_one_copy_of_an_assigned_variable_is_refused() {
-        // `foo = bar + baz` writes `foo` once more after the statement.
-        let source = "'use tsover';\nlet foo=1,bar=2,baz=3;\nfoo = bar + baz;\n";
+        // `foo = bar + baz` writes `foo` once more after the statement,
+        // when `foo` is read later.
+        let source = "'use tsover';\nlet foo=1,bar=2,baz=3;\nfoo = bar + baz;\nfoo;\n";
         let uri = "file:///p/r.ts";
         let mut state = state_with(uri, source);
         let document = state.document(&document_key(uri)).unwrap();
         let text = document.server_text().to_string();
         let ranges: Vec<Value> = text
             .match_indices("foo =")
+            .chain(text.match_indices("foo +="))
             .map(|(at, _)| {
                 let start = at as u32;
                 range_json(
@@ -5916,7 +5918,7 @@ mod tests {
             (
                 "c = a * b;",
                 "c = a * b",
-                "c = __tsover.value = __tsover_mul(a … .__tsover_mul()",
+                "c = __tsover_mul(a … .__tsover_mul()",
             ),
         ] {
             let source = format!("{head}{code}");

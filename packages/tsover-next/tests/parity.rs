@@ -866,6 +866,46 @@ export const result = { xs, i };
     );
 }
 
+/// An enum member counted on by another enum's member keeps its value when
+/// operators are rewritten for running: the operator on it stays as it is,
+/// so the members after it are numbered.
+#[test]
+fn enums_of_other_modules_number_their_members_at_run_time() {
+    let source = "'use tsover';
+import { E } from './e.js';
+namespace X { export enum N { A = 1 } }
+const a = E.A + 1;
+export enum F { A = a, B }
+export enum G { A = X.N.A + 1, B }
+export const values = [F.A, F.B, G.A, G.B];
+";
+    let directory = project(
+        "runtime-enums",
+        &[
+            ("e.ts", "export enum E { A = 1 }\n"),
+            ("main.ts", source),
+            ("tsconfig.json", &options_with("")),
+            ("package.json", "{ \"type\": \"module\" }"),
+        ],
+    );
+    let output = tsover(&["-p", ".", "--rewriteOperators"], &directory);
+    assert_eq!(output.stdout, "");
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    let javascript = fs::read_to_string(directory.join("out").join("main.js")).unwrap();
+    let script = "import 'tsover-runtime'; const { values } = await import('./out/main.js'); console.log(JSON.stringify(values));";
+    let run = Command::new("node")
+        .args(["--input-type=module", "-e", script])
+        .current_dir(&directory)
+        .output()
+        .expect("node is available");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).trim(),
+        "[2,3,2,3]",
+        "{}\n{javascript}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
 /// Every kind of compound assignment target, with receivers and keys that
 /// log their evaluation, in every kind of statement position. Their values
 /// are `any`: the runtime rewrite leaves operators of primitives to the
@@ -1382,4 +1422,343 @@ export const q7 = `${v}` * 2;
         );
         assert_eq!(lines(&run.stdout), expected, "{}", run.stdout);
     }
+}
+
+/// Each case is a whole file, recorded as the fork checks it.
+fn forked_files(project_name: &str, options: &str, recorded: &[Recorded]) {
+    let sources: Vec<String> = recorded
+        .iter()
+        .map(|recorded| recorded.case.source.to_string())
+        .collect();
+    forked(project_name, options, recorded, &sources);
+}
+
+#[test]
+fn assignments_of_operators_narrow_like_the_fork() {
+    // `x = a + b` narrows `x` to the base type of its declared type, then
+    // to the value: an object result where the variable was declared
+    // without a type, optional, or with a union.
+    forked_files(
+        "parity-assigned-narrowing",
+        &declaring(""),
+        &[
+            Recorded {
+                case: Case {
+                    name: "widen",
+                    source: "'use tsover';
+import 'tsover-runtime';
+interface V { [Symbol.operatorPlus](a:V,b:number):V; length:number }
+export function shift(v:V){let x; x=v+1; return x;}
+export function bad(v:V){let x; x=v+1; return x.missing;}
+export function size(v:V,x?:V){x=v+1;return x.length;}
+",
+                },
+                diagnostics: &[
+                    "(5,49): error TS2339: Property 'missing' does not exist on type 'V'.",
+                ],
+                declarations: &[
+                    "export declare function shift(v: V): V;",
+                    "export declare function size(v: V, x?: V): number;",
+                ],
+            },
+            Recorded {
+                case: Case {
+                    name: "matrix",
+                    source: "'use tsover';
+import 'tsover-runtime';
+interface V { x:number; [Symbol.operatorStar](a:V,b:number):V }
+interface P { [Symbol.operatorStar](a:P,b:number):number }
+export function a(x?:number,n=2){x=n*2; return x;}
+export function b(x:number|bigint,n=2){x=n*2;return x;}
+export function c(v:V,x?:V){x=v*2; return x.x;}
+export function d(v:V,x?:V){const y=x=v*2;return [x,y] as const;}
+export function e(v:V,x?:V){if (x=v*2) return x.x;}
+export function f(v:V,x?:V){if (!x) x=v*2;return x.x;}
+export function g(v:V,x?:V){x=v*2;return x*2;}
+export function h(v:V,x?:V){x=v*2;return x;}
+export function i(v:V,x?:V){if (x) return x;x=v*2;return x;}
+export function j(v:V,x:V|null){x=v*2;return x;}
+export function k(v:V,x:V|number){x=v*2;return x;}
+export function l(v:V,x:V|number){let n=x=v*2;return [x,n] as const;}
+export function m(v:V,x:V|number){x=v*2;return x*2;}
+export function n(v:V){let x:V|null=null;x=v*2;return x.x;}
+export function o(v:V){let x:V|null=null;x=v*2;return x;}
+export function p(v:V){let x=null;x=v*2;return x;}
+export function q(v:V){let x;x=v*2;return x;}
+export function r(n:number){let x;x=n*2;return x;}
+export function s(n:number){let x=null;x=n*2;return x;}
+export function t(n:number){let x;const y=x=n*2;return [x,y] as const;}
+export function u(n:number){let x; x=n*2; return x.toFixed();}
+export function w(n:number){let x; x=n*2; return x.foo;}
+export function y(v:V){let x; x=v*2; return x.foo;}
+",
+                },
+                diagnostics: &[
+                    "(26,52): error TS2339: Property 'foo' does not exist on type 'number'.",
+                    "(27,47): error TS2339: Property 'foo' does not exist on type 'V'.",
+                ],
+                declarations: &[
+                    "export declare function a(x?: number, n?: number): number;",
+                    "export declare function b(x: number | bigint, n?: number): number;",
+                    "export declare function d(v: V, x?: V): readonly [V, V];",
+                    "export declare function e(v: V, x?: V): number | undefined;",
+                    "export declare function g(v: V, x?: V): V;",
+                    "export declare function h(v: V, x?: V): V;",
+                    "export declare function i(v: V, x?: V): V;",
+                    "export declare function j(v: V, x: V | null): V;",
+                    "export declare function k(v: V, x: V | number): V;",
+                    "export declare function l(v: V, x: V | number): readonly [V, V];",
+                    "export declare function m(v: V, x: V | number): V;",
+                    "export declare function o(v: V): V;",
+                    "export declare function p(v: V): V;",
+                    "export declare function q(v: V): V;",
+                    "export declare function s(n: number): number;",
+                    "export declare function t(n: number): readonly [number, number];",
+                ],
+            },
+        ],
+    );
+}
+
+#[test]
+fn targets_written_in_loops_check_like_the_fork() {
+    // The value is assigned to a copy of the target in a function, where a
+    // variable assigned in the loop is no longer narrowed: an operator in
+    // the copy says nothing about its operands, and only whether the value
+    // fits counts.
+    forked_files(
+        "parity-loop-targets",
+        &declaring(""),
+        &[Recorded {
+            case: Case {
+                name: "loops",
+                source: "'use tsover';
+import 'tsover-runtime';
+interface V { next?:V; [Symbol.operatorPlus](a:V,b:number):{n:number} }
+export function update(xs:number[], idx:number[]){
+  let i: number|undefined;
+  while((i=idx.pop())!==undefined) xs[i+1]+=1;
+}
+export function wrong(xs:number[], idx:number[]){
+  let i: number|undefined;
+  while((i=idx.pop())!==undefined) xs[i+1]+='s';
+}
+export function walk(v?:V){
+  while(v){(v+1).n+=1; v=v.next;}
+}
+",
+            },
+            diagnostics: &[
+                "(10,36): error TS2322: Type 'string' is not assignable to type 'number'.",
+            ],
+            declarations: &["export declare function update(xs: number[], idx: number[]): void;"],
+        }],
+    );
+}
+
+#[test]
+fn targets_that_write_and_overload_check_like_the_fork() {
+    // The copies of a target read what its writes give, `v + i` of
+    // `v + i++`, with the operator rewritten: the value is compared with
+    // what the operator gives, and the target is read as that.
+    forked_files(
+        "parity-writing-targets",
+        &declaring(""),
+        &[Recorded {
+            case: Case {
+                name: "writing",
+                source: "'use tsover';
+import 'tsover-runtime';
+
+interface V { [Symbol.operatorPlus](a:V,b:number):{n:number} }
+interface K { [Symbol.operatorPlus](a:K,b:number):'count' }
+export function read(v:V[],i:number){return (v[i++]+1).n+=1;}
+export function bad(v:V[],i:number){(v[i++]+1).n+='s';}
+export function a(v:V,i:number){return (v+i++).n+=1;}
+export function b(v:V,i:number){(v+i++).n+='s';}
+export function c(v:K,i:number,o:{count:number}){o[v+i++]+='s';}
+export function d(v:K,i:number,o:{count:number}[]){o[i++][v+1]+='s';}
+export function e(v:V,i:number){(v+(i=2)).n+='s';}
+export function g(v:V,i:number){(v+i).n+='s';}
+",
+            },
+            diagnostics: &[
+                "(7,37): error TS2322: Type 'string' is not assignable to type 'number'.",
+                "(9,33): error TS2322: Type 'string' is not assignable to type 'number'.",
+                "(10,50): error TS2322: Type 'string' is not assignable to type 'number'.",
+                "(11,52): error TS2322: Type 'string' is not assignable to type 'number'.",
+                "(12,33): error TS2322: Type 'string' is not assignable to type 'number'.",
+                "(13,33): error TS2322: Type 'string' is not assignable to type 'number'.",
+            ],
+            declarations: &[
+                "export declare function read(v: V[], i: number): number;",
+                "export declare function a(v: V, i: number): number;",
+            ],
+        }],
+    );
+}
+
+#[test]
+fn variables_assigned_again_may_overload_like_the_fork() {
+    // A variable declared without a type and initialized to a primitive
+    // may still be assigned an overload: `null` and `undefined` give it the
+    // type of what it is assigned. One declared again may have been declared
+    // with an overload first. Both are probed. One initialized otherwise is
+    // only ever narrowed to the primitives its initializer gives.
+    forked_files(
+        "parity-assigned-again",
+        &declaring(""),
+        &[Recorded {
+            case: Case {
+                name: "again",
+                source: "import 'tsover-runtime';
+interface V { [Symbol.operatorPlus](a:V,b:string):V }
+declare function load():V;
+export function label(v:V){let x=null; x=v; return x+'!';}
+export function text(){let value=undefined; value=load(); return value+'!';}
+export function opt(){var value=null;value=load();return value+'!';}
+export function late(){var value; var value=1;value=load();return value+'!';}
+declare var a:V;
+declare var a:number;
+export const s=a+'!';
+export function kept(){let n=1; return n+'!';}
+export function counted(){let n=1; n+=2; n=n*2; return n+'!';}
+",
+            },
+            diagnostics: &[
+                "(4,53): warning TS95198: Operator overloading for '+' is disabled outside of a 'use tsover' or 'use gpu' scope.",
+                "(5,71): warning TS95198: Operator overloading for '+' is disabled outside of a 'use tsover' or 'use gpu' scope.",
+                "(6,63): warning TS95198: Operator overloading for '+' is disabled outside of a 'use tsover' or 'use gpu' scope.",
+                "(7,39): error TS2403: Subsequent variable declarations must have the same type.  Variable 'value' must be of type 'any', but here has type 'number'.",
+                "(7,72): warning TS95198: Operator overloading for '+' is disabled outside of a 'use tsover' or 'use gpu' scope.",
+                "(9,13): error TS2403: Subsequent variable declarations must have the same type.  Variable 'a' must be of type 'V', but here has type 'number'.",
+                "(10,17): warning TS95198: Operator overloading for '+' is disabled outside of a 'use tsover' or 'use gpu' scope.",
+            ],
+            declarations: &["export declare function kept(): string;"],
+        }],
+    );
+}
+
+#[test]
+fn enums_of_other_modules_stay_constant_like_the_fork() {
+    // A member of an imported enum, or of an enum in a namespace, and an
+    // imported constant may be counted on by an enum member as a local one:
+    // the operator stays as it is, and the members after it need no
+    // initializer.
+    forked_files(
+        "parity-imported-enums",
+        &declaring(""),
+        &[
+            Recorded {
+                case: Case {
+                    name: "e",
+                    source: "export enum E { A=1 }
+export const enum C { A=1 }
+export const k = 2;
+",
+                },
+                diagnostics: &[],
+                declarations: &[],
+            },
+            Recorded {
+                case: Case {
+                    name: "x",
+                    source: "'use tsover';
+import 'tsover-runtime';
+import { E, C, k } from './e';
+namespace X { export enum N { A=1 } }
+const a=E.A+1;
+export enum F {A=a, B}
+export enum G { A=E.A+1, B }
+export const enum H { A=C.A+1, B }
+const n=X.N.A+1;
+export enum I {A=n, B}
+export enum J { A=k+1, B }
+",
+                },
+                diagnostics: &[],
+                declarations: &[
+                    "export declare enum F {\n    A = 2,\n    B = 3\n}",
+                    "export declare enum G {\n    A = 2,\n    B = 3\n}",
+                    "export declare const enum H {\n    A = 2,\n    B = 3\n}",
+                    "export declare enum I {\n    A = 2,\n    B = 3\n}",
+                    "export declare enum J {\n    A = 3,\n    B = 4\n}",
+                ],
+            },
+        ],
+    );
+}
+
+#[test]
+fn unions_every_pair_of_which_adds_add_like_the_fork() {
+    // The stock checker rejects `(number | string) + 1`. In a scope the fork
+    // tries each pair of members, and accepts the union where it accepts
+    // every pair, as the union of their results.
+    forked_files(
+        "parity-union-pairs",
+        &declaring(""),
+        &[Recorded {
+            case: Case {
+                name: "pairs",
+                source: "'use tsover';
+import 'tsover-runtime';
+export function f(x:number|string){return x+=1;}
+export function g(x:number|string){return x+1;}
+export function h(a:number,b:number|string){return a+b;}
+export function k(a:1|'x',b:2){return a*b;}
+enum NumE { A = 1, B = 2 }
+export function m(a:NumE,b:number|string){return a+b;}
+",
+            },
+            diagnostics: &[
+                "(6,39): error TS2362: The left-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
+            ],
+            declarations: &[
+                "export declare function f(x: number | string): string | number;",
+                "export declare function g(x: number | string): string | number;",
+                "export declare function h(a: number, b: number | string): string | number;",
+                "export declare function m(a: NumE, b: number | string): string | number;",
+            ],
+        }],
+    );
+}
+
+#[test]
+fn grouped_values_of_literal_variables_check_like_the_fork() {
+    // The value of `x = (x + y) * 2` starts at a parenthesis, after a
+    // comment, or inside parentheses: wherever it does, it is compared with
+    // the base type of a literal-typed variable.
+    forked_files(
+        "parity-grouped-values",
+        &declaring(""),
+        &[Recorded {
+            case: Case {
+                name: "grouped",
+                source: "'use tsover';
+import 'tsover-runtime';
+export function next(slot:0|1){slot=(slot+1)%2;return slot;}
+export function f(x:1|2,y:number){x=(x+y)*2;return x;}
+export function g(x:1|2,y:number){x=((x+y)*2);return x;}
+export function h(x:1|2,y:number){x=x*(y+1);return x;}
+export function i(x:1|2,y:number){x=(x+y);return x;}
+export function j(x:1|2,y:number){x=(x)+y;return x;}
+export function k(x:1|2,y:number){x=/* round */ x+y;return x;}
+export function l(x:1|2,y:number){x=(x*2)+y;return x;}
+export function m(x:1|2,y:number){x=x*2+y;return x;}
+export function n(x:1|2,y:number){x=(x*y)/2;return x;}
+export function o(x:1|2,y:number){x=((x*y))/2;return x;}
+export function p(x:1|2,y:number){x=(
+  // round
+  x*y)/2;return x;}
+",
+            },
+            diagnostics: &[],
+            declarations: &[
+                "export declare function next(slot: 0 | 1): number;",
+                "export declare function f(x: 1 | 2, y: number): number;",
+                "export declare function k(x: 1 | 2, y: number): number;",
+                "export declare function p(x: 1 | 2, y: number): number;",
+            ],
+        }],
+    );
 }

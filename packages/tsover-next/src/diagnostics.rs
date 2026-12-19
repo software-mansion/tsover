@@ -23,6 +23,8 @@ use crate::transform::{
 /// a weak type (TS2559), a type of the same name (TS2719) and
 /// `exactOptionalPropertyTypes` (TS2375, TS2412).
 const ASSIGNABILITY_ERRORS: [i64; 8] = [2322, 2375, 2412, 2559, 2719, 2739, 2740, 2741];
+/// What every name the rewrite declares starts with.
+const SCAFFOLDING: &str = "__tsover";
 /// What the rewrite puts in front of a helper a local name could shadow.
 const QUALIFIER: &str = "globalThis.";
 
@@ -822,6 +824,46 @@ pub fn rewrite(
     code: i64,
     message: &str,
 ) -> Outcome {
+    let mut outcome = rewritten(context, virtual_range, code, message);
+    // Whatever the rewrite made the compiler say about its own scaffolding
+    // means nothing to the user, and is never reported as it is.
+    if names_scaffolding(context.original, code, message) {
+        outcome.keep = None;
+    }
+    outcome
+}
+
+/// A complaint that names something the rewrite declares: a helper's
+/// report or result type, a sentinel, the parameter of a write callback.
+/// That the compiler cannot find a helper at all says the lib overlay is
+/// not in use, which is worth saying. A name the user wrote is theirs.
+fn names_scaffolding(original: &str, code: i64, message: &str) -> bool {
+    const CANNOT_FIND_NAME: [i64; 2] = [2304, 2552];
+    fn part(ch: char) -> bool {
+        ch.is_alphanumeric() || ch == '_' || ch == '$'
+    }
+    fn word(text: &str, at: usize) -> &str {
+        let rest = &text[at..];
+        &rest[..rest.find(|ch: char| !part(ch)).unwrap_or(rest.len())]
+    }
+    let written = |name: &str| {
+        original.match_indices(name).any(|(at, _)| {
+            let before = original[..at].chars().next_back();
+            !before.is_some_and(part) && word(original, at) == name
+        })
+    };
+    !CANNOT_FIND_NAME.contains(&code)
+        && message
+            .match_indices(SCAFFOLDING)
+            .any(|(at, _)| !written(word(message, at)))
+}
+
+fn rewritten(
+    context: &FileContext<'_>,
+    virtual_range: Range<u32>,
+    code: i64,
+    message: &str,
+) -> Outcome {
     let Some(transformed) = context.transformed else {
         let mut outcome = Outcome {
             keep: Some(virtual_range.clone()),
@@ -953,16 +995,22 @@ fn on_compound_target(
         }
         if rewrite.check.as_ref().is_some_and(|copy| within(&copy)) {
             let range = site.expression.start..target_end(source, site);
-            return Some(if !ASSIGNABILITY_ERRORS.contains(&code) {
-                Outcome::default()
-            } else if code == NOT_ASSIGNABLE {
-                compared_with_base_type(range, message)
-            } else {
-                Outcome {
-                    keep: Some(range),
-                    added: Vec::new(),
-                }
-            });
+            // An operator in the copy reports apart: what it says about its
+            // operands, which in the function may have lost a narrowing,
+            // is said where the target is.
+            return Some(
+                if !ASSIGNABILITY_ERRORS.contains(&code) || names_scaffolding(source, code, message)
+                {
+                    Outcome::default()
+                } else if code == NOT_ASSIGNABLE {
+                    compared_with_base_type(range, message)
+                } else {
+                    Outcome {
+                        keep: Some(range),
+                        added: Vec::new(),
+                    }
+                },
+            );
         }
         let at_target = rewrite.read.is_some()
             && original.start <= site.left.start
@@ -1063,12 +1111,33 @@ fn assigns_rewritten_operator(
     if value.starts_with(['=', '>']) {
         return false;
     }
-    let value = value.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
-    let value_start = (original.len() - value.len()) as u32;
+    // The value starts after any white space and comments, at one of the
+    // parentheses around its operator expression or inside them.
+    let mut starts = Vec::new();
+    let mut rest = value;
+    loop {
+        rest = rest.trim_start();
+        if let Some(comment) = rest.strip_prefix("/*") {
+            match comment.find("*/") {
+                Some(end) => rest = &comment[end + 2..],
+                None => break,
+            }
+            continue;
+        }
+        if let Some(comment) = rest.strip_prefix("//") {
+            rest = comment.find('\n').map_or("", |end| &comment[end..]);
+            continue;
+        }
+        starts.push((original.len() - rest.len()) as u32);
+        match rest.strip_prefix('(') {
+            Some(inner) => rest = inner,
+            None => break,
+        }
+    }
     transformed
         .rewrites
         .iter()
-        .any(|rewrite| rewrite.assigned && rewrite.site.expression.start == value_start)
+        .any(|rewrite| rewrite.assigned && starts.contains(&rewrite.site.expression.start))
 }
 
 /// The two types of `Type '{0}' is not assignable to type '{1}'.`
@@ -1611,6 +1680,42 @@ mod tests {
             "Type 'string' is not assignable to type 'number'.",
         );
         assert!(outcome.added.is_empty());
+    }
+
+    #[test]
+    fn nothing_that_names_the_scaffolding_is_reported_as_it_is() {
+        let source = "'use tsover';\nconst c = a + b;\nlet t = 1;\nconst d = t;";
+        let transformed = transform(source, "file.ts", Mode::Check).unwrap();
+        let context = FileContext::new("file.ts", source, Some(&transformed), false);
+        let t = transformed.text.rfind('t').unwrap() as u32;
+        for (code, message) in [
+            (2741, "Property '__tsover_report' is missing in type 'Add<number | undefined, 1, number, [\"nullish\", \"left\", \"undefined\"], \"builtin\", number, false>' but required in type 'Report<[\"nullish\", \"left\", \"undefined\"]>'."),
+            (7006, "Parameter '__tsover_w' implicitly has an 'any' type."),
+            (2322, "Type 'typeof __tsover.skip' is not assignable to type 'number'."),
+        ] {
+            assert_eq!(rewrite(&context, t..t + 1, code, message).keep, None, "{message}");
+        }
+        // Without the lib overlay, the helpers are missing.
+        let outcome = rewrite(&context, t..t + 1, 2304, "Cannot find name '__tsover_add'.");
+        assert!(outcome.keep.is_some());
+        // A name the user wrote is theirs, even one the rewrite also uses.
+        let source = "'use tsover';\nconst __tsover = {};\nconst __tsover_wx = a + b;";
+        let transformed = transform(source, "file.ts", Mode::Check).unwrap();
+        let context = FileContext::new("file.ts", source, Some(&transformed), false);
+        for name in ["__tsover", "__tsover_wx"] {
+            let start = source.find(&format!("{name} ")).unwrap() as u32;
+            let virtual_start = transformed.text.find(&format!("{name} ")).unwrap() as u32;
+            let range = virtual_start..virtual_start + name.len() as u32;
+            let message = format!("'{name}' is declared but its value is never read.");
+            let outcome = rewrite(&context, range, 6133, &message);
+            assert_eq!(
+                outcome.keep,
+                Some(start..start + name.len() as u32),
+                "{name}"
+            );
+        }
+        let message = "Parameter '__tsover_w' implicitly has an 'any' type.";
+        assert_eq!(rewrite(&context, 0..1, 7006, message).keep, None);
     }
 
     #[test]
