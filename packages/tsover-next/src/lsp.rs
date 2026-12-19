@@ -4839,7 +4839,10 @@ fn forward_server(session: &Session, output: Box<dyn Read + Send>) {
                     .is_none()
                     .then(|| message.get("id").cloned())
                     .flatten();
-                match contained(|| from_server(&mut state, message)) {
+                let routed = contained(|| from_server(&mut state, message));
+                // Numbers read apart are for the message they came with only.
+                state.token_data = None;
+                match routed {
                     Some(routed) => {
                         session.to_server(routed.server);
                         routed.client
