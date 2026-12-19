@@ -784,6 +784,19 @@ fn names_literal_types(annotation: &TSType<'_>) -> bool {
     }
 }
 
+/// An initializer that declares the variable without a type annotation
+/// with literal types: `1 as 1 | 2`, `<1 | 2>1`, or `1 as const`.
+fn asserts_literal_types(init: &Expression<'_>) -> bool {
+    let annotation = match strip_parentheses(init) {
+        Expression::TSAsExpression(it) => &it.type_annotation,
+        Expression::TSTypeAssertion(it) => &it.type_annotation,
+        _ => return false,
+    };
+    let is_const = matches!(annotation, TSType::TSTypeReference(reference)
+        if matches!(&reference.type_name, oxc_ast::ast::TSTypeName::IdentifierReference(name) if name.name == "const"));
+    is_const || names_literal_types(annotation)
+}
+
 /// An operator expression of literals only. It types the same with or
 /// without overloading, and must stay a constant expression where one is
 /// expected.
@@ -1581,11 +1594,10 @@ impl<'s> Collector<'s> {
         if self.javascript {
             return;
         }
-        if let Some(symbol) = id
-            .symbol_id
-            .get()
-            .filter(|_| annotation.is_some_and(names_literal_types))
-        {
+        if let Some(symbol) = id.symbol_id.get().filter(|_| match annotation {
+            Some(annotation) => names_literal_types(annotation),
+            None => init.is_some_and(asserts_literal_types),
+        }) {
             self.literal_typed.insert(symbol);
         }
         // Without an annotation, what is assigned later narrows a variable
@@ -4362,6 +4374,16 @@ mod tests {
             (
                 "x = a * b;",
                 "x = __tsover_mul(a , b , a satisfies unknown , b satisfies unknown).__tsover_mul(), x += __tsover.any;",
+            ),
+            // One declared with literal types, by an annotation or an
+            // assertion, is written its base type.
+            (
+                "let y = 1 as 1 | 2; y = y + 1;",
+                "let y = 1 as 1 | 2; y = __tsover.value = __tsover_add(y , 1 , y satisfies unknown , __tsover.skip).__tsover_add(), y = __tsover.base(__tsover.value) + __tsover.base(__tsover.value);",
+            ),
+            (
+                "let z = <const>'a'; z = z + b;",
+                "let z = <const>'a'; z = __tsover.value = __tsover_add(z , b , z satisfies unknown , b satisfies unknown).__tsover_add(), z = __tsover.base(__tsover.value) + __tsover.base(__tsover.value);",
             ),
             // The syntax error stays the checker's.
             ("o.x = -a ** 2;", "o.x = -a ** 2;"),
