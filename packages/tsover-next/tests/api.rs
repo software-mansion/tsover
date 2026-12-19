@@ -99,11 +99,13 @@ fn case_with(mode: &str, exe: &Path, name: &str) -> Value {
         output.status.success(),
         "{name} ({mode}, {which}) failed:\n{stderr}"
     );
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
-        panic!(
-            "{name} ({mode}, {which}) printed no JSON ({error}):\n{}\n{stderr}",
-            String::from_utf8_lossy(&output.stdout)
-        )
+    // An answer that names the directory names it the same for both servers.
+    let stdout = String::from_utf8_lossy(&output.stdout).replace(
+        &format!("api-case-{name}-{mode}-{which}"),
+        &format!("api-case-{name}-{mode}"),
+    );
+    serde_json::from_str(&stdout).unwrap_or_else(|error| {
+        panic!("{name} ({mode}, {which}) printed no JSON ({error}):\n{stdout}\n{stderr}")
     })
 }
 
