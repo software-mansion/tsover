@@ -1870,20 +1870,73 @@ fn builds_get_the_forks_warnings_in_order() {
     }
 }
 
-/// With `noEmitOnError`, a build whose only findings are warnings emits.
+/// A build whose only findings are warnings fails like one with errors, as
+/// the fork's does: with `noEmitOnError` only build info is written, and the
+/// exit status is 1; otherwise everything is, and it is 2. A retry fails
+/// the same way.
 #[test]
-fn a_build_with_only_warnings_emits() {
-    let directory = probed_project(
-        "build-probed-warnings",
-        r#", "declaration": true, "noEmitOnError": true"#,
+fn a_build_with_only_warnings_fails() {
+    for (no_emit_on_error, code, emitted) in [(true, 1, false), (false, 2, true)] {
+        let directory = probed_project(
+            &format!("build-probed-warnings-{no_emit_on_error}"),
+            &format!(
+                r#", "declaration": true, "incremental": true, "noEmitOnError": {no_emit_on_error}"#
+            ),
+        );
+        let main = directory.join("main.ts");
+        let text = fs::read_to_string(&main).unwrap();
+        fs::write(&main, text.replace("c += a;\n", "")).unwrap();
+        for _ in 0..2 {
+            let output = tsover(&["-b", "--pretty", "false"], &directory);
+            assert_eq!(reported(&output.stdout), PROBED_REPORT[..1]);
+            assert_eq!(output.code, code, "{}", output.stdout);
+            for file in ["out/main.js", "out/main.d.ts"] {
+                assert_eq!(directory.join(file).is_file(), emitted, "{file}");
+            }
+            assert!(directory.join("out/tsconfig.tsbuildinfo").is_file());
+        }
+    }
+}
+
+/// A warning stops the projects that depend on its own, with
+/// `--stopBuildOnErrors`, and the build fails, every time.
+#[test]
+fn a_warning_that_stops_a_build_fails_it() {
+    let options = |extra: &str| options_with(&format!(r#", "composite": true{extra}"#));
+    let directory = project(
+        "build-warning-stops",
+        &[
+            (
+                "tsconfig.json",
+                r#"{ "files": [], "references": [{ "path": "y" }] }"#,
+            ),
+            ("x/tsconfig.json", &options("")),
+            (
+                "x/a.ts",
+                "import { Operator } from 'tsover-runtime';\n\
+                 export class V {\n  [Operator.plus](x: V, y: V): V { return x; }\n}\n\
+                 const a = new V();\n\
+                 export const s = a + 'x';\n",
+            ),
+            (
+                "y/tsconfig.json",
+                &options_with(r#", "composite": true"#).replacen(
+                    '{',
+                    r#"{ "references": [{ "path": "../x" }], "#,
+                    1,
+                ),
+            ),
+            ("y/a.ts", DEFAULT_SOURCE),
+        ],
     );
-    let main = directory.join("main.ts");
-    let text = fs::read_to_string(&main).unwrap();
-    fs::write(&main, text.replace("c += a;\n", "")).unwrap();
-    let output = tsover(&["-b", "--pretty", "false"], &directory);
-    assert_eq!(output.code, 0, "{}", output.stdout);
-    for file in ["out/main.js", "out/main.d.ts", "out/vec.js", "out/vec.d.ts"] {
-        assert!(directory.join(file).is_file(), "{file}");
+    for _ in 0..2 {
+        let output = tsover(
+            &["-b", "--stopBuildOnErrors", "--pretty", "false"],
+            &directory,
+        );
+        assert_eq!(reported(&output.stdout), ["x/a.ts(6,20): warning TS95198"]);
+        assert_ne!(output.code, 0, "{}", output.stdout);
+        assert!(!directory.join("y/out").exists());
     }
 }
 
@@ -1982,7 +2035,11 @@ fn options_that_repeat_the_config_keep_a_compilation_incremental() {
         "repeated-options",
         &[
             ("tsconfig.json", &options_with(r#", "incremental": true"#)),
-            ("a.ts", DEFAULT_SOURCE),
+            // `??=` is downleveled before ES2021.
+            (
+                "a.ts",
+                &format!("{DEFAULT_SOURCE}export let y: number | undefined;\ny ??= 1;\n"),
+            ),
         ],
     );
     assert_eq!(tsover(&["-b"], &directory).code, 0);
@@ -1993,10 +2050,207 @@ fn options_that_repeat_the_config_keep_a_compilation_incremental() {
         );
         assert_eq!((output.code, output.stdout.as_str()), (0, ""), "{flags:?}");
     }
-    // Another value is no repeat.
+    // Another value is no repeat: what it changes is written.
     let output = tsover(
         &["-p", ".", "--listEmittedFiles", "--target", "es2020"],
         &directory,
     );
     assert!(output.stdout.contains("TSFILE"), "{}", output.stdout);
+}
+
+/// A scoped build that fails writes the build info that holds its errors,
+/// as the fork's does, so that a retry has nothing to write; a sibling
+/// that succeeded is written too.
+#[test]
+fn a_failed_build_keeps_its_errors_in_build_info() {
+    const FAILING: &str = "'use tsover'; import {Operator} from 'tsover-runtime'; type N=number & {[Operator.plus](a:N,b:number):string}; declare const a:N; export const x=a+1; export const y:number=x;\n";
+    let options = |name: &str| {
+        options_with(&format!(
+            r#", "composite": true, "noEmitOnError": true, "outDir": "../out/{name}""#
+        ))
+        .replace(r#""outDir": "out", "#, "")
+    };
+    let directory = project(
+        "build-failed-keeps-errors",
+        &[
+            (
+                "tsconfig.json",
+                r#"{ "files": [], "references": [{ "path": "a" }, { "path": "b" }] }"#,
+            ),
+            ("a/tsconfig.json", &options("a")),
+            ("a/a.ts", FAILING),
+            ("b/tsconfig.json", &options("b")),
+            ("b/b.ts", DEFAULT_SOURCE),
+        ],
+    );
+    let args = ["-b", "--listEmittedFiles", "--pretty", "false"];
+    let first = tsover(&args, &directory);
+    assert_eq!(first.code, 1, "{}", first.stdout);
+    assert!(first.stdout.contains("error TS2322"), "{}", first.stdout);
+    assert!(directory.join("out/a/tsconfig.tsbuildinfo").is_file());
+    assert!(!directory.join("out/a/a.js").exists());
+    assert!(directory.join("out/b/b.js").is_file());
+    let retry = tsover(&args, &directory);
+    assert_eq!(retry.code, 1, "{}", retry.stdout);
+    assert!(retry.stdout.contains("error TS2322"), "{}", retry.stdout);
+    assert!(!retry.stdout.contains("TSFILE"), "{}", retry.stdout);
+}
+
+/// `tsover tsc <args>` in `directory`, with its state in `cache`.
+fn tsover_with_cache(args: &[&str], directory: &Path, cache: &Path) -> Run {
+    let output = Command::new(BINARY)
+        .arg("tsc")
+        .args(args)
+        .current_dir(directory)
+        .env("TSOVER_CACHE_DIR", cache)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    Run {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// An overloaded sum, which the runtime rewrite calls a helper for.
+const OVERLOADED: &str = "'use tsover'; import {Operator} from 'tsover-runtime'; type N=number & {[Operator.plus](a:N,b:number):string}; declare const a:N; export const x=a+1;\n";
+
+/// Build info is trusted only where tsover noted, as it now reaches the
+/// outputs, that it describes them: once a compilation replaced the
+/// rewritten JavaScript, a build from a moved project or with its state
+/// elsewhere builds again rather than keep it.
+#[test]
+fn replaced_outputs_are_built_again_from_anywhere() {
+    let config = options_with(r#", "incremental": true, "declaration": true"#);
+    let files = [("tsconfig.json", config.as_str()), ("a.ts", OVERLOADED)];
+    let cache = scratch("build-ledger-anywhere-cache");
+    let other_cache = scratch("build-ledger-anywhere-other-cache");
+    let moved = scratch("build-ledger-anywhere-moved");
+    for case in ["moved", "other state"] {
+        let directory = project("build-ledger-anywhere", &files);
+        let build = ["-b", "--rewriteOperators"];
+        expect_success(&tsover_with_cache(&build, &directory, &cache));
+        let javascript = directory.join("out/a.js");
+        assert!(read(&javascript).contains("__tsover_add"));
+        let compile = ["-p", ".", "--incremental", "false"];
+        expect_success(&tsover_with_cache(&compile, &directory, &cache));
+        assert!(!read(&javascript).contains("__tsover_add"));
+        let (directory, cache) = match case {
+            "moved" => {
+                fs::remove_dir_all(&moved).unwrap();
+                fs::rename(&directory, &moved).unwrap();
+                (moved.clone(), cache.clone())
+            }
+            _ => (directory, other_cache.clone()),
+        };
+        expect_success(&tsover_with_cache(&build, &directory, &cache));
+        assert!(
+            read(&directory.join("out/a.js")).contains("__tsover_add"),
+            "{case}"
+        );
+    }
+}
+
+/// Notes of an output directory reached through a link are the notes of
+/// the directory itself, and notes that cannot be kept trust nothing.
+#[cfg(unix)]
+#[test]
+fn the_ledger_holds_through_links_and_failures() {
+    let options = |name: &str, out_dir: &str| {
+        options_with(&format!(
+            r#", "incremental": true, "rootDir": "..", "outDir": "../{out_dir}", "tsBuildInfoFile": "../out/{name}.tsbuildinfo""#
+        ))
+        .replace(r#""rootDir": ".", "outDir": "out", "#, "")
+        .replacen('{', r#"{ "files": ["../a.ts"], "#, 1)
+    };
+    let x = options("x", "alias");
+    let y = options("y", "out");
+    let directory = project(
+        "build-ledger-links",
+        &[
+            ("x/tsconfig.json", &x),
+            ("y/tsconfig.json", &y),
+            ("a.ts", OVERLOADED),
+        ],
+    );
+    fs::create_dir_all(directory.join("out")).unwrap();
+    std::os::unix::fs::symlink("out", directory.join("alias")).unwrap();
+    let cache = scratch("build-ledger-links-cache");
+    let javascript = directory.join("out/a.js");
+    let run = |args: &[&str]| expect_success(&tsover_with_cache(args, &directory, &cache));
+    run(&["-b", "y", "--rewriteOperators"]);
+    assert!(read(&javascript).contains("__tsover_add"));
+    run(&["-b", "x", "--force"]);
+    assert!(!read(&javascript).contains("__tsover_add"));
+    run(&["-b", "y", "--rewriteOperators"]);
+    assert!(read(&javascript).contains("__tsover_add"), "through a link");
+
+    // Notes that cannot be kept: a file where they go.
+    let writers = cache.join("writers");
+    fs::remove_dir_all(&writers).unwrap();
+    fs::write(&writers, "").unwrap();
+    let _ = tsover_with_cache(&["-b", "x", "--force"], &directory, &cache);
+    run(&["-b", "y", "--rewriteOperators"]);
+    assert!(read(&javascript).contains("__tsover_add"), "without notes");
+}
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+fn expect_success(run: &Run) {
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+}
+
+/// Directives apply where the user wrote them, as the fork applies them,
+/// though the rewrite reports what is about an operator on another line:
+/// in a compilation, in a build, and in a build again from its build info.
+#[test]
+fn directives_apply_to_the_text_as_written() {
+    let cases = [
+        // Above the right operand of a multi-line operator expression.
+        (
+            "directive-operand",
+            "'use tsover';\nexport function f(n: number) {\n  return n *\n    // @ts-expect-error\n    's'.toUpperCase(\n    );\n}\n",
+            &[][..],
+        ),
+        // Above a compound assignment whose value is on the next line.
+        (
+            "directive-compound",
+            "'use tsover';\nexport function f(o: { v: number }) {\n  // @ts-expect-error\n  o.v +=\n    's';\n}\n",
+            &[],
+        ),
+        // Above the value of a compound assignment: the error is the
+        // target's, on the line above, which no directive covers.
+        (
+            "directive-value",
+            "'use tsover';\nexport const o = { x: 1 };\no.x +=\n// @ts-ignore\n\"bad\";\n",
+            &["x.ts(3,1): error TS2322"],
+        ),
+        (
+            "directive-value-expected",
+            "'use tsover';\nexport const o = { x: 1 };\no.x +=\n// @ts-expect-error\n\"bad\";\n",
+            &["x.ts(3,1): error TS2322", "x.ts(4,1): error TS2578"],
+        ),
+    ];
+    for (name, source, expected) in cases {
+        for incremental in [false, true] {
+            let extra = match incremental {
+                true => r#", "incremental": true"#,
+                false => "",
+            };
+            let directory = project(
+                &format!("{name}-{incremental}"),
+                &[("tsconfig.json", &options_with(extra)), ("x.ts", source)],
+            );
+            for args in [&["-p", "."][..], &["-b"], &["-b"]] {
+                let mut args = args.to_vec();
+                args.extend(["--pretty", "false"]);
+                let output = tsover(&args, &directory);
+                assert_eq!(reported(&output.stdout), expected, "{name} {args:?}");
+                assert_eq!(output.code == 0, expected.is_empty(), "{name} {args:?}");
+            }
+        }
+    }
 }

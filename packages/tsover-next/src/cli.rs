@@ -12,13 +12,14 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 use serde_json::{json, Map, Value};
 
 use crate::api::{self, Api};
 use crate::bind;
 use crate::builtins;
+use crate::diagnostics::directives::{self, Checking, Directives};
 use crate::report::{self, Diagnostic, Files, Printer};
 use crate::sourcemap::{self, TextMapping};
 use crate::transform::{self, Mode};
@@ -94,7 +95,10 @@ pub fn exec_plain(compiler: &Path, args: &[String], plain: &handover::Plain) -> 
     for lock in &locks {
         keep_across_exec(lock);
     }
-    build::writers::overwritten(&plain.written);
+    if let Err(error) = build::writers::replaced(&plain.written) {
+        eprintln!("tsover: {error}");
+        return 1;
+    }
     let code = exec_stock(compiler, args);
     drop(locks);
     code
@@ -147,64 +151,116 @@ fn absolute_paths(options: &Map<String, Value>, cwd: &Path) -> Map<String, Value
 }
 
 /// What the finding that the program of `config` does not need tsover
-/// rests on: its files, `names`, but for the compiler's libs, and its
-/// configs. `since` is when the compilation started.
+/// rests on: every look the compiler took at the disk to make it.
 fn plain_evidence(
-    session: &Session,
+    session: &mut Session,
     config: &Path,
-    names: &[String],
     root_files: &[String],
     options: &Map<String, Value>,
-    since: SystemTime,
 ) -> handover::Evidence {
     let cwd = Path::new(&session.cwd_text);
     let project = config.parent().unwrap_or(cwd).to_path_buf();
-    let mut files: Vec<String> = names
-        .iter()
-        .filter(|name| !name.starts_with(&session.files.lib_dir))
-        .cloned()
-        .collect();
-    files.extend(
-        handover::config_chain(config)
-            .iter()
-            .map(|path| normalize_path(&cwd.join(path))),
-    );
-    let outputs = ["outDir", "declarationDir"]
-        .iter()
-        .filter_map(|key| options.get(*key)?.as_str())
-        .map(|value| cwd.join(value))
-        .collect();
     let written = build::output_roots(&absolute_paths(options, cwd), root_files);
+    let locks = lock_directories(&project, options, cwd);
     handover::Evidence {
-        files,
-        directories: vec![project.clone()],
-        outputs,
+        lookups: session.api.take_lookups(),
         written,
-        locks: lock_directories(&project, options, cwd),
-        since,
+        locks,
     }
 }
 
 /// Runs `compiler` with `args` in tsover's place.
 ///
 /// On Unix the process becomes the compiler, so that signals and the end of
-/// the process are the compiler's own: a watcher handed over goes when
-/// tsover is stopped. Elsewhere tsover waits for the compiler.
+/// the process are the compiler's own. Elsewhere tsover waits for the
+/// compiler under a guard, which ends it when tsover is stopped.
 pub fn exec_stock(compiler: &Path, args: &[String]) -> i32 {
-    let mut command = Command::new(compiler);
-    command.args(args);
     let _ = io::stdout().flush();
     #[cfg(unix)]
     let result: io::Result<i32> = {
         use std::os::unix::process::CommandExt;
-        Err(command.exec())
+        Err(Command::new(compiler).args(args).exec())
     };
     #[cfg(not(unix))]
-    let result = command.status().map(|status| status.code().unwrap_or(1));
+    let result = spawn_guard(compiler, args).and_then(|mut guard| {
+        // The guard ends the compiler when this pipe closes, also when
+        // tsover is killed.
+        let _pipe = guard.stdin.take();
+        guard.wait().map(|status| status.code().unwrap_or(1))
+    });
     result.unwrap_or_else(|error| {
         eprintln!("tsover: cannot run {}: {error}", compiler.display());
         1
     })
+}
+
+/// The flag that makes tsover the guard of the stock compiler: the first
+/// word after it is the compiler, the rest its arguments.
+pub const GUARD_FLAG: &str = "--tsoverGuard";
+
+/// Starts `compiler` with `args` under a guard: a tsover process that ends
+/// the compiler once its standard input closes, which happens when tsover
+/// is done with it and also when tsover is killed. Where tsover cannot
+/// become the compiler, that keeps a compiler from writing on after tsover
+/// is stopped.
+#[cfg(not(unix))]
+fn spawn_guard(compiler: &Path, args: &[String]) -> io::Result<std::process::Child> {
+    use std::process::Stdio;
+    let exe = std::env::current_exe()?;
+    let named_tsc = exe.file_stem().is_some_and(|stem| {
+        let stem = stem.to_string_lossy().to_ascii_lowercase();
+        stem == "tsc" || stem == "tsgo"
+    });
+    let mut command = Command::new(exe);
+    if !named_tsc {
+        command.arg("tsc");
+    }
+    command
+        .arg(GUARD_FLAG)
+        .arg(compiler)
+        .args(args)
+        .stdin(Stdio::piped())
+        .spawn()
+}
+
+/// The guard of the stock compiler: runs the compiler `args` name with the
+/// rest of `args`, and ends it once standard input closes. Its exit code is
+/// the compiler's.
+pub fn guard(args: &[String]) -> i32 {
+    use std::process::Stdio;
+    use std::sync::{Arc, Mutex};
+    let Some((compiler, rest)) = args.split_first() else {
+        return 1;
+    };
+    let child = Command::new(compiler)
+        .args(rest)
+        .stdin(Stdio::null())
+        .spawn();
+    let child = match child {
+        Ok(child) => Arc::new(Mutex::new(child)),
+        Err(error) => {
+            eprintln!("tsover: cannot run {compiler}: {error}");
+            return 1;
+        }
+    };
+    let watched = Arc::clone(&child);
+    std::thread::spawn(move || {
+        let _ = io::copy(&mut io::stdin(), &mut io::sink());
+        if let Ok(mut child) = watched.lock() {
+            let _ = child.kill();
+        }
+    });
+    loop {
+        let status = child
+            .lock()
+            .ok()
+            .and_then(|mut child| child.try_wait().ok());
+        match status {
+            Some(Some(status)) => return status.code().unwrap_or(1),
+            Some(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            None => return 1,
+        }
+    }
 }
 
 /// Locks that keep two writers (tsover's builds and compilations, and the
@@ -451,8 +507,8 @@ fn response_file_words(text: &str) -> Result<Vec<String>, BadResponseFile> {
 /// compiler answers what does not need tsover before tsover prepares
 /// anything of its own ([`handover`]).
 pub fn main(args: &[String], locate: impl FnOnce() -> Result<Upstream, String>) -> i32 {
-    if args.first().map(String::as_str) == Some(watch::GUARD_FLAG) {
-        return watch::guard(&args[1..]);
+    if args.first().map(String::as_str) == Some(GUARD_FLAG) {
+        return guard(&args[1..]);
     }
     let stock = match handover::Stock::find() {
         Ok(stock) => stock,
@@ -461,13 +517,11 @@ pub fn main(args: &[String], locate: impl FnOnce() -> Result<Upstream, String>) 
             return 1;
         }
     };
-    let start = match front_door(&stock, args) {
-        Handover::Answered(code) => return code,
-        Handover::Takeover => watch::Start::Fresh,
-        Handover::Resumed { shown } => watch::Start::Resumed { shown },
-    };
+    if let Handover::Answered(code) = front_door(&stock, args) {
+        return code;
+    }
     match locate() {
-        Ok(upstream) => run(&upstream, args, start),
+        Ok(upstream) => run(&upstream, args),
         Err(error) => {
             eprintln!("tsover: {error}");
             1
@@ -484,21 +538,21 @@ fn front_door(stock: &handover::Stock, args: &[String]) -> Handover {
     match route(args) {
         Route::Stock(args) => Handover::Answered(exec_stock(&stock.compiler, &args)),
         Route::Inspect(line) => Handover::Answered(build::inspect(&stock.compiler, &line)),
-        Route::Watch(line) => handover::watch(stock, &line),
+        Route::Watch(_) => Handover::Takeover,
         Route::Compile(line) => handover::answer(stock, &line, handover::Kind::Compile),
     }
 }
 
 /// Runs a command line the front door left to tsover; a watcher starts as
 /// `start` says.
-fn run(upstream: &Upstream, args: &[String], start: watch::Start) -> i32 {
+fn run(upstream: &Upstream, args: &[String]) -> i32 {
     if is_build(args) {
-        return build::run(upstream, &args[1..], start);
+        return build::run(upstream, &args[1..]);
     }
     match route(args) {
         Route::Stock(args) => passthrough(upstream, &args),
         Route::Inspect(line) => build::inspect(&stock_compiler(upstream), &line),
-        Route::Watch(line) => watch::compile(upstream, &line, start),
+        Route::Watch(line) => watch::compile(upstream, &line),
         Route::Compile(line) => compile_through_tsover(upstream, &line),
     }
 }
@@ -507,14 +561,29 @@ fn run(upstream: &Upstream, args: &[String], start: watch::Start) -> i32 {
 /// stock compiler, and incremental projects to its own build.
 fn compile_through_tsover(upstream: &Upstream, line: &CommandLine) -> i32 {
     let (args, rewrite_operators) = (&line.words, line.rewrite_operators);
-    let mut session = match Session::start(upstream, &[], api::never) {
+    let known = handover::Known::new(handover::Kind::Compile, args);
+    let needed_before = known.needed_before();
+    let remember = match needed_before {
+        true => Remember::No,
+        false => Remember::Yes,
+    };
+    let mut session = match Session::start(upstream, &[], remember, api::never) {
         Ok(session) => session,
         Err(error) => {
             eprintln!("tsover: {error}");
             return 1;
         }
     };
-    match compile(&mut session, args, rewrite_operators, Run::Once) {
+    let compilation = compile(&mut session, args, rewrite_operators, Run::Once);
+    if !needed_before
+        && matches!(
+            compilation,
+            Ok(Compilation::Compiled(_) | Compilation::Incremental(..))
+        )
+    {
+        known.needed();
+    }
+    match compilation {
         Ok(Compilation::Compiled(compiled)) => {
             let stdout = io::stdout();
             let mut out = stdout.lock();
@@ -528,7 +597,6 @@ fn compile_through_tsover(upstream: &Upstream, line: &CommandLine) -> i32 {
         }
         Ok(Compilation::Stock(evidence)) => {
             drop(session);
-            let known = handover::Known::new(handover::Kind::Compile, &line.words);
             let plain = remember_plain(&known, evidence);
             exec_plain(&stock_compiler(upstream), &line.stock, &plain)
         }
@@ -537,7 +605,6 @@ fn compile_through_tsover(upstream: &Upstream, line: &CommandLine) -> i32 {
             build::run(
                 upstream,
                 &incremental_build_args(&config, &options, rewrite_operators),
-                watch::Start::Fresh,
             )
         }
         Err(error) => {
@@ -586,26 +653,56 @@ pub struct Session {
     snapshots: Vec<Value>,
 }
 
+/// Whether a session's programs may be remembered as plain
+/// ([`handover::Known`]), which takes seeing every look the compiler takes.
+/// A watcher never hands its program over, so it remembers none, and a
+/// command line whose program needed tsover last time
+/// ([`handover::Known::needed_before`]) most likely needs it again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Remember {
+    Yes,
+    No,
+}
+
 impl Session {
-    /// Starts the compiler. Starting gives up once `cancelled` says so.
+    /// Starts the compiler. With [`Remember::Yes`] it looks at the disk
+    /// through tsover, so that what its first programs rest on is known
+    /// ([`Api::take_lookups`]) and a plain one can be remembered. Starting
+    /// gives up once `cancelled` says so.
     pub fn start(
         upstream: &Upstream,
         callbacks: &[&str],
+        remember: Remember,
         cancelled: api::Cancelled,
     ) -> Result<Self, String> {
-        Self::start_with(upstream, callbacks, |_| {}, cancelled)
+        Self::start_with(upstream, callbacks, remember, |_| {}, cancelled)
     }
 
     /// [`Session::start`], calling `started` as soon as the compiler runs.
+    /// Without [`Remember::Yes`], the compiler looks at the disk itself,
+    /// which saves a round trip for each look.
     pub fn start_with(
         upstream: &Upstream,
         callbacks: &[&str],
+        remember: Remember,
         started: impl FnOnce(api::Stopper),
         cancelled: api::Cancelled,
     ) -> Result<Self, String> {
         let cwd = std::env::current_dir()
             .map_err(|error| format!("cannot read the working directory: {error}"))?;
-        let mut api = Api::spawn(upstream, &cwd, callbacks, cancelled)?;
+        let mut all = match remember {
+            Remember::Yes => api::LOOKUPS.to_vec(),
+            Remember::No => Vec::new(),
+        };
+        for callback in callbacks {
+            if !all.contains(callback) {
+                all.push(callback);
+            }
+        }
+        let mut api = Api::spawn(upstream, &cwd, &all, cancelled)?;
+        if remember == Remember::Yes {
+            api.record_lookups(handover::seen);
+        }
         started(api.stopper());
         let initialized = api.request("initialize", Value::Null)?;
         let cwd_text = initialized
@@ -817,6 +914,105 @@ fn program_diagnostics(
     api::diagnostics(method, Some(&response))
 }
 
+/// The rewritten files of a program that have directives, and what their
+/// diagnostics are under the directives of their original text
+/// ([`report::under_directives`]).
+pub struct Directed<'a> {
+    /// The program's definition, for a check with directives neutralized.
+    pub definition: &'a Value,
+    /// The text the checker was given, by file.
+    pub layer: &'a Map<String, Value>,
+    pub rewritten: &'a Rewritten,
+    pub checking: Checking,
+}
+
+impl Directed<'_> {
+    /// Replaces what `semantic`, the program's converted semantic
+    /// diagnostics, says about each rewritten file with directives with
+    /// what a check of the file with its directives neutralized says, under
+    /// the directives of its original text. Programs without such files
+    /// take no second check.
+    pub fn apply(
+        &self,
+        session: &mut Session,
+        semantic: &mut Vec<Diagnostic>,
+    ) -> Result<(), String> {
+        let directed = self.rewritten.with_directives();
+        if directed.is_empty() {
+            return Ok(());
+        }
+        let mut layer = self.layer.clone();
+        for name in &directed {
+            let neutral = layer
+                .get(name)
+                .and_then(Value::as_str)
+                .and_then(|text| directives::neutralized(text, name));
+            if let Some(text) = neutral {
+                layer.insert(name.clone(), Value::String(text));
+            }
+        }
+        let program = create_program(session, self.definition, Some(&layer))?;
+        let response = session.api.request(
+            "getSemanticDiagnostics",
+            json!({ "snapshot": program.snapshot, "project": program.project, "files": directed }),
+        )?;
+        let raw = api::diagnostics("getSemanticDiagnostics", Some(&response))?;
+        semantic.retain(|diagnostic| !is_in(diagnostic, &directed));
+        semantic.extend(directed_diagnostics(
+            &mut session.files,
+            self.rewritten,
+            &directed,
+            self.checking,
+            &raw,
+        ));
+        Ok(())
+    }
+}
+
+/// What the checker reports about each of `names`, rewritten files with
+/// directives, under the directives of their original text: `raw` is what
+/// it reports about them with the directives neutralized.
+pub fn directed_diagnostics(
+    files: &mut Files,
+    rewritten: &Rewritten,
+    names: &[String],
+    checking: Checking,
+    raw: &[Value],
+) -> Vec<Diagnostic> {
+    let mut unsuppressed = Vec::new();
+    for diagnostic in raw {
+        report::convert(diagnostic, files, true, &mut unsuppressed);
+    }
+    let mut directed = Vec::new();
+    for name in names {
+        let in_file = unsuppressed
+            .iter()
+            .filter(|diagnostic| is_in(diagnostic, [name]))
+            .cloned()
+            .collect();
+        let original = rewritten.original(name).unwrap_or_default();
+        directed.extend(report::under_directives(name, original, checking, in_file));
+    }
+    directed
+}
+
+/// Whether `diagnostic` is about one of `files`.
+pub fn is_in<'a>(diagnostic: &Diagnostic, files: impl IntoIterator<Item = &'a String>) -> bool {
+    let Some(location) = &diagnostic.location else {
+        return false;
+    };
+    files.into_iter().any(|file| *file == location.file)
+}
+
+/// What decides whether the checker applies directives in a file of a
+/// program with `options`.
+pub fn checking_of(options: &Map<String, Value>) -> Checking {
+    Checking {
+        check_js: options.get("checkJs").and_then(Value::as_bool),
+        no_check: is_true(options, "noCheck"),
+    }
+}
+
 /// The files of a program, in the compiler's order.
 pub fn source_file_names(
     api: &mut Api,
@@ -964,6 +1160,20 @@ impl Rewritten {
         self.files.keys()
     }
 
+    /// The rewritten files whose original text has directives.
+    pub fn with_directives(&self) -> Vec<String> {
+        self.files
+            .iter()
+            .filter(|(name, (original, _))| Directives::of(original, name).is_some())
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// The original text of a rewritten file.
+    pub fn original(&self, file: &str) -> Option<&str> {
+        self.files.get(file).map(|(original, _)| original.as_str())
+    }
+
     pub fn insert(&mut self, file: &str, original: String, transformed: transform::Transformed) {
         self.files.insert(file.to_string(), (original, transformed));
     }
@@ -1005,11 +1215,12 @@ impl Rewritten {
         natives: &mut Natives,
     ) -> Result<(), String> {
         for name in names {
-            let Some((_, transformed)) = self.files.get(name) else {
+            let Some((original, transformed)) = self.files.get(name) else {
                 continue;
             };
             if !natives.contains_key(name) {
-                let sites = builtins::native_sites(api, snapshot, project, name, transformed)?;
+                let sites =
+                    builtins::native_sites(api, snapshot, project, name, original, transformed)?;
                 natives.insert(name.clone(), sites);
             }
         }
@@ -1573,7 +1784,10 @@ fn is_on_disk(output: &Output) -> bool {
 }
 
 /// Writes emitted files, reporting failures like the compiler does.
-pub fn write_outputs(outputs: &[Output], diagnostics: &mut Vec<Diagnostic>) -> Vec<String> {
+pub fn write_outputs<'a>(
+    outputs: impl IntoIterator<Item = &'a Output>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<String> {
     let mut written = Vec::new();
     for output in outputs {
         match write_output(output) {
@@ -1774,12 +1988,9 @@ fn discover_files(
 pub enum Run {
     /// A command line that compiles once.
     Once,
-    /// The first compilation of a watcher, which can still hand the whole
-    /// watch over to the stock compiler or to build mode.
+    /// The first compilation of a watcher, which can still hand the watch
+    /// over to build mode.
     WatchStart,
-    /// The first compilation of a watcher that takes over from the stock
-    /// compiler's, which can still hand the watch over to build mode.
-    WatchResumed,
     /// A later compilation of a watcher.
     Watching,
 }
@@ -1789,11 +2000,6 @@ impl Run {
     /// compiled here.
     fn hands_over(self) -> bool {
         self != Run::Watching
-    }
-
-    /// Whether the compilation may go to the stock compiler.
-    fn hands_to_stock(self) -> bool {
-        matches!(self, Run::Once | Run::WatchStart)
     }
 }
 
@@ -1805,7 +2011,6 @@ pub fn compile(
 ) -> Result<Compilation, String> {
     let one_shot = run == Run::Once;
     let started = Instant::now();
-    let since = SystemTime::now();
     session.release_snapshots();
     session.files.clear();
 
@@ -1943,6 +2148,7 @@ pub fn compile(
     let no_emit_on_error = is_true(&options, "noEmitOnError");
     let declaration_only = is_true(&options, "emitDeclarationOnly");
     let declarations = is_true(&options, "declaration") || is_true(&options, "composite");
+    let incremental_options = is_true(&options, "incremental") || is_true(&options, "composite");
 
     let mut all: Vec<Diagnostic> = Vec::new();
     for error in &config_errors {
@@ -1976,12 +2182,13 @@ pub fn compile(
     let needed = has_legacy_lib_entry(&config_errors, &mut session.files)
         || needs_tsover(&mut session.files, &names);
     if needed {
+        session.api.take_lookups();
         session.files.probe_outside();
-    } else if run.hands_to_stock() {
+    } else if one_shot {
         let evidence = config_file
             .as_deref()
             .filter(|_| !stopped)
-            .map(|config| plain_evidence(session, config, &names, &root_files, &options, since));
+            .map(|config| plain_evidence(session, config, &root_files, &options));
         return Ok(Compilation::Stock(evidence));
     }
     if let Some(config) = incremental {
@@ -2010,15 +2217,19 @@ pub fn compile(
             .any(|name| name.contains("tsover-runtime") && name.ends_with("/disable.d.ts"));
 
         let (checked_files, check_layer) = Rewritten::collect(&names, &session.files);
+        // tsover decides from the converted diagnostics whether errors stop
+        // emit: to the compiler, probes of operators outside scopes are
+        // errors, which tsover reports as warnings.
+        let mut check_definition = definition.clone();
+        check_definition["compilerOptions"]["noEmitOnError"] = json!(false);
         let checked = if check_layer.is_empty() {
             None
         } else {
-            // tsover decides from the converted diagnostics whether errors
-            // stop emit: to the compiler, probes of operators outside scopes
-            // are errors, which tsover reports as warnings.
-            let mut definition = definition.clone();
-            definition["compilerOptions"]["noEmitOnError"] = json!(false);
-            Some(create_program(session, &definition, Some(&check_layer))?)
+            Some(create_program(
+                session,
+                &check_definition,
+                Some(&check_layer),
+            )?)
         };
         let program = checked.as_ref().unwrap_or(&plain);
 
@@ -2029,6 +2240,7 @@ pub fn compile(
             report::convert(diagnostic, &mut session.files, true, &mut all);
         }
         let mut raw = program_diagnostics(session, "getSyntacticDiagnostics", program)?;
+        let mut semantic = Vec::new();
         if raw.is_empty() {
             raw = program_diagnostics(session, "getProgramDiagnostics", program)?;
             raw.extend(program_diagnostics(
@@ -2040,29 +2252,37 @@ pub fn compile(
                 locate_option_diagnostics(session, config, &mut raw);
             }
             if raw.is_empty() {
-                raw.extend(program_diagnostics(
-                    session,
-                    "getSemanticDiagnostics",
-                    program,
-                )?);
-                raw.extend(program_diagnostics(
+                let mut found = program_diagnostics(session, "getSemanticDiagnostics", program)?;
+                found.extend(program_diagnostics(
                     session,
                     "getGlobalDiagnostics",
                     program,
                 )?);
-            }
-            // Otherwise emitting reports them, unless errors stop emitting.
-            if raw.is_empty() && (no_emit || no_emit_on_error) && declarations {
-                raw.extend(program_diagnostics(
-                    session,
-                    "getDeclarationDiagnostics",
-                    program,
-                )?);
+                for diagnostic in &found {
+                    report::convert(diagnostic, &mut session.files, true, &mut semantic);
+                }
+                let neutral = Directed {
+                    definition: &check_definition,
+                    layer: &check_layer,
+                    rewritten: &checked_files,
+                    checking: checking_of(&options),
+                };
+                neutral.apply(session, &mut semantic)?;
+                // Otherwise emitting reports them, unless errors stop
+                // emitting.
+                if semantic.is_empty() && (no_emit || no_emit_on_error) && declarations {
+                    raw.extend(program_diagnostics(
+                        session,
+                        "getDeclarationDiagnostics",
+                        program,
+                    )?);
+                }
             }
         }
         for diagnostic in &raw {
             report::convert(diagnostic, &mut session.files, true, &mut all);
         }
+        all.append(&mut semantic);
 
         let mut sources = SourceDirs::default();
         sources.add(
@@ -2094,7 +2314,7 @@ pub fn compile(
                 &mut all,
             ));
         }
-        let has_errors = all.iter().any(Diagnostic::is_error);
+        let has_errors = all.iter().any(Diagnostic::fails);
         let project_directory = config_file
             .as_deref()
             .and_then(Path::parent)
@@ -2115,7 +2335,7 @@ pub fn compile(
                 let mut responses: Vec<(Value, bool)> = Vec::new();
                 match &checked {
                     None => {
-                        replaced();
+                        replaced()?;
                         let response = emit(session, &plain, None)?;
                         let files = api::array_field("emit", &response, "emittedFiles")?;
                         emitted.extend(
@@ -2194,11 +2414,16 @@ pub fn compile(
                             (source, output_kind(&output.file))
                         });
                         // Outputs that are there already leave the build info
-                        // that describes them as true as it was.
+                        // that describes them as true as it was. An
+                        // incremental compilation writes, and lists, only
+                        // what changed; any other writes everything again.
                         if outputs.iter().any(|output| !is_on_disk(output)) {
-                            replaced();
-                            emitted.extend(write_outputs(&outputs, &mut all));
-                        } else {
+                            replaced()?;
+                            let writing = outputs
+                                .iter()
+                                .filter(|output| !incremental_options || !is_on_disk(output));
+                            emitted.extend(write_outputs(writing, &mut all));
+                        } else if !incremental_options {
                             emitted.extend(outputs.iter().map(|output| output.file.clone()));
                         }
                     }
@@ -2248,7 +2473,7 @@ pub fn compile(
         name_root_files_as_given(&mut all, args, &session.cwd_text);
     }
     report::sort_and_dedup(&mut all);
-    let has_errors = all.iter().any(Diagnostic::is_error);
+    let has_errors = all.iter().any(Diagnostic::fails);
     let exit_code = if !has_errors {
         0
     } else if (emit_skipped && !no_emit) || stopped {
