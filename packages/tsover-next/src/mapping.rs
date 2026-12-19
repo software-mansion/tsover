@@ -87,6 +87,27 @@ impl SpanMap {
         (i64::from(original) + delta) as u32
     }
 
+    /// Maps an original offset to where the token that starts there starts in
+    /// the virtual text: past anything inserted at the offset, on either
+    /// side. A replaced token is not passed.
+    pub fn to_virtual_token(&self, original: u32) -> u32 {
+        let mut delta: i64 = 0;
+        for segment in &self.segments {
+            if segment.original_start > original {
+                break;
+            }
+            if segment.original_start == original {
+                if segment.original_len > 0 {
+                    break;
+                }
+            } else if original < segment.original_end() {
+                return segment.virtual_start;
+            }
+            delta += i64::from(segment.virtual_len) - i64::from(segment.original_len);
+        }
+        (i64::from(original) + delta) as u32
+    }
+
     /// Maps an original offset that bounds a range into the virtual text. Text
     /// that closes an expression ending here is included in the range, text
     /// that opens one starting here is not, so a range covering an operator
@@ -348,6 +369,50 @@ impl OriginalCursor<'_> {
         }
         (i64::from(virtual_offset) - self.delta) as u32
     }
+
+    /// [`SpanMap::to_original_range`] of a virtual range, and whether it is
+    /// [synthesized](SpanMap::is_synthesized). Ranges must come in order and
+    /// not overlap, like semantic tokens do; then every edit is looked at a
+    /// bounded number of times.
+    pub fn next_range(&mut self, start: u32, end: u32) -> (u32, u32, bool) {
+        let original_start = self.next_original(start);
+        let containing = self
+            .segments
+            .get(self.next)
+            .filter(|segment| segment.virtual_start <= start && start < segment.virtual_end());
+        let synthesized = start < end
+            && containing
+                .is_some_and(|segment| segment.original_len == 0 && end <= segment.virtual_end());
+        if end <= start {
+            return (original_start, original_start, synthesized);
+        }
+        // `to_original_end`, from where the start left off, without moving.
+        let mut delta = self.delta;
+        for segment in &self.segments[self.next..] {
+            if segment.virtual_start >= end {
+                break;
+            }
+            if end <= segment.virtual_end() {
+                let original_end = if end == segment.virtual_end() {
+                    segment.original_end()
+                } else {
+                    segment.original_start
+                };
+                return (
+                    original_start,
+                    original_end.max(original_start),
+                    synthesized,
+                );
+            }
+            delta += i64::from(segment.virtual_len) - i64::from(segment.original_len);
+        }
+        let original_end = (i64::from(end) - delta) as u32;
+        (
+            original_start,
+            original_end.max(original_start),
+            synthesized,
+        )
+    }
 }
 
 /// Moves an offset across an edit that replaced `edit` with `new_len` bytes.
@@ -436,6 +501,8 @@ pub fn diff(from: &str, to: &str) -> Option<TextEdit> {
 pub struct Inverse {
     pub text: String,
     pub map: SpanMap,
+    /// Where the operators that were helper calls are in `text`, in order.
+    pub operators: Vec<u32>,
 }
 
 /// Knows what the virtual text adds to the original one, and how to take it
@@ -459,6 +526,10 @@ pub trait Inverter {
         self.invert(virtual_text, &[], scaffold)
             .is_some_and(|inverse| inverse.text == original)
     }
+    /// Whether the operators at `operators` in an inverted `text` mean what
+    /// the helper calls they were did: they are not outside the scopes that
+    /// overload them, where code moved to another place can end up.
+    fn overloads(&self, text: &str, operators: &[u32]) -> bool;
 }
 
 /// Where `ranges` of a text end up after `edits` (sorted, not overlapping):
@@ -586,7 +657,9 @@ pub fn map_edits(
     }
     let sorted: Vec<&TextEdit> = order.iter().map(|&index| &edits[index]).collect();
     let inverse = inverter.invert(&edited, &fresh, &carry_ranges(&scaffold, &sorted))?;
-    if inverter.scaffolding(&inverse.text) > inverter.scaffolding(original) {
+    if inverter.scaffolding(&inverse.text) > inverter.scaffolding(original)
+        || !inverter.overloads(&inverse.text, &inverse.operators)
+    {
         return None;
     }
 
@@ -712,6 +785,16 @@ impl LineIndex {
         }
     }
 
+    /// Like [`offset`](Self::offset) for positions that mostly increase: a
+    /// column is counted on from the previous position on the same line.
+    pub fn offsets<'a>(&'a self, text: &'a str) -> Offsets<'a> {
+        Offsets {
+            index: self,
+            text,
+            last: None,
+        }
+    }
+
     /// The line of `offset`, where that line starts, and where its column
     /// ends: clamped to the line's text and to a character boundary, so it
     /// never points between the two halves of a CRLF or of a character.
@@ -784,6 +867,46 @@ impl Positions<'_> {
     }
 }
 
+/// See [`LineIndex::offsets`].
+pub struct Offsets<'a> {
+    index: &'a LineIndex,
+    text: &'a str,
+    /// The line of the previous position, and the column and offset it
+    /// ended at.
+    last: Option<(u32, u32, usize)>,
+}
+
+impl Offsets<'_> {
+    /// Same as [`LineIndex::offset`].
+    pub fn offset(&mut self, position: Position) -> u32 {
+        let index = self.index;
+        if position.line as usize >= index.line_starts.len() {
+            return index.len;
+        }
+        let line_start = index.line_start(position.line) as usize;
+        let line_end = line_start + index.line_text(self.text, position.line).len();
+        let (mut units, from) = match self.last {
+            Some((line, units, offset)) if line == position.line && units <= position.character => {
+                (units, offset)
+            }
+            _ => (0, line_start),
+        };
+        let mut offset = line_end;
+        for (at, ch) in self.text[from..line_end].char_indices() {
+            if units >= position.character {
+                offset = from + at;
+                break;
+            }
+            units += match index.encoding {
+                Encoding::Utf16 => ch.len_utf16() as u32,
+                Encoding::Utf8 => ch.len_utf8() as u32,
+            };
+        }
+        self.last = Some((position.line, units, offset));
+        offset as u32
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -830,6 +953,13 @@ mod tests {
         assert_eq!(map.to_virtual(1), 3, "end of `a` sits before its suffix");
         assert_eq!(map.to_virtual(2), 22, "start of `b` sits after the comma");
         assert_eq!(map.to_virtual(3), 23, "end of `b` sits before the `)`");
+        assert_eq!(map.to_virtual_token(0), 2, "past the prefix");
+        assert_eq!(
+            map.to_virtual_token(1),
+            21,
+            "past the suffix, onto the comma"
+        );
+        assert_eq!(map.to_virtual_token(3), 24, "past the `)`");
     }
 
     #[test]
@@ -877,6 +1007,67 @@ mod tests {
                 map.to_original(offset),
                 "{offset}"
             );
+        }
+    }
+
+    #[test]
+    fn the_range_cursor_agrees_with_to_original_range() {
+        let map = map();
+        // Ranges that follow each other, cut at the edges of the edits and
+        // inside them, every which way.
+        let points = [1, 2, 3, 5, 10, 21, 22, 23, 24, 27];
+        for cuts in 0u32..(1 << points.len()) {
+            let mut bounds = vec![0];
+            bounds.extend(
+                points
+                    .iter()
+                    .enumerate()
+                    .filter(|(bit, _)| cuts & (1 << bit) != 0)
+                    .map(|(_, &point)| point),
+            );
+            bounds.push(30);
+            let mut cursor = map.original_cursor();
+            for pair in bounds.windows(2) {
+                let (start, end) = (pair[0], pair[1]);
+                let (from, to) = map.to_original_range(start, end);
+                assert_eq!(
+                    cursor.next_range(start, end),
+                    (from, to, map.is_synthesized(start, end)),
+                    "{start}..{end}"
+                );
+            }
+        }
+        // Single ranges, including empty ones.
+        for start in 0..30 {
+            for end in start..30 {
+                let (from, to) = map.to_original_range(start, end);
+                let expected = (from, to, map.is_synthesized(start, end));
+                assert_eq!(map.original_cursor().next_range(start, end), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn offsets_agree_with_offset() {
+        let text = "let ż = '😀' + a;\r\nb\n\nconst c = 'é';";
+        for encoding in [Encoding::Utf16, Encoding::Utf8] {
+            let index = LineIndex::with_encoding(text, encoding);
+            let mut offsets = index.offsets(text);
+            let mut positions: Vec<Position> = (0..5)
+                .flat_map(|line| (0..20).map(move |character| Position { line, character }))
+                .collect();
+            // Then jumping back, and within a line.
+            positions.extend(
+                [(0, 3), (0, 1), (0, 12), (0, 10), (3, 2), (1, 0)]
+                    .map(|(line, character)| Position { line, character }),
+            );
+            for position in positions {
+                assert_eq!(
+                    offsets.offset(position),
+                    index.offset(text, position),
+                    "{position:?} {encoding:?}"
+                );
+            }
         }
     }
 

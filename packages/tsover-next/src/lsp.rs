@@ -34,7 +34,7 @@ use serde_json::{json, Map, Value};
 use crate::diagnostics::{self, FileContext, Severity};
 use crate::mapping::{self, Encoding, Inverse, Inverter, LineIndex, Position, SpanMap, TextEdit};
 use crate::rpc;
-use crate::transform::{self, Mode, Outcome, Transformed};
+use crate::transform::{self, Mode, Outcome, Rewrite, Transformed};
 use crate::upstream::Upstream;
 
 /// Directories that never hold a project's own sources.
@@ -186,7 +186,8 @@ impl Document {
     /// were applied.
     fn apply_changes(&mut self, changes: &[Value]) -> usize {
         let mut text = self.text.clone();
-        let mut carried = self.transformed.clone();
+        // The edits in order, to carry the rewrite through if need be.
+        let mut edits: Vec<(std::ops::Range<u32>, String)> = Vec::new();
         let mut applied = 0;
         for change in changes {
             let Some(new_text) = change.get("text").and_then(Value::as_str) else {
@@ -212,23 +213,36 @@ impl Document {
                         let (start, end) = (edit.range.start, edit.range.end);
                         let inserted =
                             &new_text[start as usize..new_text.len() - (text.len() - end as usize)];
-                        carried = carried.and_then(|output| output.edited(start..end, inserted));
+                        edits.push((start..end, inserted.to_string()));
                         text = new_text.to_string();
                         continue;
                     }
                     None => continue,
                 },
             };
-            carried = carried.and_then(|output| output.edited(from..to, new_text));
+            edits.push((from..to, new_text.to_string()));
             text.replace_range(from as usize..to as usize, new_text);
         }
         let transformed = match transform::try_transform(&text, &self.file_name(), Mode::Check) {
             Outcome::Rewritten(output) => Some(output),
             Outcome::Unchanged => None,
-            Outcome::Unparseable => carried,
+            Outcome::Unparseable => self.carried(&edits),
         };
         self.install(text, transformed);
         applied
+    }
+
+    /// The current rewrite carried through `edits`, applied in order, if it
+    /// can be without parsing the result.
+    fn carried(&self, edits: &[(std::ops::Range<u32>, String)]) -> Option<Transformed> {
+        edits
+            .iter()
+            .try_fold(self.transformed.clone()?, |output, (range, text)| {
+                if edits_a_copy(&output, range.clone()) {
+                    return None;
+                }
+                output.edited(range.clone(), text)
+            })
     }
 
     /// The text the server is given for this document.
@@ -268,8 +282,9 @@ impl Document {
         }
     }
 
-    /// Maps a range the editor sent. A non-empty range keeps whole rewritten
-    /// expressions inside it.
+    /// Maps a range the editor sent. A rewritten expression the range covers
+    /// whole is covered whole as the call it became; one it covers only part
+    /// of adds none of its call: a range on an operand is on the operand.
     fn range_to_server(&self, start: Position, end: Position) -> (Position, Position) {
         let Some(output) = &self.transformed else {
             return (start, end);
@@ -278,10 +293,25 @@ impl Document {
             let position = self.to_server(start);
             return (position, position);
         }
-        let map = &output.map;
+        let (start, end) = (self.offset(start), self.offset(end));
+        let covered = || {
+            output.rewrites.iter().filter(|rewrite| {
+                start <= rewrite.site.expression.start && rewrite.site.expression.end <= end
+            })
+        };
+        let virtual_start = covered()
+            .filter(|rewrite| rewrite.site.expression.start == start)
+            .map(|rewrite| call_start(output, rewrite))
+            .min()
+            .unwrap_or_else(|| output.map.to_virtual(start));
+        let virtual_end = covered()
+            .filter(|rewrite| rewrite.site.expression.end == end)
+            .map(|rewrite| call_end(output, rewrite))
+            .max()
+            .unwrap_or_else(|| output.map.to_virtual(end));
         (
-            self.server_position(map.to_virtual_boundary(self.offset(start))),
-            self.server_position(map.to_virtual_boundary(self.offset(end))),
+            self.server_position(virtual_start),
+            self.server_position(virtual_end),
         )
     }
 
@@ -309,6 +339,19 @@ impl Document {
         )
     }
 
+    /// Whether a server position is where a call the rewrite wrote starts:
+    /// everything from there to the end of a helper's name was inserted.
+    /// The server reports calls from there, the result read's too.
+    fn starts_a_helper_call(&self, position: Position) -> bool {
+        let Some(output) = &self.transformed else {
+            return false;
+        };
+        let start = self.server_offset(position);
+        output.rewrites.iter().any(|rewrite| {
+            start <= rewrite.callee.start && output.map.is_synthesized(start, rewrite.callee.end)
+        })
+    }
+
     /// Whether a server position lies strictly inside text the rewrite
     /// inserted, such as a copy of an assignment target.
     fn is_inside_insertion(&self, position: Position) -> bool {
@@ -327,15 +370,78 @@ impl Document {
     }
 }
 
+/// What the rewrite puts before a helper's name when a local name could
+/// shadow it.
+const GLOBAL_QUALIFIER: &str = "globalThis.";
+
+/// Where the call a rewrite wrote starts in the virtual text: at its
+/// callee, qualified or not, or for a compound assignment at the target
+/// it assigns to.
+fn call_start(output: &Transformed, rewrite: &Rewrite) -> u32 {
+    if rewrite.site.compound {
+        return output.map.to_virtual(rewrite.site.expression.start);
+    }
+    let before = &output.text[..rewrite.callee.start as usize];
+    let qualifier = if before.ends_with(GLOBAL_QUALIFIER) {
+        GLOBAL_QUALIFIER.len()
+    } else {
+        0
+    };
+    rewrite.callee.start - qualifier as u32
+}
+
+/// Where the call a rewrite wrote ends in the virtual text: after the
+/// arguments of its result read.
+fn call_end(output: &Transformed, rewrite: &Rewrite) -> u32 {
+    let after = rewrite.helper.end as usize;
+    output.text[after..]
+        .find(')')
+        .map_or(rewrite.helper.end, |close| (after + close + 1) as u32)
+}
+
+/// Whether an edit of the original text changes an operand the rewrite
+/// copied: a compound assignment's target, read again in the helper call,
+/// or an operand passed again as its second view, see [`is_viewed`].
+/// Carrying the rewrite through it would leave the copy as it was. Text
+/// added at either end of the operand may lengthen it, so that counts too.
+fn edits_a_copy(output: &Transformed, edit: std::ops::Range<u32>) -> bool {
+    let inside =
+        |operand: &std::ops::Range<u32>| operand.start <= edit.end && edit.start <= operand.end;
+    output.rewrites.iter().any(|rewrite| {
+        let site = &rewrite.site;
+        if site.compound && inside(&site.left) {
+            return true;
+        }
+        [&site.left, &site.right]
+            .into_iter()
+            .any(|operand| inside(operand) && is_viewed(output, rewrite, operand))
+    })
+}
+
+/// Whether an operand of a rewrite is passed again as its second view. The
+/// views sit between the right operand and the result read; a copied
+/// operand is there followed by its annotation.
+fn is_viewed(output: &Transformed, rewrite: &Rewrite, operand: &std::ops::Range<u32>) -> bool {
+    let map = &output.map;
+    let views = map.to_virtual(rewrite.site.right.end) as usize..rewrite.helper.start as usize;
+    let operand = map.to_virtual(operand.start) as usize..map.to_virtual(operand.end) as usize;
+    match (output.text.get(views), output.text.get(operand)) {
+        (Some(views), Some(operand)) => views.contains(&format!("{operand} satisfies unknown")),
+        _ => true,
+    }
+}
+
 /// Turns a document's virtual text back into what the user wrote.
 struct DocumentInverter<'a> {
     document: &'a Document,
     file_name: String,
+    /// A name the user chose, which is theirs wherever it appears.
+    new_name: Option<&'a str>,
 }
 
 impl Inverter for DocumentInverter<'_> {
     fn scaffolding(&self, text: &str) -> usize {
-        transform::scaffolding(text)
+        scaffolding_in(text, self.new_name)
     }
 
     fn invert(
@@ -358,6 +464,16 @@ impl Inverter for DocumentInverter<'_> {
                 .is_some_and(|inverse| inverse.text == original)
         })
     }
+
+    fn overloads(&self, text: &str, operators: &[u32]) -> bool {
+        if operators.is_empty() {
+            return true;
+        }
+        let outside = transform::operators_outside_scopes(text, &self.file_name);
+        !outside
+            .iter()
+            .any(|site| operators.binary_search(&site.token.start).is_ok())
+    }
 }
 
 #[derive(Default)]
@@ -378,6 +494,9 @@ struct Pending {
     /// Signature help: where else to ask, innermost first, in the server's
     /// coordinates.
     retry: Vec<Position>,
+    /// Signature help was asked for inside a rewritten operator expression,
+    /// where it may be about a helper.
+    inside_rewrite: bool,
     /// Code actions: each diagnostic as sent to the server and as the editor
     /// sent it, so the actions can refer to the editor's own objects.
     diagnostics: Vec<(Value, Value)>,
@@ -385,7 +504,7 @@ struct Pending {
     scratch: bool,
     /// The parameters as the editor sent them.
     original: Option<Value>,
-    /// Selection ranges: for each position inside a rewritten operator token,
+    /// Selection ranges: for each position at or inside a rewritten operator token,
     /// the token, which is the innermost range there.
     tokens: Vec<Option<(Position, Position)>>,
 }
@@ -442,6 +561,8 @@ struct State {
     partial: HashMap<String, (String, Option<String>, Arc<Documents>)>,
     /// Set once the workspace should be scanned for files to shadow.
     scan_requested: bool,
+    /// Folders the editor added to the workspace, still to be scanned.
+    added_roots: Vec<PathBuf>,
     /// `workspace/*/refresh` requests the editor supports.
     refreshable: Vec<&'static str>,
     /// The editor's messages are held back until the shadow scan is done.
@@ -453,6 +574,9 @@ struct View<'a> {
     documents: &'a Documents,
     scratch: Option<&'a str>,
     encoding: Encoding,
+    /// The new name of a rename: the user's own text wherever the server
+    /// writes it, even when it is spelled like one of the helpers.
+    new_name: Option<&'a str>,
 }
 
 impl State {
@@ -469,6 +593,7 @@ impl State {
                 _ => None,
             },
             encoding: self.encoding,
+            new_name: None,
         }
     }
 
@@ -511,6 +636,16 @@ impl State {
         let id = self.client_id();
         self.own_requests.insert(id.to_string());
         json!({ "jsonrpc": "2.0", "id": id, "method": method })
+    }
+
+    /// Asks the editor to pull again everything it can: answers it holds
+    /// were given before a shadow changed.
+    fn refresh_requests(&mut self) -> Vec<Value> {
+        self.refreshable
+            .clone()
+            .into_iter()
+            .map(|method| self.own_request(method))
+            .collect()
     }
 
     /// The spelling of `uri` to give the server.
@@ -866,9 +1001,24 @@ fn map_to_client(value: &mut Value, context: Option<&str>, view: &View) -> bool 
 
 // --- Edits ------------------------------------------------------------------
 
+/// What wrote a set of edits, which says how they may be mapped.
+#[derive(Clone, Copy)]
+enum Writer<'a> {
+    /// A completion or an inlay hint: names, members and annotations, which
+    /// bind the same next to any operator.
+    Names,
+    /// A workspace edit, which may put any expression in place of an
+    /// operand: a code action, or a rename to the given name.
+    Workspace(Option<&'a str>),
+}
+
 /// Carries LSP text edits the server made to a document over to the text the
 /// user sees. `None` if they cannot be expressed there.
-fn map_text_edits(document: &Document, edits: &[Value]) -> Option<Vec<Value>> {
+fn map_text_edits(document: &Document, edits: &[Value], writer: Writer) -> Option<Vec<Value>> {
+    let new_name = match writer {
+        Writer::Workspace(new_name) => new_name,
+        Writer::Names => None,
+    };
     let mut plain = Vec::with_capacity(edits.len());
     for edit in edits {
         let (start, end) = as_range(edit.get("range")?)?;
@@ -883,7 +1033,7 @@ fn map_text_edits(document: &Document, edits: &[Value]) -> Option<Vec<Value>> {
     if document.transformed.is_none()
         && plain
             .iter()
-            .all(|edit| transform::scaffolding(&edit.text) == 0)
+            .all(|edit| scaffolding_in(&edit.text, new_name) == 0)
     {
         return Some(edits.to_vec());
     }
@@ -893,19 +1043,35 @@ fn map_text_edits(document: &Document, edits: &[Value]) -> Option<Vec<Value>> {
         .as_ref()
         .map_or(&identity, |output| &output.map);
     // The targets of compound assignments, which the rewrite copies: an edit
-    // of one copy alone cannot be mapped one to one.
-    let guarded: Vec<std::ops::Range<u32>> = document
+    // of one copy alone cannot be mapped one to one. And where an edit may
+    // put any expression in place of an operand, the edges of operands: the
+    // helper call keeps it apart, the operator might not.
+    let mut guarded: Vec<std::ops::Range<u32>> = Vec::new();
+    for rewrite in document
         .transformed
         .iter()
         .flat_map(|output| &output.rewrites)
-        .filter(|rewrite| rewrite.site.compound)
-        .map(|rewrite| {
-            map.to_virtual(rewrite.site.left.start)..map.to_virtual(rewrite.site.left.end)
-        })
-        .collect();
+    {
+        let site = &rewrite.site;
+        if site.compound {
+            guarded.push(map.to_virtual(site.left.start)..map.to_virtual(site.left.end));
+        }
+        if matches!(writer, Writer::Workspace(_)) {
+            for edge in [
+                site.left.start,
+                site.left.end,
+                site.right.start,
+                site.right.end,
+            ] {
+                let edge = map.to_virtual(edge);
+                guarded.push(edge..edge);
+            }
+        }
+    }
     let inverter = DocumentInverter {
         document,
         file_name: document.file_name(),
+        new_name,
     };
     let mapped = mapping::map_edits(
         &document.text,
@@ -936,15 +1102,24 @@ fn map_text_edits(document: &Document, edits: &[Value]) -> Option<Vec<Value>> {
 
 /// Like [`map_text_edits`], but every given edit must survive as itself.
 fn map_text_edits_one_to_one(document: &Document, edits: &[Value]) -> Option<Vec<Value>> {
-    let mapped = map_text_edits(document, edits)?;
+    let mapped = map_text_edits(document, edits, Writer::Names)?;
     (mapped.len() == edits.len()).then_some(mapped)
 }
 
-fn has_scaffolding(edits: &[Value]) -> bool {
+/// How much of the rewrite's scaffolding a text contains, leaving out a
+/// name the user chose.
+fn scaffolding_in(text: &str, new_name: Option<&str>) -> usize {
+    let own = new_name
+        .filter(|name| transform::is_scaffolding_name(name))
+        .map_or(0, |name| words(text).filter(|word| *word == name).count());
+    transform::scaffolding(text).saturating_sub(own)
+}
+
+fn has_scaffolding(edits: &[Value], new_name: Option<&str>) -> bool {
     edits.iter().any(|edit| {
         edit.get("newText")
             .and_then(Value::as_str)
-            .is_some_and(|text| transform::scaffolding(text) > 0)
+            .is_some_and(|text| scaffolding_in(text, new_name) > 0)
     })
 }
 
@@ -955,7 +1130,7 @@ fn map_document_edits(uri: &str, edits: &mut Value, view: &View) -> bool {
     };
     let key = document_key(uri);
     match view.source(&key, uri) {
-        Some(document) => match map_text_edits(&document, list) {
+        Some(document) => match map_text_edits(&document, list, Writer::Workspace(view.new_name)) {
             Some(mapped) => {
                 *edits = Value::Array(mapped);
                 true
@@ -963,7 +1138,7 @@ fn map_document_edits(uri: &str, edits: &mut Value, view: &View) -> bool {
             None => false,
         },
         // Nothing to compare with; only edits without scaffolding are safe.
-        None => !has_scaffolding(list),
+        None => !has_scaffolding(list, view.new_name),
     }
 }
 
@@ -1032,7 +1207,7 @@ fn map_item_edits(item: &mut Map<String, Value>, key: Option<&str>, view: &View)
             main.and_then(|edit| edit.get("newText").cloned())
                 .map(|text| json!({ "newText": text })),
         );
-        return !has_scaffolding(&all);
+        return !has_scaffolding(&all, None);
     };
     let count = additional.len();
     let split = |mut mapped: Vec<Value>| {
@@ -1123,7 +1298,7 @@ fn map_result_edits(value: &mut Value, key: Option<&str>, view: &View) -> bool {
             if let Some(Value::Array(edits)) = object.get("textEdits").cloned() {
                 // Inlay hints: a hint without its edit is still a hint.
                 match key.and_then(|key| view.document(key)) {
-                    Some(document) => match map_text_edits(document, &edits) {
+                    Some(document) => match map_text_edits(document, &edits, Writer::Names) {
                         Some(mapped) => {
                             object.insert("textEdits".to_string(), Value::Array(mapped));
                         }
@@ -1131,7 +1306,7 @@ fn map_result_edits(value: &mut Value, key: Option<&str>, view: &View) -> bool {
                             object.remove("textEdits");
                         }
                     },
-                    None if has_scaffolding(&edits) => {
+                    None if has_scaffolding(&edits, None) => {
                         object.remove("textEdits");
                     }
                     None => {}
@@ -1271,18 +1446,36 @@ fn rewrite_diagnostic_report(report: &mut Value, key: &str, view: &View) {
     }
 }
 
+/// Ties a report's result id to the states of the documents its ranges
+/// were mapped with: its own, and those its related information points into.
 fn stamp_result_id(report: &mut Value, key: &str, view: &View) {
-    let generation = generation_of(view.documents, key);
+    let own = generation_of(view.documents, key);
+    let mut related: Vec<u64> = report
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("relatedInformation").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|related| related.pointer("/location/uri").and_then(Value::as_str))
+        .filter_map(|uri| view.documents.get(&document_key(uri)))
+        .map(|document| document.generation)
+        .filter(|generation| *generation != own)
+        .collect();
+    related.sort_unstable();
+    related.dedup();
     if let Some(Value::String(result_id)) = report.get_mut("resultId") {
-        *result_id = encode_result_id(result_id, generation);
+        *result_id = encode_result_id(result_id, own, &related);
     }
 }
 
 // --- Results that need more than position mapping ---------------------------
 
-/// Semantic tokens are a delta-encoded stream of positions.
+/// Semantic tokens are a delta-encoded stream of positions. They come in
+/// order, so they are mapped in one pass over the text and the edits.
 fn remap_semantic_tokens(result: &mut Value, document: &Document) {
-    let Some(output) = &document.transformed else {
+    let (Some(output), Some(virtual_lines)) = (&document.transformed, &document.virtual_lines)
+    else {
         return;
     };
     let Some(Value::Array(data)) = result.get_mut("data") else {
@@ -1292,12 +1485,16 @@ fn remap_semantic_tokens(result: &mut Value, document: &Document) {
         .iter()
         .filter_map(|item| item.as_u64().map(|n| n as u32))
         .collect();
+    let mut offsets = virtual_lines.offsets(&output.text);
+    let mut ranges = output.map.original_cursor();
+    let mut positions = document.lines.positions(&document.text);
     let mut remapped = Vec::with_capacity(numbers.len());
     let (mut line, mut character) = (0u32, 0u32);
     let mut previous = Position {
         line: 0,
         character: 0,
     };
+    let mut last_end = 0;
     for token in numbers.chunks_exact(5) {
         if token[0] != 0 {
             line += token[0];
@@ -1305,18 +1502,24 @@ fn remap_semantic_tokens(result: &mut Value, document: &Document) {
         } else {
             character += token[1];
         }
-        let start = document.server_offset(Position { line, character });
-        let end = document.server_offset(Position {
+        let start = offsets.offset(Position { line, character });
+        let end = offsets.offset(Position {
             line,
             character: character + token[2],
         });
-        if output.map.is_synthesized(start, end) {
+        // Out of order tokens are not the server's; they would need the
+        // cursor to go back.
+        if start < last_end {
             continue;
         }
-        let (original_start, original_end) = output.map.to_original_range(start, end);
+        last_end = end;
+        let (original_start, original_end, synthesized) = ranges.next_range(start, end);
+        if synthesized {
+            continue;
+        }
         let (from, to) = (
-            document.position(original_start),
-            document.position(original_end),
+            positions.position(original_start),
+            positions.position(original_end),
         );
         if from.line != to.line || to.character <= from.character || from < previous {
             continue;
@@ -1470,8 +1673,25 @@ fn remap_folding_ranges(result: &mut Value, document: &Document) {
     });
 }
 
+/// Globals `globals.d.ts` declares besides the helpers and the `__tsover`
+/// namespace. No program has them without tsover.
+const MARKERS: &[&str] = &["__tsover__enabled"];
+
+/// Whether a name is one of the declarations tsover adds to every program.
+/// `__tsover_test` is the user's own.
+fn is_tsover_name(name: &str) -> bool {
+    transform::is_scaffolding_name(name) || MARKERS.contains(&name)
+}
+
+/// The identifiers in a text.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$'))
+        .filter(|word| !word.is_empty())
+}
+
+/// Whether a label, a signature say, names one of tsover's declarations.
 fn is_helper_label(label: &str) -> bool {
-    label.contains(transform::SCAFFOLDING_PREFIX)
+    words(label).any(is_tsover_name)
 }
 
 /// Signature help inside an operator expression would show the helper.
@@ -1538,6 +1758,7 @@ fn filter_inlay_hints(result: &mut Value, document: &Document) {
 }
 
 /// Call hierarchy results pair an item with ranges in some other document.
+/// The calls the rewrite wrote are left out, whatever they call.
 fn remap_calls(result: &mut Value, incoming: bool, key: Option<&str>, view: &View) {
     let Value::Array(calls) = result else { return };
     calls.retain_mut(|call| {
@@ -1545,13 +1766,6 @@ fn remap_calls(result: &mut Value, incoming: bool, key: Option<&str>, view: &Vie
         let Some(item) = call.get_mut(item_field) else {
             return false;
         };
-        if item
-            .get("name")
-            .and_then(Value::as_str)
-            .is_some_and(is_helper_label)
-        {
-            return false;
-        }
         if map_to_client(item, None, view) {
             return false;
         }
@@ -1561,6 +1775,12 @@ fn remap_calls(result: &mut Value, incoming: bool, key: Option<&str>, view: &Vie
             key.map(str::to_string)
         };
         if let Some(ranges) = call.get_mut("fromRanges") {
+            let document = ranges_key.as_deref().and_then(|key| view.document(key));
+            if let (Some(document), Value::Array(items)) = (document, &mut *ranges) {
+                items.retain(|range| {
+                    !as_range(range).is_some_and(|(start, _)| document.starts_a_helper_call(start))
+                });
+            }
             map_to_client(ranges, ranges_key.as_deref(), view);
             if ranges.as_array().is_some_and(Vec::is_empty) {
                 return false;
@@ -1607,24 +1827,34 @@ fn remap_code_lens(result: &mut Value, key: Option<&str>, view: &View, keep_comm
 /// the result from, `__tsover_add<Lhs, Rhs, Resolution>(this: ...): Result`.
 /// Present it as the operator it stands for, `(operator) +<Lhs, Rhs>: Result`,
 /// and say how it was resolved: through an overload, as the builtin operator,
-/// or not at all, when the `this` type is a `Report` of an error.
+/// or not at all, when the `this` type is a `Report` of an error. It keeps
+/// the format the server chose for the editor. An answer that cannot be read
+/// that way is no answer at all, as on an operator the stock server sees.
 fn present_operator_hover(result: &mut Value, token: (Position, Position)) {
     if !result.is_object() {
         return;
     }
-    result["range"] = range_json(token.0, token.1);
-    let text = match result.get("contents") {
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Object(markup)) => markup
-            .get("value")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        _ => return,
+    let (kind, text) = match result.get("contents") {
+        Some(Value::String(text)) => ("markdown", text.clone()),
+        Some(Value::Object(markup)) => (
+            match markup.get("kind").and_then(Value::as_str) {
+                Some("plaintext") => "plaintext",
+                _ => "markdown",
+            },
+            markup
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        ),
+        _ => ("markdown", String::new()),
     };
-    let Some(signature) = text.lines().find_map(parse_operator_signature) else {
+    let code = hover_code(&text);
+    let Some(signature) = parse_operator_signature(&code) else {
+        *result = Value::Null;
         return;
     };
+    result["range"] = range_json(token.0, token.1);
     let OperatorSignature {
         operator,
         lhs,
@@ -1646,10 +1876,31 @@ fn present_operator_hover(result: &mut Value, token: (Position, Position)) {
     } else {
         "Resolved by tsover.".to_string()
     };
-    let presented = format!(
-        "```typescript\n(operator) {operator}<{lhs}, {rhs}>: {result_type}\n```\n{resolved}"
-    );
-    result["contents"] = json!({ "kind": "markdown", "value": presented });
+    let signature = format!("(operator) {operator}<{lhs}, {rhs}>: {result_type}");
+    let presented = if kind == "plaintext" {
+        format!("{signature}\n{resolved}")
+    } else {
+        format!("```typescript\n{signature}\n```\n{resolved}")
+    };
+    result["contents"] = json!({ "kind": kind, "value": presented });
+}
+
+/// The signature in a hover: the first code block of Markdown, or the
+/// first paragraph of plain text, on one line. Types the server prints over
+/// several lines, like object types, are joined back up.
+fn hover_code(text: &str) -> String {
+    let code = match text.split_once("```") {
+        Some((_, fenced)) => {
+            let fenced = fenced.split_once('\n').map_or("", |(_, code)| code);
+            fenced.split("```").next().unwrap_or("")
+        }
+        None => text.split("\n\n").next().unwrap_or(""),
+    };
+    code.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 struct OperatorSignature<'h> {
@@ -2065,6 +2316,21 @@ fn refresh_shadow(state: &mut State, uri: &str, messages: &mut Vec<Value>) {
     }
 }
 
+/// Brings shadows up to date through `update`, and has the editor pull
+/// again when one changed, however the change was noticed.
+fn update_shadows(
+    state: &mut State,
+    routed: &mut Routed,
+    update: impl FnOnce(&mut State, &mut Vec<Value>),
+) {
+    let mut messages = Vec::new();
+    update(state, &mut messages);
+    if !messages.is_empty() {
+        routed.client.extend(state.refresh_requests());
+    }
+    routed.server.extend(messages);
+}
+
 /// Brings everything at `uri` up to date: a file, or a directory and the
 /// files in it, which may have been created, deleted or renamed.
 fn refresh_path(state: &mut State, uri: &str, messages: &mut Vec<Value>) {
@@ -2289,22 +2555,59 @@ fn set_member(value: &mut Value, name: &str, member: Value) {
     }
 }
 
-/// The diagnostic result id the editor is given: the server's, and the
-/// document state it was reported for.
-fn encode_result_id(result_id: &str, generation: u64) -> String {
-    format!("{result_id}{RESULT_ID_SEPARATOR}{generation}")
+/// Tells this proxy's result ids from those of an earlier one, whose
+/// document states were numbered from the same start.
+fn session_number() -> u64 {
+    static SESSION: OnceLock<u64> = OnceLock::new();
+    *SESSION.get_or_init(|| {
+        let time = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos() as u64);
+        time ^ u64::from(std::process::id()).rotate_left(32)
+    })
 }
 
-/// The server's result id inside one the editor sent back, if the mapping it
-/// was reported under still holds. An `unchanged` answer to anything else
-/// would leave the editor with ranges that no longer fit.
-fn decode_result_id(result_id: &str, generation: u64) -> Option<String> {
+/// The diagnostic result id the editor is given: the server's, this
+/// session's number, the state of the document it was reported for (0 for
+/// none) and those of the other documents it points into.
+fn encode_result_id(result_id: &str, own: u64, related: &[u64]) -> String {
+    let mut stamp = format!("{}.{own}", session_number());
+    for generation in related {
+        stamp.push_str(&format!(".{generation}"));
+    }
+    format!("{result_id}{RESULT_ID_SEPARATOR}{stamp}")
+}
+
+/// The server's result id inside one the editor sent back, if this session
+/// gave it and every document state it was mapped with still holds: `own`
+/// is the reported document's now, `current` all documents' now. An
+/// `unchanged` answer to anything else would leave the editor with ranges
+/// that no longer fit.
+fn decode_result_id(result_id: &str, own: u64, current: &HashSet<u64>) -> Option<String> {
     let (server, stamp) = result_id.rsplit_once(RESULT_ID_SEPARATOR)?;
-    (stamp.parse::<u64>().ok()? == generation).then(|| server.to_string())
+    let mut numbers = stamp.split('.').map(str::parse::<u64>);
+    let session = numbers.next()?.ok()?;
+    let stamped_own = numbers.next()?.ok()?;
+    let mut related = numbers;
+    let holds = session == session_number()
+        && stamped_own == own
+        && related
+            .all(|generation| generation.is_ok_and(|generation| current.contains(&generation)));
+    holds.then(|| server.to_string())
 }
 
 fn generation_of(documents: &Documents, key: &str) -> u64 {
     documents.get(key).map_or(0, |document| document.generation)
+}
+
+/// The states all documents are in now. Each state has a number no other
+/// state of any document has, so a number in here means its document is
+/// still as it was.
+fn generations(documents: &Documents) -> HashSet<u64> {
+    documents
+        .values()
+        .map(|document| document.generation)
+        .collect()
 }
 
 /// The rewritten operator whose token strictly contains `position`.
@@ -2315,6 +2618,15 @@ fn operator_inside(document: &Document, position: Position) -> Option<&transform
         .rewrites
         .iter()
         .find(|rewrite| rewrite.site.token.start < offset && offset < rewrite.site.token.end)
+}
+
+/// The rewritten operator whose token starts at or contains `position`:
+/// the token the stock server selects there.
+fn operator_token_at(document: &Document, position: Position) -> Option<&transform::Rewrite> {
+    document
+        .transformed
+        .as_ref()?
+        .rewrite_at_token(document.offset(position))
 }
 
 /// Handles one message from the editor. Returns what to send on.
@@ -2412,6 +2724,29 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
             routed.server.push(message);
             return routed;
         }
+        "workspace/didChangeWorkspaceFolders" => {
+            let folders = |field: &str| {
+                message
+                    .pointer(&format!("/params/event/{field}"))
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|folder| folder.get("uri").and_then(Value::as_str))
+                    .filter_map(uri_to_path)
+                    .map(PathBuf::from)
+                    .collect::<Vec<_>>()
+            };
+            let (added, removed) = (folders("added"), folders("removed"));
+            state.roots.retain(|root| !removed.contains(root));
+            for root in added {
+                if !state.roots.contains(&root) {
+                    state.roots.push(root.clone());
+                    state.added_roots.push(root);
+                }
+            }
+            routed.server.push(message);
+            return routed;
+        }
         "textDocument/didOpen" => {
             let (Some(uri), Some(key)) = (uri.clone(), key.clone()) else {
                 routed.server.push(message);
@@ -2502,7 +2837,7 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
                     }
                 }
             }
-            refresh_stale_shadows(state, &mut routed.server);
+            update_shadows(state, &mut routed, refresh_stale_shadows);
             routed.server.push(message);
             return routed;
         }
@@ -2525,9 +2860,11 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
                 .filter_map(|uri| uri.as_str().map(str::to_string))
                 .collect();
             routed.server.push(message);
-            for uri in uris {
-                refresh_path(state, &uri, &mut routed.server);
-            }
+            update_shadows(state, &mut routed, |state, messages| {
+                for uri in uris {
+                    refresh_path(state, &uri, messages);
+                }
+            });
             return routed;
         }
         "$/cancelRequest" => {
@@ -2547,7 +2884,7 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
     let id = message.get("id").cloned();
     if id.is_some() {
         // Files that changed on disk since the last request.
-        refresh_stale_shadows(state, &mut routed.server);
+        update_shadows(state, &mut routed, refresh_stale_shadows);
     }
     let mut pending = Pending {
         method: method.clone(),
@@ -2628,15 +2965,29 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
             }
         }
     }
+    let mut selection: Vec<Option<Position>> = Vec::new();
     if method == "textDocument/selectionRange" {
         if let Some(document) = document {
+            // The stock server selects from the token that starts at a
+            // position, which may come after a rewritten expression.
+            if let (Some(output), Some(Value::Array(positions))) =
+                (&document.transformed, message.pointer("/params/positions"))
+            {
+                selection = positions
+                    .iter()
+                    .map(|position| {
+                        let offset = document.offset(as_position(position)?);
+                        Some(document.server_position(output.map.to_virtual_token(offset)))
+                    })
+                    .collect();
+            }
             pending.tokens = message
                 .pointer("/params/positions")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
                 .map(|position| {
-                    let rewrite = operator_inside(document, as_position(position)?)?;
+                    let rewrite = operator_token_at(document, as_position(position)?)?;
                     Some((
                         document.position(rewrite.site.token.start),
                         document.position(rewrite.site.token.end),
@@ -2648,6 +2999,7 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
     if method == "textDocument/signatureHelp" {
         if let (Some(document), Some(position)) = (document, position) {
             pending.retry = signature_help_fallbacks(document, position);
+            pending.inside_rewrite = !pending.retry.is_empty();
         }
     }
     let client_diagnostics = message
@@ -2664,6 +3016,13 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
             map_to_server(params, key.as_deref(), &view);
         }
     }
+    if let Some(Value::Array(positions)) = message.pointer_mut("/params/positions") {
+        for (position, mapped) in positions.iter_mut().zip(selection) {
+            if let Some(mapped) = mapped {
+                set_position(position, mapped);
+            }
+        }
+    }
     if let (Some(position), Some(params)) = (inside_token, message.get_mut("params")) {
         set_member(params, "position", position_json(position));
     }
@@ -2678,11 +3037,12 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
             let generation = key
                 .as_deref()
                 .map_or(0, |key| generation_of(&state.documents, key));
+            let current = generations(&state.documents);
             if let Some(Value::Object(params)) = message.get_mut("params") {
                 let previous = params
                     .get("previousResultId")
                     .and_then(Value::as_str)
-                    .and_then(|previous| decode_result_id(previous, generation));
+                    .and_then(|previous| decode_result_id(previous, generation, &current));
                 match previous {
                     Some(previous) => {
                         params.insert("previousResultId".to_string(), json!(previous));
@@ -2695,6 +3055,7 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
         }
         "workspace/diagnostic" => {
             let documents = Arc::clone(&state.documents);
+            let current = generations(&documents);
             if let Some(Value::Array(previous)) = message.pointer_mut("/params/previousResultIds") {
                 previous.retain_mut(|entry| {
                     let Some(key) = entry.get("uri").and_then(Value::as_str).map(document_key)
@@ -2704,7 +3065,9 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
                     let decoded = entry
                         .get("value")
                         .and_then(Value::as_str)
-                        .and_then(|value| decode_result_id(value, generation_of(&documents, &key)));
+                        .and_then(|value| {
+                            decode_result_id(value, generation_of(&documents, &key), &current)
+                        });
                     match decoded {
                         Some(value) => {
                             set_member(entry, "value", json!(value));
@@ -2816,15 +3179,13 @@ fn map_result(
         }
         "textDocument/completion" => {
             // The helpers and markers are an implementation detail. A name of
-            // the user's own that merely starts with `__tsover_` stays.
+            // the user's own that merely starts with `__tsover` stays.
             if let Some(items) = completion_items(result) {
                 items.retain(|item| {
                     !item
                         .get("label")
                         .and_then(Value::as_str)
-                        .is_some_and(|label| {
-                            transform::is_scaffolding_name(label) || label.starts_with("__tsover__")
-                        })
+                        .is_some_and(is_tsover_name)
                 });
             }
         }
@@ -2853,7 +3214,9 @@ fn map_result(
             }
             return None;
         }
-        "workspace/symbol" | "textDocument/prepareCallHierarchy" => {
+        // Workspace symbols come from declarations, which the rewrite adds
+        // none of; the helpers' own are in a library file.
+        "textDocument/prepareCallHierarchy" => {
             if let Value::Array(items) = result {
                 items.retain(|item| {
                     !item
@@ -3107,7 +3470,9 @@ fn from_server(state: &mut State, mut message: Value) -> Routed {
             routed.client.push(message);
             return routed;
         }
-        "textDocument/signatureHelp" if !result.is_null() && !present_signature_help(result) => {
+        "textDocument/signatureHelp"
+            if pending.inside_rewrite && !result.is_null() && !present_signature_help(result) =>
+        {
             // The active call is a helper: ask again in front of it, unless
             // the document changed in the meantime.
             let unchanged = pending.key.as_ref().is_some_and(|key| {
@@ -3154,7 +3519,14 @@ fn from_server(state: &mut State, mut message: Value) -> Routed {
 
     // Mapped with the documents the request was about, which is what the
     // server answered about.
-    let view = state.view_of(&pending.documents);
+    let mut view = state.view_of(&pending.documents);
+    if pending.method == "textDocument/rename" {
+        view.new_name = pending
+            .params
+            .as_ref()
+            .and_then(|params| params.get("newName"))
+            .and_then(Value::as_str);
+    }
     if let Some(problem) = map_result(result, &pending, &view, !state.lens_command_injected) {
         match pending.method.as_str() {
             "textDocument/rename" => message = error_response(client_id, &problem),
@@ -3357,22 +3729,34 @@ fn handle_client_message(session: &Arc<Session>, message: Value) {
             .into_iter()
             .collect(),
     };
-    let scan = std::mem::take(&mut state.scan_requested);
+    let scan_all = std::mem::take(&mut state.scan_requested);
+    let added = std::mem::take(&mut state.added_roots);
     drop(state);
     session.to_client(&client);
-    if scan {
+    if scan_all {
         scan_and_watch(session);
+    }
+    if !added.is_empty() {
+        scan(session, added, true, false);
     }
 }
 
 /// Opens shadows for the workspace, then keeps an eye on the files on disk.
-/// The editor's next messages wait for the scan for a while, so its first
-/// answers already know about the shadows.
 fn scan_and_watch(session: &Arc<Session>) {
-    let (roots, encoding) = {
+    let roots = lock(&session.state).roots.clone();
+    scan(session, roots, false, true);
+}
+
+/// Opens shadows for the files under `roots`. The editor's next messages
+/// wait for the scan for a while, so its next answers already know about the
+/// shadows; answers it may hold from before, `stale`, or that it was given
+/// while it stopped waiting, are pulled again. With `watch`, the files on
+/// disk are watched from then on.
+fn scan(session: &Arc<Session>, roots: Vec<PathBuf>, stale: bool, watch: bool) {
+    let encoding = {
         let mut state = lock(&session.state);
         state.scan_waiting = true;
-        (state.roots.clone(), state.encoding)
+        state.encoding
     };
     let (done, finished) = mpsc::channel();
     let scanner = Arc::clone(session);
@@ -3383,16 +3767,15 @@ fn scan_and_watch(session: &Arc<Session>) {
         let any = !opened.is_empty();
         scanner.to_server(opened);
         let mut refresh = Vec::new();
-        if !state.scan_waiting && any {
-            // Answers given before the shadows existed are stale.
-            for method in state.refreshable.clone() {
-                refresh.push(state.own_request(method));
-            }
+        if any && (stale || !state.scan_waiting) {
+            refresh = state.refresh_requests();
         }
         drop(state);
         scanner.to_client(&refresh);
         let _ = done.send(());
-        watch_workspace(&scanner, &roots, files);
+        if watch {
+            watch_workspace(&scanner, files);
+        }
     });
     let _ = finished.recv_timeout(SCAN_WAIT);
     lock(&session.state).scan_waiting = false;
@@ -3401,7 +3784,7 @@ fn scan_and_watch(session: &Arc<Session>) {
 /// Looks for changes on disk nobody reported: a file that gains or loses an
 /// operator scope, or a shadow that changed. Editors that watch files report
 /// them, but not all do, and not for every file.
-fn watch_workspace(session: &Session, roots: &[PathBuf], mut known: HashMap<PathBuf, Stamp>) {
+fn watch_workspace(session: &Session, mut known: HashMap<PathBuf, Stamp>) {
     let mut interval = POLL_INTERVAL;
     loop {
         let wake = Instant::now() + interval;
@@ -3412,7 +3795,9 @@ fn watch_workspace(session: &Session, roots: &[PathBuf], mut known: HashMap<Path
             thread::sleep(Duration::from_millis(100));
         }
         let started = Instant::now();
-        let now = walk_workspace(roots);
+        // The editor may have added or removed folders since.
+        let roots = lock(&session.state).roots.clone();
+        let now = walk_workspace(&roots);
         interval = POLL_INTERVAL.max(started.elapsed() * 20);
         let mut changed: Vec<&PathBuf> = now
             .iter()
@@ -3432,9 +3817,7 @@ fn watch_workspace(session: &Session, roots: &[PathBuf], mut known: HashMap<Path
         refresh_stale_shadows(&mut state, &mut messages);
         let mut refresh = Vec::new();
         if !messages.is_empty() {
-            for method in state.refreshable.clone() {
-                refresh.push(state.own_request(method));
-            }
+            refresh = state.refresh_requests();
         }
         session.to_server(messages);
         drop(state);
@@ -3822,6 +4205,93 @@ mod tests {
     }
 
     #[test]
+    fn changes_to_a_large_file_are_carried_in_linear_time() {
+        // Looking for copied operands by mapping every rewrite through the
+        // whole map took about a second a change at 16,000 operators.
+        let (uri, count) = ("file:///p/a.ts", 32_000);
+        let source = format!(
+            "'use tsover';\nlet a = 1, b = 2;\n{}",
+            "a + b;\n".repeat(count)
+        );
+        let mut state = state_with(uri, &source);
+        let end = at(count as u32 + 2, 0);
+        let started = Instant::now();
+        from_client(
+            &mut state,
+            change(
+                uri,
+                2,
+                json!([
+                    { "range": range_json(end, end), "text": "// one\n" },
+                    { "range": range_json(end, end), "text": "// two\n" },
+                    { "range": range_json(end, end), "text": "const broken = ;" },
+                ]),
+            ),
+        );
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        // The file does not parse; its operators are still rewritten.
+        let document = &state.documents[&document_key(uri)];
+        assert_eq!(document.transformed.as_ref().unwrap().rewrites.len(), count);
+    }
+
+    #[test]
+    fn semantic_tokens_of_a_large_file_are_mapped_in_linear_time() {
+        // Mapped one token at a time from the start of the file, 32,000
+        // operators took over ten seconds.
+        let count = 32_000;
+        let source = format!(
+            "'use tsover';\nlet a = 1, b = 2;\n{}",
+            "a + b;\n".repeat(count)
+        );
+        let state = state_with("file:///p/a.ts", &source);
+        let document = &state.documents[&document_key("file:///p/a.ts")];
+        let text = document.server_text();
+        let line = text.lines().nth(2).unwrap();
+        // Every identifier on every line, views included.
+        let mut data = Vec::new();
+        for index in 0..count {
+            let mut previous = 0;
+            for (column, _) in line.match_indices(['a', 'b']) {
+                let first = column == line.find(['a', 'b']).unwrap();
+                let delta_line = if first {
+                    if index == 0 {
+                        2
+                    } else {
+                        1
+                    }
+                } else {
+                    0
+                };
+                data.extend([delta_line, column - previous, 1, 8, 0]);
+                previous = column;
+            }
+        }
+        let mut result = json!({ "data": data });
+        let started = Instant::now();
+        remap_semantic_tokens(&mut result, document);
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        let mapped = result["data"].as_array().unwrap();
+        assert_eq!(mapped.len(), count * 2 * 5);
+        assert_eq!(
+            mapped[..10],
+            [
+                json!(2),
+                json!(0),
+                json!(1),
+                json!(8),
+                json!(0),
+                json!(0),
+                json!(4),
+                json!(1),
+                json!(8),
+                json!(0)
+            ]
+        );
+    }
+
+    #[test]
     fn hides_helpers_from_completions() {
         let mut state = state_with("file:///p/a.ts", SOURCE);
         let sent = from_client(
@@ -3950,7 +4420,7 @@ mod tests {
         let mut state = state_with("file:///p/a.ts", SOURCE);
         let rewritten = over_helper(
             &state,
-            "__tsover_mul(a satisfies unknown , b satisfies unknown)",
+            "__tsover_mul(a , b , a satisfies unknown , b satisfies unknown).__tsover_mul()",
         );
         let routed = from_server(
             &mut state,
@@ -3977,6 +4447,39 @@ mod tests {
         assert!(routed.client.is_empty(), "{:?}", routed.client);
         assert_eq!(routed.server[0]["id"], "s2");
         assert_eq!(routed.server[0]["result"]["applied"], false);
+    }
+
+    #[test]
+    fn an_operand_replaced_by_the_server_keeps_its_grouping() {
+        let source = "'use tsover';\nconst x = a + b * c;\n";
+        for (operand, replacement, expected) in [
+            ("b , c", "p ? q : r", "a + (p ? q : r) * c"),
+            ("c , b", "p ?? q", "a + b * (p ?? q)"),
+            ("a , __tsover_mul", "p = q", "(p = q) + b * c"),
+            ("a , __tsover_mul", "p", "p + b * c"),
+        ] {
+            let mut state = state_with("file:///p/a.ts", source);
+            let document = &state.documents[&document_key("file:///p/a.ts")];
+            let text = document.server_text();
+            let start = text.find(operand).unwrap() as u32;
+            let edit = json!({
+                "range": range_json(document.server_position(start), document.server_position(start + 1)),
+                "newText": replacement,
+            });
+            let routed = from_server(
+                &mut state,
+                json!({ "jsonrpc": "2.0", "id": "s1", "method": "workspace/applyEdit", "params": {
+                    "edit": { "changes": { "file:///p/a.ts": [edit] } },
+                } }),
+            );
+            assert!(!routed.client.is_empty(), "{replacement}: {routed:?}");
+            let edits = &routed.client[0]["params"]["edit"]["changes"]["file:///p/a.ts"];
+            assert_eq!(
+                apply_lsp(source, edits),
+                source.replace("a + b * c", expected),
+                "{replacement}"
+            );
+        }
     }
 
     #[test]
@@ -4014,10 +4517,7 @@ mod tests {
         )
         .server;
         let (good, broken) = (
-            over_helper(
-                &state,
-                "__tsover_sub(a satisfies unknown , b satisfies unknown)",
-            ),
+            over_helper(&state, "__tsover_sub(a, b).__tsover_sub()"),
             into_helper(&state),
         );
         let reply = from_server(
@@ -4115,6 +4615,55 @@ mod tests {
             return Err(reply);
         }
         Ok(apply_rename(source, &reply))
+    }
+
+    #[test]
+    fn a_range_takes_in_the_calls_of_the_expressions_it_covers_whole() {
+        let head = "'use tsover';\nlet a = 1, b = 2, c = 3;\n";
+        for (code, selected, expected) in [
+            ("a * b + c;", "a", "a"),
+            ("a * b + c;", "c", "c"),
+            ("a * b + c;", "a * b", "__tsover_mul(a … .__tsover_mul()"),
+            (
+                "a * b + c;",
+                "a * b + c",
+                "__tsover_add(__tsover_mul(a … .__tsover_add()",
+            ),
+            (
+                "a * b + c;",
+                "b + c",
+                "b , a satisfies … .__tsover_mul() , c",
+            ),
+            ("(a + b) * c;", "a + b", "__tsover_add(a … .__tsover_add()"),
+            (
+                "// __tsover\na + b;",
+                "a + b",
+                "globalThis.__tsover_add(a … .__tsover_add()",
+            ),
+            ("a += b;", "a += b", "a = __tsover_add(a … .__tsover_add(1)"),
+            ("a += b;", "b", "b"),
+        ] {
+            let source = format!("{head}{code}");
+            let document = Document::new(
+                "file:///p/a.ts",
+                "typescript",
+                1,
+                source.clone(),
+                true,
+                Encoding::Utf16,
+            );
+            let start = source.rfind(code).unwrap() + code.find(selected).unwrap();
+            let end = start + selected.len();
+            let position = |offset: usize| document.position(offset as u32);
+            let (from, to) = document.range_to_server(position(start), position(end));
+            let (from, to) = (document.server_offset(from), document.server_offset(to));
+            let text = &document.server_text()[from as usize..to as usize];
+            let shown = match expected.split_once(" … ") {
+                Some((head, tail)) if text.starts_with(head) && text.ends_with(tail) => expected,
+                _ => text,
+            };
+            assert_eq!(shown, expected, "{code} {selected}");
+        }
     }
 
     #[test]
@@ -4537,6 +5086,62 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_result_ids_hold_only_while_every_mapping_they_used_does() {
+        let mut state = state_with("file:///p/a.ts", "export {};\n");
+        from_client(
+            &mut state,
+            open("file:///p/b.ts", "'use tsover';\n1 ** 2; missing;"),
+        );
+        let pull = |id: i64, previous: Option<&Value>| {
+            let mut params = json!({ "textDocument": { "uri": "file:///p/a.ts" } });
+            if let Some(previous) = previous {
+                params["previousResultId"] = previous.clone();
+            }
+            request(json!(id), "textDocument/diagnostic", params)
+        };
+        let previous_of = |sent: &[Value]| sent[0]["params"].get("previousResultId").cloned();
+        let id = ask(&mut state, pull(1, None));
+        let related = json!([{
+            "location": { "uri": "file:///p/b.ts", "range": range_json(at(1, 36), at(1, 43)) },
+            "message": "here",
+        }]);
+        let reply = from_server(
+            &mut state,
+            json!({ "jsonrpc": "2.0", "id": id, "result": { "kind": "full", "resultId": "36", "items": [{
+                "range": range_json(at(0, 0), at(0, 1)), "message": "m", "relatedInformation": related,
+            }] } }),
+        )
+        .client
+        .remove(0);
+        let result_id = reply["result"]["resultId"].clone();
+        let sent = from_client(&mut state, pull(2, Some(&result_id))).server;
+        assert_eq!(previous_of(&sent), Some(json!("36")));
+
+        // An id given by another session, which numbered its states alike.
+        let text = result_id.as_str().unwrap();
+        let (server, stamp) = text.rsplit_once(RESULT_ID_SEPARATOR).unwrap();
+        let (_, rest) = stamp.split_once('.').unwrap();
+        let other = format!(
+            "{server}{RESULT_ID_SEPARATOR}{}.{rest}",
+            session_number() ^ 1
+        );
+        let sent = from_client(&mut state, pull(3, Some(&json!(other)))).server;
+        assert_eq!(previous_of(&sent), None);
+
+        // The document the related information points into changes.
+        from_client(
+            &mut state,
+            change(
+                "file:///p/b.ts",
+                2,
+                json!([{ "range": range_json(at(1, 2), at(1, 4)), "text": "+" }]),
+            ),
+        );
+        let sent = from_client(&mut state, pull(4, Some(&result_id))).server;
+        assert_eq!(previous_of(&sent), None);
+    }
+
+    #[test]
     fn the_scratch_project_registers_nothing_with_the_editor() {
         let mut state = State {
             scratch: Scratch::Ready {
@@ -4694,9 +5299,18 @@ mod tests {
             renamed("let c = 1;\nc++;", "c", "__tsover_test").unwrap(),
             "let __tsover_test = 1;\n__tsover_test++;"
         );
-        // The helpers' own names are not.
-        let refused = renamed(SOURCE, "c", "__tsover_add").unwrap_err();
-        assert_eq!(refused["error"]["code"], REQUEST_FAILED);
+        // So is a helper's own name, when the user chooses it: the rewrite
+        // then calls the helpers through `globalThis`.
+        assert_eq!(
+            renamed(SOURCE, "c", "__tsover_add").unwrap(),
+            SOURCE
+                .replace("c ", "__tsover_add ")
+                .replace("c.x", "__tsover_add.x")
+        );
+        assert_eq!(
+            renamed("let c = 1;\nc++;", "c", "__tsover_add").unwrap(),
+            "let __tsover_add = 1;\n__tsover_add++;"
+        );
     }
 
     #[test]

@@ -188,6 +188,35 @@ fn a_code_fix_that_moves_rewritten_code_writes_operators() {
     );
 }
 
+#[test]
+fn a_fix_for_an_operand_is_the_stock_servers() {
+    // The diagnostic is on the left operand, where the helper call begins.
+    let text = "'use tsover';\nimport { Vec2f } from '../shared/vec';\nconst v = new Vec2f(1, 2);\nexport const m = midpoint(v, v) + v;\n";
+    let mut pair = Pair::open(&fixture("editor"), "unsaved-import.ts", text, json!({}));
+    let document = json!({ "textDocument": text_document(&pair.path) });
+    let missing = |editor: &mut Editor| -> Value {
+        let report = editor.request("textDocument/diagnostic", document.clone());
+        report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["code"] == 2304)
+            .unwrap_or_else(|| panic!("{report}"))
+            .clone()
+    };
+    let (ours, stock) = (missing(&mut pair.tsover), missing(&mut pair.stock));
+    assert_eq!(ours, stock);
+    let actions = pair.same(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": text_document(&pair.path),
+            "range": ours["range"],
+            "context": { "diagnostics": [ours], "only": ["quickfix"] },
+        }),
+    );
+    assert!(actions.to_string().contains("./math"), "{actions}");
+}
+
 // --- Features that must look like the stock server's ---------------------------
 
 const SAMPLE: &str = "import { Vec2f } from '../shared/vec';\nimport { midpoint } from './math';\n\nexport function f(a: Vec2f, b: Vec2f) {\n  'use tsover';\n  let c = a + b * 2;\n  c += b;\n  if (c.x > 0) {\n    c = midpoint(c, a * b);\n  }\n  return [c, a ** 2];\n}\n";
@@ -721,6 +750,72 @@ fn files_on_disk_follow_the_editor_and_the_disk() {
     assert_eq!(double_returns(&mut editor, &user), vec2f);
 }
 
+#[test]
+fn a_change_on_disk_noticed_by_a_request_has_the_editor_pull_again() {
+    let workspace = shadow_workspace("refresh-on-request");
+    let (library, user) = (workspace.join("lib.ts"), workspace.join("use.ts"));
+    let refresh = json!({ "refreshSupport": true });
+    let mut editor = Editor::start_with(
+        &workspace,
+        json!({ "workspace": { "inlayHint": refresh, "diagnostics": refresh } }),
+    );
+    editor.open(&user);
+    assert_eq!(double_returns(&mut editor, &user), "Vec2f");
+
+    // The hover is answered from the new text; inlay hints and diagnostics
+    // the editor holds are older, so it is asked to pull them again.
+    std::fs::write(&library, LIBRARY.replace("v + v;", "(v + v).x;")).unwrap();
+    let (hover, mut seen) = editor.exchange(
+        "textDocument/hover",
+        json!({ "textDocument": text_document(&user), "position": { "line": 3, "character": 27 } }),
+    );
+    assert!(hover.to_string().contains("): number"), "{hover}");
+    while let Some(message) = editor.next_from_server(Duration::from_secs(3)) {
+        seen.push(message);
+    }
+    let methods: Vec<&str> = seen
+        .iter()
+        .filter_map(|message| message["method"].as_str())
+        .collect();
+    for method in [
+        "workspace/inlayHint/refresh",
+        "workspace/diagnostic/refresh",
+    ] {
+        assert!(methods.contains(&method), "{methods:?}");
+    }
+}
+
+#[test]
+fn folders_added_to_the_workspace_are_shadowed() {
+    let (first, added) = (
+        common::scratch("folders-first"),
+        common::scratch("folders-added"),
+    );
+    std::fs::write(
+        first.join("tsconfig.json"),
+        r#"{ "extends": "../../../tests/fixtures/tsconfig.base.json", "include": ["*.ts"] }"#,
+    )
+    .unwrap();
+    let user = first.join("use.ts");
+    std::fs::write(&user, USE.replace("'./lib'", "'../folders-added/lib'")).unwrap();
+    std::fs::write(added.join("lib.ts"), LIBRARY).unwrap();
+    let refresh = json!({ "refreshSupport": true });
+    let mut editor = Editor::start_with(
+        &first,
+        json!({ "workspace": { "inlayHint": refresh, "diagnostics": refresh } }),
+    );
+    editor.open(&user);
+    editor.notify(
+        "workspace/didChangeWorkspaceFolders",
+        json!({ "event": { "added": [{ "uri": uri(&added), "name": "added" }], "removed": [] } }),
+    );
+    assert_eq!(double_returns(&mut editor, &user), "Vec2f");
+    // `double` returns a `Vec2f`, not the `number` it is assigned to.
+    let diagnostics = editor.diagnostics(&user);
+    let codes: Vec<&Value> = diagnostics.iter().map(|item| &item["code"]).collect();
+    assert_eq!(codes, [&json!(2322)], "{diagnostics:?}");
+}
+
 // --- The protocol itself --------------------------------------------------------
 
 #[test]
@@ -1100,6 +1195,37 @@ fn sequential_changes_next_to_a_rewritten_operator() {
 }
 
 #[test]
+fn a_changed_operand_is_not_read_as_it_was() {
+    // A line that does not parse keeps the rewrite from being made again, so
+    // it is carried through the change; the copy of the changed operand, the
+    // target read again or the operand's second view, must not stay `x`.
+    for (statement, at) in [
+        ("x += y;", 0),
+        ("const r: number = (x += y);", 19),
+        ("const r: number = x + y;", 18),
+        ("const r: number = (x **= y);", 19),
+    ] {
+        // Replaced, and lengthened at its end.
+        for (from, to) in [(at, at + 1), (at + 1, at + 1)] {
+            let text = format!("'use tsover';\nlet x = 'a', z = 1, xz = 1, y = 2;\n{statement}\n");
+            let mut pair = Pair::open(&fixture("editor"), "unsaved-copied.ts", &text, json!({}));
+            for editor in [&mut pair.tsover, &mut pair.stock] {
+                editor.change(
+                    &pair.path,
+                    2,
+                    json!([
+                        { "range": range((2, from), (2, to)), "text": "z" },
+                        { "range": range((3, 0), (3, 0)), "text": "const broken = ;" },
+                    ]),
+                );
+            }
+            let document = json!({ "textDocument": text_document(&pair.path) });
+            pair.same("textDocument/diagnostic", document);
+        }
+    }
+}
+
+#[test]
 fn an_answer_is_about_the_text_it_was_asked_about() {
     let workspace = fixture("editor");
     let path = workspace.join("unsaved-in-flight.ts");
@@ -1396,5 +1522,179 @@ fn files_spelled_differently_by_the_editor_are_one_file() {
         );
         assert_eq!(report["kind"], "full", "{report}");
         assert_eq!(report["items"], json!([]), "f{index}.ts: {report}");
+    }
+}
+
+// --- Operators themselves ---------------------------------------------------------
+
+#[test]
+fn selections_start_with_the_operator_token_like_the_stock_server() {
+    let text = "'use tsover';\nlet a = 1, b = 2;\na+=b;\na + b;\nconst c = a**b;\nb -= a;\n";
+    let mut pair = Pair::open(&fixture("editor"), "unsaved-selection.ts", text, json!({}));
+    // Every column of every line with an operator, the token's start too.
+    let positions: Vec<Value> = text
+        .lines()
+        .enumerate()
+        .skip(2)
+        .flat_map(|(line, content)| {
+            (0..=content.len())
+                .map(move |character| json!({ "line": line, "character": character }))
+        })
+        .collect();
+    pair.same(
+        "textDocument/selectionRange",
+        json!({ "textDocument": text_document(&pair.path), "positions": positions }),
+    );
+}
+
+#[test]
+fn operator_hovers_show_the_operator_in_the_format_the_editor_reads() {
+    let text = "'use tsover';\nlet a = 1, b = 2;\n({a:1}) + \"x\";\na + b;\n({\n  a: 1,\n  b: [1, 2],\n}) * a;\n";
+    let workspace = fixture("editor");
+    let path = workspace.join("unsaved-hover-format.ts");
+    for format in ["markdown", "plaintext"] {
+        let mut editor = Editor::start_with(
+            &workspace,
+            json!({ "textDocument": { "hover": { "contentFormat": [format] } } }),
+        );
+        editor.open_text(&path, text);
+        let hover = |editor: &mut Editor, line: u32, character: u32| {
+            editor.request(
+                "textDocument/hover",
+                json!({ "textDocument": text_document(&path), "position": { "line": line, "character": character } }),
+            )
+        };
+        // An object type the server prints over several lines.
+        let object = hover(&mut editor, 2, 8);
+        assert_eq!(object["contents"]["kind"], format, "{object}");
+        let shown = object["contents"]["value"].as_str().unwrap();
+        assert!(
+            shown.contains("(operator) +<{ a: number; }, string>: string"),
+            "{object}"
+        );
+        assert!(!shown.contains("__tsover"), "{object}");
+        assert_eq!(object["range"], range((2, 8), (2, 9)));
+        // An operator spread over lines.
+        let spread = hover(&mut editor, 7, 3);
+        let shown = spread["contents"]["value"].as_str().unwrap();
+        assert!(
+            shown.starts_with("(operator) *<") || shown.starts_with("```typescript\n(operator) *<"),
+            "{spread}"
+        );
+        assert!(!shown.contains("__tsover"), "{spread}");
+        let plain = hover(&mut editor, 3, 2);
+        let shown = plain["contents"]["value"].as_str().unwrap();
+        assert_eq!(shown.contains("```"), format == "markdown", "{plain}");
+        assert!(
+            shown.contains("(operator) +<number, number>: number"),
+            "{plain}"
+        );
+    }
+}
+
+#[test]
+fn names_that_only_start_like_the_helpers_are_the_users() {
+    let text = "export function __tsover_test(n: number) { return n; }\n__tsover_test(1);\nexport let x = 1;\nx++;\ndeclare const __tsover__user: number;\n__tsover\n";
+    let mut pair = Pair::open(&fixture("editor"), "unsaved-names.ts", text, json!({}));
+    // The runtime declares the helpers too, which the stock server lists.
+    let symbols = pair.same("workspace/symbol", json!({ "query": "__tsover" }));
+    for name in ["__tsover_test", "__tsover__user"] {
+        assert!(symbols.to_string().contains(name), "{symbols}");
+    }
+    let help = pair.same("textDocument/signatureHelp", pair.at(1, 14));
+    assert!(!help.is_null());
+    let items = pair.same("textDocument/prepareCallHierarchy", pair.at(0, 18));
+    assert_eq!(items.as_array().unwrap().len(), 1, "{items}");
+    let completions = pair
+        .tsover
+        .request("textDocument/completion", pair.at(5, 8));
+    let labels: Vec<&str> = completions["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["label"].as_str())
+        .collect();
+    for label in ["__tsover_test", "__tsover__user"] {
+        assert!(labels.contains(&label), "{label}: {labels:?}");
+    }
+    for label in ["__tsover_add", "__tsover", "__tsover__enabled"] {
+        assert!(!labels.contains(&label), "{label}: {labels:?}");
+    }
+
+    // Renamed to exactly a helper's name, with and without an operator scope.
+    let scoped = "'use tsover';\nlet x = 1, y = 2;\nx + y;\nx += y;\n";
+    for (text, line, character) in [(text, 2, 11), (scoped, 1, 4)] {
+        let mut pair = Pair::open(&fixture("editor"), "unsaved-names.ts", text, json!({}));
+        let mut params = pair.at(line, character);
+        params["newName"] = json!("__tsover_add");
+        let (edit, stock) = pair.ask("textDocument/rename", params);
+        let path = pair.path.clone();
+        let renamed = apply(text, &edits_for(&edit, &path));
+        assert_eq!(renamed, apply(text, &edits_for(&stock, &path)));
+        assert!(renamed.contains("__tsover_add"), "{renamed}");
+    }
+}
+
+#[test]
+fn moved_code_keeps_what_the_user_wrote() {
+    // Only what the rewrite wrote is turned back: an assignment of an
+    // operator expression to what it reads is no compound assignment, and a
+    // `satisfies unknown` of the user's stays.
+    let expressions = [
+        "arr[i++] = arr[i++] + b",
+        "get().x = get().x + b",
+        "(a = a + b) + b",
+        "a + (b += a)",
+        "(a satisfies unknown) + b",
+        "a + b satisfies unknown",
+        "a + (b ? a : b)",
+    ];
+    for expression in expressions {
+        let text = format!("'use tsover';\nlet arr = [1, 2], i = 0, a = 1, b = 2;\ndeclare function get(): {{ x: number }};\nexport default {expression};\n");
+        let mut pair = Pair::open(
+            &fixture("editor-fixes"),
+            "unsaved-moved.ts",
+            &text,
+            json!({}),
+        );
+        let document = json!({ "textDocument": text_document(&pair.path) });
+        let (report, stock_report) = pair.ask("textDocument/diagnostic", document);
+        let find = |report: &Value| {
+            report["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| {
+                    item["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("isolatedDeclarations")
+                })
+                .cloned()
+                .unwrap_or_else(|| panic!("{report}"))
+        };
+        let (diagnostic, stock_diagnostic) = (find(&report), find(&stock_report));
+        assert_eq!(
+            diagnostic["range"], stock_diagnostic["range"],
+            "{expression}"
+        );
+        let params = json!({
+            "textDocument": text_document(&pair.path),
+            "range": diagnostic["range"],
+            "context": { "diagnostics": [diagnostic], "only": ["quickfix"] },
+        });
+        let (actions, stock) = pair.ask("textDocument/codeAction", params);
+        let extracted = |actions: &Value| {
+            let action = actions
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|action| action["title"] == "Extract default export to variable")
+                .unwrap_or_else(|| panic!("{actions}"));
+            apply(&text, &edits_for(&action["edit"], &pair.path))
+        };
+        let fixed = extracted(&actions);
+        assert_eq!(fixed, extracted(&stock), "{expression}");
+        assert!(fixed.contains(&format!("= {expression};")), "{fixed}");
     }
 }
