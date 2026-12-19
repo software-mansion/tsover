@@ -468,28 +468,36 @@ fn watch_follows_configs_extended_from_packages() {
 }
 
 /// Watching an incremental project keeps its build info, as stock `tsc -w`
-/// does.
+/// does, also when the output is not cleared between compilations.
 #[test]
 fn watching_an_incremental_project_keeps_build_info() {
-    let directory = project(
-        "watch-incremental",
-        &[
-            ("tsconfig.json", &options_with(r#", "incremental": true"#)),
-            ("a.ts", SCOPED),
-        ],
-    );
-    let build_info = directory.join("out/tsconfig.tsbuildinfo");
-    let mut watcher = Watcher::start(&["--watch"], &directory);
-    settle(&mut watcher);
-    let first = fs::read_to_string(&build_info).unwrap();
-    save(
-        &directory.join("a.ts"),
-        &format!("{SCOPED}export const b: string = 1;\n"),
-    );
-    let lines = watcher.wait_for("Watching for file changes.");
-    expect_line(&lines, "a.ts(3,14): error TS2322");
-    let second = fs::read_to_string(&build_info).unwrap();
-    assert_ne!(first, second);
+    for (name, args) in [
+        ("watch-incremental", &["--watch"][..]),
+        (
+            "watch-incremental-preserved",
+            &["--watch", "--preserveWatchOutput"],
+        ),
+    ] {
+        let directory = project(
+            name,
+            &[
+                ("tsconfig.json", &options_with(r#", "incremental": true"#)),
+                ("a.ts", SCOPED),
+            ],
+        );
+        let build_info = directory.join("out/tsconfig.tsbuildinfo");
+        let mut watcher = Watcher::start(args, &directory);
+        settle(&mut watcher);
+        let first = fs::read_to_string(&build_info).unwrap();
+        save(
+            &directory.join("a.ts"),
+            &format!("{SCOPED}export const b: string = 1;\n"),
+        );
+        let lines = watcher.wait_for("Watching for file changes.");
+        expect_line(&lines, "a.ts(3,14): error TS2322");
+        let second = fs::read_to_string(&build_info).unwrap();
+        assert_ne!(first, second, "{args:?}");
+    }
 }
 
 /// A program without operator scopes is watched by the stock compiler, which

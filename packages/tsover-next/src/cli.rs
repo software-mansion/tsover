@@ -414,9 +414,14 @@ pub fn incremental_build_args(
 ) -> Vec<String> {
     let mut build_args = vec![config.to_string_lossy().into_owned()];
     for (option, value) in options {
-        if let (false, Some(value)) = (option == "project", value.as_bool()) {
+        let value = match value {
+            Value::Bool(value) => value.to_string(),
+            Value::String(value) => value.clone(),
+            _ => continue,
+        };
+        if option != "project" {
             build_args.push(format!("--{option}"));
-            build_args.push(value.to_string());
+            build_args.push(value);
         }
     }
     if rewrite_operators {
@@ -1483,7 +1488,17 @@ const BUILD_COMPATIBLE_OPTIONS: &[&str] = &[
     "assumeChangesOnlyAffectDirectDependencies",
     "deduplicatePackages",
     "singleThreaded",
+    "preserveWatchOutput",
+    "pprofDir",
 ];
+
+/// Whether `options`, the config's merged with the command line's, ask for
+/// a report that `tsc -p` gives and `tsc -b` does not give the same way:
+/// program statistics, which tsover's build mode cannot produce, and a
+/// configured trace, which stock `tsc -b` ignores.
+fn reports_beyond_build_mode(options: &Map<String, Value>) -> bool {
+    is_set(options, "diagnostics") || unavailable_option(options, true).is_some()
+}
 
 /// Options that decide which files a config's `include` matches: the
 /// extensions it looks for (`checkJs` implies `allowJs`), and the output
@@ -1693,6 +1708,7 @@ pub fn compile(
                 && command_line_options
                     .keys()
                     .all(|key| BUILD_COMPATIBLE_OPTIONS.contains(&key.as_str()))
+                && !reports_beyond_build_mode(&options)
             {
                 incremental = Some(config.clone());
             }
@@ -2084,8 +2100,9 @@ fn forget_tsover_build_info(
 /// What `--explainFiles` prints for the program `args` describe, from the
 /// stock compiler, which stops after listing files.
 fn explain_files(session: &Session, args: &[String]) -> String {
+    // The compilation itself writes the profiles that were asked for.
     let output = Command::new(&session.compiler)
-        .args(args)
+        .args(build::without_value_flags(args, build::PROFILE_FLAGS))
         .arg("--listFilesOnly")
         .current_dir(&session.cwd_text)
         .stdin(std::process::Stdio::null())

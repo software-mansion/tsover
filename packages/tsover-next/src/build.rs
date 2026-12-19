@@ -113,10 +113,10 @@ const VALUE_FLAGS: &[&str] = &[
 /// process. The orchestrator is not given them: it writes none of them, and
 /// takes a relative path for a reason to panic. tsover writes what it can
 /// itself, and fails for the rest.
-const PROFILE_FLAGS: &[&str] = &["--generatecpuprofile", "--generatetrace", "--pprofdir"];
+pub const PROFILE_FLAGS: &[&str] = &["--generatecpuprofile", "--generatetrace", "--pprofdir"];
 
 /// `args` without the flags `names` and their values.
-fn without_value_flags(args: &[String], names: &[&str]) -> Vec<String> {
+pub fn without_value_flags(args: &[String], names: &[&str]) -> Vec<String> {
     let mut rest = Vec::new();
     let mut arguments = args.iter();
     while let Some(argument) = arguments.next() {
@@ -144,12 +144,32 @@ const UNAVAILABLE_FLAGS: &[(&str, &str)] = &[
     ("--generatetrace", "generateTrace"),
 ];
 
+/// Flags that list something per project, with the compiler option a
+/// project's own config sets them with.
+const LIST_FLAGS: &[(&str, &str)] = &[
+    ("--listfiles", "listFiles"),
+    ("--explainfiles", "explainFiles"),
+    ("--listemittedfiles", "listEmittedFiles"),
+];
+
+/// Options a project's config can set whose output only the stock command
+/// line produces. Stock `tsc -b` honours them per project (it ignores a
+/// configured `generateTrace`), so for a build with scopes they fail like
+/// the flags do.
+const UNAVAILABLE_CONFIG_OPTIONS: &[(&str, &str)] = &[
+    ("--diagnostics", "diagnostics"),
+    ("--extendeddiagnostics", "extendedDiagnostics"),
+    ("--traceresolution", "traceResolution"),
+];
+
 /// The build command line, as far as tsover needs to understand it.
 #[derive(Clone, Debug, Default)]
 pub struct Flags {
     pub projects: Vec<String>,
     /// Boolean flags that were given, lowercased and in long form.
     set: HashSet<String>,
+    /// Boolean flags given last as `false`, which override a config.
+    cleared: HashSet<String>,
     pretty: Option<bool>,
     /// Compiler options the command line sets for every project.
     compiler_options: Map<String, Value>,
@@ -231,9 +251,11 @@ impl Flags {
             if long == "--pretty" {
                 flags.pretty = Some(value);
             } else if value {
+                flags.cleared.remove(&long);
                 flags.set.insert(long);
             } else {
                 flags.set.remove(&long);
+                flags.cleared.insert(long);
             }
         }
         // A boolean flag counts as its last value says: given as `false`, it
@@ -249,6 +271,12 @@ impl Flags {
 
     pub fn has(&self, long: &str) -> bool {
         self.set.contains(long)
+    }
+
+    /// Whether `flag`, or else `option` in a project's `options`, asks for
+    /// something: the command line wins over the config either way.
+    fn asks(&self, flag: &str, option: &str, options: &Map<String, Value>) -> bool {
+        self.has(flag) || (!self.cleared.contains(flag) && cli::is_true(options, option))
     }
 
     pub fn pretty(&self) -> bool {
@@ -1662,8 +1690,9 @@ impl Builder {
         // The orchestrator parses the command line itself. Watching is done
         // here: the orchestrator's own watch loop would never return. When
         // projects are built one request at a time, each request would force
-        // a rebuild of everything upstream again, so forcing is done here too.
-        let force_each = flags.per_project() && flags.has("--force");
+        // a rebuild of everything upstream again, so forcing is done here too;
+        // whether they are is only known once their configs are read.
+        let force_each = flags.has("--force");
         let mut args = without_value_flags(&without_flag(args, &["--watch", "-w"]), PROFILE_FLAGS);
         if force_each {
             args = without_flag(&args, &["--force", "-f"]);
@@ -1713,7 +1742,14 @@ impl Builder {
         // Watching has no end to write profiles at.
         let watched_profile =
             (self.flags.has("--watch") && self.flags.profile_dir.is_some()).then_some("pprofDir");
-        match self.flags.unavailable.or(watched_profile) {
+        let configured = self.order.iter().find_map(|project| {
+            let options = project.options();
+            UNAVAILABLE_CONFIG_OPTIONS
+                .iter()
+                .find(|(flag, option)| self.flags.asks(flag, option, &options))
+                .map(|(_, option)| *option)
+        });
+        match self.flags.unavailable.or(watched_profile).or(configured) {
             Some(option) => Err(cli::unavailable(option)),
             None => Ok(false),
         }
@@ -2132,16 +2168,21 @@ impl Builder {
             self.status_line(&format!("Projects in this build: {list}"), out)?;
         }
         // A cycle is reported for the whole build, which then builds nothing.
-        if !self.flags.per_project() || cyclic {
+        if !self.per_project(&order) || cyclic {
             let forgotten = match cyclic {
                 true => Ok(()),
                 false => self.forget_foreign_build_info(&order),
             };
+            let forced = order
+                .iter()
+                .filter(|_| self.force_each)
+                .filter_map(|project| project.build_info.clone())
+                .collect();
             let step = match forgotten {
-                Ok(()) => self.build_request(None, &[], HashSet::new())?,
+                Ok(()) => self.build_request(None, &[], forced)?,
                 Err(error) => Step::failed(error),
             };
-            self.print_step(&step, out)?;
+            self.print_step(&step, false, out)?;
             return Ok(Outcome {
                 status: step.status,
                 diagnostics: step.diagnostics,
@@ -2219,10 +2260,14 @@ impl Builder {
             step.written.retain(|file| listed.insert(file.clone()));
             let root_files = project.root_files();
             let built = step.reads.iter().any(|read| root_files.contains(read));
+            let options = project.options();
+            let asks = |index: usize| {
+                let (flag, option) = LIST_FLAGS[index];
+                self.flags.asks(flag, option, &options)
+            };
+            let (list_files, explain_files, list_emitted) = (asks(0), asks(1), asks(2));
             let names = match &project.definition {
-                Some(definition)
-                    if step.written.len() > 1 || (built && self.flags.has("--listfiles")) =>
-                {
+                Some(definition) if step.written.len() > 1 || (built && list_files) => {
                     self.source_order(definition)
                 }
                 _ => Vec::new(),
@@ -2230,15 +2275,16 @@ impl Builder {
             if step.written.len() > 1 {
                 order_outputs(&mut step.written, &names);
             }
-            self.print_step(&step, out)?;
+            self.print_step(&step, list_emitted, out)?;
             // The files of a program that was built, as stock `tsc` lists and
             // explains them.
-            if built && self.flags.has("--listfiles") {
+            if built && list_files {
                 for name in &names {
+                    let name = self.session.stock_name(name);
                     writeln!(out, "{name}").map_err(|error| error.to_string())?;
                 }
             }
-            if built && self.flags.has("--explainfiles") {
+            if built && explain_files {
                 out.write_all(self.explain_files(project).as_bytes())
                     .map_err(|error| error.to_string())?;
             }
@@ -2724,7 +2770,27 @@ impl Builder {
         reliable
     }
 
-    fn print_step(&mut self, step: &Step, out: &mut impl Write) -> Result<(), String> {
+    /// Whether output has to be told apart per project: for the command
+    /// line's flags, or for a list a project's own config asks for.
+    fn per_project(&self, order: &[Project]) -> bool {
+        self.flags.per_project()
+            || order.iter().any(|project| {
+                let options = project.options();
+                LIST_FLAGS
+                    .iter()
+                    .any(|(flag, option)| self.flags.asks(flag, option, &options))
+            })
+    }
+
+    /// Prints a request's diagnostics, and the files it wrote when the
+    /// command line asks for them or `list_emitted` says the project's
+    /// config does.
+    fn print_step(
+        &mut self,
+        step: &Step,
+        list_emitted: bool,
+        out: &mut impl Write,
+    ) -> Result<(), String> {
         let quiet = self.flags.has("--quiet");
         let pretty = self.flags.pretty();
         let mut printer = Printer {
@@ -2736,7 +2802,7 @@ impl Builder {
             if !quiet {
                 printer.print_all(&step.diagnostics, out)?;
             }
-            if self.flags.has("--listemittedfiles") {
+            if list_emitted || self.flags.has("--listemittedfiles") {
                 for file in &step.written {
                     writeln!(out, "TSFILE: {file}")?;
                 }

@@ -1574,3 +1574,121 @@ fn concurrent_writers_never_leave_mixed_outputs_current() {
         }
     }
 }
+
+/// Reports a project's own config asks for are printed the way the stock
+/// compiler prints them, compiled or built, and keep the project
+/// incremental. Those tsover cannot produce fail by name instead of going
+/// silent.
+#[test]
+fn reports_a_config_asks_for_are_given_or_refused() {
+    let configured = |name: &str, option: &str| {
+        project(
+            name,
+            &[
+                (
+                    "tsconfig.json",
+                    &options_with(&format!(r#", "incremental": true, {option}"#)),
+                ),
+                ("a.ts", DEFAULT_SOURCE),
+            ],
+        )
+    };
+    for option in ["listFiles", "listEmittedFiles", "explainFiles"] {
+        let directory = configured(
+            &format!("config-reports-{option}"),
+            &format!(r#""{option}": true"#),
+        );
+        for args in [&["-p", "."][..], &["-b"]] {
+            let _ = fs::remove_dir_all(directory.join("out"));
+            let output = tsover(args, &directory);
+            assert!(
+                directory.join("out/tsconfig.tsbuildinfo").is_file(),
+                "{option} {args:?}"
+            );
+            let _ = fs::remove_dir_all(directory.join("out"));
+            let stock = run(&stock_tsc(), args, &directory);
+            assert_eq!(
+                (output.code, output.stdout.as_str()),
+                (stock.code, stock.stdout.as_str()),
+                "{option} {args:?}"
+            );
+        }
+    }
+    for (option, value, compiles) in [
+        ("diagnostics", "true", true),
+        ("extendedDiagnostics", "true", false),
+        ("traceResolution", "true", false),
+        ("generateTrace", r#""trace""#, false),
+    ] {
+        let directory = configured(
+            &format!("config-reports-{option}"),
+            &format!(r#""{option}": {value}"#),
+        );
+        let output = tsover(&["-p", "."], &directory);
+        if compiles {
+            assert_eq!(output.code, 0, "{option}: {}", output.stderr);
+            assert!(
+                output.stdout.contains("Files:"),
+                "{option}: {}",
+                output.stdout
+            );
+        } else {
+            assert_eq!(output.code, 1, "{option}: {}", output.stdout);
+            assert!(output
+                .stderr
+                .contains(&format!("--{option} is not available")));
+        }
+        // Stock `tsc -b` ignores a configured trace.
+        let output = tsover(&["-b"], &directory);
+        if option == "generateTrace" {
+            assert_eq!(output.code, 0, "{option}: {}", output.stderr);
+            assert!(!directory.join("trace").exists());
+        } else {
+            assert_eq!(output.code, 1, "{option}: {}", output.stdout);
+            assert!(output
+                .stderr
+                .contains(&format!("--{option} is not available")));
+        }
+    }
+}
+
+/// Profiling an incremental compilation keeps its build info, and writes
+/// one pair of profiles, as stock `tsc` does.
+#[test]
+fn profiling_an_incremental_compilation_keeps_build_info() {
+    let directory = project(
+        "profile-incremental",
+        &[
+            ("tsconfig.json", &options_with(r#", "incremental": true"#)),
+            ("a.ts", DEFAULT_SOURCE),
+        ],
+    );
+    assert_eq!(tsover(&["-b"], &directory).code, 0);
+    let output = tsover(&["-p", ".", "--pprofDir", "profile"], &directory);
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    assert!(directory.join("out/tsconfig.tsbuildinfo").is_file());
+    let profiles = fs::read_dir(directory.join("profile")).unwrap().count();
+    assert_eq!(profiles, 2, "{}", output.stdout);
+    let output = tsover(&["-b", "--listEmittedFiles"], &directory);
+    assert_eq!((output.code, output.stdout.as_str()), (0, ""));
+}
+
+/// Explaining files asks the stock compiler for the explanation, which must
+/// not profile itself on top of the compilation.
+#[test]
+fn explaining_files_writes_one_pair_of_profiles() {
+    let directory = project(
+        "explain-profile",
+        &[
+            ("tsconfig.json", &options_with("")),
+            ("a.ts", DEFAULT_SOURCE),
+        ],
+    );
+    let output = tsover(
+        &["-p", ".", "--explainFiles", "--pprofDir", "profile"],
+        &directory,
+    );
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    let profiles = fs::read_dir(directory.join("profile")).unwrap().count();
+    assert_eq!(profiles, 2, "{}", output.stdout);
+}
