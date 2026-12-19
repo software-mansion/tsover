@@ -147,9 +147,9 @@ ${awaits ? 'await Promise.resolve();\n' : ''}const sum = props.a + props.b;
 
 /**
  * A Svelte component in TypeScript or JavaScript, and what renders it; with
- * attributes of its instance script.
+ * attributes of its instance script, and markup in front of it.
  */
-function svelteFiles(lang, attributes = '') {
+function svelteFiles(lang, attributes = '', before = '') {
   const type = (text) => (lang === 'ts' ? text : '');
   return {
     'main.ts': `import { render } from 'svelte/server';
@@ -172,7 +172,7 @@ export function plain(seven${type(': number')}) {
 }
 </script>
 
-<script${type(' lang="ts"')}${attributes}>
+${before}<script${type(' lang="ts"')}${attributes}>
 'use tsover';
 let { a, b } = $props();
 const sum = $derived(a + b);
@@ -885,6 +885,18 @@ ${print}
         type: 'module',
         files: svelteFiles('ts', " generics='T extends () => number'"),
       },
+      // Markup that shows a `<script>` tag as text, which the render then
+      // leaves out.
+      markup: {
+        type: 'module',
+        files: (({ 'main.ts': main, ...files }) => ({
+          ...files,
+          'main.ts': main.replace(
+            'body.replace(',
+            "body.replace(/<code>.*?<\\/code>/g, '').replace(",
+          ),
+        }))(svelteFiles('ts', '', "<code>{'<script>'}</code>\n")),
+      },
       query: {
         type: 'module',
         files: importedAs(
@@ -894,7 +906,7 @@ ${print}
       },
     },
     builds: {
-      vite: ['ts ssr', 'js ssr', 'generic ssr', 'generic-arrow ssr', 'query ssr'],
+      vite: ['ts ssr', 'js ssr', 'generic ssr', 'generic-arrow ssr', 'markup ssr', 'query ssr'],
     },
     plugins: { vite: async () => [(await load('@sveltejs/vite-plugin-svelte')).svelte()] },
     expected,

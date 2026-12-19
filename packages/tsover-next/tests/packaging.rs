@@ -911,7 +911,17 @@ fn vite_rewrites_component_scripts_or_warns_of_them() {
         &dir,
         "components.mjs",
         r#"import { readFileSync } from 'node:fs';
-import { SourceMap } from 'node:module';
+import nodeModule, { SourceMap } from 'node:module';
+// Svelte is this package's dev dependency, which the project would find:
+// without it, the plugin reads a component's markup itself.
+nodeModule.registerHooks?.({
+  resolve(specifier, context, next) {
+    if (specifier === 'svelte/compiler') {
+      throw Object.assign(new Error(`Cannot find module '${specifier}'`), { code: 'MODULE_NOT_FOUND' });
+    }
+    return next(specifier, context);
+  },
+});
 const { default: vite } = await import('tsover/plugin/vite');
 const cwd = process.cwd();
 const transformed = async (id, code) => {
@@ -925,6 +935,10 @@ const transformed = async (id, code) => {
 const vue = readFileSync('src/Widget.vue', 'utf8');
 const results = {
   svelte: await transformed(cwd + '/src/C.svelte', "<script lang=\"ts\">\n'use tsover';\nlet n = a + b;\n</script>"),
+  // Without Svelte installed, its markup is read past what shows a
+  // `<script>` as text; where it cannot be read to its end, that is said.
+  svelteMarkup: await transformed(cwd + '/src/C.svelte', "<code>{'<script>'}</code>\n<p title=\"<script>\">{`${'}'}`}</p>\n<script>\n'use tsover';\nlet n = a + b;\n</script>"),
+  svelteUnread: await transformed(cwd + '/src/C.svelte', "<p>{'<script>}</p>\n<script>\n'use tsover';\nlet n = a + b;\n</script>"),
   astro: await transformed(cwd + '/src/A.astro', "---\n'use tsover';\nconst n = a + b;\n---\n<p>{n}</p>"),
   astroScript: await transformed(cwd + '/src/A.astro', "---\nconst n = 1;\n---\n<script>\n'use tsover';\nx = a + b;\n</script>"),
   vue: await transformed(cwd + '/src/Widget.vue', vue),
@@ -997,10 +1011,11 @@ process.exit(0);
         );
     };
     warning("astro", "frontmatter");
+    warning("svelteUnread", "did not read to the end");
     for quiet in ["astroScript", "none"] {
         assert_eq!(report[quiet], serde_json::json!([]), "{quiet}");
     }
-    for rewritten in ["svelte", "vue", "vueWithoutLang"] {
+    for rewritten in ["svelte", "svelteMarkup", "vue", "vueWithoutLang"] {
         assert_eq!(report[rewritten], "rewritten", "{rewritten}: {report}");
     }
     assert_eq!(report["excluded"], "excluded");

@@ -17,7 +17,7 @@ import {
   type SourceMap,
 } from './client.ts';
 import { beneath, compose, soleContent } from './compose.ts';
-import { type ScriptBlock, svelteScripts } from './svelte.ts';
+import { type ScriptBlock, type SvelteParse, svelteParser, svelteScripts } from './svelte.ts';
 import { sourceScripts, type VueParse, vueParser } from './vue.ts';
 import type { LoaderOptions } from './loader.ts';
 import type {
@@ -411,6 +411,7 @@ const notComponents = ['vue', 'svelte', 'astro', 'raw', 'url', 'inline', 'direct
  */
 function components(rewrite: Core['rewrite'], root: string) {
   let parseVue: VueParse | undefined | null = null;
+  let parseSvelte: SvelteParse | undefined | null = null;
   // Every script these frameworks compile is an ES module.
   const loading: Loading = { moduleKind: 'esm' };
   return async (
@@ -436,7 +437,16 @@ function components(rewrite: Core['rewrite'], root: string) {
       }
       blocks = sourceScripts(parseVue(code, { filename: file }).descriptor);
     } else if (file.endsWith('.svelte')) {
-      blocks = svelteScripts(code);
+      parseSvelte ??= svelteParser(root);
+      const scripts = svelteScripts(code, parseSvelte);
+      if (scripts.unsure) {
+        unseen(
+          parseSvelte
+            ? 'Svelte cannot parse it, and its markup did not read to the end, so a script after that may be missed.'
+            : 'its markup did not read to the end, so a script after that may be missed. Install svelte, whose svelte/compiler reads components as Svelte does.',
+        );
+      }
+      blocks = scripts.blocks;
     } else {
       const frontmatter = /^\s*---([\s\S]*?)---/.exec(code)?.[1] ?? '';
       if (frontmatter.includes('use tsover')) {
