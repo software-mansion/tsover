@@ -464,7 +464,12 @@ pub fn stock_tsc() -> PathBuf {
     let overlay = overlay_tsc();
     let marker = fs::read_to_string(overlay.parent().unwrap().join(".tsover-overlay"))
         .expect("the overlay has a marker");
-    PathBuf::from(marker.lines().nth(1).expect("the marker names the compiler"))
+    PathBuf::from(
+        marker
+            .lines()
+            .nth(1)
+            .expect("the marker names the compiler"),
+    )
 }
 
 /// The stock compiler tsover drives, in its lib overlay, as `tsover where`

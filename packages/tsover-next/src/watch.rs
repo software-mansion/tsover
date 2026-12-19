@@ -374,7 +374,8 @@ pub fn compile(upstream: &Upstream, args: &[String], rewrite_operators: bool) ->
             }
             Ok(Compilation::Incremental(config, options)) => {
                 drop(session);
-                let mut build_args = cli::incremental_build_args(&config, &options, rewrite_operators);
+                let mut build_args =
+                    cli::incremental_build_args(&config, &options, rewrite_operators);
                 build_args.push("--watch".to_string());
                 return crate::build::run(upstream, &build_args);
             }

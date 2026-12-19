@@ -142,20 +142,94 @@ fn emit_can_rewrite_operators_into_runtime_calls() {
     assert!(javascript.contains("return a + b;"), "{javascript}");
     assert!(!javascript.contains("satisfies"), "{javascript}");
 
-    // The result runs as is: no bundler plugin involved.
+    // The helpers come from tsover-runtime by name...
+    assert!(
+        javascript.contains(
+            "import { __tsover_add, __tsover_sub, __tsover_mul } from \"tsover-runtime\";"
+        ),
+        "{javascript}"
+    );
+    // ...and declarations know nothing of them.
+    let declarations = fs::read_to_string(out.join("emit").join("main.d.ts")).unwrap();
+    assert!(!declarations.contains("tsover"), "{declarations}");
+
+    // The result runs as is: no bundler plugin and no runtime set up first.
     fs::write(out.join("package.json"), "{ \"type\": \"module\" }").unwrap();
-    let script = "import 'tsover-runtime'; const { result } = await import('./emit/main.js'); console.log(result.x, result.y);";
+    assert_eq!(
+        node(
+            &out,
+            "--input-type=module",
+            "const { result } = await import('./emit/main.js'); console.log(result.x, result.y);"
+        ),
+        "1 2"
+    );
+}
+
+#[test]
+fn rewritten_commonjs_requires_the_runtime() {
+    let out = scratch("emit-rewrite-commonjs");
+    let output = tsc(
+        "emit",
+        &[
+            "--outDir",
+            out.to_str().unwrap(),
+            "--rewriteOperators",
+            "--module",
+            "commonjs",
+        ],
+    );
+    assert_eq!((output.code, output.stdout.as_str()), (0, ""));
+    let javascript = fs::read_to_string(out.join("emit").join("main.js")).unwrap();
+    assert!(
+        javascript.contains("require(\"tsover-runtime\")"),
+        "{javascript}"
+    );
+    fs::write(out.join("package.json"), "{ \"type\": \"commonjs\" }").unwrap();
+    assert_eq!(
+        node(
+            &out,
+            "--input-type=commonjs",
+            "const { result } = require('./emit/main.js'); console.log(result.x, result.y);"
+        ),
+        "1 2"
+    );
+}
+
+/// A script has no imports to add: it keeps calling the helpers that
+/// tsover-runtime installs, and stays a script.
+#[test]
+fn rewritten_scripts_stay_scripts() {
+    let directory = scratch("emit-rewrite-script");
+    fs::write(
+        directory.join("tsconfig.json"),
+        r#"{ "compilerOptions": { "target": "ES2022", "module": "esnext", "moduleResolution": "bundler", "lib": ["ES2022"], "types": [], "skipLibCheck": true, "outDir": "out" }, "files": ["script.ts"] }"#,
+    )
+    .unwrap();
+    fs::write(
+        directory.join("script.ts"),
+        "'use tsover';\nconst sum = 1 + 2;\n",
+    )
+    .unwrap();
+    let output = tsc(directory.to_str().unwrap(), &["--rewriteOperators"]);
+    assert_eq!((output.code, output.stdout.as_str()), (0, ""));
+    let javascript = fs::read_to_string(directory.join("out/script.js")).unwrap();
+    assert!(javascript.contains("__tsover_add(1, 2)"), "{javascript}");
+    assert!(!javascript.contains("import"), "{javascript}");
+}
+
+/// What `node <kind> -e <script>` prints in `directory`.
+fn node(directory: &std::path::Path, kind: &str, script: &str) -> String {
     let run = Command::new("node")
-        .args(["--input-type=module", "-e", script])
-        .current_dir(&out)
+        .args([kind, "-e", script])
+        .current_dir(directory)
         .output()
         .expect("node is available");
-    assert_eq!(
-        String::from_utf8_lossy(&run.stdout).trim(),
-        "1 2",
+    assert!(
+        run.status.success(),
         "{}",
         String::from_utf8_lossy(&run.stderr)
     );
+    String::from_utf8_lossy(&run.stdout).trim().to_string()
 }
 
 #[test]

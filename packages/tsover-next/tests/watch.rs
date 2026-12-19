@@ -307,10 +307,7 @@ const SCOPED: &str = "'use tsover';\nexport const a = 1 + 1;\n";
 fn watch_finds_files_in_new_directories() {
     let directory = project(
         "watch-new-directory",
-        &[
-            ("tsconfig.json", &options_with("")),
-            ("a.ts", SCOPED),
-        ],
+        &[("tsconfig.json", &options_with("")), ("a.ts", SCOPED)],
     );
     let mut watcher = Watcher::start(&["--watch"], &directory);
     settle(&mut watcher);
@@ -333,10 +330,7 @@ fn watch_finds_new_files_included_from_outside_the_project() {
             .replace(" } }", r#" }, "include": ["a.ts", "../shared/*.ts"] }"#);
         write_files(
             &root,
-            &[
-                ("app/tsconfig.json", &config),
-                ("app/a.ts", SCOPED),
-            ],
+            &[("app/tsconfig.json", &config), ("app/a.ts", SCOPED)],
         );
         fs::create_dir_all(root.join("shared")).unwrap();
         let mut watcher = Watcher::start(args, &root.join("app"));

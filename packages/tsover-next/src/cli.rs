@@ -678,9 +678,18 @@ pub fn runtime_rewrite(
 ) -> Option<Result<transform::Transformed, String>> {
     let output = transform::transform(original, file, Mode::Runtime)?;
     if !is_script(original, file, options) {
-        return Some(bind::bind_runtime(original, file, output, RUNTIME_MODULE, None));
+        return Some(bind::bind_runtime(
+            original,
+            file,
+            output,
+            RUNTIME_MODULE,
+            None,
+        ));
     }
-    let import = format!("from {};", serde_json::to_string(RUNTIME_MODULE).unwrap_or_default());
+    let import = format!(
+        "from {};",
+        serde_json::to_string(RUNTIME_MODULE).unwrap_or_default()
+    );
     Some(
         match bind::bind_runtime(original, file, output.clone(), RUNTIME_MODULE, None) {
             Ok(bound) if bound.text.contains(&import) => Ok(output),
@@ -1018,7 +1027,8 @@ pub enum Compilation {
 /// one with scopes, asking for them is an error rather than silence.
 /// (`--generateCpuProfile` is not among them: stock 7.1 accepts it and
 /// writes nothing either.)
-pub const UNAVAILABLE_OPTIONS: &[&str] = &["generateTrace", "traceResolution", "extendedDiagnostics"];
+pub const UNAVAILABLE_OPTIONS: &[&str] =
+    &["generateTrace", "traceResolution", "extendedDiagnostics"];
 
 /// The first option of `options` that tsover cannot honour for a program
 /// with operator scopes.
@@ -1474,7 +1484,11 @@ pub fn compile(
                                 .filter_map(|error| Some(error.location.as_ref()?.file.clone()))
                                 .collect();
                             for mut output in outputs_of("emitToString", &response)? {
-                                if output.source.as_ref().is_some_and(|source| unbound.contains(source)) {
+                                if output
+                                    .source
+                                    .as_ref()
+                                    .is_some_and(|source| unbound.contains(source))
+                                {
                                     continue;
                                 }
                                 runtime_files.remap(&mut output, &sources);

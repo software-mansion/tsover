@@ -751,6 +751,10 @@ struct Host<'a> {
     options: &'a Map<String, Value>,
     /// Files whose runtime helpers could not be bound.
     binding_errors: &'a mut Vec<Diagnostic>,
+    /// Build info that reads as missing until this request writes it: the
+    /// project is rebuilt from scratch, and its build info on disk stays
+    /// until replaced.
+    forced: &'a HashSet<String>,
 }
 
 /// The parts of a [`Host`] that only matter while building.
@@ -764,6 +768,7 @@ struct Scratch {
     reads: Vec<String>,
     options: Map<String, Value>,
     binding_errors: Vec<Diagnostic>,
+    forced: HashSet<String>,
 }
 
 impl Host<'_> {
@@ -784,6 +789,7 @@ impl Host<'_> {
             let text = match staged {
                 Some((_, Some(text))) => Some(text.clone()),
                 Some((_, None)) => return json!({ "kind": "missing" }),
+                None if self.forced.contains(path) => return json!({ "kind": "missing" }),
                 None => fs::read_to_string(path).ok(),
             };
             return match text.and_then(|text| served_build_info(&text, self.rewrite_operators)) {
@@ -1015,18 +1021,37 @@ impl Statistics {
     }
 }
 
-/// Writes build info in one step, so it is never seen half written.
+/// Writes build info where the compiler would: through a link to the file
+/// the link names, and never over a file that cannot be written. Where the
+/// directory allows, the new text replaces the old in one step, keeping the
+/// file's permissions, so the file is never seen half written; elsewhere it
+/// is written in place, as the compiler writes it.
 fn commit_build_info(path: &str, text: &str) -> Result<(), Diagnostic> {
-    let temporary = format!("{path}.tsover-{}", std::process::id());
-    let result = Path::new(path)
-        .parent()
-        .map_or(Ok(()), fs::create_dir_all)
-        .and_then(|()| fs::write(&temporary, text))
+    let target = fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    let result =
+        target
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| match fs::metadata(&target) {
+                Ok(metadata) if metadata.permissions().readonly() => fs::write(&target, text),
+                existing => replace_file(&target, text, existing.ok().map(|m| m.permissions()))
+                    .or_else(|_| fs::write(&target, text)),
+            });
+    result.map_err(|error| cli::write_error(cli::describe_write_error(path, &error)))
+}
+
+/// Replaces `path` with `text` in one step, with `permissions` if given.
+fn replace_file(path: &Path, text: &str, permissions: Option<fs::Permissions>) -> io::Result<()> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(format!(".tsover-{}", std::process::id()));
+    let temporary = PathBuf::from(temporary);
+    let result = fs::write(&temporary, text)
+        .and_then(|()| permissions.map_or(Ok(()), |p| fs::set_permissions(&temporary, p)))
         .and_then(|()| fs::rename(&temporary, path));
-    result.map_err(|error| {
+    if result.is_err() {
         let _ = fs::remove_file(&temporary);
-        cli::write_error(cli::describe_write_error(path, &error))
-    })
+    }
+    result
 }
 
 /// Removes build info the compiler meant to replace, when what it would
@@ -1334,10 +1359,7 @@ impl Builder {
         // projects are built one request at a time, each request would force
         // a rebuild of everything upstream again, so forcing is done here too.
         let force_each = flags.per_project() && flags.has("--force");
-        let mut args = without_value_flags(
-            &without_flag(args, &["--watch", "-w"]),
-            PROFILE_FLAGS,
-        );
+        let mut args = without_value_flags(&without_flag(args, &["--watch", "-w"]), PROFILE_FLAGS);
         if force_each {
             args = without_flag(&args, &["--force", "-f"]);
         }
@@ -1382,8 +1404,8 @@ impl Builder {
             return Ok(true);
         }
         // Watching has no end to write profiles at.
-        let watched_profile = (self.flags.has("--watch") && self.flags.profile_dir.is_some())
-            .then_some("pprofDir");
+        let watched_profile =
+            (self.flags.has("--watch") && self.flags.profile_dir.is_some()).then_some("pprofDir");
         match self.flags.unavailable.or(watched_profile) {
             Some(option) => Err(cli::unavailable(option)),
             None => Ok(false),
@@ -1427,7 +1449,8 @@ impl Builder {
         let memory = file("saveHeapProfile", memory)?;
         let cpu = self.session.api.request("stopCPUProfile", Value::Null)?;
         let cpu = file("stopCPUProfile", cpu)?;
-        writeln!(out, "Memory profile: {memory}\nCPU profile: {cpu}").map_err(|error| error.to_string())
+        writeln!(out, "Memory profile: {memory}\nCPU profile: {cpu}")
+            .map_err(|error| error.to_string())
     }
 
     pub fn cwd(&self) -> &str {
@@ -1711,8 +1734,9 @@ impl Builder {
     /// Removes build info of `projects` that tsover did not write in this
     /// mode. Its outputs are about to be replaced, and if the build stops
     /// halfway it must not call them up to date. The orchestrator rebuilds
-    /// such projects either way.
-    fn forget_foreign_build_info(&self, projects: &[Project]) {
+    /// such projects either way. Build info that cannot be removed fails the
+    /// build before anything is replaced.
+    fn forget_foreign_build_info(&self, projects: &[Project]) -> Result<(), Diagnostic> {
         for path in projects
             .iter()
             .filter_map(|project| project.build_info.as_ref())
@@ -1720,10 +1744,17 @@ impl Builder {
             let own = fs::read_to_string(path)
                 .map(|text| is_own(&text, self.rewrite_operators))
                 .unwrap_or(true);
-            if !own {
-                let _ = fs::remove_file(path);
+            if own {
+                continue;
+            }
+            match fs::remove_file(path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(cli::write_error(cli::describe_write_error(path, &error)));
+                }
+                _ => {}
             }
         }
+        Ok(())
     }
 
     fn status_line(&self, message: &str, out: &mut impl Write) -> Result<(), String> {
@@ -1758,10 +1789,14 @@ impl Builder {
         }
         // A cycle is reported for the whole build, which then builds nothing.
         if !self.flags.per_project() || cyclic {
-            if !cyclic {
-                self.forget_foreign_build_info(&order);
-            }
-            let step = self.build_request(None, &[])?;
+            let forgotten = match cyclic {
+                true => Ok(()),
+                false => self.forget_foreign_build_info(&order),
+            };
+            let step = match forgotten {
+                Ok(()) => self.build_request(None, &[], HashSet::new())?,
+                Err(error) => Step::failed(error),
+            };
             self.print_step(&step, out)?;
             return Ok(Outcome {
                 status: step.status,
@@ -1817,13 +1852,16 @@ impl Builder {
                     self.status_line(&line, out)?;
                 }
             }
-            if self.force_each {
-                if let Some(path) = &project.build_info {
-                    let _ = fs::remove_file(path);
-                }
-            }
-            self.forget_foreign_build_info(std::slice::from_ref(project));
-            let mut step = self.build_request(Some(&project.config), &reported)?;
+            let forced = project
+                .build_info
+                .iter()
+                .filter(|_| self.force_each)
+                .cloned()
+                .collect();
+            let mut step = match self.forget_foreign_build_info(std::slice::from_ref(project)) {
+                Ok(()) => self.build_request(Some(&project.config), &reported, forced)?,
+                Err(error) => Step::failed(error),
+            };
             // An upstream project with errors is checked and emitted again by
             // every request that includes it; it was listed the first time.
             step.written.retain(|file| listed.insert(file.clone()));
@@ -1903,6 +1941,7 @@ impl Builder {
                 rewrite_operators,
                 options: &scratch.options,
                 binding_errors: &mut scratch.binding_errors,
+                forced: &scratch.forced,
             },
         )
     }
@@ -1981,8 +2020,12 @@ impl Builder {
         &mut self,
         project: Option<&str>,
         already_reported: &[Diagnostic],
+        forced: HashSet<String>,
     ) -> Result<Step, String> {
-        let mut scratch = Scratch::default();
+        let mut scratch = Scratch {
+            forced,
+            ..Scratch::default()
+        };
         let mut params = json!({ "buildOrchestratorID": self.orchestrator });
         if let Some(project) = project {
             params["project"] = json!(project);
@@ -2074,16 +2117,15 @@ impl Builder {
                 }
             }
         }
+        // Build info that cannot be written stays as it was, like the
+        // compiler leaves it: it describes an older state of the sources.
         for (path, text) in latest(staged) {
-            let committed = match text.filter(|_| complete) {
-                Some(text) => {
-                    commit_build_info(&path, &text).map_err(|error| diagnostics.push(error))
-                }
-                None => Err(()),
-            };
-            match committed {
-                Ok(()) => written.push(path),
-                Err(()) => {
+            match text.filter(|_| complete) {
+                Some(text) => match commit_build_info(&path, &text) {
+                    Ok(()) => written.push(path),
+                    Err(error) => diagnostics.push(error),
+                },
+                None => {
                     let _ = fs::remove_file(&path);
                 }
             }
@@ -2207,10 +2249,13 @@ impl Builder {
         // What is left came from sources that were not rewritten, unless it
         // is named like one that was and carries the checker's scaffolding.
         let rewritten: HashSet<&str> = checked.names().map(|name| base_stem(name)).collect();
-        replaced.unwritten.extend(pending.into_values().filter(|index| {
-            let output = &held[*index];
-            rewritten.contains(base_stem(&output.file)) && transform::scaffolding(&output.text) > 0
-        }));
+        replaced
+            .unwritten
+            .extend(pending.into_values().filter(|index| {
+                let output = &held[*index];
+                rewritten.contains(base_stem(&output.file))
+                    && transform::scaffolding(&output.text) > 0
+            }));
         replaced.unwritten.sort_unstable();
         Ok(replaced)
     }
@@ -2374,6 +2419,18 @@ struct Step {
     diagnostics: Vec<Diagnostic>,
     written: Vec<String>,
     reads: Vec<String>,
+}
+
+impl Step {
+    /// A request that was never made, for `error`: nothing was emitted.
+    fn failed(error: Diagnostic) -> Self {
+        Self {
+            status: 1,
+            diagnostics: vec![error],
+            written: Vec::new(),
+            reads: Vec::new(),
+        }
+    }
 }
 
 #[cfg(test)]
