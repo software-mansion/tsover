@@ -19,8 +19,6 @@ pub(super) struct Found {
     pub files: HashMap<String, ProjectFiles>,
     /// Projects whose program imports `tsover-runtime/disable`.
     pub disabled: HashSet<String>,
-    /// Files in the stock library directory, by path key.
-    pub stock_named: HashSet<String>,
 }
 
 /// The snapshot a new one is derived from.
@@ -79,7 +77,6 @@ impl Core {
         mut params: Value,
     ) -> Result<Payload, RpcError> {
         self.invalidate(params.get("fileNotifications"));
-        self.mount_libs(params.get_mut("fileSystem"));
         let fs = self.derive_fs(&ClientFs::default(), params.get_mut("fileSystem"));
         let mut response = json_result(up.call("createSnapshot", &params)?);
         let projects = Self::parse_projects(response.get("projects"));
@@ -103,7 +100,6 @@ impl Core {
         let Some(base) = base else {
             return up.call("updateSnapshot", &params);
         };
-        self.mount_libs(params.pointer_mut("/changes/fileSystem"));
         let client_changes = params.get("changes").cloned().unwrap_or_else(|| json!({}));
         params["snapshot"] = json!(base.plain);
         let changed = self.invalidate(params.pointer("/changes/fileNotifications"));
@@ -193,7 +189,7 @@ impl Core {
             disabled: HashSet::new(),
             pins: HashMap::new(),
             used: Mutex::new(Vec::new()),
-            stock_named: HashSet::new(),
+            stand_ins: Mutex::new(HashMap::new()),
         };
         let previous = base.as_ref().map(|base| &**base.snap);
         let found = self
@@ -201,7 +197,6 @@ impl Core {
             .map_err(release_plain)?;
         snap.files = found.files;
         snap.disabled = found.disabled;
-        snap.stock_named = found.stock_named;
         let derive_from = base
             .as_ref()
             .and_then(|base| Some((base.snap, base.changes.clone()?)));
@@ -215,7 +210,6 @@ impl Core {
                 if base.disabled.contains(&key) {
                     snap.disabled.insert(key);
                 }
-                snap.stock_named.extend(base.stock_named.iter().cloned());
             }
         }
         if snap.is_paired() {
@@ -271,10 +265,9 @@ impl Core {
     }
 
     /// The rewritten files of every project the server built for `snap`
-    /// (dirty ones keep their base's), the projects that disable tsover, and
-    /// the files programs have in the stock library directory. Files whose
-    /// text is the same as in `base`, the snapshot `snap` updates, keep their
-    /// rewrite.
+    /// (dirty ones keep their base's), and the projects that disable tsover.
+    /// Files whose text is the same as in `base`, the snapshot `snap`
+    /// updates, keep their rewrite.
     pub(super) fn find_rewrites(
         &self,
         up: &dyn Upstream,
@@ -301,14 +294,9 @@ impl Core {
             {
                 found.disabled.insert(handle_key(&project.handle));
             }
-            self.learn_lib_cut(up, snap.plain, &project.handle, &names)?;
             let mut own = ProjectFiles::new();
             for &name in &names {
                 let key = Self::key_in(&lock(&self.state), name);
-                if self.is_stock_lib(name) {
-                    found.stock_named.insert(key);
-                    continue;
-                }
                 let file = match by_key.get(&key) {
                     Some(file) => file.clone(),
                     None => {
@@ -363,13 +351,42 @@ impl Core {
     /// program `name` is in, so a decision can depend on the rest of it.
     /// Today it only depends on the file's own text: files without an
     /// operator scope stay as they are, and the rest are rewritten in
-    /// [`Mode::Check`].
+    /// [`Mode::Check`], referencing the helper file.
     fn transform_of(&self, program: &[&str], name: &str, text: &str) -> Option<Transformed> {
         let _ = program;
         if !self.is_user_source(name) || !transform::may_contain_scope(text) {
             return None;
         }
-        transform::transform(text, name, Mode::Check)
+        let transformed = transform::transform(text, name, Mode::Check)?;
+        Some(self.helpers.referenced_by(text, transformed))
+    }
+
+    /// The files the checked snapshot of `snap` has in place of the plain
+    /// one's, by path key: the rewrites of `projects`, and the helper file
+    /// they reference.
+    fn checked_files<'a>(
+        &self,
+        snap: &Snap,
+        projects: impl Iterator<Item = &'a ProjectInfo>,
+    ) -> HashMap<String, (String, Option<Arc<str>>)> {
+        let mut files = HashMap::new();
+        for project in projects {
+            for (key, file) in snap
+                .files
+                .get(&handle_key(&project.handle))
+                .into_iter()
+                .flatten()
+            {
+                files.insert(
+                    key.clone(),
+                    (file.file_name.clone(), Some(file.layer_text())),
+                );
+            }
+        }
+        let name = self.helpers.name().to_string();
+        let key = Self::key_in(&lock(&self.state), &name);
+        files.insert(key, (name, Some(HelperFile::text())));
+        files
     }
 
     pub(super) fn clean_project_ids(snap: &Snap) -> Vec<Value> {
@@ -389,13 +406,11 @@ impl Core {
         prepare: Option<Value>,
     ) -> Result<u64, RpcError> {
         let mut layer = Map::new();
-        for (_, file) in snap.unique_files() {
-            let text = file.layer_text();
-            layer.insert(file.file_name.clone(), Value::String(text.to_string()));
-            snap.pins.insert(
-                Self::key_in(&lock(&self.state), &file.file_name),
-                (file.file_name.clone(), Some(text)),
-            );
+        for (key, (name, text)) in self.checked_files(snap, snap.projects.iter()) {
+            if let Some(text) = &text {
+                layer.insert(name.clone(), Value::String(text.to_string()));
+            }
+            snap.pins.insert(key, (name, text));
         }
         let mut changes = json!({ "fileSystem": { "kind": "layer", "files": layer } });
         let ensure = Self::clean_project_ids(snap);
@@ -468,20 +483,9 @@ impl Core {
                 &mut changes["fileSystem"]
             }
         };
-        let mut wanted: HashMap<String, (String, Option<Arc<str>>)> = HashMap::new();
-        for project in snap.projects.iter().filter(|project| !project.dirty) {
-            for (key, file) in snap
-                .files
-                .get(&handle_key(&project.handle))
-                .into_iter()
-                .flatten()
-            {
-                wanted.insert(
-                    key.clone(),
-                    (file.file_name.clone(), Some(file.layer_text())),
-                );
-            }
-        }
+        // Projects the server did not rebuild keep what the base gave them.
+        let clean = snap.projects.iter().filter(|project| !project.dirty);
+        let mut wanted = self.checked_files(snap, clean);
         for (key, (name, _)) in &base_pins {
             if wanted.contains_key(key) {
                 continue;

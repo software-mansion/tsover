@@ -6,7 +6,6 @@
 //! recursively: a request is forwarded, then server messages are relayed
 //! until the response with the request's method arrives.
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::io::{self, BufReader, Read, Write};
 use std::process::ChildStdin;
@@ -79,23 +78,13 @@ impl Proxy {
     /// Hands a callback to the client and its answer back to the server,
     /// serving any requests the client makes meanwhile.
     fn relay_call(&self, call: Tuple) -> io::Result<()> {
-        let params = self.core.callback_view(&call.method, &call.payload);
-        let mut answer = self.ask_client(&call.method, &params)?;
-        let reads = matches!(call.method.as_str(), "readFile" | "realpath");
-        if answer.kind == MSG_CALL_RESPONSE && reads {
-            if let (Ok(path), Ok(mut response)) = (
+        let answer = self.ask_client(&call.method, &call.payload)?;
+        if answer.kind == MSG_CALL_RESPONSE && call.method == "readFile" {
+            if let (Ok(path), Ok(response)) = (
                 serde_json::from_slice::<Value>(&call.payload),
                 serde_json::from_slice::<Value>(&answer.payload),
             ) {
-                if self
-                    .core
-                    .callback_answer(&call.method, &path, &mut response)
-                {
-                    answer.payload = serde_json::to_vec(&response).expect("JSON values serialize");
-                }
-                if call.method == "readFile" {
-                    self.core.observe_read_file(&path, &response);
-                }
+                self.core.observe_read_file(&path, &response);
             }
         }
         self.write_server(answer.kind, &answer.method, &answer.payload)
@@ -122,23 +111,17 @@ impl Proxy {
 
     /// Answers one client request.
     fn serve(&self, request: Tuple) -> io::Result<()> {
-        let payload = self.core.server_view(&request.method, &request.payload);
-        let params: Option<Value> = serde_json::from_slice(&payload).ok();
+        let payload = &request.payload;
+        let params: Option<Value> = serde_json::from_slice(payload).ok();
         let route = match &params {
             Some(params) => self.core.route(&request.method, params),
             None => Route::Pass,
         };
         match route {
             Route::Pass => {
-                self.write_server(MSG_REQUEST, &request.method, &payload)?;
+                self.write_server(MSG_REQUEST, &request.method, payload)?;
                 let response = self.await_response(&request.method)?;
-                let answer = match response.kind {
-                    MSG_RESPONSE if !returns_source_file(&request.method) => {
-                        self.core.client_view(&request.method, &response.payload)
-                    }
-                    _ => Cow::Borrowed(response.payload.as_slice()),
-                };
-                self.write_client(response.kind, &response.method, &answer)
+                self.write_client(response.kind, &response.method, &response.payload)
             }
             Route::Handle => {
                 let result = self
@@ -162,8 +145,7 @@ impl Proxy {
                                     .unwrap_or_default(),
                             }
                         } else {
-                            let bytes = serde_json::to_vec(&value).expect("JSON values serialize");
-                            self.core.client_view(&request.method, &bytes).into_owned()
+                            serde_json::to_vec(&value).expect("JSON values serialize")
                         };
                         self.write_client(MSG_RESPONSE, &request.method, &bytes)
                     }

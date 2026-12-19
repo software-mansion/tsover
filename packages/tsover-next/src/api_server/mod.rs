@@ -5,6 +5,11 @@
 //! a pair of pipes and forwards every message. Requests that need tsover's
 //! rewrite (see [`core`]) are answered with the help of extra requests to the
 //! server; everything else is copied through without being decoded.
+//!
+//! The server is the stock compiler the overlay was made from, not the
+//! overlay's: its libraries are the stock ones. tsover's declarations reach
+//! only the programs it rewrites files of, in a file of their own (see
+//! `core::helper_file`).
 
 mod core;
 mod encoded;
@@ -14,7 +19,7 @@ mod stdio_sync;
 mod wire;
 
 use std::io::{BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use crate::upstream::{self, Upstream};
@@ -131,8 +136,8 @@ fn default_case_sensitivity() -> bool {
     !(cfg!(windows) || cfg!(target_os = "macos"))
 }
 
-fn spawn(upstream: &Upstream, args: &[String]) -> std::io::Result<Child> {
-    Command::new(&upstream.exe)
+fn spawn(compiler: &Path, args: &[String]) -> std::io::Result<Child> {
+    Command::new(compiler)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -140,7 +145,21 @@ fn spawn(upstream: &Upstream, args: &[String]) -> std::io::Result<Child> {
         .spawn()
 }
 
+/// The stock compiler, and the directory of its libraries.
+fn stock(upstream: &Upstream) -> Option<(PathBuf, String)> {
+    let compiler = upstream::stock_compiler(&upstream.lib_dir)?;
+    let lib_dir = compiler.parent()?.to_string_lossy().replace('\\', "/");
+    Some((compiler, lib_dir))
+}
+
 pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
+    let Some((compiler, lib_dir)) = stock(upstream) else {
+        eprintln!(
+            "tsover: cannot find the stock compiler the overlay in {} was made from",
+            upstream.lib_dir.display()
+        );
+        return 1;
+    };
     let options = parse(args);
     let cwd = options.cwd.clone().unwrap_or_else(|| {
         std::env::current_dir()
@@ -155,9 +174,8 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
             .unwrap_or(cwd)
     };
     let core = Core::new(
-        upstream.lib_dir.to_string_lossy().replace('\\', "/"),
-        upstream::stock_lib_dir(&upstream.lib_dir)
-            .map(|dir| dir.to_string_lossy().replace('\\', "/")),
+        lib_dir,
+        &upstream.lib_dir.to_string_lossy().replace('\\', "/"),
         cwd.replace('\\', "/"),
         options
             .case_sensitive
@@ -177,10 +195,10 @@ pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
         None => (Box::new(std::io::stdin()), Box::new(std::io::stdout())),
     };
 
-    let mut child = match spawn(upstream, &options.forwarded) {
+    let mut child = match spawn(&compiler, &options.forwarded) {
         Ok(child) => child,
         Err(error) => {
-            eprintln!("tsover: cannot run {}: {error}", upstream.exe.display());
+            eprintln!("tsover: cannot run {}: {error}", compiler.display());
             return 1;
         }
     };

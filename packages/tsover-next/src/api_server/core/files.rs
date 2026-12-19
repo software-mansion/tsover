@@ -110,56 +110,6 @@ impl Core {
         Changed { all: false, keys }
     }
 
-    /// Mounts tsover's lib directory into a full request file system that
-    /// mounts the stock compiler's: the compiler runs from tsover's overlay
-    /// and reads its default libraries there, a directory the client does
-    /// not know about (`createFileSystemWithLib` mounts the stock one).
-    pub(super) fn mount_libs(&self, request: Option<&mut Value>) {
-        let Some(request) = request.filter(|request| request.is_object()) else {
-            return;
-        };
-        if let Some(inner) = request.get_mut("fileSystem") {
-            self.mount_libs(Some(inner));
-        }
-        if request.get("kind").and_then(Value::as_str) != Some("full") {
-            return;
-        }
-        let Some(links) = request.get_mut("symlinks").and_then(Value::as_object_mut) else {
-            return;
-        };
-        let mounts_stock = links.iter().any(|(name, link)| {
-            link.get("host").and_then(Value::as_bool) == Some(true)
-                && link
-                    .get("target")
-                    .and_then(Value::as_str)
-                    .is_some_and(|target| target == name && self.is_stock_lib_dir(target))
-        });
-        if mounts_stock && !links.contains_key(&self.lib_dir) {
-            links.insert(
-                self.lib_dir.clone(),
-                json!({ "target": self.lib_dir, "host": true }),
-            );
-        }
-    }
-
-    /// Whether a directory is where the stock compiler keeps its libraries:
-    /// next to its executable, or bundled into it.
-    fn is_stock_lib_dir(&self, path: &str) -> bool {
-        if path == "bundled:///libs" {
-            return true;
-        }
-        let Some(stock) = &self.stock_lib_dir else {
-            return false;
-        };
-        let canonical = |path: &str| {
-            fs::canonicalize(path)
-                .map(|path| paths::without_verbatim_prefix(&path.to_string_lossy()))
-                .unwrap_or_else(|_| path.to_string())
-        };
-        let state = lock(&self.state);
-        Self::key_in(&state, &canonical(path)) == Self::key_in(&state, &canonical(stock))
-    }
-
     /// Applies a request file system to a snapshot's model, and points
     /// references to client snapshots at the plain snapshots behind them.
     pub(super) fn derive_fs(&self, base: &ClientFs, request: Option<&mut Value>) -> ClientFs {
