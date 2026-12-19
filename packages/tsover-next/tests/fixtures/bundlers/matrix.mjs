@@ -531,7 +531,7 @@ const bundlers = {
         },
       });
       const [{ output: chunks }] = Array.isArray(output) ? output : [output];
-      const chunk = chunks.find((output) => output.type === 'chunk' && output.isEntry);
+      const chunk = chunks.find((candidate) => candidate.type === 'chunk' && candidate.isEntry);
       const file = join(dir, 'bundle.mjs');
       writeFileSync(file, chunk.code);
       if (chunk.map) {
