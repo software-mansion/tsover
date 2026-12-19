@@ -17,7 +17,7 @@
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire, SourceMap } from 'node:module';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
 
@@ -81,6 +81,20 @@ ${exportResult}
 ${print}
 `;
 
+/** A module that only computes `result`, for `main.ts` to require. */
+const library = (exportResult) => operators(exportResult).replace(print, '');
+const requireLibrary = `const { result } = require('./lib');\n${print}\n`;
+
+/** \`operators\` with JSX in it, built by esbuild. */
+const withJsx = (head) => `'use tsover';
+${head}
+${vec}
+const sum = new Vec(1, 2) + new Vec(3, 4);
+const seven = 7;
+const result = { plain: <p>{seven + 2}</p>, overloaded: [sum.x, sum.y] };
+${print}
+`;
+
 const legacy = (loadRuntime) => `${loadRuntime}
 ${vec}
 const sum = __tsover_add(new Vec(1, 2), new Vec(3, 4));
@@ -91,8 +105,9 @@ ${print}
 
 /**
  * Each program: its kinds (a directory in a package of the given module
- * type, its files, its entry, and the output format), which bundlers build
- * which kinds (`ssr` after a kind is Vite's SSR build of it), what it
+ * type, its files, its entry, the output `format` if not the package's, and
+ * esbuild options of its own), which bundlers build which kinds (`ssr`
+ * after a kind is Vite's SSR build of it), Vite options of its own, what it
  * prints, and the substrings tsover's warnings must have, one each.
  */
 const programs = {
@@ -163,6 +178,112 @@ ${print}
       rspack: ['esm'],
     },
     expected: { ...expected, local: 'local' },
+  },
+  // Any use of the `exports` object makes CommonJS, and so does
+  // `module.exports` behind an ambient declaration, which only types it, or
+  // after an import that stripping erases. In a package that does not say
+  // its module type, so only the file's syntax tells.
+  exports: {
+    kinds: {
+      computed: {
+        format: 'cjs',
+        files: { 'main.ts': requireLibrary, 'lib.ts': library("exports['result'] = result;") },
+      },
+      assign: {
+        format: 'cjs',
+        files: { 'main.ts': requireLibrary, 'lib.ts': library('Object.assign(exports, { result });') },
+      },
+      ambient: {
+        format: 'cjs',
+        files: {
+          'main.ts': requireLibrary,
+          'lib.ts': library(
+            'declare const module: { exports: unknown };\nmodule.exports = { result };',
+          ),
+        },
+      },
+      'empty-import': {
+        format: 'cjs',
+        files: {
+          'main.ts': requireLibrary,
+          'lib.ts': library("import {} from './types';\nmodule.exports = { result };"),
+          'types.ts': types(),
+        },
+      },
+    },
+    builds: {
+      rolldown: ['computed', 'assign', 'ambient', 'empty-import'],
+      esbuild: ['computed', 'assign', 'ambient', 'empty-import'],
+      webpack: ['computed', 'assign', 'ambient', 'empty-import'],
+      rspack: ['computed', 'assign', 'ambient', 'empty-import'],
+    },
+    expected,
+  },
+  // A `require` the file tests for first is not CommonJS: the module runs
+  // as an ES module, where there is no `require`.
+  guard: {
+    kinds: {
+      esm: {
+        type: 'module',
+        files: {
+          'main.ts': operators('').replace(
+            "'use tsover';\n",
+            "'use tsover';\nif (typeof require !== 'undefined') require('node:path');\n",
+          ),
+        },
+      },
+    },
+    builds: { vite: ['esm ssr'], rollup: ['esm'], webpack: ['esm'] },
+    // As when it is installed from the registry rather than linked.
+    vite: { ssr: { external: ['tsover-runtime'] } },
+    expected,
+  },
+  // esbuild writing an ES module from a CommonJS package, with the runtime
+  // left to be imported: a file without module syntax of its own takes the
+  // output's module kind, or `require` would be esbuild's shim, which throws.
+  'esm-output': {
+    kinds: {
+      plain: {
+        type: 'commonjs',
+        files: { 'main.ts': operators('') },
+        format: 'esm',
+        esbuild: { external: ['tsover-runtime'] },
+      },
+      'classic-jsx': {
+        type: 'commonjs',
+        files: {
+          'main.tsx': withJsx("import { h } from './factory';"),
+          'factory.ts': 'export const h = (tag: string, props: unknown, child: unknown) => child;\n',
+        },
+        format: 'esm',
+        esbuild: { external: ['tsover-runtime'], jsxFactory: 'h' },
+      },
+      'automatic-jsx': {
+        type: 'commonjs',
+        files: {
+          'main.tsx': withJsx(''),
+          'node_modules/jsx-demo/package.json': '{ "type": "module" }\n',
+          'node_modules/jsx-demo/jsx-runtime.js':
+            'export const jsx = (tag, props) => props.children;\n',
+        },
+        format: 'esm',
+        esbuild: {
+          external: ['tsover-runtime'],
+          jsx: 'automatic',
+          jsxImportSource: 'jsx-demo',
+        },
+      },
+      'await-using': {
+        type: 'commonjs',
+        files: {
+          'main.ts': operators('await using held = { async [Symbol.asyncDispose]() {} };'),
+        },
+        format: 'esm',
+        esbuild: { external: ['tsover-runtime'] },
+      },
+    },
+    builds: { esbuild: ['plain', 'classic-jsx', 'automatic-jsx', 'await-using'] },
+    expected,
   },
   // Code compiled by the older fork calls the helpers as globals, which
   // importing tsover-runtime for its side effects installs.
@@ -380,6 +501,7 @@ function writeSources() {
       mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, 'package.json'), JSON.stringify({ type }));
       for (const [file, code] of Object.entries(files)) {
+        mkdirSync(dirname(join(dir, file)), { recursive: true });
         writeFileSync(join(dir, file), code);
       }
     }
@@ -423,9 +545,11 @@ function entry(program, kind) {
   );
 }
 
-/** Whether a kind builds to CommonJS. */
-const isCommonJs = (program, kind) =>
-  programs[program].kinds[kind].type === 'commonjs' && !entry(program, kind).endsWith('.mts');
+/** Whether a kind builds to CommonJS: its `format`, or else its package's. */
+function isCommonJs(program, kind) {
+  const { format, type } = programs[program].kinds[kind];
+  return format ? format === 'cjs' : type === 'commonjs' && !entry(program, kind).endsWith('.mts');
+}
 
 /** A fresh output directory inside the project, so bare imports resolve. */
 function outDir(name) {
@@ -520,6 +644,7 @@ const bundlers = {
         root,
         logLevel: 'silent',
         plugins: [...before, plugin('vite')(), ...extra, ...after],
+        ...programs[program].vite,
         build: {
           ssr: ssr ? entry(program, kind) : false,
           sourcemap: Boolean(programs[program].sourceMap),
@@ -599,6 +724,7 @@ const bundlers = {
         outfile: file,
         logLevel: 'silent',
         plugins: [plugin('esbuild')(), ...(programs[program].plugins?.esbuild?.() ?? [])],
+        ...programs[program].kinds[kind].esbuild,
       });
       const warnings = result.warnings
         .filter((warning) => warning.pluginName === 'tsover')

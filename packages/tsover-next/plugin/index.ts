@@ -351,8 +351,10 @@ function esbuildAdapter(options: TsOverPluginOptions = {}): EsbuildPlugin {
         }
         const code = await readFile(args.path, 'utf8');
         const warnings: Array<{ text: string }> = [];
-        // esbuild takes both module kinds.
-        const result = await rewrite(code, args.path, {}, (text) => warnings.push({ text }));
+        // esbuild takes both module kinds, but a `require` of a module it
+        // leaves out of an ES module bundle throws.
+        const loading = { moduleKind: esbuildModuleKind(build.initialOptions.format) };
+        const result = await rewrite(code, args.path, loading, (text) => warnings.push({ text }));
         if (!result) {
           // Contents left unset: the next plugin, or esbuild, loads it.
           return warnings.length > 0 ? { warnings } : undefined;
@@ -384,9 +386,20 @@ const esbuildLoaders: Record<string, string> = {
   '.jsx': 'jsx',
 };
 
+/**
+ * The module kind of what esbuild writes, which is what a module that does
+ * not say how it loads others is best bound as.
+ */
+function esbuildModuleKind(format: string | undefined): ModuleKind | undefined {
+  if (format === 'esm') {
+    return 'esm';
+  }
+  return format === 'cjs' ? 'commonjs' : undefined;
+}
+
 /** The part of esbuild's plugin build object the plugin uses. */
 interface EsbuildBuild {
-  initialOptions: { loader?: Record<string, string> };
+  initialOptions: { loader?: Record<string, string>; format?: string };
   onLoad(
     options: { filter: RegExp; namespace?: string },
     callback: (args: { path: string; suffix?: string }) => Promise<object | undefined>,
