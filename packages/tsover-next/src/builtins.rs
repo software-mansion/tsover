@@ -228,6 +228,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
         let directory = std::fs::canonicalize(directory).unwrap();
+        // On Windows that is a verbatim path, which the compiler does not read.
+        let directory = std::path::PathBuf::from(
+            directory
+                .to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_string(),
+        );
         let source = "'use tsover';
 import 'tsover-runtime';
 interface V { x: number; [Symbol.operatorStar](a: V, b: number): V }
