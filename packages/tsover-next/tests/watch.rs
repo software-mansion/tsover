@@ -382,3 +382,109 @@ fn watch_resolves_an_import_of_a_root_file_without_a_config() {
         "{lines:?}"
     );
 }
+
+#[test]
+fn watch_resolves_an_import_from_outside_the_project_once_it_appears() {
+    for (name, args) in [
+        ("watch-external-import", &["--watch"][..]),
+        ("watch-external-import-build", &["-b", "--watch"]),
+    ] {
+        let root = scratch(name);
+        let config = options_with(r#", "noEmit": true"#)
+            .replace(r#""rootDir": ".""#, r#""rootDir": "..""#)
+            .replace(" } }", r#" }, "files": ["a.ts"] }"#);
+        write_files(
+            &root,
+            &[
+                ("app/tsconfig.json", &config),
+                (
+                    "app/a.ts",
+                    "'use tsover';\nimport { b } from '../shared/b.js';\nexport const a = b + 1;\n",
+                ),
+            ],
+        );
+        let mut watcher = Watcher::start(args, &root.join("app"));
+        let first = settle(&mut watcher);
+        expect_line(&first, "a.ts(2,19): error TS2307");
+        fs::create_dir_all(root.join("shared")).unwrap();
+        save(&root.join("shared/b.ts"), "export const b = 2;\n");
+        let lines = watcher.wait_for("Watching for file changes.");
+        assert!(
+            lines
+                .last()
+                .unwrap()
+                .ends_with("Found 0 errors. Watching for file changes."),
+            "{args:?}: {lines:?}"
+        );
+    }
+}
+
+#[test]
+fn watch_follows_configs_extended_from_packages() {
+    for (name, args) in [
+        ("watch-package-config", &["--watch"][..]),
+        ("watch-package-config-build", &["-b", "--watch"]),
+    ] {
+        let base = options_with(r#", "noEmit": true, "strictNullChecks": false"#)
+            .replace(r#", "rootDir": ".", "outDir": "out""#, "");
+        let directory = project(
+            name,
+            &[
+                (
+                    "node_modules/@org/base/package.json",
+                    r#"{ "name": "@org/base" }"#,
+                ),
+                ("node_modules/@org/base/tsconfig.json", &base),
+                (
+                    "tsconfig.json",
+                    r#"{ "extends": "@org/base/tsconfig.json", "files": ["a.ts"] }"#,
+                ),
+                (
+                    "a.ts",
+                    "'use tsover';\nexport const a = 1 + 1;\nexport const x: string = null;\n",
+                ),
+            ],
+        );
+        let mut watcher = Watcher::start(args, &directory);
+        let first = settle(&mut watcher);
+        assert!(
+            first
+                .last()
+                .unwrap()
+                .ends_with("Found 0 errors. Watching for file changes."),
+            "{args:?}: {first:?}"
+        );
+        edit(
+            &directory.join("node_modules/@org/base/tsconfig.json"),
+            r#""strictNullChecks": false"#,
+            r#""strictNullChecks": true"#,
+        );
+        let lines = watcher.wait_for("Watching for file changes.");
+        expect_line(&lines, "a.ts(3,14): error TS2322");
+    }
+}
+
+/// Watching an incremental project keeps its build info, as stock `tsc -w`
+/// does.
+#[test]
+fn watching_an_incremental_project_keeps_build_info() {
+    let directory = project(
+        "watch-incremental",
+        &[
+            ("tsconfig.json", &options_with(r#", "incremental": true"#)),
+            ("a.ts", SCOPED),
+        ],
+    );
+    let build_info = directory.join("out/tsconfig.tsbuildinfo");
+    let mut watcher = Watcher::start(&["--watch"], &directory);
+    settle(&mut watcher);
+    let first = fs::read_to_string(&build_info).unwrap();
+    save(
+        &directory.join("a.ts"),
+        &format!("{SCOPED}export const b: string = 1;\n"),
+    );
+    let lines = watcher.wait_for("Watching for file changes.");
+    expect_line(&lines, "a.ts(3,14): error TS2322");
+    let second = fs::read_to_string(&build_info).unwrap();
+    assert_ne!(first, second);
+}
