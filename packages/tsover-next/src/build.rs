@@ -377,7 +377,7 @@ pub fn front_door(stock: &handover::Stock, args: &[String]) -> Handover {
     match route(args) {
         Route::Stock(args) => Handover::Answered(cli::exec_stock(&stock.compiler, &args)),
         Route::Watch(..) => Handover::Takeover,
-        Route::Build(line, flags) => handover::build(stock, &line, &flags),
+        Route::Build(line, _) => handover::answer(stock, &line, handover::Kind::Build),
     }
 }
 
@@ -422,8 +422,11 @@ fn build_through_tsover(
     };
     match builder.stock_answers() {
         Ok(true) => {
+            let evidence = builder.plain_evidence();
             drop(builder);
-            return passthrough(upstream, stock);
+            let known = handover::Known::new(handover::Kind::Build, args);
+            let plain = cli::remember_plain(&known, evidence);
+            return cli::exec_plain(&cli::stock_compiler(upstream), stock, &plain);
         }
         Ok(false) => {}
         Err(error) => {
@@ -756,6 +759,8 @@ fn served_config(path: &str) -> Option<String> {
 
 /// Just enough of a JSON-with-comments reader to find one array in a
 /// tsconfig: tokens with their spans, and the structure around them.
+pub mod writers;
+
 mod jsonc {
     pub struct Token {
         pub start: usize,
@@ -1153,6 +1158,39 @@ impl Project {
             .and_then(|definition| definition.get("compilerOptions")?.as_object().cloned())
             .unwrap_or_default()
     }
+
+    /// The directories the project writes its outputs to: its output
+    /// directories, or without them those of its root files.
+    fn output_roots(&self) -> Vec<PathBuf> {
+        output_roots(&self.options(), &self.root_files())
+    }
+
+    /// The directories its writer locks ([`cli::lock_directories`]).
+    fn lock_directories(&self) -> Vec<PathBuf> {
+        let directory = Path::new(&self.config).parent().unwrap_or(Path::new("."));
+        cli::lock_directories(directory, &self.options(), directory)
+    }
+}
+
+/// The directories a program with `options` and `root_files` writes its
+/// outputs to: its output directories, or without them those of its root
+/// files, next to which its outputs go.
+pub fn output_roots(options: &Map<String, Value>, root_files: &[String]) -> Vec<PathBuf> {
+    let configured: Vec<PathBuf> = ["outDir", "declarationDir"]
+        .iter()
+        .filter_map(|key| options.get(*key)?.as_str())
+        .map(PathBuf::from)
+        .collect();
+    if !configured.is_empty() {
+        return configured;
+    }
+    let mut roots: Vec<PathBuf> = root_files
+        .iter()
+        .filter_map(|file| Some(Path::new(file).parent()?.to_path_buf()))
+        .collect();
+    roots.sort();
+    roots.dedup();
+    roots
 }
 
 /// Where a project reference points: a config file, or a directory with one.
@@ -1275,14 +1313,6 @@ fn replace_file(path: &Path, text: &str, permissions: Option<fs::Permissions>) -
         let _ = fs::remove_file(&temporary);
     }
     result
-}
-
-/// Removes build info the compiler meant to replace, when what it would
-/// have described was not all written.
-fn forget_staged(staged: &[(String, Option<String>)]) {
-    for (path, _) in staged {
-        let _ = fs::remove_file(path);
-    }
 }
 
 /// The last text staged for each path, in the order paths were first staged.
@@ -1815,8 +1845,13 @@ pub struct Builder {
     /// The build order and whether it has a cycle, as read to decide
     /// whether the build needs tsover, for the build that follows at once.
     decided: Option<(Vec<Project>, bool)>,
-    /// Build info this build removed that tsover wrote in the other mode.
+    /// Build info this build rebuilds that tsover wrote in the other mode.
     other_mode: HashSet<String>,
+    /// When the build started, for what [`Builder::plain_evidence`] vouches.
+    since: SystemTime,
+    /// The files of the build's programs, once they were found not to need
+    /// tsover.
+    plain_names: Option<Vec<String>>,
     /// The compiler options of the project each root file belongs to.
     file_options: HashMap<String, Map<String, Value>>,
 }
@@ -1841,6 +1876,7 @@ impl Builder {
         started: impl FnOnce(api::Stopper),
         cancelled: api::Cancelled,
     ) -> Result<Self, String> {
+        let since = SystemTime::now();
         let mut session =
             Session::start_with(upstream, &["readFile", "writeFile"], started, cancelled)?;
         // The orchestrator parses the command line itself. Watching is done
@@ -1884,6 +1920,8 @@ impl Builder {
             decided: None,
             other_mode: HashSet::new(),
             file_options: HashMap::new(),
+            since,
+            plain_names: None,
         })
     }
 
@@ -2032,7 +2070,55 @@ impl Builder {
             names.extend(source_file_names(&mut self.session.api, &snapshot, handle)?);
         }
         self.release(snapshot);
-        Ok(cli::needs_tsover(&mut self.session.files, &names))
+        let needs_tsover = cli::needs_tsover(&mut self.session.files, &names);
+        if !needs_tsover {
+            self.plain_names = Some(names);
+        }
+        Ok(needs_tsover)
+    }
+
+    /// What the finding that no program of the build needs tsover rests on
+    /// ([`handover::Known`]), once it was found.
+    pub fn plain_evidence(&self) -> Option<handover::Evidence> {
+        let names = self.plain_names.as_ref()?;
+        let lib_dir = &self.session.files.lib_dir;
+        let mut files: Vec<String> = names
+            .iter()
+            .filter(|name| !name.starts_with(lib_dir))
+            .cloned()
+            .collect();
+        files.extend(self.config_files.iter().cloned());
+        let order = self
+            .decided
+            .as_ref()
+            .map_or(&self.order, |(order, _)| order);
+        let directories = order
+            .iter()
+            .filter_map(|project| Some(Path::new(&project.config).parent()?.to_path_buf()))
+            .collect();
+        let outputs = order
+            .iter()
+            .flat_map(|project| {
+                let options = project.options();
+                ["outDir", "declarationDir"]
+                    .iter()
+                    .filter_map(|key| options.get(*key)?.as_str().map(PathBuf::from))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let written = order.iter().flat_map(Project::output_roots).collect();
+        let locks = match self.flags.has("--dry") {
+            true => Vec::new(),
+            false => order.iter().flat_map(Project::lock_directories).collect(),
+        };
+        Some(handover::Evidence {
+            files,
+            directories,
+            outputs,
+            written,
+            locks,
+            since: self.since,
+        })
     }
 
     /// The projects named on the command line, as config files.
@@ -2209,7 +2295,12 @@ impl Builder {
         self.build_infos
             .iter()
             .map(|path| {
-                let contents = fs::read(path).ok().and_then(|bytes| {
+                // Build info that no longer describes its outputs reads as
+                // missing, as the build itself reads it.
+                let replaced = self
+                    .project_of(path)
+                    .is_some_and(|project| !writers::trusts(&project.output_roots(), path));
+                let contents = fs::read(path).ok().filter(|_| !replaced).and_then(|bytes| {
                     let modified = fs::metadata(path).and_then(|data| data.modified()).ok()?;
                     let served = std::str::from_utf8(&bytes)
                         .ok()
@@ -2271,33 +2362,47 @@ impl Builder {
         args
     }
 
-    /// Removes build info of `projects` that tsover did not write in this
-    /// mode. Its outputs are about to be replaced, and if the build stops
-    /// halfway it must not call them up to date. The orchestrator rebuilds
-    /// such projects either way. Build info that cannot be removed fails the
-    /// build before anything is replaced.
-    fn forget_foreign_build_info(&mut self, projects: &[Project]) -> Result<(), Diagnostic> {
-        for path in projects
-            .iter()
-            .filter_map(|project| project.build_info.as_ref())
-        {
+    /// Build info of `projects` that their build reads as missing, so that
+    /// they are rebuilt from scratch: build info tsover did not write in
+    /// this mode, and its own where outputs were replaced since it was
+    /// written ([`writers`]). It stays on disk until the build replaces it.
+    fn rebuilt_build_info(&mut self, projects: &[Project]) -> HashSet<String> {
+        let mut rebuilt = HashSet::new();
+        for project in projects {
+            let Some(path) = &project.build_info else {
+                continue;
+            };
             let Ok(text) = fs::read_to_string(path) else {
                 continue;
             };
-            if is_own(&text, self.rewrite_operators) {
+            let current = is_own(&text, self.rewrite_operators)
+                && writers::trusts(&project.output_roots(), path);
+            if current {
                 continue;
             }
             if is_own(&text, !self.rewrite_operators) {
                 self.other_mode.insert(path.clone());
             }
-            match fs::remove_file(path) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                    return Err(cli::write_error(cli::describe_write_error(path, &error)));
-                }
-                _ => {}
+            rebuilt.insert(path.clone());
+        }
+        rebuilt
+    }
+
+    /// Notes that the build info at `path` no longer describes the outputs
+    /// of its project, which this build began to replace.
+    fn unfinished(&self, paths: impl IntoIterator<Item = String>) {
+        for path in paths {
+            if let Some(project) = self.project_of(&path) {
+                writers::unfinished(&project.output_roots(), &path);
             }
         }
-        Ok(())
+    }
+
+    /// The project whose build info is at `path`.
+    fn project_of(&self, path: &str) -> Option<&Project> {
+        self.order
+            .iter()
+            .find(|project| project.build_info.as_deref() == Some(path))
     }
 
     fn status_line(&self, message: &str, out: &mut impl Write) -> Result<(), String> {
@@ -2319,10 +2424,7 @@ impl Builder {
             None => self.build_order()?,
         };
         self.prepare(&order)?;
-        let directories: Vec<PathBuf> = order
-            .iter()
-            .filter_map(|project| Path::new(&project.config).parent().map(Path::to_path_buf))
-            .collect();
+        let directories: Vec<PathBuf> = order.iter().flat_map(Project::lock_directories).collect();
         let _locks = cli::lock_projects(&directories)?;
         let verbose = self.flags.has("--verbose");
         if verbose {
@@ -2339,19 +2441,15 @@ impl Builder {
         }
         // A cycle is reported for the whole build, which then builds nothing.
         if !self.per_project(&order) || cyclic {
-            let forgotten = match cyclic {
-                true => Ok(()),
-                false => self.forget_foreign_build_info(&order),
-            };
-            let forced = order
+            let mut forced: HashSet<String> = order
                 .iter()
                 .filter(|_| self.force_each)
                 .filter_map(|project| project.build_info.clone())
                 .collect();
-            let step = match forgotten {
-                Ok(()) => self.build_request(None, &[], forced)?,
-                Err(error) => Step::failed(error),
-            };
+            if !cyclic {
+                forced.extend(self.rebuilt_build_info(&order));
+            }
+            let step = self.build_request(None, &[], forced)?;
             self.print_step(&step, false, out)?;
             return Ok(Outcome {
                 status: step.status,
@@ -2363,6 +2461,7 @@ impl Builder {
             true => self.early_statuses(),
             false => HashMap::new(),
         };
+        let mut rebuilt = self.rebuilt_build_info(&order);
         let mut status = 0;
         let mut reported: Vec<Diagnostic> = Vec::new();
         let mut listed: HashSet<String> = HashSet::new();
@@ -2415,16 +2514,17 @@ impl Builder {
                     self.status_line(&line, out)?;
                 }
             }
-            let forced = project
+            let mut forced: HashSet<String> = project
                 .build_info
                 .iter()
                 .filter(|_| self.force_each)
                 .cloned()
                 .collect();
-            let mut step = match self.forget_foreign_build_info(std::slice::from_ref(project)) {
-                Ok(()) => self.build_request(Some(&project.config), &reported, forced)?,
-                Err(error) => Step::failed(error),
-            };
+            forced.extend(rebuilt.iter().cloned());
+            let mut step = self.build_request(Some(&project.config), &reported, forced)?;
+            for path in &step.written {
+                rebuilt.remove(path);
+            }
             // An upstream project with errors is checked and emitted again by
             // every request that includes it; it was listed the first time.
             step.written.retain(|file| listed.insert(file.clone()));
@@ -2654,7 +2754,7 @@ impl Builder {
         let (status, raw, statistics) = match answer {
             Ok(answer) => answer,
             Err(error) => {
-                forget_staged(&scratch.staged);
+                self.unfinished(scratch.staged.into_iter().map(|(path, _)| path));
                 return Err(error);
             }
         };
@@ -2694,7 +2794,7 @@ impl Builder {
         } = match replaced {
             Ok(replaced) => replaced,
             Err(error) => {
-                forget_staged(&staged);
+                self.unfinished(staged.into_iter().map(|(path, _)| path));
                 return Err(error);
             }
         };
@@ -2728,17 +2828,24 @@ impl Builder {
             }
         }
         // Build info that cannot be written stays as it was, like the
-        // compiler leaves it: it describes an older state of the sources.
+        // compiler leaves it, but no longer describes the outputs.
         for (path, text) in latest(staged) {
             let text = text.map(|text| self.mark_of_outputs(&path, text));
-            match text.filter(|_| complete) {
-                Some(text) => match commit_build_info(&path, &text) {
-                    Ok(()) => written.push(path),
-                    Err(error) => diagnostics.push(error),
-                },
-                None => {
-                    let _ = fs::remove_file(&path);
+            let committed = match text.filter(|_| complete) {
+                Some(text) => {
+                    commit_build_info(&path, &text).map_err(|error| diagnostics.push(error))
                 }
+                None => Err(()),
+            };
+            match (committed, self.project_of(&path)) {
+                (Ok(()), Some(project)) => {
+                    writers::committed(&project.output_roots(), &path, &project.root_files())
+                }
+                (Err(()), Some(project)) => writers::unfinished(&project.output_roots(), &path),
+                _ => {}
+            }
+            if committed.is_ok() {
+                written.push(path);
             }
         }
         self.reads.extend(reads.iter().cloned());
@@ -3075,18 +3182,6 @@ struct Step {
     diagnostics: Vec<Diagnostic>,
     written: Vec<String>,
     reads: Vec<String>,
-}
-
-impl Step {
-    /// A request that was never made, for `error`: nothing was emitted.
-    fn failed(error: Diagnostic) -> Self {
-        Self {
-            status: 1,
-            diagnostics: vec![error],
-            written: Vec::new(),
-            reads: Vec::new(),
-        }
-    }
 }
 
 #[cfg(test)]

@@ -1,43 +1,27 @@
 //! The front door for programs that do not need tsover: the stock compiler
 //! answers them at the stock compiler's own cost.
 //!
-//! Whether a program needs tsover is known exactly only once its files are
-//! known (see [`cli::needs_tsover`]), and learning them through the API costs
-//! more than a warm stock run. So unless something cheap says the program
-//! needs tsover, the stock compiler runs first, with its output held back
-//! and with the list of the files it loaded added to it, and the decision is
-//! taken from that list afterwards:
-//!
-//! - when the program does not need tsover, what the stock compiler printed
-//!   is printed, without the lines tsover added, and its exit code is
-//!   tsover's;
-//! - when it does, nothing of it is printed, the build info it wrote is
-//!   removed at once, and tsover compiles the program, which rewrites
-//!   everything the stock compiler wrote. What the stock compiler wrote and
-//!   tsover did not is removed afterwards ([`Leftovers`]).
-//!
-//! In build mode, a project that is up to date is not loaded, so it lists no
-//! files. Its build info is decided instead ([`judge_build_info`]): build
-//! info tsover wrote, with its mark, means tsover answers; stock build info is
-//! read for the files it lists, once, and the result remembered.
-//!
-//! The cheap signals that send a program to tsover without a stock run only
-//! save that run; they never decide that a program is plain.
+//! Who compiles is decided before anything is written. Whether a program
+//! needs tsover is known exactly only once its files are known (see
+//! [`cli::needs_tsover`]), and learning them takes the compiler's API. So
+//! the finding is remembered ([`Known`]), with the state of everything it
+//! rests on: while all of that is unchanged, the stock compiler gets the
+//! command line as it was given, and nothing of tsover runs but a look at
+//! file times. Otherwise tsover decides through the API, and hands a program
+//! that does not need it to the stock compiler only then, remembering it.
+//! The stock compiler never writes for a program that needs tsover, so
+//! nothing it wrote has to be taken back.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
 use serde_json::{Map, Value};
 
-use crate::build::Flags;
 use crate::cli::{self, CommandLine};
 use crate::report::{self, Files};
-use crate::transform;
 use crate::upstream;
 
 /// The stock compiler, found without preparing tsover's overlay, which a
@@ -46,8 +30,6 @@ pub struct Stock {
     pub compiler: PathBuf,
     /// Its lib directory, where the files it lists for a program's libs are.
     lib_dir: String,
-    /// Where build info found plain is remembered ([`Verified`]).
-    state: Option<PathBuf>,
 }
 
 impl Stock {
@@ -57,11 +39,7 @@ impl Stock {
             .parent()
             .map(|dir| dir.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
-        Ok(Self {
-            compiler,
-            lib_dir,
-            state: upstream::state_dir("plain-build-info"),
-        })
+        Ok(Self { compiler, lib_dir })
     }
 
     /// Files as the stock compiler names them.
@@ -84,19 +62,6 @@ pub enum Handover {
 
 // --- Configs, read without the compiler --------------------------------------
 
-/// What tsover needs of a config to find build info and references: its
-/// compiler options, with paths absolute, and the configs it references.
-/// Only configs the reader fully understands are read; anything else is
-/// `None`, and tsover asks the compiler instead.
-pub struct Config {
-    pub path: PathBuf,
-    pub options: Map<String, Value>,
-    pub references: Vec<PathBuf>,
-    /// Whether the config may have sources of its own: all but a solution,
-    /// which names no files and includes none.
-    pub has_sources: bool,
-}
-
 /// Options that name paths, resolved against the config that sets them.
 const PATH_OPTIONS: &[&str] = &["outDir", "rootDir", "tsBuildInfoFile", "declarationDir"];
 
@@ -110,10 +75,11 @@ pub fn config_file(project: &Path) -> PathBuf {
     }
 }
 
-pub fn read_config(path: &Path) -> Option<Config> {
-    let path = PathBuf::from(cli::normalize_path(
-        &std::env::current_dir().ok()?.join(path),
-    ));
+/// The compiler options of a config with those of the configs it extends,
+/// with paths absolute. Only configs the reader fully understands are read;
+/// anything else is `None`.
+pub fn config_options(path: &Path) -> Option<Map<String, Value>> {
+    let path = std::env::current_dir().ok()?.join(path);
     let directory = path.parent()?.to_path_buf();
     let value = read_jsonc(&path)?;
     let mut options = Map::new();
@@ -126,28 +92,7 @@ pub fn read_config(path: &Path) -> Option<Config> {
             *text = text.replace("${configDir}", &config_dir);
         }
     }
-    let references = match value.get("references") {
-        None => Vec::new(),
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|item| {
-                let reference = item.get("path")?.as_str()?;
-                Some(config_file(&directory.join(reference)))
-            })
-            .collect::<Option<_>>()?,
-        Some(_) => return None,
-    };
-    let no_files = value
-        .get("files")
-        .and_then(Value::as_array)
-        .is_some_and(Vec::is_empty);
-    let has_sources = !no_files || value.get("include").is_some() || value.get("extends").is_some();
-    Some(Config {
-        path,
-        options,
-        references,
-        has_sources,
-    })
+    Some(options)
 }
 
 /// The options of the configs `value` extends, in order, into `options`.
@@ -319,367 +264,292 @@ fn without_comments(text: &str) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
-/// Where the compiler keeps a project's build info, as
-/// `getTsBuildInfoEmitOutputFilePath` computes it, for a project that keeps
-/// one (`incremental` or `composite`, or any project of a build).
-pub fn build_info_path(config: &Config, build_mode: bool) -> Option<PathBuf> {
-    let options = &config.options;
-    let keeps =
-        build_mode || cli::is_true(options, "incremental") || cli::is_true(options, "composite");
-    if !keeps {
-        return None;
-    }
-    if let Some(path) = options.get("tsBuildInfoFile").and_then(Value::as_str) {
-        return Some(PathBuf::from(path));
-    }
-    let stem = config.path.with_extension("");
-    let extensionless = match options.get("outDir").and_then(Value::as_str) {
-        Some(out_dir) => match options.get("rootDir").and_then(Value::as_str) {
-            Some(root_dir) => Path::new(out_dir).join(stem.strip_prefix(root_dir).ok()?),
-            None => Path::new(out_dir).join(stem.file_name()?),
-        },
-        None => stem,
-    };
-    let mut path = extensionless.into_os_string();
-    path.push(".tsbuildinfo");
-    Some(PathBuf::from(cli::normalize_path(Path::new(&path))))
+// --- Programs known not to need tsover ----------------------------------------
+
+/// The kinds of command line, each remembered on its own.
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Compile,
+    Watch,
+    Build,
 }
 
-/// Every project of a build, from its root configs through references.
-/// `None` when a config cannot be read without the compiler.
-pub fn build_projects(roots: &[PathBuf]) -> Option<Vec<Config>> {
-    let mut pending: Vec<PathBuf> = roots.to_vec();
-    let mut seen = HashSet::new();
-    let mut projects = Vec::new();
-    while let Some(path) = pending.pop() {
-        let config = read_config(&path)?;
-        if !seen.insert(config.path.clone()) {
-            continue;
+/// What a finding that a program does not need tsover rests on.
+pub struct Evidence {
+    /// The program's files, but for the compiler's libs, and its configs.
+    pub files: Vec<String>,
+    /// The directories of its configs, where new sources could appear.
+    pub directories: Vec<PathBuf>,
+    /// Its output directories, which are left out of that look.
+    pub outputs: Vec<PathBuf>,
+    /// Where the stock compiler writes for it ([`crate::build::output_roots`]).
+    pub written: Vec<PathBuf>,
+    /// What the stock compiler's run locks ([`cli::lock_projects`]).
+    pub locks: Vec<PathBuf>,
+    /// When the finding started. A file changed since may have been read
+    /// before the change or after it, so then nothing is remembered.
+    pub since: SystemTime,
+}
+
+/// The first line of what [`Known`] remembers, which changes with its form.
+const KNOWN_HEADER: &str = "tsover plain program 1";
+
+/// The most directories looked at for where new sources could appear; a
+/// larger tree is decided anew every time.
+const DIRECTORY_LIMIT: usize = 2000;
+
+/// Programs found not to need tsover, by command line, with the state of
+/// everything the finding rests on: the program's files and configs, the
+/// directories new sources could appear in, the package manifests and
+/// dependency directories imports resolve through, and the stock compiler.
+/// While all of it is as it was, the program is known not to need tsover.
+/// Anything changed, and tsover decides again.
+pub struct Known {
+    entry: Option<PathBuf>,
+}
+
+/// What a stock run for a program known not to need tsover needs to know.
+#[derive(Default)]
+pub struct Plain {
+    /// The directories it locks.
+    pub locks: Vec<PathBuf>,
+    /// Where it writes.
+    pub written: Vec<PathBuf>,
+}
+
+impl From<&Evidence> for Plain {
+    fn from(evidence: &Evidence) -> Self {
+        Self {
+            locks: evidence.locks.clone(),
+            written: evidence.written.clone(),
         }
-        pending.extend(config.references.iter().cloned());
-        projects.push(config);
     }
-    Some(projects)
 }
 
-/// Whether a config keeps the legacy `"tsover"` entry in `lib`, which only
-/// tsover takes.
-fn has_legacy_lib(config: &Config) -> bool {
-    config
-        .options
-        .get("lib")
-        .and_then(Value::as_array)
-        .is_some_and(|libs| {
-            libs.iter().any(|lib| {
-                lib.as_str()
-                    .is_some_and(|lib| lib.eq_ignore_ascii_case("tsover"))
-            })
-        })
-}
-
-// --- Cheap signals ------------------------------------------------------------
-
-/// The most source files read to look for a scope before a stock run; a
-/// larger tree goes without the look.
-const PRESCAN_LIMIT: usize = 4000;
-
-/// Whether a source file under `directory` mentions a scope or the runtime,
-/// which makes it likely that the program needs tsover. Outputs, hidden
-/// directories and dependencies are not looked at. `None` past
-/// [`PRESCAN_LIMIT`] files. Sources found to mention no scope are noted in
-/// `files`, so that deciding the program later does not read them again.
-fn mentions_tsover(directory: &Path, skip: &[PathBuf], files: &mut Files) -> Option<bool> {
-    let sources = sources_under(directory, skip)?;
-    let found = cli::in_parallel(&sources, |path| {
-        let text = report::read_source(path).unwrap_or_default();
+impl Known {
+    /// What is remembered for `words` of this `kind`, in the working
+    /// directory.
+    pub fn new(kind: Kind, words: &[String]) -> Self {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
         (
-            transform::may_contain_scope(&text),
-            text.contains("tsover-runtime"),
+            env!("CARGO_PKG_VERSION"),
+            kind as u8,
+            std::env::current_dir().ok(),
+            words,
         )
-    });
-    let mut mentions = false;
-    for (path, (scope, runtime)) in sources.into_iter().zip(found) {
-        mentions |= scope || runtime;
-        if !scope {
-            files.without_scopes.insert(path);
+            .hash(&mut hasher);
+        let entry = upstream::state_dir("plain-programs")
+            .map(|directory| directory.join(format!("{:016x}", hasher.finish())));
+        Self { entry }
+    }
+
+    /// What the stock run needs to know, when the program is known not to
+    /// need tsover; `None` when it is not known.
+    pub fn recall(&self) -> Option<Plain> {
+        let text = fs::read_to_string(self.entry.as_ref()?).ok()?;
+        let mut lines = text.lines();
+        if lines.next() != Some(KNOWN_HEADER) {
+            return None;
+        }
+        let mut plain = Plain::default();
+        let mut skip = Vec::new();
+        for line in lines {
+            match line.split_once('\t')? {
+                ("lock", path) => plain.locks.push(PathBuf::from(path)),
+                ("out", path) => plain.written.push(PathBuf::from(path)),
+                ("skip", path) => skip.push(PathBuf::from(path)),
+                (stamp, path) if stamp == stamp_of(Path::new(path), &skip).0 => {}
+                _ => return None,
+            }
+        }
+        Some(plain)
+    }
+
+    /// Remembers that the program `evidence` describes does not need tsover,
+    /// unless something it rests on changed while it was found.
+    pub fn remember(&self, evidence: &Evidence) {
+        let (Some(entry), Some(paths)) = (&self.entry, vouched_paths(evidence)) else {
+            return;
+        };
+        let mut text = format!("{KNOWN_HEADER}\n");
+        // Before the stamps, which leave them out of directories.
+        for output in &evidence.outputs {
+            text.push_str(&format!("skip\t{}\n", output.to_string_lossy()));
+        }
+        for path in paths {
+            let (stamp, changed) = stamp_of(&path, &evidence.outputs);
+            if changed.is_some_and(|changed| changed >= evidence.since) {
+                return;
+            }
+            text.push_str(&format!("{stamp}\t{}\n", path.to_string_lossy()));
+        }
+        for lock in &evidence.locks {
+            text.push_str(&format!("lock\t{}\n", lock.to_string_lossy()));
+        }
+        for root in &evidence.written {
+            text.push_str(&format!("out\t{}\n", root.to_string_lossy()));
+        }
+        let Some(directory) = entry.parent() else {
+            return;
+        };
+        let temporary = entry.with_extension(std::process::id().to_string());
+        let written = fs::create_dir_all(directory)
+            .and_then(|()| fs::write(&temporary, text))
+            .and_then(|()| fs::rename(&temporary, entry));
+        if written.is_err() {
+            let _ = fs::remove_file(&temporary);
         }
     }
-    Some(mentions)
 }
 
-/// The sources under `directory`, but for outputs, hidden directories and
-/// dependencies. `None` past [`PRESCAN_LIMIT`] files.
-fn sources_under(directory: &Path, skip: &[PathBuf]) -> Option<Vec<String>> {
-    let mut pending = vec![directory.to_path_buf()];
-    let mut sources = Vec::new();
-    while let Some(directory) = pending.pop() {
+/// Everything a finding rests on, or `None` for a tree too large to look at.
+fn vouched_paths(evidence: &Evidence) -> Option<BTreeSet<PathBuf>> {
+    let mut paths = BTreeSet::new();
+    if let Ok(compiler) = upstream::find_stock_compiler() {
+        paths.insert(compiler);
+    }
+    for file in &evidence.files {
+        let path = PathBuf::from(file);
+        match package_of(file) {
+            // A dependency's manifest says where its imports go.
+            Some(package) => {
+                paths.insert(package.join("package.json"));
+            }
+            // A new file next to a source can be a new source.
+            None => {
+                paths.extend(path.parent().map(Path::to_path_buf));
+            }
+        }
+        paths.insert(path);
+    }
+    for directory in &evidence.directories {
+        // Where imports could resolve that did not before.
+        for ancestor in directory.ancestors() {
+            paths.insert(ancestor.join("package.json"));
+            paths.insert(ancestor.join("node_modules"));
+            paths.insert(ancestor.join("node_modules").join("@types"));
+        }
+        let skip = &evidence.outputs;
+        paths.extend(directories_under(directory, skip)?);
+    }
+    Some(paths)
+}
+
+/// The package directory a file under `node_modules` belongs to.
+fn package_of(file: &str) -> Option<PathBuf> {
+    let index = file.rfind("/node_modules/")? + "/node_modules/".len();
+    let mut parts = file[index..].split('/');
+    let first = parts.next()?;
+    let name = match first.starts_with('@') {
+        true => format!("{first}/{}", parts.next()?),
+        false => first.to_string(),
+    };
+    Some(Path::new(&file[..index]).join(name))
+}
+
+/// `directory` and the directories under it, but for outputs, hidden
+/// directories and dependencies. `None` past [`DIRECTORY_LIMIT`].
+fn directories_under(directory: &Path, skip: &[PathBuf]) -> Option<Vec<PathBuf>> {
+    let mut found = vec![directory.to_path_buf()];
+    let mut index = 0;
+    while let Some(directory) = found.get(index).cloned() {
+        index += 1;
         let Ok(entries) = fs::read_dir(&directory) else {
             continue;
         };
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with('.') || name == "node_modules" {
-                continue;
-            }
             let path = entry.path();
-            match entry.file_type() {
-                Ok(kind) if kind.is_dir() => {
-                    if !skip.iter().any(|skipped| path.starts_with(skipped)) {
-                        pending.push(path);
-                    }
-                }
-                Ok(_) if is_source_name(&name) => {
-                    if sources.len() == PRESCAN_LIMIT {
-                        return None;
-                    }
-                    sources.push(cli::normalize_path(&path));
-                }
-                _ => {}
+            let is_directory = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            if !is_directory
+                || name.starts_with('.')
+                || name == "node_modules"
+                || skip.iter().any(|skipped| path.starts_with(skipped))
+            {
+                continue;
             }
+            if found.len() == DIRECTORY_LIMIT {
+                return None;
+            }
+            found.push(path);
         }
     }
-    Some(sources)
+    Some(found)
 }
 
-fn is_source_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
-        .iter()
-        .any(|extension| lower.ends_with(extension))
-        && !lower.ends_with(".d.ts")
-}
-
-// --- Build info -----------------------------------------------------------------
-
-/// What tsover knows of a project's build info before a stock run.
-enum BuildInfo {
-    /// None yet.
-    Missing,
-    /// The stock compiler's, for a program that does not need tsover.
-    Plain,
-    /// tsover's, or the stock compiler's for a program that needs tsover.
-    NeedsTsover,
-}
-
-/// Decides a project's build info. tsover marks what it writes; the stock
-/// compiler's is read for the files it lists, which are judged by
-/// [`cli::needs_tsover`], and a build info found plain is remembered by its
-/// size and time, so that it is read only once.
-fn judge_build_info(files: &mut Files, path: &Path, verified: &Verified) -> BuildInfo {
+/// A path as it is now, as text, and when it last changed; `-` and no time
+/// for a path that is not there. A file is told by its size and that time;
+/// on Unix a change of status counts too, which a rename sets, so that a
+/// file renamed over another with an older modification time is a change.
+/// A directory is told by what could be a source in it: the names of its
+/// source-like files and of its directories, but for `skip` (outputs),
+/// hidden ones and dependencies, which come and go with every build.
+fn stamp_of(path: &Path, skip: &[PathBuf]) -> (String, Option<SystemTime>) {
     let Ok(metadata) = fs::metadata(path) else {
-        return BuildInfo::Missing;
+        return ("-".to_string(), None);
     };
-    if verified.holds(path, &metadata) {
-        return BuildInfo::Plain;
-    }
-    // tsover's own: tsover answers, whatever the program needs now.
-    if build_info_head(path).is_some_and(|head| is_tsover_build_info(&head)) {
-        return BuildInfo::NeedsTsover;
-    }
-    let Ok(text) = fs::read_to_string(path) else {
-        return BuildInfo::NeedsTsover;
-    };
-    let Some(names) = listed_in_build_info(path, &text) else {
-        return BuildInfo::NeedsTsover;
-    };
-    if cli::needs_tsover(files, &names) {
-        return BuildInfo::NeedsTsover;
-    }
-    verified.record(path, &metadata);
-    BuildInfo::Plain
-}
-
-/// Whether build info is tsover's: its version, near the start, carries
-/// tsover's mark.
-fn is_tsover_build_info(head: &str) -> bool {
-    head.contains("+tsover")
-}
-
-/// Whether the build info at `path` is tsover's.
-pub fn is_tsover_build_info_file(path: &Path) -> bool {
-    build_info_head(path).is_some_and(|head| is_tsover_build_info(&head))
-}
-
-/// The start of a build info file, where its version is.
-fn build_info_head(path: &Path) -> Option<String> {
-    let mut head = Vec::new();
-    fs::File::open(path)
-        .ok()?
-        .take(256)
-        .read_to_end(&mut head)
-        .ok()?;
-    Some(String::from_utf8_lossy(&head).into_owned())
-}
-
-/// The files a stock build info lists, absolute; `None` for build info tsover
-/// wrote or cannot read.
-fn listed_in_build_info(path: &Path, text: &str) -> Option<Vec<String>> {
-    let value: Value = serde_json::from_str(text).ok()?;
-    let version = value.get("version")?.as_str()?;
-    if version.contains('+') {
-        return None;
-    }
-    let directory = path.parent()?;
-    let names = value
-        .get("fileNames")
-        .or_else(|| value.get("root"))
-        .and_then(Value::as_array)?;
-    Some(
-        names
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|name| cli::normalize_path(&directory.join(name)))
-            .collect(),
-    )
-}
-
-/// Build info found plain, by path, with its size and modification time, kept
-/// in tsover's cache. Without a cache, nothing is remembered.
-struct Verified {
-    directory: Option<PathBuf>,
-}
-
-impl Verified {
-    fn new(stock: &Stock) -> Self {
-        Self {
-            directory: stock.state.clone(),
-        }
-    }
-
-    fn entry(&self, path: &Path) -> Option<PathBuf> {
+    let changed = changed_time(&metadata);
+    if metadata.is_dir() {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        path.hash(&mut hasher);
-        Some(
-            self.directory
-                .as_ref()?
-                .join(format!("{:016x}", hasher.finish())),
-        )
+        source_entries(path, skip).hash(&mut hasher);
+        return (format!("dir.{:016x}", hasher.finish()), changed);
     }
-
-    fn stamp(metadata: &fs::Metadata) -> Option<String> {
-        let modified = metadata
-            .modified()
-            .ok()?
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .ok()?;
-        Some(format!("{} {}", metadata.len(), modified.as_nanos()))
-    }
-
-    fn holds(&self, path: &Path, metadata: &fs::Metadata) -> bool {
-        let recorded = self
-            .entry(path)
-            .and_then(|entry| fs::read_to_string(entry).ok());
-        recorded.is_some() && recorded == Self::stamp(metadata)
-    }
-
-    /// Whether `path` is as it was when it was found plain.
-    fn holds_for(&self, path: &Path) -> bool {
-        fs::metadata(path).is_ok_and(|metadata| self.holds(path, &metadata))
-    }
-
-    /// Remembers `path`, if it is there, as plain.
-    fn record_for(&self, path: &Path) {
-        if let Ok(metadata) = fs::metadata(path) {
-            self.record(path, &metadata);
-        }
-    }
-
-    fn record(&self, path: &Path, metadata: &fs::Metadata) {
-        if let (Some(entry), Some(stamp)) = (self.entry(path), Self::stamp(metadata)) {
-            let _ = entry.parent().map(fs::create_dir_all);
-            let _ = fs::write(entry, stamp);
-        }
-    }
+    let nanos = changed
+        .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_nanos());
+    (format!("{}.{nanos}", metadata.len()), changed)
 }
 
-// --- The held stock run -------------------------------------------------------
-
-/// What a stock run printed, with the lines tsover added taken apart.
-struct HeldRun {
-    code: i32,
-    /// What the user would have seen.
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    /// The files the compiler loaded, as `--listFiles` names them.
-    listed: Vec<String>,
-    /// What it wrote, as `--listEmittedFiles` names them.
-    emitted: Vec<PathBuf>,
+/// The names in `directory` that could be or hold a source, sorted.
+fn source_entries(directory: &Path, skip: &[PathBuf]) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_directory = entry.file_type().ok()?.is_dir();
+            let path = entry.path();
+            let wanted = match is_directory {
+                true => {
+                    !name.starts_with('.')
+                        && name != "node_modules"
+                        && !skip.iter().any(|skipped| path.starts_with(skipped))
+                }
+                false => is_source_like(&name),
+            };
+            wanted.then_some(name)
+        })
+        .collect();
+    names.sort();
+    names
 }
 
-/// Runs the stock compiler with `args`, adding what tsover needs to know and
-/// holding back what it prints. Colour is decided as the compiler decides it
-/// for tsover's own output.
-fn run_held(stock: &Stock, args: &[String], list: bool) -> io::Result<HeldRun> {
-    let mut command = Command::new(&stock.compiler);
-    command.args(args);
-    let added_list = list && !cli::has_flag(args, &["--listfiles"]);
-    let added_emitted = list && !cli::has_flag(args, &["--listemittedfiles"]);
-    if added_list {
-        command.arg("--listFiles");
-    }
-    if added_emitted {
-        command.arg("--listEmittedFiles");
-    }
-    if !cli::has_flag(args, &["--pretty"]) {
-        command.args([
-            "--pretty",
-            if report::default_pretty() {
-                "true"
-            } else {
-                "false"
-            },
-        ]);
-    }
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut stderr_pipe = child.stderr.take();
-    let stderr_reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(pipe) = stderr_pipe.as_mut() {
-            let _ = pipe.read_to_end(&mut bytes);
-        }
-        bytes
-    });
-    let mut raw = Vec::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        pipe.read_to_end(&mut raw)?;
-    }
-    let status = child.wait()?;
-    let stderr = stderr_reader.join().unwrap_or_default();
-    let mut stdout = Vec::with_capacity(raw.len());
-    let mut listed = Vec::new();
-    let mut emitted = Vec::new();
-    // The configs of a reference cycle, one per line, belong to its message.
-    let mut in_cycle = false;
-    for line in raw.split_inclusive(|byte| *byte == b'\n') {
-        let text = String::from_utf8_lossy(line);
-        let text = text.trim_end_matches(['\r', '\n']);
-        let is_path = is_listed_file(text);
-        in_cycle = text.contains("TS6202") || (in_cycle && is_path);
-        if let Some(file) = text.strip_prefix("TSFILE: ") {
-            emitted.push(PathBuf::from(file));
-            if added_emitted {
-                continue;
-            }
-        } else if is_path && !in_cycle {
-            listed.push(text.to_string());
-            if added_list {
-                continue;
-            }
-        }
-        stdout.extend_from_slice(line);
-    }
-    Ok(HeldRun {
-        code: status.code().unwrap_or(1),
-        stdout,
-        stderr,
-        listed,
-        emitted,
-    })
+/// Whether a file could be a source: TypeScript, JavaScript or JSON.
+fn is_source_like(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json",
+    ]
+    .iter()
+    .any(|extension| lower.ends_with(extension))
+}
+
+#[cfg(unix)]
+fn changed_time(metadata: &fs::Metadata) -> Option<SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    let modified = metadata.modified().ok()?;
+    let status = SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::new(
+        u64::try_from(metadata.ctime()).ok()?,
+        u32::try_from(metadata.ctime_nsec()).ok()?,
+    ));
+    Some(status.map_or(modified, |status| status.max(modified)))
+}
+
+#[cfg(not(unix))]
+fn changed_time(metadata: &fs::Metadata) -> Option<SystemTime> {
+    metadata.modified().ok()
 }
 
 /// Whether a line of output is a file `--listFiles` named: an absolute path
@@ -691,135 +561,35 @@ pub fn is_listed_file(line: &str) -> bool {
     absolute && Path::new(line).is_file()
 }
 
-impl HeldRun {
-    fn print(&self) -> i32 {
-        let _ = io::stdout().write_all(&self.stdout);
-        let _ = io::stdout().flush();
-        let _ = io::stderr().write_all(&self.stderr);
-        self.code
-    }
-
-    /// Gives up what the run did for a program that needs tsover: what it
-    /// wrote goes, build info included, so that tsover compiles everything
-    /// again and writes all of it.
-    fn give_up(self) -> Handover {
-        for file in &self.emitted {
-            let _ = fs::remove_file(file);
-        }
-        Handover::Takeover
-    }
-}
-
-/// Whether the program a stock run loaded needs tsover. A run that stopped
-/// before loading anything, over something it says about tsover (the legacy
-/// `"tsover"` lib entry of a config tsover could not read), leaves the
-/// decision to tsover.
-fn loaded_needs_tsover(files: &mut Files, run: &HeldRun) -> bool {
-    let mentions_tsover = || {
-        [&run.stdout, &run.stderr]
-            .iter()
-            .any(|text| String::from_utf8_lossy(text).contains("tsover"))
-    };
-    (run.listed.is_empty() && run.code != 0 && mentions_tsover())
-        || cli::needs_tsover(files, &run.listed)
-}
-
 // --- Front doors --------------------------------------------------------------
 
-/// `tsc` without `--build` or `--watch`.
-pub fn compile(stock: &Stock, line: &CommandLine) -> Handover {
-    let words = &line.words;
-    if line.rewrite_operators || cli::has_flag(words, &["--explainfiles"]) {
-        return Handover::Takeover;
-    }
-    let config = compile_config(words).and_then(|path| read_config(&path));
-    let mut files = stock.files();
-    if config
-        .as_ref()
-        .is_some_and(|config| likely_needs_tsover(config, &mut files))
-    {
-        return Handover::Takeover;
-    }
-    let kept = config
-        .as_ref()
-        .and_then(|config| kept_build_info(config, words));
-    let verified = Verified::new(stock);
-    let directory = config
-        .as_ref()
-        .and_then(|config| config.path.parent().map(Path::to_path_buf))
-        .or_else(|| std::env::current_dir().ok());
-    let _locks = match cli::lock_projects(&Vec::from_iter(directory)) {
-        Ok(locks) => locks,
-        Err(error) => return refused(&error),
-    };
-    let run = match run_held(stock, &line.stock, true) {
-        Ok(run) => run,
-        Err(_) => return Handover::Takeover,
-    };
-    // A run that wrote nothing, not even its build info, compiled the
-    // program that build info describes, which was found plain.
-    let unchanged =
-        run.emitted.is_empty() && kept.as_ref().is_some_and(|path| verified.holds_for(path));
-    if !unchanged && loaded_needs_tsover(&mut files, &run) {
-        return run.give_up();
-    }
-    if let Some(path) = &kept {
-        verified.record_for(path);
-    }
-    Handover::Answered(run.print())
-}
-
-/// `tsc --watch` without `--build`: the stock compiler's watcher, under
-/// supervision, unless something cheap says that the program needs tsover.
-pub fn watch(stock: &Stock, line: &CommandLine) -> Handover {
+/// `tsc` without `--build` or `--watch`, and `tsc --build` without
+/// `--watch`: the stock compiler, in tsover's place, for a program known not
+/// to need tsover.
+pub fn answer(stock: &Stock, line: &CommandLine, kind: Kind) -> Handover {
     if line.rewrite_operators {
         return Handover::Takeover;
     }
-    let config = compile_config(&line.words).and_then(|path| read_config(&path));
-    if config.is_some_and(|config| likely_needs_tsover(&config, &mut stock.files())) {
-        return Handover::Takeover;
+    match Known::new(kind, &line.words).recall() {
+        Some(plain) => Handover::Answered(cli::exec_plain(&stock.compiler, &line.stock, &plain)),
+        None => Handover::Takeover,
     }
-    match crate::watch::supervise(stock, &line.words, &line.stock) {
+}
+
+/// `tsc --watch` without `--build`: the stock compiler's watcher, under
+/// supervision, for a program known not to need tsover.
+pub fn watch(stock: &Stock, line: &CommandLine) -> Handover {
+    let plain = match line.rewrite_operators {
+        true => None,
+        false => Known::new(Kind::Watch, &line.words).recall(),
+    };
+    let Some(plain) = plain else {
+        return Handover::Takeover;
+    };
+    match crate::watch::supervise(stock, &line.words, &line.stock, &plain) {
         crate::watch::Supervised::Exited(code) => Handover::Answered(code),
         crate::watch::Supervised::TakenOver { shown } => Handover::Resumed { shown },
     }
-}
-
-/// Whether something cheap says that a program needs tsover.
-fn likely_needs_tsover(config: &Config, files: &mut Files) -> bool {
-    if has_legacy_lib(config) {
-        return true;
-    }
-    // Where `tsc -b` keeps the project's build info, which an incremental
-    // compilation shares. tsover's own means tsover answers, also for a
-    // program that no longer needs it: the build info has to go before the
-    // stock compiler may write over what it describes. Stock build info
-    // means a program that did not need tsover when it was written.
-    if let Some(head) = build_info_path(config, true).and_then(|path| build_info_head(&path)) {
-        return is_tsover_build_info(&head);
-    }
-    let directory = config.path.parent().unwrap_or(Path::new("."));
-    mentions_tsover(directory, &output_directories(config), files) == Some(true)
-}
-
-/// Options on a command line that change where build info goes, or whether
-/// there is any.
-const BUILD_INFO_OPTIONS: &[&str] = &[
-    "--incremental",
-    "-i",
-    "--composite",
-    "--tsbuildinfofile",
-    "--outdir",
-    "--rootdir",
-];
-
-/// The build info an incremental compilation of `config` reads and writes,
-/// when the command line leaves it where the config puts it.
-fn kept_build_info(config: &Config, words: &[String]) -> Option<PathBuf> {
-    if cli::has_flag(words, BUILD_INFO_OPTIONS) {
-        return None;
-    }
-    build_info_path(config, false)
 }
 
 /// The config a compilation reads: the project it names, or the
@@ -844,94 +614,4 @@ pub fn compile_config(args: &[String]) -> Option<PathBuf> {
         Some(project) => Some(config_file(&project)),
         None => cli::find_config(&std::env::current_dir().ok()?),
     }
-}
-
-fn output_directories(config: &Config) -> Vec<PathBuf> {
-    ["outDir", "declarationDir"]
-        .iter()
-        .filter_map(|key| config.options.get(*key)?.as_str().map(PathBuf::from))
-        .collect()
-}
-
-/// `tsc --build` without `--watch`.
-pub fn build(stock: &Stock, line: &CommandLine, flags: &Flags) -> Handover {
-    if line.rewrite_operators {
-        return Handover::Takeover;
-    }
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let roots: Vec<PathBuf> = match flags.projects.is_empty() {
-        true => vec![config_file(&cwd)],
-        false => flags
-            .projects
-            .iter()
-            .map(|project| config_file(&cwd.join(project)))
-            .collect(),
-    };
-    let Some(configs) = build_projects(&roots) else {
-        return Handover::Takeover;
-    };
-    let verified = Verified::new(stock);
-    let mut files = stock.files();
-    let mut build_infos = Vec::new();
-    for config in &configs {
-        if has_legacy_lib(config) {
-            return Handover::Takeover;
-        }
-        let Some(path) = build_info_path(config, true) else {
-            return Handover::Takeover;
-        };
-        match judge_build_info(&mut files, &path, &verified) {
-            BuildInfo::NeedsTsover => return Handover::Takeover,
-            // A solution has no sources to look at: those of its
-            // references are theirs.
-            BuildInfo::Missing if !config.has_sources => {}
-            BuildInfo::Missing => {
-                let directory = config.path.parent().unwrap_or(Path::new("."));
-                if mentions_tsover(directory, &output_directories(config), &mut files) == Some(true)
-                {
-                    return Handover::Takeover;
-                }
-            }
-            BuildInfo::Plain => {}
-        }
-        build_infos.push(path);
-    }
-    let dry = flags.has("--dry");
-    let directories: Vec<PathBuf> = configs
-        .iter()
-        .filter(|_| !dry)
-        .filter_map(|config| config.path.parent().map(Path::to_path_buf))
-        .collect();
-    let _locks = match cli::lock_projects(&directories) {
-        Ok(locks) => locks,
-        Err(error) => return refused(&error),
-    };
-    let run = match run_held(stock, &line.stock, !dry) {
-        Ok(run) => run,
-        Err(_) => return Handover::Takeover,
-    };
-    // Build info the reader missed that tsover wrote shows as a version
-    // the stock compiler does not take.
-    let foreign = String::from_utf8_lossy(&run.stdout).contains("+tsover");
-    if foreign || loaded_needs_tsover(&mut files, &run) {
-        return run.give_up();
-    }
-    for path in build_infos.iter().filter(|path| touched(&run, path)) {
-        verified.record_for(path);
-    }
-    Handover::Answered(run.print())
-}
-
-/// The answer when what a build writes cannot be locked: nothing is written.
-fn refused(error: &str) -> Handover {
-    eprintln!("tsover: {error}");
-    Handover::Answered(1)
-}
-
-/// Whether a run wrote `path`.
-fn touched(run: &HeldRun, path: &Path) -> bool {
-    let target = cli::normalize_path(path);
-    run.emitted
-        .iter()
-        .any(|file| cli::normalize_path(file) == target)
 }

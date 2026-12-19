@@ -888,11 +888,12 @@ fn set_mode(path: &std::path::Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
-/// Build info that cannot be removed stops a compilation before it replaces
-/// anything the build info calls current.
+/// Nothing is deleted to keep build info from calling replaced outputs
+/// current: a build that cannot write its build info fails as the stock
+/// compiler's does, and the next build rebuilds what it replaced.
 #[cfg(unix)]
 #[test]
-fn build_info_that_cannot_be_invalidated_stops_the_compilation() {
+fn build_info_that_cannot_be_written_is_built_again() {
     for (name, args) in [
         (
             "build-locked-build-info-compile",
@@ -915,6 +916,8 @@ fn build_info_that_cannot_be_invalidated_stops_the_compilation() {
         );
         assert_eq!(tsover(&["-b"], &directory).code, 0);
         let cache = directory.join("cache");
+        let meta = fs::read(cache.join("meta")).unwrap();
+        set_mode(&cache.join("meta"), 0o444);
         set_mode(&cache, 0o555);
         if !permissions_hold(&cache) {
             set_mode(&cache, 0o755);
@@ -922,16 +925,19 @@ fn build_info_that_cannot_be_invalidated_stops_the_compilation() {
         }
         let output = tsover(args, &directory);
         set_mode(&cache, 0o755);
+        set_mode(&cache.join("meta"), 0o644);
+        assert_eq!(fs::read(cache.join("meta")).unwrap(), meta, "{args:?}");
         assert_ne!(output.code, 0, "{args:?}: {}", output.stdout);
+        assert!(output.stdout.contains("TS5033"), "{}", output.stdout);
+        let output = tsover(&["-b", "--listEmittedFiles"], &directory);
+        assert_eq!(output.code, 0, "{args:?}: {}", output.stdout);
         assert!(
-            output.stdout.contains("TS5033"),
+            output.stdout.contains("out/a.js"),
             "{args:?}: {}",
             output.stdout
         );
         let text = fs::read_to_string(directory.join("out/a.js")).unwrap();
         assert!(text.contains("one + 2"), "{args:?}: {text}");
-        let output = tsover(&["-b", "--listEmittedFiles"], &directory);
-        assert_eq!((output.code, output.stdout.as_str()), (0, ""), "{args:?}");
     }
 }
 

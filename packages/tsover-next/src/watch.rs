@@ -450,10 +450,12 @@ pub fn compile(upstream: &Upstream, line: &cli::CommandLine, start: Start) -> i3
             // A program without operator scopes is the stock compiler's to
             // watch, and an incremental project build mode's, which keeps
             // its build info.
-            Ok(Compilation::Stock) => {
+            Ok(Compilation::Stock(evidence)) => {
                 drop(session);
+                let known = handover::Known::new(handover::Kind::Watch, &line.words);
+                let plain = cli::remember_plain(&known, evidence);
                 let supervised = match handover::Stock::find() {
-                    Ok(stock) => supervise(&stock, &line.words, &line.stock),
+                    Ok(stock) => supervise(&stock, &line.words, &line.stock, &plain),
                     Err(error) => return failed(&error),
                 };
                 return match Start::after(supervised) {
@@ -690,9 +692,13 @@ pub fn build(
     // unless it just came from there.
     match builder.stock_answers() {
         Ok(true) if start == Start::Fresh => {
+            let plain = builder
+                .plain_evidence()
+                .map(|evidence| handover::Plain::from(&evidence))
+                .unwrap_or_default();
             drop(builder);
             let supervised = match handover::Stock::find() {
-                Ok(found) => supervise(&found, args, stock),
+                Ok(found) => supervise(&found, args, stock, &plain),
                 Err(error) => return failed(&error),
             };
             return match Start::after(supervised) {
@@ -783,20 +789,32 @@ pub enum Supervised {
 /// Watches with the stock compiler, `stock_args` its command line and
 /// `words` the same expanded, for as long as the program does without
 /// tsover. Each compilation it prints is held back, with the files it
-/// loaded listed, until those files show that no program that needs tsover
-/// is reported by the stock compiler, not even once.
-pub fn supervise(stock: &handover::Stock, words: &[String], stock_args: &[String]) -> Supervised {
+/// loaded and wrote listed, until those files show that no program that
+/// needs tsover is reported by the stock compiler, not even once. What the
+/// compilation that showed otherwise wrote is put back as it was, so that
+/// tsover takes over from the outputs of the last compilation it accepted;
+/// `plain` says where the program writes.
+pub fn supervise(
+    stock: &handover::Stock,
+    words: &[String],
+    stock_args: &[String],
+    plain: &handover::Plain,
+) -> Supervised {
     install_signal_handlers();
     watch_stdin();
-    let keep_listing = cli::has_flag(words, &["--listfiles"]);
-    let mut args = stock_args.to_vec();
-    if !keep_listing {
-        args.push("--listFiles".to_string());
-    }
-    if !cli::has_flag(words, &["--pretty"]) {
-        args.push("--pretty".to_string());
-        args.push(report::default_pretty().to_string());
-    }
+    let configured = handover::compile_config(words)
+        .and_then(|config| handover::config_options(&config))
+        .unwrap_or_default();
+    let asked = |flag: &str, option: &str| {
+        cli::flag_value(words, &[flag]).unwrap_or_else(|| cli::is_true(&configured, option))
+    };
+    let keep = Listings {
+        files: asked("--listfiles", "listFiles"),
+        emitted: asked("--listemittedfiles", "listEmittedFiles"),
+    };
+    let roots: Vec<PathBuf> = plain.written.iter().chain(&plain.locks).cloned().collect();
+    let mut kept = Kept::before(&roots);
+    let args = watcher_args(words, stock_args, keep);
     let mut guard = match spawn_guard(&stock.compiler, &args) {
         Ok(guard) => guard,
         Err(error) => {
@@ -806,7 +824,7 @@ pub fn supervise(stock: &handover::Stock, words: &[String], stock_args: &[String
     };
     let lines = lines_of(guard.stdout.take());
     let mut block = Block::default();
-    let mut plain = PlainFiles::default();
+    let mut plain_files = PlainFiles::default();
     let mut shown = false;
     loop {
         if stopped() {
@@ -815,7 +833,7 @@ pub fn supervise(stock: &handover::Stock, words: &[String], stock_args: &[String
         }
         let ended = match lines.recv_timeout(Duration::from_millis(50)) {
             Ok(line) => {
-                if !block.push(line, keep_listing) {
+                if !block.push(line, keep) {
                     continue;
                 }
                 false
@@ -827,12 +845,21 @@ pub fn supervise(stock: &handover::Stock, words: &[String], stock_args: &[String
         // tsover (the legacy `"tsover"` lib entry), is tsover's to report.
         let needs_tsover = match block.names.is_empty() {
             true => String::from_utf8_lossy(&block.bytes).contains("tsover"),
-            false => plain.needs_tsover(stock, &block.names),
+            false => plain_files.needs_tsover(stock, &block.names),
         };
         if needs_tsover {
             end_guard(guard);
+            // What the compiler wrote before it was stopped goes too.
+            let mut written = block.emitted;
+            for line in lines.iter() {
+                let mut rest = Block::default();
+                rest.push(line, keep);
+                written.extend(rest.emitted);
+            }
+            kept.restore(&written);
             return Supervised::TakenOver { shown };
         }
+        kept.accept(&block.emitted);
         let mut out = io::stdout();
         let _ = out.write_all(&block.bytes);
         let _ = out.flush();
@@ -845,6 +872,158 @@ pub fn supervise(stock: &handover::Stock, words: &[String], stock_args: &[String
     }
 }
 
+/// Which listings the user asked for, which are shown as they come; those
+/// tsover adds for itself are not.
+#[derive(Clone, Copy)]
+struct Listings {
+    /// `--listFiles`.
+    files: bool,
+    /// `--listEmittedFiles`.
+    emitted: bool,
+}
+
+/// What the files a stock watcher may write were like before it wrote
+/// them, or after it last wrote them for a compilation that was accepted.
+#[derive(Default)]
+struct Kept {
+    /// Their contents, or `None` for files that were not there.
+    files: HashMap<PathBuf, Option<Vec<u8>>>,
+    /// Directories all of whose output-like files were kept: a file in one
+    /// that is not kept was not there.
+    complete: HashSet<PathBuf>,
+}
+
+/// The most bytes kept of what was there before a stock watcher started.
+const KEPT_LIMIT: usize = 256 << 20;
+
+impl Kept {
+    /// What is there now in `roots` and the directories under them, but for
+    /// dependencies and hidden directories: files a compiler writes, build
+    /// info among them.
+    fn before(roots: &[PathBuf]) -> Self {
+        let mut kept = Self::default();
+        let mut pending: Vec<PathBuf> = roots.to_vec();
+        let mut size = 0;
+        while let Some(directory) = pending.pop() {
+            if kept.complete.contains(&directory) {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&directory) else {
+                continue;
+            };
+            let mut complete = true;
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let path = entry.path();
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => {
+                        if !name.starts_with('.') && name != "node_modules" {
+                            pending.push(path);
+                        }
+                    }
+                    Ok(_) if is_output_like(&name) => match fs::read(&path) {
+                        Ok(bytes) if size + bytes.len() <= KEPT_LIMIT => {
+                            size += bytes.len();
+                            kept.files.insert(path, Some(bytes));
+                        }
+                        _ => complete = false,
+                    },
+                    _ => {}
+                }
+            }
+            if complete {
+                kept.complete.insert(directory);
+            }
+        }
+        kept
+    }
+
+    /// Keeps `written` as an accepted compilation left them.
+    fn accept(&mut self, written: &[PathBuf]) {
+        for path in written {
+            self.files.insert(path.clone(), fs::read(path).ok());
+        }
+    }
+
+    /// Puts `written` back as they were kept. A file that was not there
+    /// goes; one that is not known is left as it is.
+    fn restore(&self, written: &[PathBuf]) {
+        for path in written {
+            let was_absent = || {
+                path.parent()
+                    .is_some_and(|directory| self.complete.contains(directory))
+            };
+            match self.files.get(path) {
+                Some(Some(bytes)) => {
+                    let _ = fs::write(path, bytes);
+                }
+                Some(None) => {
+                    let _ = fs::remove_file(path);
+                }
+                None if was_absent() => {
+                    let _ = fs::remove_file(path);
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+/// Whether a file is of a kind compilers write: JavaScript, declarations,
+/// maps, JSON and build info.
+fn is_output_like(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".d.ts",
+        ".d.mts",
+        ".d.cts",
+        ".map",
+        ".json",
+        ".tsbuildinfo",
+    ]
+    .iter()
+    .any(|extension| lower.ends_with(extension))
+}
+
+/// The stock watcher's command line: `stock_args`, the user's, with the
+/// listings of the files each compilation loads and writes that `keep`
+/// says the user did not ask for, and colour as tsover decides it. tsover's
+/// flags go first (after `--build`), so that an option the user left
+/// without its value cannot take one of them for it. A listing the user
+/// turned off would turn tsover's off, so then the words go instead,
+/// without it.
+fn watcher_args(words: &[String], stock_args: &[String], keep: Listings) -> Vec<String> {
+    let build = stock_args
+        .first()
+        .is_some_and(|first| matches!(cli::normalized_flag(first).as_str(), "--build" | "-b"));
+    let (prefix, rest) = stock_args.split_at(usize::from(build));
+    let mut args = prefix.to_vec();
+    let listings = [
+        (keep.files, "--listfiles", "--listFiles"),
+        (keep.emitted, "--listemittedfiles", "--listEmittedFiles"),
+    ];
+    let mut added = Vec::new();
+    for (kept, normalized, flag) in listings {
+        if !kept {
+            added.push(normalized);
+            args.push(flag.to_string());
+        }
+    }
+    if !cli::has_flag(words, &["--pretty"]) {
+        args.push("--pretty".to_string());
+        args.push(report::default_pretty().to_string());
+    }
+    match cli::has_flag(words, &added) {
+        true => args.extend(cli::without_flag(words, &added)),
+        false => args.extend_from_slice(rest),
+    }
+    args
+}
+
 /// One compilation of a stock watcher, as it prints it.
 #[derive(Default)]
 struct Block {
@@ -852,6 +1031,8 @@ struct Block {
     bytes: Vec<u8>,
     /// The files the compiler loaded.
     names: Vec<String>,
+    /// The files it wrote.
+    emitted: Vec<PathBuf>,
     /// Its status lines so far.
     statuses: usize,
 }
@@ -861,12 +1042,17 @@ impl Block {
     /// for. Returns whether the compilation is complete: at its closing
     /// status line, told by its words in English and by being the second
     /// status line in any language.
-    fn push(&mut self, line: Vec<u8>, keep_listing: bool) -> bool {
+    fn push(&mut self, line: Vec<u8>, keep: Listings) -> bool {
         let text = String::from_utf8_lossy(&line).into_owned();
         let text = text.trim_end_matches(['\r', '\n']);
-        if handover::is_listed_file(text) {
+        if let Some(file) = text.strip_prefix("TSFILE: ") {
+            self.emitted.push(PathBuf::from(file));
+            if !keep.emitted {
+                return false;
+            }
+        } else if handover::is_listed_file(text) {
             self.names.push(text.to_string());
-            if !keep_listing {
+            if !keep.files {
                 return false;
             }
         }

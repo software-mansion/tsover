@@ -596,3 +596,51 @@ fn a_scope_added_to_a_watched_plain_program_is_taken_over() {
         assert!(!has(OVERLOAD)(&lines), "{lines:?}");
     }
 }
+
+/// A watched program that comes to need tsover and fails under it keeps
+/// the outputs of its last good compilation, as the fork leaves them, though
+/// the stock compiler's watcher compiled it first.
+#[test]
+fn a_scope_that_fails_keeps_the_last_good_outputs() {
+    const B: &str = "'use tsover'; import {Operator} from 'tsover-runtime'; type N=number & {[Operator.plus](a:N,b:number):string}; declare const a:N; export const x=a+1; export const y:number=x;\n";
+    for (name, args) in [
+        (
+            "watch-failed-takeover",
+            &["-p", ".", "-w", "--preserveWatchOutput"][..],
+        ),
+        (
+            "build-watch-failed-takeover",
+            &["-b", "-w", "--preserveWatchOutput"],
+        ),
+    ] {
+        let directory = project(
+            name,
+            &[
+                (
+                    "tsconfig.json",
+                    &options_with(
+                        r#", "incremental": true, "declaration": true, "noEmitOnError": true"#,
+                    ),
+                ),
+                ("a.ts", "export const x=42;\n"),
+            ],
+        );
+        let mut watcher = Watcher::start(args, &directory);
+        settle(&mut watcher);
+        assert_eq!(
+            watcher.compilers().len(),
+            1,
+            "a guard over the stock compiler"
+        );
+        save(&directory.join("a.ts"), B);
+        watcher.wait_for_compilation(|lines| {
+            lines
+                .iter()
+                .any(|line| line.contains("a.ts(1,164): error TS2322"))
+        });
+        for output in ["out/a.js", "out/a.d.ts"] {
+            let text = fs::read_to_string(directory.join(output)).unwrap();
+            assert!(text.contains("x = 42"), "{name}: {output}: {text}");
+        }
+    }
+}

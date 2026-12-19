@@ -1,0 +1,424 @@
+//! Who compiles is decided before anything is written: the stock compiler
+//! writes only for programs known not to need tsover, with the command line
+//! it was given, and tsover never deletes a file of the user's tree.
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use common::*;
+
+/// Valid for the stock compiler, an error under the overload: `x` is a
+/// string there.
+const B: &str = "'use tsover'; import {Operator} from 'tsover-runtime'; type N=number & {[Operator.plus](a:N,b:number):string}; declare const a:N; export const x=a+1; export const y:number=x;\n";
+/// The same without the line that fails.
+const A: &str = "'use tsover'; import {Operator} from 'tsover-runtime'; type N=number & {[Operator.plus](a:N,b:number):string}; declare const a:N; export const x=a+1;\n";
+/// tsover's error for `B`.
+const B_ERROR: &str = "a.ts(1,164): error TS2322";
+const SCOPED_SUM: &str = "'use tsover'; export const x = Number(1) + 2;\n";
+const PLAIN_SUM: &str = "export const x = Number(1) + 2;\n";
+
+/// A project that starts plain, with `x` 42, and turns to `A` or `B`.
+fn transition(name: &str, extra: &str) -> PathBuf {
+    project(
+        name,
+        &[
+            (
+                "tsconfig.json",
+                &options_with(&format!(
+                    r#", "incremental": true, "declaration": true{extra}"#
+                )),
+            ),
+            ("a.ts", "export const x=42;\n"),
+        ],
+    )
+}
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+fn expect_code(run: &Run, code: i32) {
+    assert_eq!(run.code, code, "{}{}", run.stdout, run.stderr);
+}
+
+#[test]
+fn no_input_or_config_is_deleted_for_build_info_options() {
+    for (name, extra) in [
+        (
+            "frontdoor-build-info-source",
+            &["--tsBuildInfoFile", "a.ts"][..],
+        ),
+        (
+            "frontdoor-build-info-config",
+            &["--tsBuildInfoFile", "tsconfig.json"],
+        ),
+        (
+            "frontdoor-build-info-notes",
+            &["--tsBuildInfoFile", "notes.txt", "--incremental", "false"],
+        ),
+    ] {
+        let directory = project(
+            name,
+            &[
+                ("tsconfig.json", &options_with("")),
+                ("a.ts", SCOPED_SUM),
+                ("notes.txt", "mine\n"),
+            ],
+        );
+        let mut args = vec!["-p", "."];
+        args.extend_from_slice(extra);
+        expect_code(&tsover(&args, &directory), 0);
+        assert_eq!(read(&directory.join("a.ts")), SCOPED_SUM);
+        assert!(read(&directory.join("tsconfig.json")).contains("outDir"));
+        assert_eq!(read(&directory.join("notes.txt")), "mine\n");
+        assert!(directory.join("out/a.js").is_file());
+    }
+}
+
+#[test]
+fn a_compilation_skipped_for_errors_leaves_build_info_alone() {
+    let directory = project(
+        "frontdoor-build-info-kept",
+        &[
+            ("tsconfig.json", &options_with(r#", "noEmitOnError": true"#)),
+            (
+                "a.ts",
+                "'use tsover'; export const x: string = Number(1) + 2;\n",
+            ),
+            ("out/tsconfig.tsbuildinfo", "{\"version\":\"7.1.2+tsover\"}"),
+        ],
+    );
+    let run = tsover(&["-p", "."], &directory);
+    expect_code(&run, 1);
+    assert!(directory.join("out/tsconfig.tsbuildinfo").is_file());
+}
+
+/// A program that came to need tsover and fails under it keeps the outputs
+/// of its last good compilation, as the fork leaves them.
+#[test]
+fn a_failed_takeover_keeps_the_last_good_outputs() {
+    for (name, args) in [
+        ("frontdoor-failed-p", &["-p", "."][..]),
+        (
+            "frontdoor-failed-p-listed",
+            &["-p", ".", "--listEmittedFiles"],
+        ),
+        (
+            "frontdoor-failed-p-unlisted",
+            &["-p", ".", "--listEmittedFiles", "false"],
+        ),
+        ("frontdoor-failed-b", &["-b"]),
+    ] {
+        let directory = transition(name, r#", "noEmitOnError": true, "sourceMap": true"#);
+        expect_code(&tsover(args, &directory), 0);
+        fs::write(directory.join("a.ts"), B).unwrap();
+        let run = tsover(args, &directory);
+        assert_ne!(run.code, 0, "{name}");
+        assert!(run.stdout.contains(B_ERROR), "{name}: {}", run.stdout);
+        assert!(
+            read(&directory.join("out/a.js")).contains("x = 42"),
+            "{name}"
+        );
+        assert!(
+            read(&directory.join("out/a.d.ts")).contains("x = 42"),
+            "{name}"
+        );
+        assert!(directory.join("out/a.js.map").is_file(), "{name}");
+        // And the next run is no different.
+        let again = tsover(&["-p", "."], &directory);
+        assert!(again.stdout.contains(B_ERROR), "{name}: {}", again.stdout);
+        assert!(
+            read(&directory.join("out/a.js")).contains("x = 42"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_declaration_only_takeover_keeps_the_old_declaration() {
+    let directory = transition("frontdoor-failed-declaration", r#", "noEmitOnError": true"#);
+    expect_code(&tsover(&["-p", "."], &directory), 0);
+    fs::write(directory.join("a.ts"), B).unwrap();
+    let run = tsover(&["-p", ".", "--emitDeclarationOnly"], &directory);
+    assert!(run.stdout.contains(B_ERROR), "{}", run.stdout);
+    assert!(read(&directory.join("out/a.d.ts")).contains("x = 42"));
+}
+
+/// Reporting flags change what is printed, never who compiles.
+#[test]
+fn reporting_flags_do_not_hide_a_scope() {
+    for (name, args) in [
+        ("frontdoor-explain-b", &["-b", "--explainFiles"][..]),
+        ("frontdoor-unlisted-b", &["-b", "--listFiles", "false"]),
+        (
+            "frontdoor-unlisted-p",
+            &["-p", ".", "--listFiles", "true", "--listFiles", "false"],
+        ),
+    ] {
+        let directory = transition(name, "");
+        expect_code(&tsover(&["-b"], &directory), 0);
+        fs::write(directory.join("a.ts"), B).unwrap();
+        let run = tsover(args, &directory);
+        assert!(run.stdout.contains(B_ERROR), "{name}: {}", run.stdout);
+        let again = tsover(&["-b"], &directory);
+        assert!(again.stdout.contains(B_ERROR), "{name}: {}", again.stdout);
+    }
+}
+
+#[test]
+fn a_configured_explanation_does_not_hide_a_scope() {
+    let directory = transition("frontdoor-explain-configured", r#", "explainFiles": true"#);
+    expect_code(&tsover(&["-p", "."], &directory), 0);
+    fs::write(directory.join("a.ts"), B).unwrap();
+    let run = tsover(&["-p", "."], &directory);
+    assert!(run.stdout.contains(B_ERROR), "{}", run.stdout);
+}
+
+/// Stock build info names only the roots of a program, not the dependency
+/// whose scope makes the program need tsover.
+#[test]
+fn a_scoped_dependency_behind_stock_build_info_is_found() {
+    let directory = project(
+        "frontdoor-root-only-build-info",
+        &[
+            (
+                "tsconfig.json",
+                r#"{ "compilerOptions": { "target": "ES2022", "module": "esnext", "moduleResolution": "bundler", "lib": ["ES2022"], "skipLibCheck": true, "types": [], "rootDir": ".", "outDir": "out", "declaration": true }, "files": ["a.ts"] }"#,
+            ),
+            ("a.ts", "import {x} from 'lib';export const y:number=x;\n"),
+            ("node_modules/lib/index.ts", A),
+            (
+                "node_modules/lib/package.json",
+                r#"{"name":"lib","type":"module","exports":"./index.ts"}"#,
+            ),
+        ],
+    );
+    let seeded = run(&stock_tsc(), &["-b"], &directory);
+    assert_eq!(seeded.code, 0, "{}", seeded.stdout);
+    let run = tsover(&["-b", "--listEmittedFiles"], &directory);
+    assert_ne!(run.code, 0, "{}", run.stdout);
+    assert!(
+        run.stdout.contains("a.ts(1,36): error TS2322"),
+        "{}",
+        run.stdout
+    );
+}
+
+/// tsover's flag in a response file does not let the file's first word
+/// become the command line's first.
+#[test]
+fn a_response_file_with_tsovers_flag_stays_one() {
+    for (name, source) in [
+        ("frontdoor-response-plain", PLAIN_SUM),
+        ("frontdoor-response-scoped", SCOPED_SUM),
+    ] {
+        let directory = project(
+            name,
+            &[
+                ("tsconfig.json", &options_with(r#", "incremental": true"#)),
+                ("a.ts", source),
+            ],
+        );
+        expect_code(&tsover(&["-b"], &directory), 0);
+        for words in [
+            "-b --clean --rewriteOperators false",
+            "-b --clean --rewriteOperators",
+        ] {
+            fs::write(directory.join("args"), words).unwrap();
+            let run = tsover(&["@args"], &directory);
+            expect_code(&run, 1);
+            assert!(run.stdout.contains("TS5093"), "{}", run.stdout);
+            assert!(directory.join("out/a.js").is_file(), "{name}: {words}");
+            assert!(directory.join("out/tsconfig.tsbuildinfo").is_file());
+        }
+    }
+}
+
+/// Two configs in different directories with one output directory: the
+/// one built last decides what the outputs are, and the other's build info
+/// does not call them its own.
+#[test]
+fn outputs_written_under_another_config_are_rebuilt() {
+    let config = |name: &str| {
+        format!(
+            r#"{{ "compilerOptions": {{ "target": "ES2022", "module": "esnext", "lib": ["ES2022"], "types": [], "skipLibCheck": true, "incremental": true, "rootDir": "..", "outDir": "../out", "tsBuildInfoFile": "../out/{name}.tsbuildinfo" }}, "include": ["../*.ts"] }}"#
+        )
+    };
+    let directory = project(
+        "frontdoor-two-configs",
+        &[
+            ("a.ts", SCOPED_SUM),
+            ("x/tsconfig.json", &config("x")),
+            ("y/tsconfig.json", &config("y")),
+        ],
+    );
+    let output = directory.join("out/a.js");
+    expect_code(&tsover(&["-b", "y", "--rewriteOperators"], &directory), 0);
+    assert!(read(&output).contains("__tsover_add"));
+    expect_code(&tsover(&["-b", "x", "--force"], &directory), 0);
+    assert!(!read(&output).contains("__tsover_add"));
+    expect_code(&tsover(&["-b", "y", "--rewriteOperators"], &directory), 0);
+    assert!(read(&output).contains("__tsover_add"), "{}", read(&output));
+}
+
+/// An option without its value takes nothing tsover adds for one: the
+/// stock compiler's own error comes through, and nothing is written.
+#[test]
+fn a_missing_option_value_is_the_stock_compilers_error() {
+    for option in ["--outDir", "--tsBuildInfoFile", "--declarationDir"] {
+        let name = format!("frontdoor-missing-{}", option.trim_start_matches('-'));
+        let directory = project(
+            &name,
+            &[
+                (
+                    "tsconfig.json",
+                    &options_with(r#", "incremental": true, "declaration": true"#),
+                ),
+                ("a.ts", PLAIN_SUM),
+            ],
+        );
+        let stock = run(&stock_tsc(), &["-p", ".", option], &directory);
+        let run = tsover(&["-p", ".", option], &directory);
+        assert_eq!(
+            (run.code, &run.stdout),
+            (stock.code, &stock.stdout),
+            "{option}"
+        );
+        assert!(run.stdout.contains("TS6044"), "{}", run.stdout);
+        assert!(!directory.join("--listFiles").exists());
+        assert!(!directory.join("out").exists(), "{option}");
+    }
+}
+
+/// A refused option leaves everything as it was, and writes no trace.
+#[test]
+fn a_refused_trace_changes_nothing() {
+    let directory = transition("frontdoor-refused-trace", "");
+    expect_code(&tsover(&["-p", "."], &directory), 0);
+    let before = tree(&directory.join("out"));
+    let build_info = read(&directory.join("out/tsconfig.tsbuildinfo"));
+    fs::write(directory.join("a.ts"), A).unwrap();
+    let profile = directory.join("profile");
+    let run = tsover(
+        &["-p", ".", "--generateTrace", profile.to_str().unwrap()],
+        &directory,
+    );
+    expect_code(&run, 1);
+    assert!(run.stderr.contains("--generateTrace"), "{}", run.stderr);
+    assert!(!profile.exists());
+    assert_eq!(tree(&directory.join("out")), before);
+    assert_eq!(
+        read(&directory.join("out/tsconfig.tsbuildinfo")),
+        build_info
+    );
+}
+
+/// Listings a config or a response file asks for are printed for a
+/// program that does not need tsover, as the stock compiler prints them.
+#[test]
+fn configured_listings_come_through() {
+    for (name, extra, args) in [
+        (
+            "frontdoor-listed-config-p",
+            r#", "listEmittedFiles": true, "listFiles": true"#,
+            &["-p", "."][..],
+        ),
+        (
+            "frontdoor-listed-config-b",
+            r#", "listEmittedFiles": true, "listFiles": true"#,
+            &["-b"],
+        ),
+        ("frontdoor-listed-response-p", "", &["-p", ".", "@options"]),
+        ("frontdoor-listed-response-b", "", &["-b", "@options"]),
+    ] {
+        let files = [
+            ("tsconfig.json", options_with(extra)),
+            ("a.ts", PLAIN_SUM.to_string()),
+            ("options", "--listEmittedFiles --listFiles".to_string()),
+        ];
+        let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (*a, b.as_str())).collect();
+        let directory = project(name, &files);
+        let run = tsover(args, &directory);
+        expect_code(&run, 0);
+        assert!(run.stdout.contains("TSFILE: "), "{name}: {}", run.stdout);
+        assert!(run.stdout.contains("/a.ts"), "{name}: {}", run.stdout);
+    }
+}
+
+/// On Unix the stock compiler takes tsover's place: stopping tsover stops
+/// it, and nothing is written once tsover is gone.
+#[cfg(unix)]
+#[test]
+fn stopping_tsover_stops_the_stock_compiler() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let mut files = vec![("tsconfig.json".to_string(), options_with(""))];
+    for index in 0..800 {
+        let text: String = (0..340)
+            .map(|line| format!("export const f{line} = {line};\n"))
+            .collect();
+        files.push((format!("f{index}.ts"), text));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let directory = project("frontdoor-stopped", &files);
+    // Once, so that the program is known not to need tsover.
+    expect_code(&tsover(&["-p", "."], &directory), 0);
+    fs::remove_dir_all(directory.join("out")).unwrap();
+    let mut child = Command::new(BINARY)
+        .args(["tsc", "-p", "."])
+        .current_dir(&directory)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stock = stock_tsc();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let command = Command::new("ps")
+            .args(["-o", "comm=", "-p", &child.id().to_string()])
+            .output()
+            .unwrap();
+        let command = String::from_utf8_lossy(&command.stdout).trim().to_string();
+        let is_stock = !command.is_empty()
+            && stock.ends_with(Path::new(&command).file_name().unwrap_or_default());
+        if is_stock || !child_processes(child.id()).is_empty() || Instant::now() > deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(10));
+    kill_process(child.id());
+    child.wait().unwrap();
+    let count = || {
+        fs::read_dir(directory.join("out"))
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    };
+    let at_exit = count();
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(count(), at_exit, "outputs written after tsover was stopped");
+}
+
+/// An output that is a link stays one, and what it links to gets the
+/// outputs, as the stock compiler writes them.
+#[cfg(unix)]
+#[test]
+fn linked_outputs_stay_links() {
+    let directory = transition("frontdoor-linked", r#", "noEmitOnError": true"#);
+    fs::create_dir_all(directory.join("out")).unwrap();
+    std::os::unix::fs::symlink("../last.js", directory.join("out/a.js")).unwrap();
+    expect_code(&tsover(&["-p", "."], &directory), 0);
+    for (source, expected) in [(B, "x = 42"), (A, "a + 1")] {
+        fs::write(directory.join("a.ts"), source).unwrap();
+        tsover(&["-p", "."], &directory);
+        let link = fs::symlink_metadata(directory.join("out/a.js")).unwrap();
+        assert!(link.file_type().is_symlink());
+        let text = read(&directory.join("last.js"));
+        assert!(text.contains(expected), "{text}");
+    }
+}
