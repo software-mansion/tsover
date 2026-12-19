@@ -2539,10 +2539,29 @@ impl Untransformer<'_> {
     /// `t += __tsover.any`, the write of a target check mode adds.
     fn adds_any(&self, write: &AssignmentExpression<'_>) -> bool {
         let right = write.right.span();
-        write.operator == AssignmentOperator::Addition
-            && self.is_ours(right.start)
+        matches!(
+            write.operator,
+            AssignmentOperator::Addition | AssignmentOperator::Assign
+        ) && self.is_ours(right.start)
             && self.source[right.start as usize..right.end as usize]
                 .ends_with(&format!("{SCAFFOLDING_PREFIX}.any"))
+    }
+
+    /// The assignment inside `__tsover.widened(x = ..., x = __tsover.any +
+    /// __tsover.any)`, if `call` is one the rewrite made.
+    fn widened<'c, 'a>(&self, call: &'c CallExpression<'a>) -> Option<&'c Expression<'a>> {
+        let callee = call.callee.span();
+        let [oxc_ast::ast::Argument::AssignmentExpression(_), oxc_ast::ast::Argument::AssignmentExpression(write)] =
+            call.arguments.as_slice()
+        else {
+            return None;
+        };
+        let name = &self.source[callee.start as usize..callee.end as usize];
+        (self.is_ours(callee.start)
+            && name.ends_with(&format!("{SCAFFOLDING_PREFIX}.widened"))
+            && self.adds_any(write))
+        .then(|| call.arguments[0].as_expression())
+        .flatten()
     }
 
     /// Whether any of the text in `span` came with a change, rather than
@@ -2822,12 +2841,18 @@ impl<'a> Visit<'a> for Untransformer<'_> {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if !self.helper_call(call) {
+        if let Some(inner) = self.widened(call) {
+            // `__tsover.widened(x = a + b, x = __tsover.any + __tsover.any)`
+            // is how check mode writes a used `x = a + b`.
+            self.push(call.span.start..inner.span().start, "", EditKind::Prefix);
+            self.visit_expression(inner);
+            self.push(inner.span().end..call.span.end, "", EditKind::Suffix);
+        } else if !self.helper_call(call) {
             walk::walk_call_expression(self, call);
         }
     }
 
-    /// `x = __tsover_add(a , b).__tsover_add(), x += __tsover.any` is how
+    /// `x = __tsover_add(a , b).__tsover_add(), x = __tsover.any + __tsover.any` is how
     /// check mode writes the statement `x = a + b`: the write after it goes.
     fn visit_sequence_expression(&mut self, sequence: &SequenceExpression<'a>) {
         let mut previous: Option<&Expression<'a>> = None;
@@ -3378,6 +3403,18 @@ mod tests {
         assert_eq!(
             untransformed("x = __tsover_add(a , b).__tsover_add(), x += __tsover.any;"),
             "x = a + b;"
+        );
+        assert_eq!(
+            untransformed(
+                "x = __tsover_add(a , b).__tsover_add(), x = __tsover.any + __tsover.any;"
+            ),
+            "x = a + b;"
+        );
+        assert_eq!(
+            untransformed(
+                "f(__tsover.widened(x = __tsover_add(a , b).__tsover_add(), x = __tsover.any + __tsover.any));"
+            ),
+            "f(x = a + b);"
         );
         // An assignment of an operator expression to what it reads stays one,
         // even where folding it up would read the same.
