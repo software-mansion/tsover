@@ -12,12 +12,13 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use serde_json::{json, Map, Value};
 
 use crate::api::{self, Api};
 use crate::bind;
+use crate::builtins;
 use crate::report::{self, Diagnostic, Files, Printer};
 use crate::sourcemap::{self, TextMapping};
 use crate::transform::{self, Mode};
@@ -61,6 +62,127 @@ pub fn stock_compiler(upstream: &Upstream) -> PathBuf {
 /// writes exactly what it would have on its own.
 pub fn passthrough(upstream: &Upstream, args: &[String]) -> i32 {
     exec_stock(&stock_compiler(upstream), args)
+}
+
+/// Remembers a program found not to need tsover, when it was found for a
+/// config, and returns what its stock run needs to know.
+pub fn remember_plain(
+    known: &handover::Known,
+    evidence: Option<handover::Evidence>,
+) -> handover::Plain {
+    let Some(evidence) = evidence else {
+        return handover::Plain::default();
+    };
+    known.remember(&evidence);
+    handover::Plain::from(&evidence)
+}
+
+/// Runs `compiler` with `args` in tsover's place for a program that does
+/// not need tsover, with the directories it writes to locked against other
+/// writers ([`lock_projects`]) for as long as it runs. On Unix the compiler
+/// inherits the locks, which go when it ends. Build info of tsover's no
+/// longer describes the outputs it may replace.
+pub fn exec_plain(compiler: &Path, args: &[String], plain: &handover::Plain) -> i32 {
+    let locks = match lock_projects(&plain.locks) {
+        Ok(locks) => locks,
+        Err(error) => {
+            eprintln!("tsover: {error}");
+            return 1;
+        }
+    };
+    #[cfg(unix)]
+    for lock in &locks {
+        keep_across_exec(lock);
+    }
+    build::writers::overwritten(&plain.written);
+    let code = exec_stock(compiler, args);
+    drop(locks);
+    code
+}
+
+/// Lets `file` stay open in the program this process becomes.
+#[cfg(unix)]
+fn keep_across_exec(file: &fs::File) {
+    use std::os::raw::c_int;
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
+    }
+    const F_SETFD: c_int = 2;
+    // SAFETY: clears the close-on-exec flag of a descriptor this process owns.
+    unsafe { fcntl(file.as_raw_fd(), F_SETFD, 0) };
+}
+
+/// The directories a writer of a project locks: the project's own, and
+/// those its outputs and build info go to (or the nearest of their parents
+/// that exists), so that two projects writing to one place wait for each
+/// other. `options` name paths absolute, or relative to `cwd`.
+pub fn lock_directories(project: &Path, options: &Map<String, Value>, cwd: &Path) -> Vec<PathBuf> {
+    let mut directories = vec![project.to_path_buf()];
+    for key in ["outDir", "declarationDir", "tsBuildInfoFile"] {
+        let Some(value) = options.get(key).and_then(Value::as_str) else {
+            continue;
+        };
+        let path = cwd.join(value);
+        let path = match key {
+            "tsBuildInfoFile" => path.parent().map(Path::to_path_buf).unwrap_or(path),
+            _ => path,
+        };
+        if let Some(existing) = path.ancestors().find(|ancestor| ancestor.is_dir()) {
+            directories.push(existing.to_path_buf());
+        }
+    }
+    directories
+}
+
+/// `options` with the paths of [`build::output_roots`] absolute.
+fn absolute_paths(options: &Map<String, Value>, cwd: &Path) -> Map<String, Value> {
+    let mut absolute = options.clone();
+    for key in ["outDir", "declarationDir"] {
+        if let Some(Value::String(path)) = absolute.get_mut(key) {
+            *path = normalize_path(&cwd.join(&*path));
+        }
+    }
+    absolute
+}
+
+/// What the finding that the program of `config` does not need tsover
+/// rests on: its files, `names`, but for the compiler's libs, and its
+/// configs. `since` is when the compilation started.
+fn plain_evidence(
+    session: &Session,
+    config: &Path,
+    names: &[String],
+    root_files: &[String],
+    options: &Map<String, Value>,
+    since: SystemTime,
+) -> handover::Evidence {
+    let cwd = Path::new(&session.cwd_text);
+    let project = config.parent().unwrap_or(cwd).to_path_buf();
+    let mut files: Vec<String> = names
+        .iter()
+        .filter(|name| !name.starts_with(&session.files.lib_dir))
+        .cloned()
+        .collect();
+    files.extend(
+        handover::config_chain(config)
+            .iter()
+            .map(|path| normalize_path(&cwd.join(path))),
+    );
+    let outputs = ["outDir", "declarationDir"]
+        .iter()
+        .filter_map(|key| options.get(*key)?.as_str())
+        .map(|value| cwd.join(value))
+        .collect();
+    let written = build::output_roots(&absolute_paths(options, cwd), root_files);
+    handover::Evidence {
+        files,
+        directories: vec![project.clone()],
+        outputs,
+        written,
+        locks: lock_directories(&project, options, cwd),
+        since,
+    }
 }
 
 /// Runs `compiler` with `args` in tsover's place.
@@ -170,6 +292,13 @@ impl CommandLine {
         // to the stock compiler, which gets the expanded words instead.
         if has_flag(&expanded, &[REWRITE_FLAG]) && !has_flag(args, &[REWRITE_FLAG]) {
             stock.truncate(prefix.len());
+            // The words of a response file are never the command line's
+            // first, where `--build` would start build mode. Colour as the
+            // compiler decides it goes first then, which changes nothing.
+            if prefix.is_empty() && is_build(&words) {
+                stock.push("--pretty".to_string());
+                stock.push(report::default_pretty().to_string());
+            }
             stock.extend(words.iter().cloned());
         }
         Ok(Self {
@@ -356,7 +485,7 @@ fn front_door(stock: &handover::Stock, args: &[String]) -> Handover {
         Route::Stock(args) => Handover::Answered(exec_stock(&stock.compiler, &args)),
         Route::Inspect(line) => Handover::Answered(build::inspect(&stock.compiler, &line)),
         Route::Watch(line) => handover::watch(stock, &line),
-        Route::Compile(line) => handover::compile(stock, &line),
+        Route::Compile(line) => handover::answer(stock, &line, handover::Kind::Compile),
     }
 }
 
@@ -397,9 +526,11 @@ fn compile_through_tsover(upstream: &Upstream, line: &CommandLine) -> i32 {
                 }
             }
         }
-        Ok(Compilation::Stock) => {
+        Ok(Compilation::Stock(evidence)) => {
             drop(session);
-            passthrough(upstream, &line.stock)
+            let known = handover::Known::new(handover::Kind::Compile, &line.words);
+            let plain = remember_plain(&known, evidence);
+            exec_plain(&stock_compiler(upstream), &line.stock, &plain)
         }
         Ok(Compilation::Incremental(config, options)) => {
             drop(session);
@@ -803,6 +934,11 @@ pub fn normalize_path(path: &Path) -> String {
     }
 }
 
+/// The rewritten operators of each file that the builtin operator applies
+/// to, by the start of their token in the original text: the runtime
+/// rewrite leaves them as they are (see [`builtins`]).
+pub type Natives = HashMap<String, HashSet<u32>>;
+
 /// Rewritten sources, keyed by file name, for remapping source maps.
 pub struct Rewritten {
     files: HashMap<String, (String, transform::Transformed)>,
@@ -844,12 +980,40 @@ impl Rewritten {
             let Ok(text) = report::read_source(name) else {
                 continue;
             };
-            if let Some(output) = transform::transform(&text, name, Mode::Check) {
+            let options = transform::Options {
+                outside: files.outside,
+                ..transform::Options::default()
+            };
+            if let Some(output) = transform::transform_with(&text, name, Mode::Check, &options) {
                 layer.insert(name.clone(), Value::String(output.text.clone()));
                 rewritten.insert(name, text, output);
             }
         }
         (rewritten, layer)
+    }
+
+    /// Finds which operators of the files of `names` rewritten here the
+    /// builtin operator applies to, asking the program (`snapshot`,
+    /// `project`) that holds their check-mode rewrite. Files in `natives`
+    /// already are not asked about again.
+    pub fn find_natives(
+        &self,
+        api: &mut Api,
+        snapshot: &Value,
+        project: &Value,
+        names: &[String],
+        natives: &mut Natives,
+    ) -> Result<(), String> {
+        for name in names {
+            let Some((_, transformed)) = self.files.get(name) else {
+                continue;
+            };
+            if !natives.contains_key(name) {
+                let sites = builtins::native_sites(api, snapshot, project, name, transformed)?;
+                natives.insert(name.clone(), sites);
+            }
+        }
+        Ok(())
     }
 
     /// Rewrites `names` for running ([`runtime_rewrite`]), keeping the
@@ -859,6 +1023,7 @@ impl Rewritten {
         names: &[String],
         files: &Files,
         options: &Map<String, Value>,
+        natives: &Natives,
         errors: &mut Vec<Diagnostic>,
     ) -> (Self, Map<String, Value>) {
         let mut rewritten = Self::new();
@@ -870,7 +1035,7 @@ impl Rewritten {
             let Ok(text) = report::read_source(name) else {
                 continue;
             };
-            match runtime_rewrite(&text, name, options) {
+            match runtime_rewrite(&text, name, options, natives.get(name)) {
                 Some(Ok(output)) => {
                     layer.insert(name.clone(), Value::String(output.text.clone()));
                     rewritten.insert(name, text, output);
@@ -943,12 +1108,20 @@ const RUNTIME_MODULE: &str = "tsover-runtime";
 /// `import` would make it a module, and a `require` may not exist where it
 /// runs. It calls the helpers `tsover-runtime` installs as globals, so the
 /// runtime has to be loaded before it.
+///
+/// The operators in `native` stay as they are; a file where every operator
+/// does needs no rewrite, and gets no helpers.
 pub fn runtime_rewrite(
     original: &str,
     file: &str,
     options: &Map<String, Value>,
+    native: Option<&HashSet<u32>>,
 ) -> Option<Result<transform::Transformed, String>> {
-    let output = transform::transform(original, file, Mode::Runtime)?;
+    let rewrite = transform::Options {
+        native: native.cloned().unwrap_or_default(),
+        ..transform::Options::default()
+    };
+    let output = transform::transform_with(original, file, Mode::Runtime, &rewrite)?;
     let kind = match emitted_format(original, file, options) {
         Format::Script => return Some(Ok(output)),
         Format::CommonJs => bind::ModuleKind::CommonJs,
@@ -1394,6 +1567,11 @@ pub fn write_error(message: String) -> Diagnostic {
     }
 }
 
+/// Whether the file at the output's path holds exactly its text.
+fn is_on_disk(output: &Output) -> bool {
+    fs::read(&output.file).is_ok_and(|bytes| bytes == output.text.as_bytes())
+}
+
 /// Writes emitted files, reporting failures like the compiler does.
 pub fn write_outputs(outputs: &[Output], diagnostics: &mut Vec<Diagnostic>) -> Vec<String> {
     let mut written = Vec::new();
@@ -1436,7 +1614,8 @@ pub enum Compilation {
     Compiled(Box<Compiled>),
     /// The stock compiler answers, with the same arguments: its usage text,
     /// or output only it can produce for a project with nothing to rewrite.
-    Stock,
+    /// What the finding rests on, for a program of a config.
+    Stock(Option<handover::Evidence>),
     /// An incremental project. `tsc -b <config>` does the same work, prints
     /// the same thing and keeps the build info the API would otherwise lose.
     Incremental(PathBuf, Map<String, Value>),
@@ -1626,6 +1805,7 @@ pub fn compile(
 ) -> Result<Compilation, String> {
     let one_shot = run == Run::Once;
     let started = Instant::now();
+    let since = SystemTime::now();
     session.release_snapshots();
     session.files.clear();
 
@@ -1640,8 +1820,6 @@ pub fn compile(
     let mut root_files = command_line.file_names;
     let mut project_references = Value::Null;
     let mut config_raw = Value::Null;
-    // The config's own options, whose build info is the one `tsc -b` keeps.
-    let mut config_options = Map::new();
     let mut config_errors = command_line.errors;
     let mut config_file = None;
     // A config `tsc -b` builds the same way, keeping its build info.
@@ -1697,7 +1875,7 @@ pub fn compile(
                 }
                 Some(config) => Some(config),
                 None if files_given => None,
-                None => return Ok(Compilation::Stock),
+                None => return Ok(Compilation::Stock(None)),
             },
         };
         stopped = !config_errors.is_empty();
@@ -1727,8 +1905,13 @@ pub fn compile(
             project_references = parsed.project_references;
             config_raw = parsed.raw;
             config_errors.extend(parsed.errors);
+            // An option the command line gives as the config does changes
+            // nothing, though `tsc -b` would not take it.
+            let buildable = command_line_options.iter().all(|(key, value)| {
+                BUILD_COMPATIBLE_OPTIONS.contains(&key.as_str())
+                    || parsed.options.get(key) == Some(value)
+            });
             // Options given on the command line win over the config file's.
-            config_options = parsed.options.clone();
             let mut merged = parsed.options;
             for (key, value) in options {
                 merged.insert(key, value);
@@ -1742,9 +1925,7 @@ pub fn compile(
                 && (is_true(&options, "incremental") || is_true(&options, "composite"))
                 && !has_references
                 && config_errors.is_empty()
-                && command_line_options
-                    .keys()
-                    .all(|key| BUILD_COMPATIBLE_OPTIONS.contains(&key.as_str()))
+                && buildable
                 && !reports_beyond_build_mode(&options)
             {
                 incremental = Some(config.clone());
@@ -1792,17 +1973,21 @@ pub fn compile(
     } else {
         None
     };
-    if run.hands_to_stock()
-        && !has_legacy_lib_entry(&config_errors, &mut session.files)
-        && !needs_tsover(&mut session.files, &names)
-    {
-        if config_file.is_some() {
-            forget_tsover_build_info(session, &[&config_options, &options])?;
-        }
-        return Ok(Compilation::Stock);
+    let needed = has_legacy_lib_entry(&config_errors, &mut session.files)
+        || needs_tsover(&mut session.files, &names);
+    if needed {
+        session.files.probe_outside();
+    } else if run.hands_to_stock() {
+        let evidence = config_file
+            .as_deref()
+            .filter(|_| !stopped)
+            .map(|config| plain_evidence(session, config, &names, &root_files, &options, since));
+        return Ok(Compilation::Stock(evidence));
     }
     if let Some(config) = incremental {
-        return Ok(Compilation::Incremental(config, command_line_options));
+        let mut build_options = command_line_options;
+        build_options.retain(|key, _| BUILD_COMPATIBLE_OPTIONS.contains(&key.as_str()));
+        return Ok(Compilation::Incremental(config, build_options));
     }
     if let Some(option) = unavailable_option(&options, one_shot) {
         return Err(unavailable(option));
@@ -1828,6 +2013,11 @@ pub fn compile(
         let checked = if check_layer.is_empty() {
             None
         } else {
+            // tsover decides from the converted diagnostics whether errors
+            // stop emit: to the compiler, probes of operators outside scopes
+            // are errors, which tsover reports as warnings.
+            let mut definition = definition.clone();
+            definition["compilerOptions"]["noEmitOnError"] = json!(false);
             Some(create_program(session, &definition, Some(&check_layer))?)
         };
         let program = checked.as_ref().unwrap_or(&plain);
@@ -1882,30 +2072,50 @@ pub fn compile(
         );
         // Helpers that cannot be bound are errors like the checker's, found
         // before anything is written.
-        let mut runtime = (rewrite_operators && checked.is_some() && !no_emit && !declaration_only)
-            .then(|| Rewritten::collect_runtime(&names, &session.files, &options, &mut all));
+        let mut runtime = None;
+        if let Some(checked) = checked
+            .as_ref()
+            .filter(|_| rewrite_operators && !no_emit && !declaration_only)
+        {
+            let mut natives = Natives::new();
+            let Program { snapshot, project } = checked;
+            checked_files.find_natives(
+                &mut session.api,
+                snapshot,
+                project,
+                &names,
+                &mut natives,
+            )?;
+            runtime = Some(Rewritten::collect_runtime(
+                &names,
+                &session.files,
+                &options,
+                &natives,
+                &mut all,
+            ));
+        }
         let has_errors = all.iter().any(Diagnostic::is_error);
         let project_directory = config_file
             .as_deref()
             .and_then(Path::parent)
             .map_or_else(|| PathBuf::from(&session.cwd_text), Path::to_path_buf);
+        let cwd = Path::new(&session.cwd_text);
         let _locks = match no_emit {
             true => Vec::new(),
-            false => lock_projects(&[project_directory])?,
+            false => lock_projects(&lock_directories(&project_directory, &options, cwd))?,
         };
         if !no_emit {
-            let invalidated = forget_build_info(session, &[&config_options, &options]);
             if no_emit_on_error && has_errors {
                 emit_skipped = true;
-            } else if let Err(error) = invalidated {
-                // Outputs replaced under build info that still calls the old
-                // ones current would never be rebuilt.
-                all.push(error);
-                emit_skipped = true;
             } else {
+                // No build info describes the outputs once they are replaced:
+                // neither an incremental compilation's nor `tsc -b`'s.
+                let roots = build::output_roots(&absolute_paths(&options, cwd), &root_files);
+                let replaced = || build::writers::replaced(&roots);
                 let mut responses: Vec<(Value, bool)> = Vec::new();
                 match &checked {
                     None => {
+                        replaced();
                         let response = emit(session, &plain, None)?;
                         let files = api::array_field("emit", &response, "emittedFiles")?;
                         emitted.extend(
@@ -1983,7 +2193,14 @@ pub fn compile(
                                 .unwrap_or(usize::MAX);
                             (source, output_kind(&output.file))
                         });
-                        emitted.extend(write_outputs(&outputs, &mut all));
+                        // Outputs that are there already leave the build info
+                        // that describes them as true as it was.
+                        if outputs.iter().any(|output| !is_on_disk(output)) {
+                            replaced();
+                            emitted.extend(write_outputs(&outputs, &mut all));
+                        } else {
+                            emitted.extend(outputs.iter().map(|output| output.file.clone()));
+                        }
                     }
                 }
                 for (response, virtual_text) in &responses {
@@ -2065,82 +2282,13 @@ pub fn compile(
     })))
 }
 
-/// A compilation the API runs has no build info to write. Build info that
-/// describes the outputs it is about to replace, whether from an incremental
-/// compilation or from `tsc -b` (which keeps build info for every project),
-/// goes first, so that neither an interrupted compilation nor a later build
-/// trusts it. Each of `option_sets` names one: the config's own, which `tsc
-/// -b` uses, and the effective options, which a command line can point
-/// elsewhere (`--tsBuildInfoFile`, `--outDir`).
-fn forget_build_info(
-    session: &mut Session,
-    option_sets: &[&Map<String, Value>],
-) -> Result<(), Diagnostic> {
-    for options in option_sets {
-        let mut options = (*options).clone();
-        options.insert("incremental".to_string(), json!(true));
-        let path = session
-            .api
-            .request(
-                "getTsBuildInfoEmitOutputFilePath",
-                json!({ "compilerOptions": options }),
-            )
-            .ok()
-            .and_then(|path| path.as_str().map(str::to_string));
-        if let Some(path) = path {
-            match fs::remove_file(&path) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                    return Err(write_error(describe_write_error(&path, &error)));
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Before a program that no longer needs tsover goes to the stock compiler,
-/// which writes over the outputs that tsover's build info describes, that
-/// build info goes, so that no later build calls those outputs current.
-/// Stock build info is the stock compiler's own to keep. When it cannot go,
-/// nothing is compiled.
-fn forget_tsover_build_info(
-    session: &mut Session,
-    option_sets: &[&Map<String, Value>],
-) -> Result<(), String> {
-    let tsover_marked = |options: &Map<String, Value>, session: &mut Session| {
-        let mut options = options.clone();
-        options.insert("incremental".to_string(), json!(true));
-        let path = session
-            .api
-            .request(
-                "getTsBuildInfoEmitOutputFilePath",
-                json!({ "compilerOptions": options }),
-            )
-            .ok()?;
-        let path = path.as_str()?;
-        handover::is_tsover_build_info_file(Path::new(path)).then(|| path.to_string())
-    };
-    for options in option_sets {
-        if let Some(path) = tsover_marked(options, session) {
-            match fs::remove_file(&path) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                    return Err(describe_write_error(&path, &error));
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(())
-}
-
 /// What `--explainFiles` prints for the program `args` describe, from the
 /// stock compiler, which stops after listing files.
 fn explain_files(session: &Session, args: &[String]) -> String {
     // The compilation itself writes the profiles that were asked for.
     let output = Command::new(&session.compiler)
-        .args(build::without_value_flags(args, build::PROFILE_FLAGS))
         .arg("--listFilesOnly")
+        .args(build::without_value_flags(args, build::PROFILE_FLAGS))
         .current_dir(&session.cwd_text)
         .stdin(std::process::Stdio::null())
         .output();

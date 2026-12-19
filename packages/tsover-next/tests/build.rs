@@ -128,7 +128,7 @@ fn tsover_does_not_take_a_stock_build_for_its_own() {
     );
 }
 
-const DEFAULT_SOURCE: &str = "'use tsover';\nconst one = 1;\nexport const x = one + 2;\n";
+const DEFAULT_SOURCE: &str = "'use tsover';\nconst one: any = 1;\nexport const x = one + 2;\n";
 
 /// What `tsover tsc -p` emits for `a.ts` in a copy of `files`, without
 /// build mode.
@@ -888,11 +888,12 @@ fn set_mode(path: &std::path::Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
-/// Build info that cannot be removed stops a compilation before it replaces
-/// anything the build info calls current.
+/// Nothing is deleted to keep build info from calling replaced outputs
+/// current: a build that cannot write its build info fails as the stock
+/// compiler's does, and the next build rebuilds what it replaced.
 #[cfg(unix)]
 #[test]
-fn build_info_that_cannot_be_invalidated_stops_the_compilation() {
+fn build_info_that_cannot_be_written_is_built_again() {
     for (name, args) in [
         (
             "build-locked-build-info-compile",
@@ -915,6 +916,8 @@ fn build_info_that_cannot_be_invalidated_stops_the_compilation() {
         );
         assert_eq!(tsover(&["-b"], &directory).code, 0);
         let cache = directory.join("cache");
+        let meta = fs::read(cache.join("meta")).unwrap();
+        set_mode(&cache.join("meta"), 0o444);
         set_mode(&cache, 0o555);
         if !permissions_hold(&cache) {
             set_mode(&cache, 0o755);
@@ -922,16 +925,19 @@ fn build_info_that_cannot_be_invalidated_stops_the_compilation() {
         }
         let output = tsover(args, &directory);
         set_mode(&cache, 0o755);
+        set_mode(&cache.join("meta"), 0o644);
+        assert_eq!(fs::read(cache.join("meta")).unwrap(), meta, "{args:?}");
         assert_ne!(output.code, 0, "{args:?}: {}", output.stdout);
+        assert!(output.stdout.contains("TS5033"), "{}", output.stdout);
+        let output = tsover(&["-b", "--listEmittedFiles"], &directory);
+        assert_eq!(output.code, 0, "{args:?}: {}", output.stdout);
         assert!(
-            output.stdout.contains("TS5033"),
+            output.stdout.contains("out/a.js"),
             "{args:?}: {}",
             output.stdout
         );
         let text = fs::read_to_string(directory.join("out/a.js")).unwrap();
         assert!(text.contains("one + 2"), "{args:?}: {text}");
-        let output = tsover(&["-b", "--listEmittedFiles"], &directory);
-        assert_eq!((output.code, output.stdout.as_str()), (0, ""), "{args:?}");
     }
 }
 
@@ -1132,7 +1138,7 @@ fn status_queries_follow_absolute_paths_in_configs() {
 }
 
 /// Views of status queries that a process left behind go with the next
-/// query, and terminating a query leaves none.
+/// query, and terminating a query leaves none once their removal ends.
 #[cfg(unix)]
 #[test]
 fn status_views_never_stay_behind() {
@@ -1160,6 +1166,14 @@ fn status_views_never_stay_behind() {
             })
             .count()
     };
+    // A view goes in a process of its own after tsover exits.
+    let gone = || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while views() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        views()
+    };
     // Left by a process that is gone: its lock is free.
     let abandoned = temporary.join("tsover-view-1-0-0");
     fs::create_dir_all(abandoned.join("root/somewhere")).unwrap();
@@ -1179,14 +1193,14 @@ fn status_views_never_stay_behind() {
             .unwrap()
     };
     assert!(dry(&directory).wait().unwrap().success());
-    assert_eq!(views(), 0);
+    assert_eq!(gone(), 0);
 
     for delay in [100, 200, 300] {
         let mut child = dry(&directory);
         std::thread::sleep(std::time::Duration::from_millis(delay));
         run(Path::new("kill"), &[&child.id().to_string()], &directory);
         child.wait().unwrap();
-        assert_eq!(views(), 0, "terminated after {delay} ms");
+        assert_eq!(gone(), 0, "terminated after {delay} ms");
     }
 }
 
@@ -1294,7 +1308,7 @@ fn a_scope_found_only_by_compiling_is_never_reported_by_the_stock_compiler() {
 
 #[test]
 fn a_scope_added_to_a_plain_project_is_taken_over() {
-    let plain = "const one = 1;\nexport const x = one + 2;\n";
+    let plain = "const one: any = 1;\nexport const x = one + 2;\n";
     for (name, args) in [
         ("front-door-added-compile", &["-p", "."][..]),
         ("front-door-added-build", &["-b"]),
@@ -1361,7 +1375,7 @@ fn a_plain_program_handed_to_the_stock_compiler_invalidates_tsovers_build_info()
             "{name}: {javascript}"
         );
         let declarations = fs::read_to_string(directory.join("out/a.d.ts")).unwrap();
-        assert!(declarations.contains("number"), "{name}: {declarations}");
+        assert!(declarations.contains("x: any"), "{name}: {declarations}");
     }
 }
 
@@ -1371,7 +1385,7 @@ fn a_response_file_starting_with_build_is_not_build_mode() {
         ("tsconfig.json", options_with(r#", "incremental": true"#)),
         (
             "a.ts",
-            "const one = 1;\nexport const x = one + 2;\n".to_string(),
+            "const one: any = 1;\nexport const x = one + 2;\n".to_string(),
         ),
         ("args", "-b --clean\n".to_string()),
     ];
@@ -1431,7 +1445,7 @@ fn a_build_without_javascript_keeps_the_mode_of_the_javascript_there() {
 
 #[test]
 fn helpers_that_cannot_be_bound_are_errors_before_anything_is_written() {
-    let source = "'use tsover';\nexport const __tsover_add = 1;\nconst one = 1;\nexport const x = one + 2;\n";
+    let source = "'use tsover';\nexport const __tsover_add = 1;\nconst one: any = 1;\nexport const x = one + 2;\n";
     for (name, extra, args) in [
         (
             "binding-compile-no-emit-on-error",
@@ -1840,4 +1854,149 @@ fn status_queries_hold_wherever_the_temporary_directory_is() {
     }
     #[cfg(unix)]
     set_mode(&read_only, 0o755);
+}
+
+/// A build reports the warnings about operators outside scopes where the
+/// fork does, and in its order: by position within each file, though the
+/// compiler meets a probe before the operator it probes. A warm build
+/// reports them again.
+#[test]
+fn builds_get_the_forks_warnings_in_order() {
+    let directory = probed_project("build-probed", r#", "incremental": true"#);
+    for run in ["cold", "warm"] {
+        let output = tsover(&["-b", "--pretty", "false"], &directory);
+        assert_eq!(reported(&output.stdout), PROBED_REPORT, "{run}");
+        assert_eq!(output.code, 2, "{run}");
+    }
+}
+
+/// With `noEmitOnError`, a build whose only findings are warnings emits.
+#[test]
+fn a_build_with_only_warnings_emits() {
+    let directory = probed_project(
+        "build-probed-warnings",
+        r#", "declaration": true, "noEmitOnError": true"#,
+    );
+    let main = directory.join("main.ts");
+    let text = fs::read_to_string(&main).unwrap();
+    fs::write(&main, text.replace("c += a;\n", "")).unwrap();
+    let output = tsover(&["-b", "--pretty", "false"], &directory);
+    assert_eq!(output.code, 0, "{}", output.stdout);
+    for file in ["out/main.js", "out/main.d.ts", "out/vec.js", "out/vec.d.ts"] {
+        assert!(directory.join(file).is_file(), "{file}");
+    }
+}
+
+/// Errors stop the emit of their own project only, when one request builds
+/// every project; the outputs it had stay as they were.
+#[test]
+fn errors_stop_the_emit_of_their_own_project() {
+    let options = |name: &str| {
+        options_with(&format!(
+            r#", "composite": true, "noEmitOnError": true, "outDir": "../out/{name}""#
+        ))
+        .replace(r#""outDir": "out", "#, "")
+    };
+    let directory = project(
+        "build-stopped-by-errors",
+        &[
+            (
+                "tsconfig.json",
+                r#"{ "files": [], "references": [{ "path": "a" }, { "path": "b" }] }"#,
+            ),
+            ("a/tsconfig.json", &options("a")),
+            ("a/a.ts", DEFAULT_SOURCE),
+            ("b/tsconfig.json", &options("b")),
+            ("b/b.ts", DEFAULT_SOURCE),
+        ],
+    );
+    let output = tsover(&["-b", "--pretty", "false"], &directory);
+    assert_eq!((output.code, output.stdout.as_str()), (0, ""));
+
+    let broken = format!("{DEFAULT_SOURCE}export const y: string = 1;\n");
+    fs::write(directory.join("a/a.ts"), &broken).unwrap();
+    fs::write(directory.join("b/b.ts"), DEFAULT_SOURCE.replace("2", "3")).unwrap();
+    let output = tsover(&["-b", "--pretty", "false"], &directory);
+    assert_eq!(output.code, 1, "{}", output.stdout);
+    assert!(
+        output.stdout.contains("a.ts(4,14): error TS2322"),
+        "{}",
+        output.stdout
+    );
+    let a = fs::read_to_string(directory.join("out/a/a.js")).unwrap();
+    assert!(!a.contains("y ="), "{a}");
+    let b = fs::read_to_string(directory.join("out/b/b.js")).unwrap();
+    assert!(b.contains("one + 3"), "{b}");
+
+    // Still stopped: its build info did not call the error current.
+    let output = tsover(&["-b", "--pretty", "false"], &directory);
+    assert_eq!(output.code, 1, "{}", output.stdout);
+    fs::write(directory.join("a/a.ts"), DEFAULT_SOURCE.replace("2", "4")).unwrap();
+    let output = tsover(&["-b", "--pretty", "false"], &directory);
+    assert_eq!((output.code, output.stdout.as_str()), (0, ""));
+    let a = fs::read_to_string(directory.join("out/a/a.js")).unwrap();
+    assert!(a.contains("one + 4"), "{a}");
+}
+
+/// A compilation with options `tsc -b` does not take, whose outputs come
+/// out as they are on disk, writes nothing and leaves the build info that
+/// describes them current: the next build has nothing to do.
+#[test]
+fn a_compilation_that_changes_no_output_keeps_the_build() {
+    for (name, flag) in [
+        ("unchanged-unused", &["--noUnusedParameters"][..]),
+        ("unchanged-returns", &["--noImplicitReturns", "true"]),
+        ("unchanged-diagnostics", &["--diagnostics"]),
+    ] {
+        let directory = project(
+            name,
+            &[
+                (
+                    "tsconfig.json",
+                    &options_with(r#", "incremental": true, "declaration": true"#),
+                ),
+                ("a.ts", DEFAULT_SOURCE),
+            ],
+        );
+        assert_eq!(tsover(&["-b"], &directory).code, 0, "{name}");
+        let javascript = directory.join("out/a.js");
+        let modified = fs::metadata(&javascript).unwrap().modified().unwrap();
+        let output = tsover(&[&["-p", "."], flag].concat(), &directory);
+        assert_eq!(output.code, 0, "{name}: {}", output.stdout);
+        assert_eq!(
+            fs::metadata(&javascript).unwrap().modified().unwrap(),
+            modified,
+            "{name}"
+        );
+        let output = tsover(&["-b", "--listEmittedFiles"], &directory);
+        assert_eq!((output.code, output.stdout.as_str()), (0, ""), "{name}");
+    }
+}
+
+/// Options `tsc -b` does not take, given as the config gives them, leave an
+/// incremental project to its build info: an up-to-date one emits nothing,
+/// as with the stock compiler.
+#[test]
+fn options_that_repeat_the_config_keep_a_compilation_incremental() {
+    let directory = project(
+        "repeated-options",
+        &[
+            ("tsconfig.json", &options_with(r#", "incremental": true"#)),
+            ("a.ts", DEFAULT_SOURCE),
+        ],
+    );
+    assert_eq!(tsover(&["-b"], &directory).code, 0);
+    for flags in [&["--strict"][..], &["--target", "es2022", "--skipLibCheck"]] {
+        let output = tsover(
+            &[&["-p", ".", "--listEmittedFiles"], flags].concat(),
+            &directory,
+        );
+        assert_eq!((output.code, output.stdout.as_str()), (0, ""), "{flags:?}");
+    }
+    // Another value is no repeat.
+    let output = tsover(
+        &["-p", ".", "--listEmittedFiles", "--target", "es2020"],
+        &directory,
+    );
+    assert!(output.stdout.contains("TSFILE"), "{}", output.stdout);
 }

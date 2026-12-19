@@ -797,3 +797,60 @@ pub fn same_as_stock_with_build_info(fixture_name: &str, args: &[&str]) -> Run {
     }
     run
 }
+
+/// A project with one scope and operators outside it on a type with an
+/// overload: one beside an error, others that only get a warning, and
+/// some suppressed (see [`PROBED_REPORT`]).
+pub fn probed_project(name: &str, extra_options: &str) -> PathBuf {
+    project(
+        name,
+        &[
+            ("tsconfig.json", &options_with(extra_options)),
+            (
+                "vec.ts",
+                "import { Operator } from 'tsover-runtime';\n\
+                 export class V {\n  \
+                   constructor(public x: number) {}\n  \
+                   [Operator.plus](lhs: V, rhs: V): V {\n    \
+                     return new V(lhs.x + rhs.x);\n  \
+                   }\n\
+                 }\n",
+            ),
+            (
+                "main.ts",
+                "import { V } from './vec';\n\
+                 const a = new V(1);\n\
+                 export function inside() {\n  \
+                   'use tsover';\n  \
+                   return a + a;\n\
+                 }\n\
+                 export const s = a + 'x';\n\
+                 // @ts-ignore\n\
+                 export const ignored = a + 'x';\n\
+                 // @ts-expect-error\n\
+                 export const expected = a + 'x';\n\
+                 export let c = a;\n\
+                 c += a;\n",
+            ),
+        ],
+    )
+}
+
+/// What the fork reports for [`probed_project`], by location, category and
+/// code, in its order.
+pub const PROBED_REPORT: [&str; 3] = [
+    "main.ts(7,20): warning TS95198",
+    "main.ts(13,1): error TS2365",
+    "main.ts(13,3): warning TS95198",
+];
+
+/// The location, category and code of each diagnostic line.
+pub fn reported(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter(|line| !line.starts_with(' '))
+        .filter_map(|line| {
+            Some(line.split_once(": ")?.0.to_string() + ": " + line.split(": ").nth(1)?)
+        })
+        .collect()
+}

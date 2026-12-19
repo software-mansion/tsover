@@ -12,10 +12,11 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget,
     AwaitExpression, BinaryExpression, BindingPattern, CallExpression, ChainElement, Directive,
-    Expression, ExpressionStatement, ForStatement, ForStatementInit, Function, IdentifierReference,
-    LogicalExpression, MemberExpression, Program, SequenceExpression, Statement, TSEnumDeclaration,
-    TSEnumMember, TSEnumMemberName, TSType, UnaryExpression, UpdateExpression, VariableDeclaration,
-    VariableDeclarationKind, VariableDeclarator, YieldExpression,
+    Expression, ExpressionStatement, ForStatement, ForStatementInit, FormalParameter, Function,
+    IdentifierReference, LogicalExpression, MemberExpression, Program, SequenceExpression,
+    Statement, TSEnumDeclaration, TSEnumMember, TSEnumMemberName, TSType, UnaryExpression,
+    UpdateExpression, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
+    YieldExpression,
 };
 use oxc_ast::AstKind;
 use oxc_ast_visit::{walk, Visit};
@@ -136,7 +137,9 @@ pub struct Rewrite {
     /// Where the copy of a compound assignment's target that reads it in
     /// check mode ended up in the virtual text. It is the source text of the
     /// target, from the start of the expression, with line breaks and
-    /// comments blanked out.
+    /// comments blanked out, unless the target holds an operator, which the
+    /// copy has as rewritten, or in JavaScript has a JSDoc cast in front,
+    /// which the copy starts with. It then differs in length.
     pub read: Option<Range<u32>>,
     /// Where the copy of a compound assignment's target that the value is
     /// assigned to in a function that never runs, `t = __tsover_w`, ended up.
@@ -225,12 +228,29 @@ impl Transformed {
             } else {
                 site.left.start
             };
-            let copied = |start: u32, copy: Range<u32>| Copied {
-                original: start..start + (copy.end - copy.start),
-                copy,
+            // A copy in JavaScript may start with the JSDoc cast in front of
+            // what it copies, which is not part of that. A copy that holds
+            // an operator has it rewritten, and is not the text it copies.
+            let copied = |start: u32, copy: Range<u32>| -> Option<Copied> {
+                let text = self.text.get(copy.start as usize..copy.end as usize)?;
+                if text.contains(SCAFFOLDING_PREFIX) {
+                    return None;
+                }
+                let skipped = match text.strip_prefix("/**").and_then(|rest| rest.find("*/")) {
+                    Some(end) => {
+                        let rest = &text[3 + end + 2..];
+                        text.len() - rest.trim_start().len()
+                    }
+                    None => 0,
+                };
+                let copy = copy.start + skipped as u32..copy.end;
+                Some(Copied {
+                    original: start..start + (copy.end - copy.start),
+                    copy,
+                })
             };
             for copy in [&rewrite.read, &rewrite.check].into_iter().flatten() {
-                copies.push(copied(left, copy.clone()));
+                copies.extend(copied(left, copy.clone()));
             }
             for (start, view) in [left, site.right.start].into_iter().zip(&rewrite.views) {
                 let Some(view) = view else { continue };
@@ -243,7 +263,7 @@ impl Transformed {
                     // `a satisfies unknown`
                     _ => view.start..view.end - OPERAND_ANNOTATION.len() as u32 - 1,
                 };
-                copies.push(copied(start, copy));
+                copies.extend(copied(start, copy));
             }
             copies.extend(rewrite.target.clone());
         }
@@ -322,6 +342,25 @@ pub fn operators_outside_scopes(source: &str, file_name: &str) -> Vec<OperatorSi
         .unwrap_or_default()
 }
 
+/// The operators outside scopes an operand of which may have an overload,
+/// which the patched checker may have warned about: the others are on
+/// operands that cannot have one by their syntax alone, such as literals,
+/// results of builtin operators and names declared with a primitive type.
+pub fn overloadable_operators_outside_scopes(source: &str, file_name: &str) -> Vec<OperatorSite> {
+    if !is_supported_file(file_name) {
+        return Vec::new();
+    }
+    let Some(collected) = collect(source, file_name, None, &Options::default()) else {
+        return Vec::new();
+    };
+    let quiet = collected.quiet;
+    collected
+        .outside
+        .into_iter()
+        .filter(|site| !quiet.contains(&site.token.start))
+        .collect()
+}
+
 struct Edit {
     position: u32,
     delete: u32,
@@ -392,6 +431,9 @@ struct Collected {
     edits: Vec<Edit>,
     rewrites: Vec<PendingRewrite>,
     outside: Vec<OperatorSite>,
+    /// Where the operator tokens are of the operators outside scopes no
+    /// operand of which can have an overload (see [`Collector::cannot_overload`]).
+    quiet: HashSet<u32>,
 }
 
 fn collect(
@@ -409,8 +451,9 @@ fn collect(
         return None;
     }
     // Check mode asks what names refer to: the rewrite reads globals that a
-    // binding of the file may shadow.
-    let scoping = (mode == Some(Mode::Check)).then(|| {
+    // binding of the file may shadow. So does finding the operators outside
+    // scopes: a name declared with a primitive type has no overload.
+    let scoping = (mode != Some(Mode::Runtime)).then(|| {
         SemanticBuilder::new()
             .build(&parsed.program)
             .semantic
@@ -460,6 +503,7 @@ fn collect(
         tsover_depth: 0,
         gpu_depth: 0,
         constant_depth: 0,
+        typed_generator: false,
         sequence: 0,
         unused: HashSet::new(),
         statements: HashSet::new(),
@@ -472,7 +516,9 @@ fn collect(
             edits: Vec::new(),
             rewrites: Vec::new(),
             outside: Vec::new(),
+            quiet: HashSet::new(),
         },
+        primitives: HashSet::new(),
     };
     collector.visit_program(&parsed.program);
     Some(collector.collected)
@@ -572,6 +618,9 @@ struct Collector<'s> {
     gpu_depth: u32,
     /// Inside an expression that must stay a compile-time constant.
     constant_depth: u32,
+    /// In a generator whose return type is declared (see
+    /// [`Self::probe_view`]).
+    typed_generator: bool,
     sequence: u32,
     /// Expressions whose value is not used, by span.
     unused: HashSet<(u32, u32)>,
@@ -590,6 +639,9 @@ struct Collector<'s> {
     /// Names of the enums declared so far, where names are not resolved.
     enums: HashSet<&'s str>,
     collected: Collected,
+    /// Variables and parameters declared so far whose declared type is a
+    /// primitive's (see [`Self::cannot_overload`]).
+    primitives: HashSet<SymbolId>,
 }
 
 fn directive_scopes(directives: &[Directive<'_>]) -> (u32, u32) {
@@ -660,6 +712,26 @@ fn entity_name(expression: &Expression<'_>) -> Option<String> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// A type annotation that names primitives only, which have no overloads.
+/// `unknown`, `any` and `object` may narrow to a type that has one, and a
+/// type reference may be any type.
+fn is_primitive_type(annotation: &TSType<'_>) -> bool {
+    match annotation {
+        TSType::TSNumberKeyword(_)
+        | TSType::TSStringKeyword(_)
+        | TSType::TSBooleanKeyword(_)
+        | TSType::TSBigIntKeyword(_)
+        | TSType::TSSymbolKeyword(_)
+        | TSType::TSNullKeyword(_)
+        | TSType::TSUndefinedKeyword(_)
+        | TSType::TSLiteralType(_)
+        | TSType::TSTemplateLiteralType(_) => true,
+        TSType::TSUnionType(union) => union.types.iter().all(is_primitive_type),
+        TSType::TSParenthesizedType(inner) => is_primitive_type(&inner.type_annotation),
+        _ => false,
     }
 }
 
@@ -798,6 +870,40 @@ impl<'a> Visit<'a> for TargetContents {
     fn visit_yield_expression(&mut self, expression: &YieldExpression<'a>) {
         self.yields = true;
         walk::walk_yield_expression(self, expression);
+    }
+}
+
+/// A write in an operand a probe copies: what it gives, if a read can.
+struct Write {
+    span: Span,
+    gives: Option<Span>,
+    parenthesize: bool,
+}
+
+/// The writes in an expression, in source order.
+#[derive(Default)]
+struct Writes {
+    found: Vec<Write>,
+}
+
+impl<'a> Visit<'a> for Writes {
+    fn visit_assignment_expression(&mut self, expression: &AssignmentExpression<'a>) {
+        let plain = expression.operator == AssignmentOperator::Assign;
+        self.found.push(Write {
+            span: expression.span,
+            gives: plain.then(|| expression.right.span()),
+            parenthesize: true,
+        });
+        walk::walk_assignment_expression(self, expression);
+    }
+
+    fn visit_update_expression(&mut self, expression: &UpdateExpression<'a>) {
+        self.found.push(Write {
+            span: expression.span,
+            gives: Some(expression.argument.span()),
+            parenthesize: false,
+        });
+        walk::walk_update_expression(self, expression);
     }
 }
 
@@ -943,6 +1049,55 @@ impl<'s> Collector<'s> {
         text
     }
 
+    /// [`Self::copy`] of `start..end`, after the JSDoc cast in front of it
+    /// if there is one: in JavaScript, `/** @type {T} */ (x).n` casts `(x)`.
+    fn copy_cast(&self, start: u32, end: u32) -> String {
+        let copy = self.copy(start, end);
+        match self.cast_before(start) {
+            Some(cast) => {
+                let front = self.copy(cast.end, start);
+                let comment = self.source[cast.start as usize..cast.end as usize]
+                    .replace(['\n', '\r', '\u{2028}', '\u{2029}'], " ");
+                format!("{comment}{front}{copy}")
+            }
+            None => copy,
+        }
+    }
+
+    /// `start..end` as rewritten so far, on one line like [`Self::copy`],
+    /// after the JSDoc cast in front of it: what an operator in it has
+    /// become, where a copy of the text would type it as the stock checker
+    /// does.
+    fn rewritten_copy(&self, start: u32, end: u32) -> String {
+        let mut inside: Vec<&Edit> = self
+            .collected
+            .edits
+            .iter()
+            .filter(|edit| {
+                start <= edit.position
+                    && edit.position + edit.delete <= end
+                    && !(edit.kind == EditKind::Prefix && edit.position == end)
+                    && !(edit.kind == EditKind::Suffix && edit.position == start)
+            })
+            .collect();
+        if inside.is_empty() {
+            return self.copy_cast(start, end);
+        }
+        inside.sort_by(|a, b| edit_order(a, b));
+        let front = self.copy_cast(start, start);
+        let mut text = front;
+        let mut cursor = start;
+        for edit in inside {
+            text.push_str(&self.copy(cursor, edit.position));
+            for piece in &edit.pieces {
+                text.push_str(&piece.replace(['\n', '\r', '\u{2028}', '\u{2029}'], " "));
+            }
+            cursor = edit.position + edit.delete;
+        }
+        text.push_str(&self.copy(cursor, end));
+        text
+    }
+
     /// The symbol an identifier refers to, if check mode resolved it.
     fn symbol_flags(&self, identifier: &IdentifierReference<'_>) -> Option<SymbolFlags> {
         let scoping = self.scoping.as_ref()?;
@@ -966,6 +1121,15 @@ impl<'s> Collector<'s> {
                 .and_then(|reference| scoping.get_reference(reference).symbol_id())
                 .is_some_and(|symbol| self.constant_symbols.contains(&symbol)),
             None => self.constants.contains(identifier.name.as_str()),
+        }
+    }
+
+    /// `expression` is a constant ([`Self::is_constant`]) or a member of an
+    /// enum, `E.A`, which a constant expression may count on too.
+    fn is_constant_operand(&self, expression: &Expression<'_>) -> bool {
+        match expression {
+            Expression::StaticMemberExpression(member) => self.is_enum(&member.object),
+            _ => self.is_constant(expression),
         }
     }
 
@@ -1074,9 +1238,96 @@ impl<'s> Collector<'s> {
                 let mut contents = TargetContents::default();
                 contents.visit_expression(inner);
                 let span = operand.span();
-                (!contents.writes).then(|| self.view(&self.copy(span.start, span.end)))
+                (!contents.writes).then(|| self.view(&self.copy_cast(span.start, span.end)))
             }
             _ => None,
+        }
+    }
+
+    /// `operand` can have no overload, by its syntax alone: it is a
+    /// literal, the result of an operator no overload applies to, or a name
+    /// declared with a primitive type, which no narrowing gives one. The
+    /// patched checker warns about an operator outside scopes only where an
+    /// operand has an overload, so an operator on two such operands needs
+    /// neither a probe nor an explanation. Like the probes' `skip`, this
+    /// counts on no overload being declared on the primitives themselves.
+    fn cannot_overload(&self, operand: &Expression<'_>) -> bool {
+        match strip_parentheses(operand) {
+            Expression::NumericLiteral(_)
+            | Expression::StringLiteral(_)
+            | Expression::BigIntLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::TemplateLiteral(_)
+            | Expression::UnaryExpression(_)
+            | Expression::UpdateExpression(_)
+            | Expression::PrivateInExpression(_) => true,
+            Expression::Identifier(identifier) => self.names_primitive(identifier),
+            // Inside a scope the arithmetic operators may be overloaded.
+            Expression::BinaryExpression(binary) => {
+                Operator::from_binary(binary.operator).is_none() || !self.in_scope()
+            }
+            Expression::AssignmentExpression(assignment) => match assignment.operator {
+                AssignmentOperator::Assign => self.cannot_overload(&assignment.right),
+                // `a ||= b` gives `a` or `b`.
+                AssignmentOperator::LogicalAnd
+                | AssignmentOperator::LogicalOr
+                | AssignmentOperator::LogicalNullish => false,
+                operator => Operator::from_assignment(operator).is_none() || !self.in_scope(),
+            },
+            Expression::ConditionalExpression(conditional) => {
+                self.cannot_overload(&conditional.consequent)
+                    && self.cannot_overload(&conditional.alternate)
+            }
+            Expression::LogicalExpression(logical) => {
+                self.cannot_overload(&logical.left) && self.cannot_overload(&logical.right)
+            }
+            Expression::SequenceExpression(sequence) => sequence
+                .expressions
+                .last()
+                .is_some_and(|last| self.cannot_overload(last)),
+            _ => false,
+        }
+    }
+
+    /// `identifier` names a variable or parameter declared with a primitive
+    /// type, or `undefined`.
+    fn names_primitive(&self, identifier: &IdentifierReference<'_>) -> bool {
+        let Some(scoping) = &self.scoping else {
+            return false;
+        };
+        match identifier
+            .reference_id
+            .get()
+            .and_then(|reference| scoping.get_reference(reference).symbol_id())
+        {
+            Some(symbol) => self.primitives.contains(&symbol),
+            None => identifier.name == "undefined",
+        }
+    }
+
+    /// Records a variable or parameter whose declared type is a
+    /// primitive's: its type annotation names primitives only, or, without
+    /// one, its initializer is an operand that cannot overload. JavaScript
+    /// may declare any type in a JSDoc comment, so is left out.
+    fn declare(
+        &mut self,
+        id: &BindingPattern<'_>,
+        annotation: Option<&TSType<'_>>,
+        init: Option<&Expression<'_>>,
+    ) {
+        let BindingPattern::BindingIdentifier(id) = id else {
+            return;
+        };
+        if self.javascript {
+            return;
+        }
+        let primitive = match annotation {
+            Some(annotation) => is_primitive_type(annotation),
+            None => init.is_some_and(|init| self.cannot_overload(init)),
+        };
+        if let Some(symbol) = id.symbol_id.get().filter(|_| primitive) {
+            self.primitives.insert(symbol);
         }
     }
 
@@ -1086,36 +1337,60 @@ impl<'s> Collector<'s> {
     /// operand no copy may stand for, and one that is the result of an
     /// operator. The builtin operators give primitives, which have no
     /// overloads, and `skip` stands for one.
+    ///
+    /// The copy only reads: the checker would type what follows a write in
+    /// it as after the write, and see it written in the function the copy is
+    /// in. A write is copied as what it gives, `n++` as `n` and `v = w` as
+    /// `(w)`. A `yield` may be copied in a generator whose type is declared
+    /// only: elsewhere what the generator is sent is inferred from it.
     fn probe_view(&self, operand: &Expression<'_>) -> ProbeView {
         let skip = || self.probe_twin(self.sentinel("skip"));
-        let span = operand.span();
-        let cast = self.cast_before(span.start);
-        if cast.is_none() {
-            if let Some(twin) = self.twin(operand) {
-                return self.probe_twin(twin);
-            }
+        if let Some(twin) = self.twin(operand) {
+            return self.probe_twin(twin);
         }
-        match strip_parentheses(operand) {
+        let inner = match strip_parentheses(operand) {
+            Expression::AssignmentExpression(assignment)
+                if assignment.operator == AssignmentOperator::Assign =>
+            {
+                &assignment.right
+            }
             Expression::BinaryExpression(_)
             | Expression::UnaryExpression(_)
             | Expression::UpdateExpression(_)
             | Expression::AssignmentExpression(_)
             | Expression::PrivateInExpression(_) => return skip(),
-            _ => {}
-        }
+            _ => operand,
+        };
         let mut contents = TargetContents::default();
-        contents.visit_expression(operand);
-        if contents.writes || contents.yields || contents.unique {
+        contents.visit_expression(inner);
+        if contents.unique || contents.yields && !self.typed_generator {
             return skip();
         }
-        let front = cast.map_or_else(String::new, |cast| {
-            let comment = self.source[cast.start as usize..cast.end as usize]
-                .replace(['\n', '\r', '\u{2028}', '\u{2029}'], " ");
-            format!("{comment} ")
-        });
+        let span = inner.span();
+        let (copy, verbatim) = if contents.writes {
+            let mut writes = Writes::default();
+            writes.visit_expression(inner);
+            match self.read_only_copy(span.start, span.end, &writes.found) {
+                Some(copy) => (copy, false),
+                None => return skip(),
+            }
+        } else {
+            (self.copy(span.start, span.end), true)
+        };
+        let front = match self.cast_before(span.start) {
+            Some(cast) => self.source[cast.start as usize..span.start as usize]
+                .replace(['\n', '\r', '\u{2028}', '\u{2029}'], " "),
+            None => String::new(),
+        };
+        let whole = std::ptr::eq(inner, operand);
         ProbeView {
-            pieces: [front, self.copy(span.start, span.end), String::new()],
-            copies: true,
+            pieces: if whole {
+                [front, copy, String::new()]
+            } else {
+                [format!("({front}"), copy, ")".to_string()]
+            },
+            // Only a copy of the operand itself, as it is, is one.
+            copies: whole && verbatim,
         }
     }
 
@@ -1156,6 +1431,33 @@ impl<'s> Collector<'s> {
                 copies: false,
             },
         }
+    }
+
+    /// [`Self::copy`] of `start..end` with the writes in it replaced by what
+    /// they give (see [`Self::probe_view`]), or none if one of them gives
+    /// what nothing that only reads does.
+    fn read_only_copy(&self, start: u32, end: u32, writes: &[Write]) -> Option<String> {
+        let mut text = String::new();
+        let mut cursor = start;
+        for write in writes {
+            if write.span.start < cursor || end < write.span.end {
+                // Inside one replaced already, or outside this range.
+                continue;
+            }
+            text.push_str(&self.copy(cursor, write.span.start));
+            let given = write.gives?;
+            let inner = self.read_only_copy(given.start, given.end, writes)?;
+            if write.parenthesize {
+                text.push('(');
+                text.push_str(&inner);
+                text.push(')');
+            } else {
+                text.push_str(&inner);
+            }
+            cursor = write.span.end;
+        }
+        text.push_str(&self.copy(cursor, end));
+        Some(text)
     }
 
     /// In JavaScript, the JSDoc comment right in front of `start`: a cast of
@@ -1342,7 +1644,14 @@ impl<'s> Collector<'s> {
             return;
         }
         if !self.in_scope() {
-            if self.probes {
+            let quiet =
+                self.cannot_overload(&expression.left) && self.cannot_overload(&expression.right);
+            if quiet {
+                self.collected.quiet.insert(token.start);
+            }
+            // What the stock checker says about the syntax is asked for all
+            // the same.
+            if self.probes && (!quiet || self.syntactic.contains_key(&key(expression.span))) {
                 let views = [
                     self.probe_view(&expression.left),
                     self.probe_view(&expression.right),
@@ -1482,7 +1791,14 @@ impl<'s> Collector<'s> {
             return;
         }
         if !self.in_scope() {
-            if self.probes {
+            let quiet = matches!(&expression.left,
+                AssignmentTarget::AssignmentTargetIdentifier(identifier)
+                    if self.names_primitive(identifier))
+                && self.cannot_overload(&expression.right);
+            if quiet {
+                self.collected.quiet.insert(token.start);
+            }
+            if self.probes && (!quiet || self.syntactic.contains_key(&key(expression.span))) {
                 let mut contents = TargetContents::default();
                 contents.visit_assignment_target(&expression.left);
                 let target_end = self.after_parentheses(left.end, token.start);
@@ -1638,8 +1954,22 @@ impl<'s> Collector<'s> {
     ) {
         let start = expression.span.start;
         let target_end = self.after_parentheses(expression.left.span().end, token.start);
-        pending.callee.sequence =
-            self.push(start, 0, EditKind::Prefix, vec![format!("{helper}((")]);
+        let mut contents = TargetContents::default();
+        contents.visit_assignment_target(&expression.left);
+        // The copies type an operator in the target as it was rewritten. A
+        // target that writes is copied as written: a copy that writes again
+        // would be typed after the write.
+        let target = if contents.writes {
+            self.copy_cast(start, target_end)
+        } else {
+            self.rewritten_copy(start, target_end)
+        };
+        pending.callee.sequence = self.push(
+            self.front(start),
+            0,
+            EditKind::Prefix,
+            vec![format!("{helper}((")],
+        );
         let forced = !pending.syntactic.is_empty();
         let rewrite = self.collected.rewrites.len();
         self.collected.rewrites.push(pending);
@@ -1647,7 +1977,6 @@ impl<'s> Collector<'s> {
         // Whatever the operator, `+=` with `any` checks nothing more. The
         // rest is inserted on its own: no use in it is one of the source.
         self.replace(token.clone(), "+=");
-        let target = self.copy(start, target_end);
         let read = self.push(
             token.end,
             0,
@@ -1658,8 +1987,6 @@ impl<'s> Collector<'s> {
                 ") ,".to_string(),
             ],
         );
-        let mut contents = TargetContents::default();
-        contents.visit_assignment_target(&expression.left);
         let twins = [
             (!contents.writes).then(|| self.view(&target)),
             self.twin(&expression.right),
@@ -1669,7 +1996,8 @@ impl<'s> Collector<'s> {
         } else {
             2
         } + if forced { 4 } else { 0 }
-            + if self.checked_by_target(expression) {
+            // Without the write of the copy, the value is checked here.
+            + if !contents.yields && self.checked_by_target(expression) {
                 8
             } else {
                 0
@@ -1735,6 +2063,7 @@ impl<'s> Collector<'s> {
         let parenthesized = expression.span.start < expression.left.span().start;
         match &expression.left {
             AssignmentTarget::StaticMemberExpression(_)
+            | AssignmentTarget::ComputedMemberExpression(_)
             | AssignmentTarget::PrivateFieldExpression(_) => !parenthesized,
             AssignmentTarget::AssignmentTargetIdentifier(identifier) => self
                 .symbol_flags(identifier)
@@ -1791,10 +2120,17 @@ impl<'s> Collector<'s> {
     }
 
     /// `x = a + b`, rewritten: the checker compares the value with the base
-    /// type of the variable's type, and types the variable afterwards by it.
-    /// The rewritten value is a call, so in check mode a statement writes the
-    /// variable once more, `x = __tsover_add(a , b), x += __tsover.any`,
-    /// which leaves the base type behind, as after a compound assignment.
+    /// type of the variable's type, and narrows that base type by the value.
+    /// It does so for an assignment of an arithmetic operator expression
+    /// only (`isCompoundLikeAssignment`), and the rewritten value is a call.
+    /// So in check mode the variable is written once more by such an
+    /// expression, which reads nothing but what the call gave (see
+    /// `globals.d.ts`): `x = __tsover.value = __tsover_add(a , b), x =
+    /// __tsover.base(__tsover.value) + __tsover.base(__tsover.value)` for a
+    /// statement, and
+    /// the two writes are the arguments of `__tsover.widened` where the value
+    /// is used. Where the namespace cannot be named, a statement gets `x =
+    /// any + any` instead, which narrows to the base type itself.
     fn compound_like(&mut self, expression: &AssignmentExpression<'_>) {
         let AssignmentTarget::AssignmentTargetIdentifier(_) = &expression.left else {
             return;
@@ -1806,25 +2142,56 @@ impl<'s> Collector<'s> {
             return;
         };
         rewrite.assigned = true;
-        if self.mode == Some(Mode::Check) && self.unused.contains(&key(expression.span)) {
-            let left = expression.left.span();
-            let target = self.copy(left.start, left.end);
-            let any = self.sentinel("any");
-            let sequence = self.push(
-                expression.span.end,
-                0,
-                EditKind::Suffix,
-                vec![", ".to_string(), target, format!(" += {any}")],
-            );
-            let copy = Inserted {
-                sequence,
-                piece: 1,
-                offset: 0,
-            };
-            if let Some(rewrite) = self.collected.rewrites.last_mut() {
-                rewrite.target = Some((left.start..left.end, copy));
-            }
+        if self.mode != Some(Mode::Check) {
+            return;
         }
+        let left = expression.left.span();
+        let target = self.copy(left.start, left.end);
+        let unused = self.unused.contains(&key(expression.span));
+        // The second write: `, x = ...` after a statement, `, x = ...)` as
+        // the second argument of `widened`.
+        let (prefix, write, suffix) = if self.sentinels == Sentinels::Asserted {
+            if !unused {
+                return;
+            }
+            let any = self.sentinel("any");
+            (", ", format!(" = {any} + {any}"), "")
+        } else {
+            let slot = self.sentinel("value");
+            self.push(
+                self.front(expression.right.span().start),
+                0,
+                EditKind::Prefix,
+                vec![format!("{slot} = ")],
+            );
+            let base = self.sentinel("base");
+            let write = format!(" = {base}({slot}) + {base}({slot})");
+            if unused {
+                (", ", write, "")
+            } else {
+                let widened = self.sentinel("widened");
+                self.push(
+                    self.front(expression.span.start),
+                    0,
+                    EditKind::Prefix,
+                    vec![format!("{widened}(")],
+                );
+                (", ", write, ")")
+            }
+        };
+        let sequence = self.push(
+            expression.span.end,
+            0,
+            EditKind::Suffix,
+            vec![prefix.to_string(), target, format!("{write}{suffix}")],
+        );
+        let copy = Inserted {
+            sequence,
+            piece: 1,
+            offset: 0,
+        };
+        let index = self.collected.rewrites.len() - 1;
+        self.collected.rewrites[index].target = Some((left.start..left.end, copy));
     }
 
     /// Notes that the value of `expression` is not used.
@@ -1996,7 +2363,10 @@ impl<'a> Visit<'a> for Collector<'a> {
             .map_or((0, 0), |body| directive_scopes(&body.directives));
         self.tsover_depth += tsover;
         self.gpu_depth += gpu;
+        let typed = function.generator && function.return_type.is_some();
+        let outer = std::mem::replace(&mut self.typed_generator, typed);
         walk::walk_function(self, function, flags);
+        self.typed_generator = outer;
         self.tsover_depth -= tsover;
         self.gpu_depth -= gpu;
     }
@@ -2019,7 +2389,7 @@ impl<'a> Visit<'a> for Collector<'a> {
                 if let (BindingPattern::BindingIdentifier(id), Some(init)) =
                     (&declarator.id, &declarator.init)
                 {
-                    let constant = |operand: &Expression<'_>| self.is_constant(operand);
+                    let constant = |operand: &Expression<'_>| self.is_constant_operand(operand);
                     if is_literal_only(init, &constant) {
                         match id.symbol_id.get().filter(|_| self.scoping.is_some()) {
                             Some(symbol) => self.constant_symbols.insert(symbol),
@@ -2033,16 +2403,35 @@ impl<'a> Visit<'a> for Collector<'a> {
     }
 
     fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
+        self.declare(
+            &declarator.id,
+            declarator
+                .type_annotation
+                .as_ref()
+                .map(|annotation| &annotation.type_annotation),
+            declarator.init.as_ref(),
+        );
         // An enum member may count on a constant initialized with literals
         // and other such constants: its initializer stays as it is.
         let fixed = matches!(&declarator.id, BindingPattern::BindingIdentifier(id)
                 if id.symbol_id.get().is_some_and(|symbol| self.enum_constants.contains(&symbol)))
             && declarator.init.as_ref().is_some_and(|init| {
-                is_literal_only(init, &|operand: &Expression<'_>| self.is_constant(operand))
+                is_literal_only(init, &|operand: &Expression<'_>| {
+                    self.is_constant_operand(operand)
+                })
             });
         self.constant_depth += u32::from(fixed);
         walk::walk_variable_declarator(self, declarator);
         self.constant_depth -= u32::from(fixed);
+    }
+
+    fn visit_formal_parameter(&mut self, parameter: &FormalParameter<'a>) {
+        // A parameter typed by its initializer alone is typed by the
+        // signature the function is passed for instead, if any.
+        if let Some(annotation) = &parameter.type_annotation {
+            self.declare(&parameter.pattern, Some(&annotation.type_annotation), None);
+        }
+        walk::walk_formal_parameter(self, parameter);
     }
 
     fn visit_ts_enum_declaration(&mut self, declaration: &TSEnumDeclaration<'a>) {
@@ -2172,6 +2561,18 @@ fn kind_rank(edit: &Edit) -> u8 {
     }
 }
 
+/// The order edits apply in. At one offset: trailing text of inner
+/// expressions first, then leading text of outer expressions first.
+fn edit_order(a: &Edit, b: &Edit) -> std::cmp::Ordering {
+    a.position
+        .cmp(&b.position)
+        .then(kind_rank(a).cmp(&kind_rank(b)))
+        .then_with(|| match a.kind {
+            EditKind::Prefix => b.sequence.cmp(&a.sequence),
+            _ => a.sequence.cmp(&b.sequence),
+        })
+}
+
 fn apply(source: &str, collected: Collected) -> Transformed {
     let Collected {
         mut edits,
@@ -2179,17 +2580,7 @@ fn apply(source: &str, collected: Collected) -> Transformed {
         ..
     } = collected;
 
-    // At one offset: trailing text of inner expressions first, then leading
-    // text of outer expressions first.
-    edits.sort_by(|a, b| {
-        a.position
-            .cmp(&b.position)
-            .then(kind_rank(a).cmp(&kind_rank(b)))
-            .then_with(|| match a.kind {
-                EditKind::Prefix => b.sequence.cmp(&a.sequence),
-                _ => a.sequence.cmp(&b.sequence),
-            })
-    });
+    edits.sort_by(edit_order);
 
     let mut text = String::with_capacity(source.len() + edits.len() * 16);
     let mut segments = Vec::with_capacity(edits.len());
@@ -2971,13 +3362,52 @@ impl Untransformer<'_> {
         }
     }
 
-    /// `t += __tsover.any`, the write of a target check mode adds.
+    /// `t += __tsover.any`, the write of a target check mode adds, or the
+    /// second write of a variable assigned an operator expression, `x =
+    /// __tsover.base(__tsover.value) + __tsover.base(__tsover.value)` (or
+    /// `x = __tsover.any + __tsover.any`).
     fn adds_any(&self, write: &AssignmentExpression<'_>) -> bool {
         let right = write.right.span();
-        write.operator == AssignmentOperator::Addition
-            && self.is_ours(right.start)
-            && self.source[right.start as usize..right.end as usize]
-                .ends_with(&format!("{SCAFFOLDING_PREFIX}.any"))
+        let text = &self.source[right.start as usize..right.end as usize];
+        let any = text.ends_with(&format!("{SCAFFOLDING_PREFIX}.any"));
+        let value = write.operator == AssignmentOperator::Assign
+            && text.ends_with(&format!("{SCAFFOLDING_PREFIX}.value)"));
+        matches!(
+            write.operator,
+            AssignmentOperator::Addition | AssignmentOperator::Assign
+        ) && self.is_ours(right.start)
+            && (any || value)
+    }
+
+    /// The value in `__tsover.value = <value>`, how check mode passes on
+    /// what a variable is assigned (see `adds_any`), if the rewrite made it.
+    fn slot_value<'c, 'a>(
+        &self,
+        write: &'c AssignmentExpression<'a>,
+    ) -> Option<&'c Expression<'a>> {
+        let left = write.left.span();
+        let name = &self.source[left.start as usize..left.end as usize];
+        (write.operator == AssignmentOperator::Assign
+            && self.is_ours(left.start)
+            && name.ends_with(&format!("{SCAFFOLDING_PREFIX}.value")))
+        .then_some(&write.right)
+    }
+
+    /// The assignment inside `__tsover.widened(x = ..., x = __tsover.any +
+    /// __tsover.any)`, if `call` is one the rewrite made.
+    fn widened<'c, 'a>(&self, call: &'c CallExpression<'a>) -> Option<&'c Expression<'a>> {
+        let callee = call.callee.span();
+        let [oxc_ast::ast::Argument::AssignmentExpression(_), oxc_ast::ast::Argument::AssignmentExpression(write)] =
+            call.arguments.as_slice()
+        else {
+            return None;
+        };
+        let name = &self.source[callee.start as usize..callee.end as usize];
+        (self.is_ours(callee.start)
+            && name.ends_with(&format!("{SCAFFOLDING_PREFIX}.widened"))
+            && self.adds_any(write))
+        .then(|| call.arguments[0].as_expression())
+        .flatten()
     }
 
     /// Whether any of the text in `span` came with a change, rather than
@@ -3399,13 +3829,32 @@ impl<'a> Visit<'a> for Untransformer<'_> {
         self.context.extend(entries);
     }
 
+    fn visit_assignment_expression(&mut self, write: &AssignmentExpression<'a>) {
+        // `x = __tsover.value = <value>`: the write of the value goes.
+        if let Expression::AssignmentExpression(inner) = &write.right {
+            if let Some(value) = self.slot_value(inner) {
+                self.visit_assignment_target(&write.left);
+                self.push(inner.span.start..value.span().start, "", EditKind::Prefix);
+                self.visit_expression(value);
+                return;
+            }
+        }
+        walk::walk_assignment_expression(self, write);
+    }
+
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if !self.helper_call(call) && !self.probe(call) {
+        if let Some(inner) = self.widened(call) {
+            // `__tsover.widened(x = a + b, x = __tsover.any + __tsover.any)`
+            // is how check mode writes a used `x = a + b`.
+            self.push(call.span.start..inner.span().start, "", EditKind::Prefix);
+            self.visit_expression(inner);
+            self.push(inner.span().end..call.span.end, "", EditKind::Suffix);
+        } else if !self.helper_call(call) && !self.probe(call) {
             walk::walk_call_expression(self, call);
         }
     }
 
-    /// `x = __tsover_add(a , b).__tsover_add(), x += __tsover.any` is how
+    /// `x = __tsover_add(a , b).__tsover_add(), x = __tsover.any + __tsover.any` is how
     /// check mode writes the statement `x = a + b`: the write after it goes.
     fn visit_sequence_expression(&mut self, sequence: &SequenceExpression<'a>) {
         let mut previous: Option<&Expression<'a>> = None;
@@ -3570,7 +4019,7 @@ mod tests {
             ),
             (
                 "a[i++] /* i */ += 2;",
-                "__tsover_add((a[i++] /* i */ += __tsover.any, a[i++]) , 2).__tsover_add(1, (__tsover_w) => a[i++] = __tsover_w);",
+                "__tsover_add((a[i++] /* i */ += __tsover.any, a[i++]) , 2).__tsover_add(9, (__tsover_w) => a[i++] = __tsover_w);",
             ),
             (
                 "async function g() { (a[await k]\n) -= 1; }",
@@ -3589,7 +4038,7 @@ mod tests {
             // A variable assigned an operator's value is written once more.
             (
                 "x = a * b;",
-                "x = __tsover_mul(a , b , a satisfies unknown , b satisfies unknown).__tsover_mul(), x += __tsover.any;",
+                "x = __tsover.value = __tsover_mul(a , b , a satisfies unknown , b satisfies unknown).__tsover_mul(), x = __tsover.base(__tsover.value) + __tsover.base(__tsover.value);",
             ),
             // The syntax error stays the checker's.
             ("o.x = -a ** 2;", "o.x = -a ** 2;"),
@@ -3702,7 +4151,23 @@ mod tests {
         let source = "'use tsover';\nconst c = /** @type {V} */ (z) * 2;";
         assert_eq!(
             transform(source, "file.js", Mode::Check).unwrap().text,
-            "'use tsover';\nconst c = __tsover_mul(/** @type {V} */ (z) , 2 , /** @satisfies {unknown} */ ((z)) , __tsover.skip).__tsover_mul();"
+            "'use tsover';\nconst c = __tsover_mul(/** @type {V} */ (z) , 2 , /** @satisfies {unknown} */ (/** @type {V} */ (z)) , __tsover.skip).__tsover_mul();"
+        );
+        // In a compound assignment's target too, and in each copy of it.
+        let source = "'use tsover';\n/** @type {T} */ (z).n += 1;";
+        assert_eq!(
+            transform(source, "file.js", Mode::Check).unwrap().text,
+            "'use tsover';\n__tsover_add((/** @type {T} */ (z).n += __tsover.any, /** @type {T} */ (z).n) , 1 , /** @satisfies {unknown} */ (/** @type {T} */ (z).n) , __tsover.skip).__tsover_add(9, (__tsover_w) => /** @type {T} */ (z).n = __tsover_w);"
+        );
+    }
+
+    #[test]
+    fn copies_targets_as_rewritten() {
+        // An operator in a compound assignment's target is read and written
+        // as what it was rewritten to.
+        assert_eq!(
+            check("'use tsover';\n(v + 1).n -= 2;"),
+            "'use tsover';\n__tsover_sub(((__tsover_add(v , 1 , v satisfies unknown , __tsover.skip).__tsover_add()).n += __tsover.any, (__tsover_add(v , 1 , v satisfies unknown , __tsover.skip).__tsover_add()).n) , 2 , (__tsover_add(v , 1 , v satisfies unknown , __tsover.skip).__tsover_add()).n satisfies unknown , __tsover.skip).__tsover_sub(9, (__tsover_w) => (__tsover_add(v , 1 , v satisfies unknown , __tsover.skip).__tsover_add()).n = __tsover_w);"
         );
     }
 
@@ -3726,7 +4191,7 @@ mod tests {
         // What may not be copied is skipped; the syntax is asked about.
         assert_eq!(
             probe("o[i++] + g(j = 1);\nconst c = (a + b, 0);", "file.ts").unwrap(),
-            "__tsover.outside('+', __tsover.skip, __tsover.skip).__tsover_outside(o[i++] + g(j = 1));\n\
+            "__tsover.outside('+', o[i], g((1))).__tsover_outside(o[i++] + g(j = 1));\n\
              const c = (__tsover.outside('+', a satisfies unknown, b satisfies unknown).__tsover_outside(a + b, 4), 0);"
         );
         // Literals and constant contexts stay as they are.
@@ -3737,7 +4202,7 @@ mod tests {
         // In JavaScript a cast stays in front of its operand.
         assert_eq!(
             probe("const c = /** @type {V} */ (z) * 2;", "file.js").unwrap(),
-            "const c = __tsover.outside('*', /** @type {V} */ (z), 2).__tsover_outside(/** @type {V} */ (z) * 2);"
+            "const c = __tsover.outside('*', /** @satisfies {unknown} */ (/** @type {V} */ (z)), 2).__tsover_outside(/** @type {V} */ (z) * 2);"
         );
         // A local `__tsover` is reached through `globalThis`.
         let output = transform_with(
@@ -3847,6 +4312,63 @@ mod tests {
             .map(|site| &source[site.token.start as usize..site.token.end as usize])
             .collect();
         assert_eq!(tokens, ["+", "*="]);
+    }
+
+    #[test]
+    fn probes_only_operators_an_operand_of_which_may_overload() {
+        // Literals, results of builtin operators and names declared with a
+        // primitive type have no overload: an operator on two of them is
+        // neither probed nor explained.
+        let source = "declare let n: number, s: string | 1, u: unknown, k: K;
+type K = number;
+const a = n * 2 + s;
+const b = `${u}` + typeof u + -u + (n < 1) * n++;
+function f(x: number, y: 1 | 2, z?: bigint) { let i = 0; i += x; return [x * y, z ** z, i * y]; }
+const c = n ? 1 : 2;
+const d = c * (n ? 'a' : n) + (n || 2) * 2;
+const e = u * 2 + k * n + n * w;
+function g() { 'use tsover'; const m = n * 2; return m * 2; }
+let t = n * 2 + s;
+t = t * 2;
+";
+        let options = Options {
+            outside: true,
+            ..Options::default()
+        };
+        let output = transform_with(source, "file.ts", Mode::Check, &options).unwrap();
+        let probed: Vec<&str> = output
+            .rewrites
+            .iter()
+            .filter(|rewrite| rewrite.outside)
+            .map(|rewrite| {
+                let site = &rewrite.site;
+                &source[site.expression.start as usize..site.expression.end as usize]
+            })
+            .collect();
+        // `u` may narrow to anything, `K` may be any type, and `w` is not
+        // declared here.
+        assert_eq!(probed, ["u * 2", "k * n", "n * w"]);
+        let explained: Vec<&str> = overloadable_operators_outside_scopes(source, "file.ts")
+            .iter()
+            .map(|site| &source[site.expression.start as usize..site.expression.end as usize])
+            .collect();
+        assert_eq!(explained, ["u * 2", "k * n", "n * w"]);
+        // JSDoc may declare any type in JavaScript.
+        let output = transform_with(
+            "/** @param {V} x */\nfunction f(x = 0) { let i = 0; return [x * 2, i * 2]; }",
+            "file.js",
+            Mode::Check,
+            &options,
+        )
+        .unwrap();
+        assert_eq!(
+            output
+                .rewrites
+                .iter()
+                .filter(|rewrite| rewrite.outside)
+                .count(),
+            2
+        );
     }
 
     fn untransformed(virtual_text: &str) -> String {
@@ -3976,6 +4498,30 @@ mod tests {
         assert_eq!(
             untransformed("x = __tsover_add(a , b).__tsover_add(), x += __tsover.any;"),
             "x = a + b;"
+        );
+        assert_eq!(
+            untransformed(
+                "x = __tsover_add(a , b).__tsover_add(), x = __tsover.any + __tsover.any;"
+            ),
+            "x = a + b;"
+        );
+        assert_eq!(
+            untransformed(
+                "f(__tsover.widened(x = __tsover_add(a , b).__tsover_add(), x = __tsover.any + __tsover.any));"
+            ),
+            "f(x = a + b);"
+        );
+        assert_eq!(
+            untransformed(
+                "x = __tsover.value = __tsover_add(a , b).__tsover_add(), x = __tsover.base(__tsover.value) + __tsover.base(__tsover.value);"
+            ),
+            "x = a + b;"
+        );
+        assert_eq!(
+            untransformed(
+                "f(__tsover.widened(x = globalThis.__tsover.value = __tsover_add(a , b).__tsover_add(), x = globalThis.__tsover.base(globalThis.__tsover.value) + globalThis.__tsover.base(globalThis.__tsover.value)));"
+            ),
+            "f(x = a + b);"
         );
         // An assignment of an operator expression to what it reads stays one,
         // even where folding it up would read the same.
@@ -4241,7 +4787,7 @@ mod tests {
         assert!(edit_in(compound, "q = __tsover_w", "z").is_none());
         assert!(edit_in(compound, "q) ,", "z").is_none());
         let assigned = "'use tsover';\nlet q = 1;\nq = a * b;";
-        assert!(edit_in(assigned, "q += __tsover", "z").is_none());
+        assert!(edit_in(assigned, "q = __tsover.base", "z").is_none());
         // Every copy at once is a change of the operand.
         assert_eq!(
             mapped(compound, ("q", "y")).as_deref(),

@@ -135,7 +135,14 @@ fn compound_assignments_type_like_the_stock_checker() {
             Case {
                 name: "setter",
                 source: "export function f(o: { get v(): number; set v(x: string) }) { o.v += 1; }\n\
-                         export function g(o: { get v(): number; set v(x: string) }) { o.v += 's'; }",
+                         export function g(o: { get v(): number; set v(x: string) }) { o.v += 's'; }\n\
+                         export function h(o: { get v(): number; set v(x: string) }) { o['v'] += 's'; }",
+            },
+            // A target that yields is checked without a copy of it.
+            Case {
+                name: "yielded",
+                source: "export function* f(): Generator<number, void, { n: number }> { (yield 1).n += 's'; }\n\
+                         export function* g(a: number[]): Generator<number, void, number> { a[yield 1] += 's'; }",
             },
             // A target that cannot be written takes no value.
             Case {
@@ -159,6 +166,36 @@ fn compound_assignments_type_like_the_stock_checker() {
             Case {
                 name: "chained",
                 source: "export function f(x?: { v: number }) { return x?.v + 1; }",
+            },
+        ],
+    );
+}
+
+#[test]
+fn plain_assignments_of_operators_type_like_the_stock_checker() {
+    // `x = a + b` widens a literal target to its base type, compares the
+    // value with that, and neither reads nor counts as a read of `x`.
+    same_as_stock(
+        "parity-compound-like",
+        &declaring(r#", "noUnusedLocals": true"#),
+        &[
+            Case {
+                name: "used",
+                source: "export function f(x: 1 | 2) { const r = x = x + 1; return [x, r] as const; }\n\
+                         export function g(x: 1 | 2) { const r = x = x + 1; const k: 1 | 2 = x; return [k, r]; }\n\
+                         export function h(x: 'a' | 'b', y: 1n | 2n) { return [(x = x + 'c'), x, (y = y * 2n), y] as const; }\n\
+                         export function i(x: 1 | 2) { return ((x = x - 1)); }\n\
+                         export function j(x: number | string) { const r = (x = x + '!'); return [x, r] as const; }",
+            },
+            Case {
+                name: "unused",
+                source: "export function f(n: number) { let x: number; x = n + 1; }\n\
+                         export function g(n: number) { let x: 1 | 2 = 1; x = n + 1; x; }\n\
+                         export function h(n: number) { let x: 1; for (x = n + 1; ; ) break; }\n\
+                         export function i(x: number | string) { x = x + '!'; return x; }\n\
+                         export function j(x: number | bigint, y: number) { x = y * 2; return x; }\n\
+                         export function k(x: 1 | 'a', a: any) { x = a + a; return x; }\n\
+                         export function l(x: 1 | 2 | string, y: number) { x = y * 2; return x; }",
             },
         ],
     );
@@ -215,6 +252,11 @@ fn constant_expressions_stay_constant() {
             Case {
                 name: "literals",
                 source: "export const x = 1 + 2 * 3;\nexport const y = `${1 + 1}` + 'a';",
+            },
+            // A constant of an enum member.
+            Case {
+                name: "via_constant",
+                source: "enum E { A = 1 }\nconst a = E.A + 1;\nexport enum F { A = a, B }",
             },
         ],
     );
@@ -410,8 +452,9 @@ interface C9 { k: 9; [Symbol.operatorPlus](a: C9, b: U): C9 }
 type U = C0 | C1 | C2 | C3 | C4 | C5 | C6 | C7 | C8 | C9;
 export function f(u: U) { return u + u; }";
 
-/// Twelve generic signatures after a concrete one. (The concrete one is not
-/// found: eleven generic signatures are followed. The fork finds it.)
+/// Twelve generic signatures after a concrete one, which is found behind
+/// them. (A literal reaches an operator as its base type: no generic
+/// signature takes `w + 3`.)
 const GENERIC_SIGNATURES: &str = "interface W {
   [Symbol.operatorPlus](a: W, b: 0): 'zero';
   [Symbol.operatorPlus]<T extends 1>(a: W, b: T): T;
@@ -428,7 +471,8 @@ const GENERIC_SIGNATURES: &str = "interface W {
   [Symbol.operatorPlus]<T extends 12>(a: W, b: T): T;
 }
 declare const w: W;
-export const x = w + 3;";
+export const x = w + 3;
+export const y = w + 0;";
 
 /// What the fork says about each case: its diagnostics, without the
 /// directory, and its declarations.
@@ -687,6 +731,27 @@ fn overloads_resolve_like_the_fork() {
             diagnostics: &[],
             declarations: &["export declare function f<T extends W>(g: T, m: T | number): W;"],
         },
+        // An operator in a compound assignment's target: the target is read
+        // and written as its result.
+        Recorded {
+            case: Case {
+                name: "receivers",
+                source: "interface W { [Symbol.operatorPlus](a: W, b: number): { n: number } }\n\
+                         interface K { [Symbol.operatorPlus](a: K, b: number): 'count' }\n\
+                         export function read(v: W) { return (v + 1).n += 1; }\n\
+                         export function bad(v: W) { (v + 1).n += 's'; }\n\
+                         export function key(k: K, o: { count: number }) { return o[k + 1] += 1; }\n\
+                         export function badKey(k: K, o: { count: number }) { o[k + 1] += 's'; }",
+            },
+            diagnostics: &[
+                "(6,29): error TS2322: Type 'string' is not assignable to type 'number'.",
+                "(8,54): error TS2322: Type 'string' is not assignable to type 'number'.",
+            ],
+            declarations: &[
+                "export declare function read(v: W): number;",
+                "export declare function key(k: K, o: {\n    count: number;\n}): number;",
+            ],
+        },
         Recorded {
             case: Case {
                 name: "generic_signatures",
@@ -695,7 +760,10 @@ fn overloads_resolve_like_the_fork() {
             diagnostics: &[
                 "(19,18): error TS2365: Operator '+' cannot be applied to types 'W' and 'number'.",
             ],
-            declarations: &["export declare const x: any;"],
+            declarations: &[
+                "export declare const x: any;",
+                "export declare const y: \"zero\";",
+            ],
         },
     ];
     let sources: Vec<String> = recorded
@@ -755,10 +823,10 @@ fn overloads_without_strict_null_checks_resolve_like_the_fork() {
 fn compound_targets_are_evaluated_once() {
     let source = "'use tsover';
 export const log: string[] = [];
-const xs = [1, 2, 3];
+const xs: any[] = [1, 2, 3];
 let i = 0;
 const o = {
-  get p() { log.push('get'); return 1; },
+  get p(): any { log.push('get'); return 1; },
   set p(value: number) { log.push(`set ${value}`); },
 };
 function object() { log.push('object'); return o; }
@@ -766,7 +834,7 @@ function key() { log.push('key'); return 'p' as const; }
 xs[i++] += 10;
 object().p += 1;
 object()[key()] *= 3;
-class Base { get q() { log.push('super get'); return 2; } set q(value: number) { log.push(`super set ${value}`); } }
+class Base { get q(): any { log.push('super get'); return 2; } set q(value: number) { log.push(`super set ${value}`); } }
 class Derived extends Base { bump() { super[key() === 'p' ? 'q' : 'q'] -= 1; } }
 new Derived().bump();
 export const result = { xs, i };
@@ -799,32 +867,34 @@ export const result = { xs, i };
 }
 
 /// Every kind of compound assignment target, with receivers and keys that
-/// log their evaluation, in every kind of statement position.
+/// log their evaluation, in every kind of statement position. Their values
+/// are `any`: the runtime rewrite leaves operators of primitives to the
+/// builtin operator.
 const TARGETS: &str = "'use tsover';
 export const log: string[] = [];
 function note<T>(what: string, value: T): T { log.push(what); return value; }
 class Box {
-  #p = 1;
-  n = 1;
+  #p: any = 1;
+  n: any = 1;
   get g() { log.push('get g'); return this.n; }
-  set g(value: number) { log.push(`set g ${value}`); this.n = value; }
+  set g(value: any) { log.push(`set g ${value}`); this.n = value; }
   bump(other: () => Box) { other().#p += 2; this.#p *= 3; (other().#p) -= 1; other().#p! **= 2; return this.#p; }
 }
 const box = new Box();
 const boxes = { inner: box, get current() { log.push('current'); return box; } };
-const xs = [1, 2, 3];
+const xs: any[] = [1, 2, 3];
 let i = 0;
-let n = 1;
-n += 1; (n) += 1; n! += 1; (n as number) += 1; (<number>n) += 1;
+let n: any = 1;
+n += 1; (n) += 1; n! += 1; (n as any) += 1; (<any>n) += 1;
 box.n += 1; box.g += 1; (box).n -= 1; box['n'] += 1;
 boxes.current.n += 1; boxes.current.g *= 2;
 note('o', box).n += 1; note('o', box)['n'] -= 1; note('o', xs)[note('k', 0)] **= 2;
 (note('o', box).n) += 3; (note('o', box)['n']) += 3; (note('o', box)[note('k', 'n')]) += 3;
 ((note('o', box)).n) += 1;
-note('o', box).n! += 2; (note('o', box).g as number) += 2; (note('o', box)['g'] satisfies number) %= 5; (<number>note('o', box).n) /= 2;
+note('o', box).n! += 2; (note('o', box).g as any) += 2; (note('o', box)['g'] satisfies any) %= 5; (<any>note('o', box).n) /= 2;
 note('o', boxes).current.g -= 1; note('o', { a: { b: box } }).a.b.n += 1;
 xs[i++] += 10; xs[(i++, 0)] += 1; xs[note('k', 1)] += 1; xs[i++, 2] += 7;
-class Base { get q() { log.push('super get'); return 2; } set q(value: number) { log.push(`super set ${value}`); } }
+class Base { get q(): any { log.push('super get'); return 2; } set q(value: number) { log.push(`super set ${value}`); } }
 class Derived extends Base { bump() { super.q += 1; super['q'] -= 1; super[note('k', 'q')] *= 3; } }
 new Derived().bump();
 if (n < 0) xs[i++] += 2; else xs[note('k', 2)] += 1;
@@ -891,7 +961,9 @@ fn javascript_checks_like_the_fork() {
                   /** @template {import('./v').V} T @param {T} t */\nexport function m(t) { return t * 2; }\n\
                   /** @param {number} n */\nexport function p(n) { return n * 2 + (n ?? 1); }\n\
                   /** @type {unknown} */\nconst z = v;\n\
-                  export const q = /** @type {import('./v').V} */ (z) * 2 * 3;\n";
+                  export const q = /** @type {import('./v').V} */ (z) * 2 * 3;\n\
+                  /** @param {any} x */\nexport function bad(x) { /** @type {{ n: number }} */ (x).n += 's'; }\n\
+                  /** @param {unknown} x */\nexport function good(x) { return /** @type {{ n: number }} */ (x).n += 1; }\n";
     let options = options_with(
         r#", "allowJs": true, "checkJs": true, "declaration": true, "emitDeclarationOnly": true"#,
     );
@@ -906,6 +978,7 @@ fn javascript_checks_like_the_fork() {
         "x.js(10,35): error TS2363: The right-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
         "x.js(11,42): error TS2362: The left-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
         "x.js(11,47): error TS2363: The right-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
+        "x.js(20,55): error TS2322: Type 'string' is not assignable to type 'number'.",
     ];
     let ours = project("ours/parity-javascript", &files);
     let output = tsover(&["-p", ".", "--pretty", "false"], &ours);
@@ -921,6 +994,9 @@ fn javascript_checks_like_the_fork() {
         "export declare function p(n: number): number;",
         // A JSDoc cast stays in front of the operand it applies to.
         "export declare const q: import(\"./v\").V;",
+        // A JSDoc cast in a compound assignment's target stays in front of
+        // what it applies to.
+        "export declare function good(x: unknown): number;",
     ] {
         assert!(declarations.contains(line), "{line}\n{declarations}");
     }
@@ -974,6 +1050,15 @@ export function t() { 'use tsover'; return v * 2; }
 export const y = v *
   w;
 export const z = [v].map((x) => x * x);
+declare let i: number, ar: V[], held: V;
+export const elem = ar[i++] * 2;
+export const assigned = (held = w) * 2;
+export const right = 2 * ar[i++];
+export function* gen(): Generator<number, number, V> { return (yield 1) * 2; }
+type Meters = number & { [Symbol.operatorStar](a: Meters, b: Meters | string): Meters };
+declare const mt: Meters, st: string;
+export const branded = mt * st;
+export const unbranded = mt * 2;
 ";
 
 const OUTSIDE_DISABLED: &str = "import 'tsover-runtime';
@@ -1045,6 +1130,18 @@ fn outside_probes_warn_like_the_fork() {
                 (26, "TS2362"),
                 (26, "TS95198"),
                 (26, "TS2363"),
+                // Operands that write or yield.
+                (28, "TS2362"),
+                (28, "TS95198"),
+                (29, "TS2362"),
+                (29, "TS95198"),
+                (30, "TS2363"),
+                (30, "TS95198"),
+                (31, "TS2362"),
+                (31, "TS95198"),
+                // A primitive may have an overload too.
+                (34, "TS2363"),
+                (34, "TS95198"),
             ],
         ),
         (
@@ -1132,5 +1229,157 @@ fn outside_probes_warn_like_the_fork() {
             fork.sort();
             assert_eq!(fork, recorded, "{name}:\n{}", run.stdout);
         }
+    }
+}
+
+#[test]
+fn probes_keep_what_the_stock_checker_says() {
+    // Where no operand has an overload, the probed text says what the
+    // original says: the same diagnostics and the same declarations.
+    // `T` keeps the probe of `x + 1`: an operand declared `1 | 2` cannot
+    // have an overload, and its operator is not probed.
+    let source = "import 'tsover-runtime';
+export function f(x: T) { const r = x = x + 1; return [x, r] as const; }
+export function g(n: number) { let x: number; x = n + 1; }
+export function h(x: number | string) { x = x + '!'; return x; }
+export function k(n: never) { return n * 2; }
+export function m(a: never, b: number) { return [b + a, a ** b] as const; }
+declare let i: number;
+export const e = [1][i++] * 2;
+type T = 1 | 2;
+";
+    let options = declaring(r#", "noUnusedLocals": true"#);
+    let original = project(
+        "ours/parity-probe-stock",
+        &[("x.ts", source), ("tsconfig.json", options.as_str())],
+    );
+    let probed = run(
+        Path::new(common::BINARY),
+        &["transform", "--check", "--outside", "x.ts"],
+        &original,
+    );
+    assert_eq!(probed.code, 0, "{}", probed.stderr);
+    let directory = project(
+        "ours/parity-probe-stock-probed",
+        &[
+            ("x.ts", probed.stdout.as_str()),
+            ("tsconfig.json", options.as_str()),
+        ],
+    );
+    let ours = run(
+        &common::overlay_tsc(),
+        &["-p", ".", "--pretty", "false"],
+        &directory,
+    );
+    let stock = run(
+        &common::stock_tsc(),
+        &["-p", ".", "--pretty", "false"],
+        &original,
+    );
+    let lines = |stdout: &str| -> Vec<(u32, String)> {
+        lines_and_codes(stdout)
+            .into_iter()
+            .map(|(line, code, _)| (line, code))
+            .collect()
+    };
+    // The first write of `x = x + 1` is compared with `1 | 2`, where the
+    // checker compares the value with `number`: the middleware compares it
+    // so (see `compared_with_base_type`), and drops this.
+    let mut expected = lines(&stock.stdout);
+    expected.push((2, "TS2322".to_string()));
+    expected.sort();
+    assert_eq!(lines(&ours.stdout), expected, "{}", ours.stdout);
+    assert_eq!(
+        fs::read_to_string(directory.join("out/x.d.ts")).unwrap(),
+        fs::read_to_string(original.join("out/x.d.ts")).unwrap()
+    );
+}
+
+#[test]
+fn operands_that_cannot_overload_are_not_warned_about() {
+    // The fork warns about an operator outside scopes only where an operand
+    // has an overload. Literals, results of the builtin operators and names
+    // declared with a primitive type have none, whatever else the stock
+    // checker says about the operator, so neither the explanation of an
+    // operator error nor a probe warns about them. A name the checker can
+    // narrow to anything, `unknown` here, may have one.
+    let source = "import 'tsover-runtime';
+interface V { x: number; [Symbol.operatorPlus](a: V, b: V): V; [Symbol.operatorStar](a: V | number, b: V | number): V }
+declare const v: V;
+declare const VC: { new (): V };
+declare let sx: string, un: unknown, bo: boolean;
+export const q1 = sx * 2;
+export const q2 = bo + 1;
+export const q3 = (sx < 'a') * 2;
+export function q4(x: number, y: number = 2) { return x * y; }
+export function q5() { if (un instanceof VC) return un * 2; }
+let k = 0;
+k *= sx;
+export const q6 = typeof v * 2;
+export const q7 = `${v}` * 2;
+";
+    let recorded: &[Diagnosed] = &[
+        (6, "TS2362"),
+        (7, "TS2365"),
+        (8, "TS2362"),
+        (10, "TS2362"),
+        (10, "TS95198"),
+        (12, "TS2363"),
+        (13, "TS2362"),
+        (14, "TS2362"),
+    ];
+    let mut expected: Vec<(u32, String)> = recorded
+        .iter()
+        .map(|&(line, code)| (line, code.to_string()))
+        .collect();
+    expected.sort();
+    let lines = |stdout: &str| -> Vec<(u32, String)> {
+        let mut lines: Vec<(u32, String)> = lines_and_codes(stdout)
+            .into_iter()
+            .map(|(line, code, _)| (line, code))
+            .collect();
+        lines.sort();
+        lines
+    };
+    let options = options_with("");
+    let directory = project(
+        "ours/parity-cannot-overload",
+        &[("x.ts", source), ("tsconfig.json", options.as_str())],
+    );
+    let ours = tsover(&["-p", ".", "--pretty", "false"], &directory);
+    assert_eq!(lines(&ours.stdout), expected, "{}", ours.stdout);
+
+    // Probed, only the operator on the narrowed name is.
+    let probed = run(
+        Path::new(common::BINARY),
+        &["transform", "--check", "--outside", "x.ts"],
+        &directory,
+    );
+    assert_eq!(probed.code, 0, "{}", probed.stderr);
+    assert_eq!(
+        probed.stdout.matches("__tsover.outside(").count(),
+        1,
+        "{}",
+        probed.stdout
+    );
+
+    if let Some(fork) = std::env::var_os("TSOVER_FORK_TSC") {
+        let directory = scratch("fork/parity-cannot-overload");
+        write_files(
+            &directory,
+            &[("x.ts", source), ("tsconfig.json", options.as_str())],
+        );
+        let run = run(
+            Path::new("node"),
+            &[
+                PathBuf::from(fork).to_str().unwrap(),
+                "-p",
+                ".",
+                "--pretty",
+                "false",
+            ],
+            &directory,
+        );
+        assert_eq!(lines(&run.stdout), expected, "{}", run.stdout);
     }
 }
