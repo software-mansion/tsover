@@ -1988,3 +1988,36 @@ fn closing_a_file_the_disk_disagrees_with_has_the_editor_pull_again() {
     );
     assert_eq!(refreshes(&mut editor), 0);
 }
+
+#[test]
+fn a_missing_import_is_offered_as_often_as_by_the_stock_server() {
+    // In the rewritten file the missing name is read twice, once in the
+    // second view of the operand, and the server offers to fix both.
+    let workspace = common::scratch("missing-import");
+    std::fs::write(
+        workspace.join("tsconfig.json"),
+        r#"{ "extends": "../../../tests/fixtures/tsconfig.base.json", "include": ["*.ts"] }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("sibling.ts"),
+        "export const myLongConstant = 1;\n",
+    )
+    .unwrap();
+    for text in [
+        "'use tsover';\nlet a = 1; a + myLongConstant;\n",
+        "'use tsover';\nlet a = 1; a + myLongConstant; myLongConstant;\n",
+    ] {
+        let mut pair = Pair::open(&workspace, "unsaved-imports.ts", text, json!({}));
+        let diagnostics = pair.tsover.diagnostics(&pair.path);
+        let missing: Vec<Value> = diagnostics
+            .into_iter()
+            .filter(|diagnostic| diagnostic["code"] == 2304)
+            .collect();
+        let mut actions = json!({ "textDocument": text_document(&pair.path) });
+        actions["range"] = missing[0]["range"].clone();
+        actions["context"] = json!({ "diagnostics": [missing[0]] });
+        let titles = pair.same("textDocument/codeAction", actions);
+        assert!(!titles.as_array().unwrap().is_empty(), "{text}");
+    }
+}

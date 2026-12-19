@@ -568,6 +568,9 @@ struct State {
     refreshable: Vec<&'static str>,
     /// The editor's messages are held back until the shadow scan is done.
     scan_waiting: bool,
+    /// For each document, the state it was in when the editor was last told
+    /// its diagnostics, and how many of each code there were.
+    reported: HashMap<String, (u64, HashMap<String, usize>)>,
 }
 
 /// What a mapping function needs to know about the session.
@@ -3387,6 +3390,70 @@ fn map_result(
     None
 }
 
+/// How many diagnostics of each code a report holds.
+fn codes_of(items: &[Value]) -> HashMap<String, usize> {
+    let mut codes = HashMap::new();
+    for item in items {
+        let code = item.get("code").map_or_else(String::new, Value::to_string);
+        *codes.entry(code).or_insert(0) += 1;
+    }
+    codes
+}
+
+/// Notes what the editor was told about the diagnostics of each document a
+/// report covers.
+fn note_reported(state: &mut State, report: &Value, key: &str, documents: &Documents) {
+    if let Some(Value::Array(items)) = report.get("items") {
+        if report.get("kind").and_then(Value::as_str) == Some("full") {
+            let generation = generation_of(documents, key);
+            state
+                .reported
+                .insert(key.to_string(), (generation, codes_of(items)));
+        }
+    }
+    if let Some(Value::Object(related)) = report.get("relatedDocuments") {
+        for (uri, report) in related {
+            note_reported(state, report, &document_key(uri), documents);
+        }
+    }
+}
+
+/// The server offers to fix all of a kind of error in a file where it sees
+/// more than one, and in a rewritten file it sees the errors in copies of
+/// operands too: "Add all missing imports" next to the one import a single
+/// missing name needs. A fix for all, which names no diagnostic, that edits
+/// exactly what a fix before it does is left out, unless the editor was told
+/// of more than one diagnostic that fix is for.
+fn drop_repeated_fixes(result: &mut Value, reported: Option<&HashMap<String, usize>>) {
+    let Value::Array(actions) = result else {
+        return;
+    };
+    // The edits so far, with the code of the diagnostic each fixes.
+    let mut edits: Vec<(Value, Option<String>)> = Vec::new();
+    actions.retain(|action| {
+        let Some(edit) = action.get("edit") else {
+            return true;
+        };
+        let diagnostics = action.get("diagnostics").and_then(Value::as_array);
+        let Some(diagnostics) = diagnostics else {
+            let repeats = edits.iter().find(|(earlier, _)| earlier == edit);
+            let alone = repeats.is_some_and(|(_, code)| {
+                let count = code
+                    .as_ref()
+                    .and_then(|code| reported.and_then(|reported| reported.get(code)));
+                count.is_some_and(|&count| count < 2)
+            });
+            return !alone;
+        };
+        let code = diagnostics
+            .first()
+            .and_then(|diagnostic| diagnostic.get("code"))
+            .map(Value::to_string);
+        edits.push((edit.clone(), code));
+        true
+    });
+}
+
 /// Leaves out the scratch project's file watchers, which the server
 /// registers with the editor like any other project's. Returns whether
 /// anything is left to register.
@@ -3505,6 +3572,8 @@ fn from_server(state: &mut State, mut message: Value) -> Routed {
                 }
                 if let Some(Value::Array(items)) = message.pointer_mut("/params/diagnostics") {
                     rewrite_diagnostics(items, &key, &view);
+                    let generation = generation_of(view.documents, &key);
+                    state.reported.insert(key, (generation, codes_of(items)));
                 }
             }
             // The server logs every project it loads, the scratch one too.
@@ -3668,7 +3737,40 @@ fn from_server(state: &mut State, mut message: Value) -> Routed {
             .and_then(|params| params.get("newName"))
             .and_then(Value::as_str);
     }
-    if let Some(problem) = map_result(result, &pending, &view, !state.lens_command_injected) {
+    let problem = map_result(result, &pending, &view, !state.lens_command_injected);
+    if pending.method == "textDocument/codeAction" {
+        let rewritten = view
+            .document(key_of(&pending))
+            .is_some_and(|document| document.transformed.is_some());
+        if rewritten {
+            let generation = generation_of(&pending.documents, key_of(&pending));
+            let reported = state
+                .reported
+                .get(key_of(&pending))
+                .filter(|(reported, _)| *reported == generation)
+                .map(|(_, codes)| codes);
+            drop_repeated_fixes(result, reported);
+        }
+    }
+    match pending.method.as_str() {
+        "textDocument/diagnostic" => {
+            note_reported(state, result, key_of(&pending), &pending.documents);
+        }
+        "workspace/diagnostic" => {
+            for report in result
+                .get("items")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(uri) = report.get("uri").and_then(Value::as_str) {
+                    note_reported(state, report, &document_key(uri), &pending.documents);
+                }
+            }
+        }
+        _ => {}
+    }
+    if let Some(problem) = problem {
         match pending.method.as_str() {
             "textDocument/rename" => message = error_response(client_id, &problem),
             // Resolving adds nothing then: the item stays as the editor has it.
@@ -3682,6 +3784,10 @@ fn from_server(state: &mut State, mut message: Value) -> Routed {
     }
     routed.client.push(message);
     routed
+}
+
+fn key_of(pending: &Pending) -> &str {
+    pending.key.as_deref().unwrap_or_default()
 }
 
 /// What to tell the editor about a server message that could not be read:
