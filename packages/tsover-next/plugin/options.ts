@@ -25,7 +25,11 @@ export interface TsOverPluginOptions {
 
   /**
    * Include patterns for files to transform. Defaults to all TypeScript
-   * files. Relative patterns are resolved against the working directory.
+   * files, which takes in a component's TypeScript script blocks that a
+   * framework's plugin loads as modules of their own
+   * (`Widget.vue?vue&type=script&lang.ts` is matched as `Widget.vue.ts`).
+   * JavaScript files are rewritten too when included. Relative patterns are
+   * resolved against the working directory.
    */
   include?: string | string[];
 

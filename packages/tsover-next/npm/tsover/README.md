@@ -23,6 +23,8 @@ A rewritten file imports the functions its operators become from `tsover-runtime
 import type { TsOverPluginOptions } from 'tsover/plugin/options';
 ```
 
+Vue script blocks with `lang="ts"` are rewritten in a Vite build, where plugin-vue makes modules of them. Put `'use tsover'` at the start of `<script setup>` or of a function: Vue puts its imports in front of what `<script>` starts with, and the plugin warns about a directive there. Code that a framework compiles inside its own plugin is not rewritten, and the plugin warns about it: Vue script blocks under the Vite dev server, Svelte scripts and Astro frontmatter. The esbuild plugin loads only the modules it rewrites; another plugin that loads a module before it takes it over.
+
 Requires Node 18.12 or newer.
 
 To make `tsc` and the editor use tsover as well, alias `typescript` to `@tsover/typescript`. See [tsover.swmansion.com](https://tsover.swmansion.com).
