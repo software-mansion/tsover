@@ -3028,13 +3028,16 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
     if let (
         "textDocument/formatting"
         | "textDocument/rangeFormatting"
-        | "textDocument/onTypeFormatting",
+        | "textDocument/onTypeFormatting"
+        | "textDocument/selectionRange"
+        | "textDocument/foldingRange",
         Some(document),
         Some(id),
     ) = (method.as_str(), rewritten, &id)
     {
-        // Formatting is answered for the text the user wrote, from a copy of
-        // it that exists on the server only for the length of this request.
+        // Formatting, and the structure of the code, are answered for the
+        // text the user wrote, from a copy of it that exists on the server
+        // only for the length of this request.
         let (text, language_id, file_name) = (
             document.text.clone(),
             document.language_id.clone(),
@@ -3277,15 +3280,15 @@ fn map_result(
     view: &View,
     keep_lens_command: bool,
 ) -> Option<String> {
+    if pending.scratch {
+        return None;
+    }
     let key = pending.key.as_deref();
     let document = key.and_then(|key| view.document(key));
     match pending.method.as_str() {
         "textDocument/formatting"
         | "textDocument/rangeFormatting"
         | "textDocument/onTypeFormatting" => {
-            if pending.scratch {
-                return None;
-            }
             if let Some(document) = document {
                 drop_edits_in_rewritten_code(result, document);
             }

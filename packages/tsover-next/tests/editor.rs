@@ -2053,3 +2053,28 @@ fn names_spelled_like_the_helpers_that_the_user_declares_are_found() {
     assert_eq!(items.as_array().map(Vec::len), Some(1), "{items}");
     pair.same("callHierarchy/incomingCalls", json!({ "item": items[0] }));
 }
+
+#[test]
+fn selections_and_folds_follow_the_code_the_user_wrote() {
+    // The calls the operators became nest differently, and their copies of
+    // operands hold blanked comments.
+    for text in [
+        "'use tsover';\nlet a = 1; `sum ${a + a}`;\n",
+        "'use tsover';\nlet a = 1, b = 2;\n/*c*/ a + b;\nconst o = {\n  v: a *\n    b,\n};\n",
+    ] {
+        let mut pair = Pair::open(&fixture("editor"), "unsaved-structure.ts", text, json!({}));
+        let document = json!({ "textDocument": text_document(&pair.path) });
+        pair.same("textDocument/foldingRange", document.clone());
+        let positions: Vec<Value> = text
+            .lines()
+            .enumerate()
+            .flat_map(|(line, content)| {
+                (0..=content.len())
+                    .map(move |character| json!({ "line": line, "character": character }))
+            })
+            .collect();
+        let mut selection = document;
+        selection["positions"] = json!(positions);
+        pair.same("textDocument/selectionRange", selection);
+    }
+}
