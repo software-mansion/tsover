@@ -1783,3 +1783,61 @@ fn scopes_in_a_dependencys_sources_declare_their_overloads() {
         }
     }
 }
+
+/// A status query tells the truth wherever the temporary directory is:
+/// missing, read-only, or inside the project it looks at, where a view
+/// would mirror itself. tsover's own state directory takes the view
+/// instead.
+#[test]
+fn status_queries_hold_wherever_the_temporary_directory_is() {
+    let directory = project(
+        "status-temporary",
+        &[
+            ("tsconfig.json", &options_with(r#", "incremental": true"#)),
+            ("a.ts", DEFAULT_SOURCE),
+        ],
+    );
+    assert_eq!(tsover(&["-b"], &directory).code, 0);
+    let read_only = directory.join("read-only");
+    fs::create_dir_all(&read_only).unwrap();
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut temporaries = vec![directory.join("missing"), directory.clone()];
+    #[cfg(unix)]
+    {
+        set_mode(&read_only, 0o555);
+        if permissions_hold(&read_only) {
+            temporaries.push(read_only.clone());
+        }
+    }
+    for temporary in &temporaries {
+        let mut child = Command::new(BINARY)
+            .args(["tsc", "-b", "--dry", "--verbose"])
+            .current_dir(&directory)
+            .env("TMPDIR", temporary)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if started.elapsed() > std::time::Duration::from_secs(60) {
+                kill_process(child.id());
+                panic!(
+                    "a status query with TMPDIR {} never ends",
+                    temporary.display()
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{}: {stdout}", temporary.display());
+        assert!(
+            stdout.contains("is up to date") && !stdout.contains("would build"),
+            "{}: {stdout}",
+            temporary.display()
+        );
+    }
+    #[cfg(unix)]
+    set_mode(&read_only, 0o755);
+}

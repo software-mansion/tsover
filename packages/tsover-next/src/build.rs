@@ -461,17 +461,25 @@ fn dry_run(builder: Builder, stock: &[String]) -> i32 {
     let compiler = builder.session.compiler.clone();
     let cwd = builder.cwd().to_string();
     let projects: HashSet<String> = builder.flags.projects.iter().cloned().collect();
-    let view = builder.status_view();
+    // Without a view the stock compiler takes tsover's build info for out
+    // of date, so its answer would not be true.
+    let view = match builder.status_view() {
+        Ok(view) => view,
+        Err(error) => {
+            eprintln!("tsover: {error}");
+            return 1;
+        }
+    };
     let arguments: Vec<String> = stock
         .iter()
-        .map(|argument| match &view {
-            Some(view) if projects.contains(argument) => view.argument(argument),
-            _ => argument.clone(),
+        .map(|argument| match projects.contains(argument) {
+            true => view.argument(argument),
+            false => argument.clone(),
         })
         .collect();
     let mut command = Command::new(&compiler);
     command.args(&arguments);
-    let output = run_stock(command, &cwd, view.as_ref());
+    let output = run_stock(command, &cwd, Some(&view));
     // A termination put off while the view existed happens here.
     drop(view);
     let Some(output) = output else {
@@ -1348,7 +1356,12 @@ mod status_view {
         ) -> io::Result<Self> {
             let termination = termination::Deferred::start();
             reclaim_abandoned();
-            let home = unique_directory()?;
+            let mirrored: Vec<&Path> = directories
+                .iter()
+                .map(PathBuf::as_path)
+                .chain([cwd])
+                .collect();
+            let home = unique_directory(&mirrored)?;
             let mut view = Self {
                 root: home.join("root"),
                 home,
@@ -1533,8 +1546,24 @@ mod status_view {
     }
 
     /// Removes the views of processes that are gone: their lock is free.
+    /// Where views are made: the temporary directory, or tsover's own state
+    /// directory where that cannot take one.
+    fn bases() -> Vec<PathBuf> {
+        let mut bases = vec![std::env::temp_dir()];
+        bases.extend(
+            crate::upstream::state_dir("views").filter(|dir| fs::create_dir_all(dir).is_ok()),
+        );
+        bases
+    }
+
     fn reclaim_abandoned() {
-        let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
+        for base in bases() {
+            reclaim_abandoned_in(&base);
+        }
+    }
+
+    fn reclaim_abandoned_in(base: &Path) {
+        let Ok(entries) = fs::read_dir(base) else {
             return;
         };
         let older_than = |path: &Path, grace: Duration| {
@@ -1557,9 +1586,29 @@ mod status_view {
         }
     }
 
-    /// A new directory only this user can enter, with its real path.
-    fn unique_directory() -> io::Result<PathBuf> {
-        let base = std::env::temp_dir();
+    /// A new directory only this user can enter, with its real path, outside
+    /// the directories the view mirrors: a view inside one would mirror
+    /// itself, and the compiler would look through it without end.
+    fn unique_directory(mirrored: &[&Path]) -> io::Result<PathBuf> {
+        let real = |path: &Path| real_path(path).unwrap_or_else(|_| path.to_path_buf());
+        let mirrored: Vec<PathBuf> = mirrored.iter().map(|path| real(path)).collect();
+        let mut failure = io::Error::from(io::ErrorKind::NotFound);
+        for base in bases() {
+            if mirrored
+                .iter()
+                .any(|directory| real(&base).starts_with(directory))
+            {
+                continue;
+            }
+            match unique_directory_in(&base) {
+                Ok(path) => return Ok(path),
+                Err(error) => failure = error,
+            }
+        }
+        Err(failure)
+    }
+
+    fn unique_directory_in(base: &Path) -> io::Result<PathBuf> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.subsec_nanos());
@@ -2135,8 +2184,8 @@ impl Builder {
 
     /// A private view of the file system for one status query, where the
     /// build's build info and configs read the way tsover reads them.
-    /// `None` when no view can be made here.
-    fn status_view(&self) -> Option<status_view::View> {
+    /// Fails, saying why, when no view can be made here.
+    fn status_view(&self) -> Result<status_view::View, String> {
         let directories: Vec<PathBuf> = self
             .order
             .iter()
@@ -2148,7 +2197,9 @@ impl Builder {
             &self.private_build_infos(),
             &self.private_configs(),
         )
-        .ok()
+        .map_err(|error| {
+            format!("cannot tell the status of the build: no private view of the file system can be made for it ({error})")
+        })
     }
 
     /// The command line's compiler options, as flags.
@@ -2777,15 +2828,17 @@ impl Builder {
     /// a view where build info reads the way tsover reads it, tells why it is
     /// or is not up to date, given everything built before it.
     fn verbose_status(&self, config: &str) -> Vec<String> {
-        status_lines(
-            &self.status_query(&[config.to_string()]),
-            config,
-            self.cwd(),
-        )
+        match self.status_query(&[config.to_string()]) {
+            Ok(text) => status_lines(&text, config, self.cwd()),
+            Err(error) => {
+                let relative = report::relative_path(config, self.cwd());
+                vec![format!("Project '{relative}': tsover {error}")]
+            }
+        }
     }
 
     /// What a dry, verbose build of `configs` prints, in a status view.
-    fn status_query(&self, configs: &[String]) -> String {
+    fn status_query(&self, configs: &[String]) -> Result<String, String> {
         let mut command = Command::new(&self.session.compiler);
         command.args(["--build", "--verbose", "--dry", "--pretty", "false"]);
         for flag in ["--force", "--stopbuildonerrors"] {
@@ -2794,15 +2847,12 @@ impl Builder {
             }
         }
         command.args(self.option_args());
-        let view = self.status_view();
-        command.args(configs.iter().map(|config| match &view {
-            Some(view) => view.argument(config),
-            None => config.clone(),
-        }));
-        let output = run_stock(command, self.cwd(), view.as_ref());
+        let view = self.status_view()?;
+        command.args(configs.iter().map(|config| view.argument(config)));
+        let output = run_stock(command, self.cwd(), Some(&view));
         // A termination put off while the view existed happens here.
         drop(view);
-        output.map(|output| output.stdout).unwrap_or_default()
+        Ok(output.map(|output| output.stdout).unwrap_or_default())
     }
 
     /// The status of every project of the build from one query, where it
@@ -2810,7 +2860,10 @@ impl Builder {
     /// upstream that was not up to date. Building the rest can change their
     /// status, so they are asked about again in turn.
     fn early_statuses(&self) -> HashMap<String, Vec<String>> {
-        let text = self.status_query(&self.root_projects());
+        // Without a view every project says so in turn.
+        let Ok(text) = self.status_query(&self.root_projects()) else {
+            return HashMap::new();
+        };
         let mut reliable: HashMap<String, Vec<String>> = HashMap::new();
         let mut settled: HashSet<&str> = HashSet::new();
         for project in &self.order {
