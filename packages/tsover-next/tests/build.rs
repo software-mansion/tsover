@@ -1692,3 +1692,43 @@ fn explaining_files_writes_one_pair_of_profiles() {
     let profiles = fs::read_dir(directory.join("profile")).unwrap().count();
     assert_eq!(profiles, 2, "{}", output.stdout);
 }
+
+/// The compiler's API reports in English only, so a program with operator
+/// scopes fails for another `--locale` instead of ignoring it. A program
+/// without scopes gets the stock compiler's translation.
+#[test]
+fn a_locale_other_than_english_fails_for_operator_scopes() {
+    let error = "export const y: string = 1;\n";
+    let scoped = project(
+        "locale-scoped",
+        &[
+            ("tsconfig.json", &options_with("")),
+            ("a.ts", &format!("{DEFAULT_SOURCE}{error}")),
+        ],
+    );
+    for args in [&["-p", "."][..], &["-b"]] {
+        for (locale, code) in [("pl", 1), ("en-US", 2), ("en", 2)] {
+            let mut args = args.to_vec();
+            args.extend(["--locale", locale]);
+            let output = tsover(&args, &scoped);
+            assert_eq!(output.code, code, "{args:?}: {}", output.stdout);
+            assert_eq!(
+                output.stderr.contains("--locale is not available"),
+                locale == "pl",
+                "{args:?}: {}",
+                output.stderr
+            );
+        }
+    }
+    let plain = project(
+        "locale-plain",
+        &[("tsconfig.json", &options_with("")), ("a.ts", error)],
+    );
+    let args = ["-p", ".", "--locale", "pl"];
+    let output = tsover(&args, &plain);
+    let stock = run(&stock_tsc(), &args, &plain);
+    assert_eq!(
+        (output.code, output.stdout.as_str()),
+        (stock.code, stock.stdout.as_str())
+    );
+}

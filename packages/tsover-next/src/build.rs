@@ -1793,7 +1793,19 @@ impl Builder {
                 .find(|(flag, option)| self.flags.asks(flag, option, &options))
                 .map(|(_, option)| *option)
         });
-        match self.flags.unavailable.or(watched_profile).or(configured) {
+        let locale = self
+            .flags
+            .locale
+            .as_deref()
+            .filter(|locale| !cli::is_english(locale))
+            .map(|_| "locale");
+        match self
+            .flags
+            .unavailable
+            .or(watched_profile)
+            .or(configured)
+            .or(locale)
+        {
             Some(option) => Err(cli::unavailable(option)),
             None => Ok(false),
         }

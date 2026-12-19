@@ -1452,10 +1452,26 @@ fn unavailable_option(options: &Map<String, Value>, one_shot: bool) -> Option<&'
         .copied()
         .chain((!one_shot).then_some("pprofDir"))
         .find(|option| is_set(options, option))
+        .or_else(|| {
+            let locale = options.get("locale").and_then(Value::as_str);
+            locale
+                .is_some_and(|locale| !is_english(locale))
+                .then_some("locale")
+        })
+}
+
+/// Whether a `--locale` asks for English, the only language the compiler's
+/// API reports in.
+pub fn is_english(locale: &str) -> bool {
+    let language = locale.split(['-', '_']).next().unwrap_or_default();
+    language.eq_ignore_ascii_case("en")
 }
 
 /// The error for an option tsover cannot honour for a program with scopes.
 pub fn unavailable(option: &str) -> String {
+    if option == "locale" {
+        return "--locale is not available for programs with operator scopes: tsover compiles them through the compiler's API, which reports in English only. Leave the flag out, or run the stock compiler for it.".to_string();
+    }
     format!(
         "--{option} is not available for programs with operator scopes: tsover compiles them through the compiler's API, which cannot produce its output. Leave the flag out, or run the stock compiler for it."
     )
