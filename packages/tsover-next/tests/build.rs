@@ -2449,3 +2449,49 @@ fn a_source_replaced_by_an_older_file_is_compiled_again() {
         assert_eq!(run.code, 1);
     }
 }
+
+/// Names only tsover declares, written in a program tsover compiles, are
+/// errors as the stock compiler finds them, though tsover's checker knows
+/// them: TS2304 on `__tsover_add`, unless a directive hides it. They stop
+/// the emit of a project that emits nothing on errors, every time.
+#[test]
+fn names_only_tsover_declares_are_unknown_to_the_user() {
+    let scoped = "'use tsover';\nexport const a = (x: number) => x + 1;\n";
+    let named = "export const b = __tsover_add(1, 2);\nexport let c: __tsover_add;\n// @ts-expect-error\nexport const d = __tsover.x;\n";
+    for (args, incremental) in [(&["-b"][..], false), (&["-p", "."], true)] {
+        let name = format!("unbound-names{}", args[0]);
+        let directory = project(
+            &name,
+            &[
+                (
+                    "tsconfig.json",
+                    &options_with(&format!(
+                        r#", "noEmitOnError": true, "incremental": {incremental}"#
+                    )),
+                ),
+                ("a.ts", scoped),
+                ("b.ts", named),
+            ],
+        );
+        for _ in 0..2 {
+            let run = tsover(args, &directory);
+            let errors: Vec<&str> = run
+                .stdout
+                .lines()
+                .filter(|line| line.contains("error"))
+                .collect();
+            assert_eq!(
+                errors,
+                [
+                    "b.ts(1,18): error TS2304: Cannot find name '__tsover_add'.",
+                    "b.ts(2,15): error TS2304: Cannot find name '__tsover_add'.",
+                ],
+                "{name}: {}{}",
+                run.stdout,
+                run.stderr
+            );
+            assert_eq!(run.code, 1, "{name}");
+            assert!(!directory.join("out/b.js").exists(), "{name}");
+        }
+    }
+}

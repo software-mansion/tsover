@@ -1083,6 +1083,7 @@ impl Host<'_> {
         let Some(file) = self.files.get(path) else {
             return use_os();
         };
+        self.checked.note_mentions(path, &file.original);
         let Some(output) = &file.transformed else {
             return use_os();
         };
@@ -2890,6 +2891,30 @@ impl Builder {
         Ok(revealed)
     }
 
+    /// Reports the names only tsover declares that the sources the request
+    /// read mention as the stock compiler does ([`cli::unbound_names`]),
+    /// each under the options of a project that has it. Returns whether an
+    /// error the build did not count came to light.
+    fn unbound_names(
+        &self,
+        request: Option<&str>,
+        scratch: &Scratch,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> bool {
+        let projects = self.scope(request);
+        let mut revealed = false;
+        for (path, original) in scratch.checked.mentions() {
+            let options = projects
+                .iter()
+                .find(|project| project.root_files().contains(path))
+                .map(Project::options)
+                .unwrap_or_default();
+            let checking = cli::checking_of(&options);
+            revealed |= cli::unbound_names(path, original, checking, diagnostics);
+        }
+        revealed
+    }
+
     /// Drops the held JavaScript of every project of the request with
     /// `noEmitOnError` that `diagnostics` find errors in, and puts back
     /// what its other outputs replaced, as the compiler would have had it
@@ -3074,6 +3099,7 @@ impl Builder {
                 return Err(self.unfinished(staged, error));
             }
         };
+        let revealed = self.unbound_names(project, &scratch, &mut diagnostics) || revealed;
         report::sort_within_files(&mut diagnostics);
         diagnostics.dedup();
         // Errors about the checked rewrite that tsover explains away.
