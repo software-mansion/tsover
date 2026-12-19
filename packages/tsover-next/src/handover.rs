@@ -205,6 +205,9 @@ pub struct Evidence {
 /// The first line of what [`Known`] remembers, which changes with its form.
 const KNOWN_HEADER: &str = "tsover plain program 2";
 
+/// All [`Known`] holds for a command line whose program needed tsover.
+const NEEDED: &str = "tsover needed program 1";
+
 /// Programs found not to need tsover, by command line, with what each look
 /// the compiler took at the disk to make the program saw (see
 /// [`crate::api::LOOKUPS`]): the files it read, the files and directories
@@ -214,6 +217,11 @@ const KNOWN_HEADER: &str = "tsover plain program 2";
 /// the same program, which is known not to need tsover; so does tsover
 /// itself and the stock compiler, which are looked at too. Anything else,
 /// and tsover decides again.
+///
+/// A command line whose program needed tsover is noted too, so that its next
+/// run does not pay for seeing every look for evidence it most likely does
+/// not use ([`Known::needed_before`]). A run that finds the program plain
+/// without that evidence takes the note back, and the run after remembers.
 pub struct Known {
     entry: Option<PathBuf>,
 }
@@ -274,11 +282,31 @@ impl Known {
         Some(plain)
     }
 
+    /// Whether the program of this command line needed tsover when it was
+    /// last decided ([`Known::needed`]).
+    pub fn needed_before(&self) -> bool {
+        let text = self
+            .entry
+            .as_ref()
+            .and_then(|entry| fs::read_to_string(entry).ok());
+        text.is_some_and(|text| text.lines().next() == Some(NEEDED))
+    }
+
+    /// Notes that the program of this command line needed tsover.
+    pub fn needed(&self) {
+        self.write(format!("{NEEDED}\n"));
+    }
+
     /// Remembers that the program `evidence` describes does not need tsover,
     /// unless something it rests on changed since the compiler looked: then
     /// the program may have been made of what was there before and after.
+    /// Without the compiler's looks, forgets what was known instead.
     pub fn remember(&self, evidence: &Evidence) {
-        let (Some(entry), Some(lookups)) = (&self.entry, &evidence.lookups) else {
+        let Some(entry) = &self.entry else {
+            return;
+        };
+        let Some(lookups) = &evidence.lookups else {
+            let _ = fs::remove_file(entry);
             return;
         };
         let mut text = format!("{KNOWN_HEADER}\n");
@@ -305,6 +333,14 @@ impl Known {
         for root in &evidence.written {
             text.push_str(&format!("out\t{}\n", root.to_string_lossy()));
         }
+        self.write(text);
+    }
+
+    /// Replaces what is known with `text`, whole or not at all.
+    fn write(&self, text: String) {
+        let Some(entry) = &self.entry else {
+            return;
+        };
         let Some(directory) = entry.parent() else {
             return;
         };
@@ -352,10 +388,12 @@ fn listing(directory: &Path) -> String {
     let mut names: Vec<(String, bool)> = entries
         .flatten()
         .map(|entry| {
-            (
-                entry.file_name().to_string_lossy().into_owned(),
-                entry.path().is_dir(),
-            )
+            // The kind the directory read gave, with links followed.
+            let is_dir = match entry.file_type() {
+                Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+                _ => entry.path().is_dir(),
+            };
+            (entry.file_name().to_string_lossy().into_owned(), is_dir)
         })
         .collect();
     names.sort();

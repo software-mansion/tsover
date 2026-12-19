@@ -408,7 +408,13 @@ fn build_through_tsover(
     rewrite_operators: bool,
     stock: &[String],
 ) -> i32 {
-    let mut builder = match Builder::start(upstream, args, flags, rewrite_operators) {
+    let known = handover::Known::new(handover::Kind::Build, args);
+    let needed_before = known.needed_before();
+    let remember = match needed_before {
+        true => Remember::No,
+        false => Remember::Yes,
+    };
+    let mut builder = match Builder::start(upstream, args, flags, rewrite_operators, remember) {
         Ok(builder) => builder,
         Err(error) => {
             eprintln!("tsover: {error}");
@@ -419,10 +425,10 @@ fn build_through_tsover(
         Ok(true) => {
             let evidence = builder.plain_evidence();
             drop(builder);
-            let known = handover::Known::new(handover::Kind::Build, args);
             let plain = cli::remember_plain(&known, evidence);
             return cli::exec_plain(&cli::stock_compiler(upstream), stock, &plain);
         }
+        Ok(false) if !needed_before => known.needed(),
         Ok(false) => {}
         Err(error) => {
             eprintln!("tsover: {error}");
@@ -1924,13 +1930,14 @@ impl Builder {
         args: &[String],
         flags: Flags,
         rewrite_operators: bool,
+        remember: Remember,
     ) -> Result<Self, String> {
         Self::start_with(
             upstream,
             args,
             flags,
             rewrite_operators,
-            Remember::Yes,
+            remember,
             |_| {},
             api::never,
         )

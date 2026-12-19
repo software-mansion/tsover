@@ -561,14 +561,29 @@ fn run(upstream: &Upstream, args: &[String]) -> i32 {
 /// stock compiler, and incremental projects to its own build.
 fn compile_through_tsover(upstream: &Upstream, line: &CommandLine) -> i32 {
     let (args, rewrite_operators) = (&line.words, line.rewrite_operators);
-    let mut session = match Session::start(upstream, &[], api::never) {
+    let known = handover::Known::new(handover::Kind::Compile, args);
+    let needed_before = known.needed_before();
+    let remember = match needed_before {
+        true => Remember::No,
+        false => Remember::Yes,
+    };
+    let mut session = match Session::start(upstream, &[], remember, api::never) {
         Ok(session) => session,
         Err(error) => {
             eprintln!("tsover: {error}");
             return 1;
         }
     };
-    match compile(&mut session, args, rewrite_operators, Run::Once) {
+    let compilation = compile(&mut session, args, rewrite_operators, Run::Once);
+    if !needed_before
+        && matches!(
+            compilation,
+            Ok(Compilation::Compiled(_) | Compilation::Incremental(..))
+        )
+    {
+        known.needed();
+    }
+    match compilation {
         Ok(Compilation::Compiled(compiled)) => {
             let stdout = io::stdout();
             let mut out = stdout.lock();
@@ -582,7 +597,6 @@ fn compile_through_tsover(upstream: &Upstream, line: &CommandLine) -> i32 {
         }
         Ok(Compilation::Stock(evidence)) => {
             drop(session);
-            let known = handover::Known::new(handover::Kind::Compile, &line.words);
             let plain = remember_plain(&known, evidence);
             exec_plain(&stock_compiler(upstream), &line.stock, &plain)
         }
@@ -641,7 +655,9 @@ pub struct Session {
 
 /// Whether a session's programs may be remembered as plain
 /// ([`handover::Known`]), which takes seeing every look the compiler takes.
-/// A watcher never hands its program over, so it remembers none.
+/// A watcher never hands its program over, so it remembers none, and a
+/// command line whose program needed tsover last time
+/// ([`handover::Known::needed_before`]) most likely needs it again.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Remember {
     Yes,
@@ -649,16 +665,17 @@ pub enum Remember {
 }
 
 impl Session {
-    /// Starts the compiler, which looks at the disk through tsover, so that
-    /// what its first programs rest on is known ([`Api::take_lookups`]) and
-    /// a plain one can be remembered. Starting gives up once `cancelled` says
-    /// so.
+    /// Starts the compiler. With [`Remember::Yes`] it looks at the disk
+    /// through tsover, so that what its first programs rest on is known
+    /// ([`Api::take_lookups`]) and a plain one can be remembered. Starting
+    /// gives up once `cancelled` says so.
     pub fn start(
         upstream: &Upstream,
         callbacks: &[&str],
+        remember: Remember,
         cancelled: api::Cancelled,
     ) -> Result<Self, String> {
-        Self::start_with(upstream, callbacks, Remember::Yes, |_| {}, cancelled)
+        Self::start_with(upstream, callbacks, remember, |_| {}, cancelled)
     }
 
     /// [`Session::start`], calling `started` as soon as the compiler runs.

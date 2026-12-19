@@ -718,3 +718,61 @@ fn many_directories_do_not_keep_a_program_from_being_remembered() {
     let remembered = fs::read_dir(cache.join("plain-programs")).unwrap().count();
     assert_eq!(remembered, 1);
 }
+
+/// The first lines of what is remembered in `cache`, one per command line.
+fn remembered(cache: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(cache.join("plain-programs")) else {
+        return Vec::new();
+    };
+    let mut firsts: Vec<String> = entries
+        .flatten()
+        .map(|entry| read(&entry.path()).lines().next().unwrap_or("").to_string())
+        .collect();
+    firsts.sort();
+    firsts
+}
+
+/// A program that needed tsover is not remembered, and compiles as it is
+/// now while it turns plain and back: once plain, the run after the first
+/// remembers it, and once scoped again it is decided again.
+#[test]
+fn a_program_that_needed_tsover_is_decided_as_it_is_now() {
+    for args in [&["-p", "."][..], &["-b"]] {
+        let name = format!("frontdoor-needed{}", args[0]);
+        let cache = scratch(&format!("{name}-cache"));
+        let directory = project(
+            &name,
+            &[("tsconfig.json", &options_with("")), ("a.ts", SCOPED_SUM)],
+        );
+        let run = || {
+            let output = std::process::Command::new(BINARY)
+                .arg("tsc")
+                .args(args)
+                .current_dir(&directory)
+                .env("TSOVER_CACHE_DIR", &cache)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            read(&directory.join("out/a.js"))
+        };
+        let scoped = "'use tsover';\nexport const x = Number(1) + 2;\n";
+        let plain = "export const x = Number(1) + 2;\n";
+        for _ in 0..2 {
+            assert_eq!(run(), scoped, "{args:?}");
+            assert!(
+                !remembered(&cache)
+                    .iter()
+                    .any(|first| first.contains("plain")),
+                "{args:?}"
+            );
+        }
+        fs::write(directory.join("a.ts"), PLAIN_SUM).unwrap();
+        assert_eq!(run(), plain, "{args:?}");
+        assert_eq!(run(), plain, "{args:?}");
+        assert_eq!(remembered(&cache), ["tsover plain program 2"], "{args:?}");
+        assert_eq!(run(), plain, "{args:?}");
+        fs::write(directory.join("a.ts"), SCOPED_SUM).unwrap();
+        assert_eq!(run(), scoped, "{args:?}");
+        assert_eq!(run(), scoped, "{args:?}");
+    }
+}
