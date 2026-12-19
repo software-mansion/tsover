@@ -388,6 +388,7 @@ fn collect(
         tsover_depth: 0,
         gpu_depth: 0,
         constant_depth: 0,
+        typed_generator: false,
         sequence: 0,
         unused: HashSet::new(),
         statements: HashSet::new(),
@@ -500,6 +501,9 @@ struct Collector<'s> {
     gpu_depth: u32,
     /// Inside an expression that must stay a compile-time constant.
     constant_depth: u32,
+    /// In a generator whose return type is declared (see
+    /// [`Self::probe_view`]).
+    typed_generator: bool,
     sequence: u32,
     /// Expressions whose value is not used, by span.
     unused: HashSet<(u32, u32)>,
@@ -726,6 +730,40 @@ impl<'a> Visit<'a> for TargetContents {
     fn visit_yield_expression(&mut self, expression: &YieldExpression<'a>) {
         self.yields = true;
         walk::walk_yield_expression(self, expression);
+    }
+}
+
+/// A write in an operand a probe copies: what it gives, if a read can.
+struct Write {
+    span: Span,
+    gives: Option<Span>,
+    parenthesize: bool,
+}
+
+/// The writes in an expression, in source order.
+#[derive(Default)]
+struct Writes {
+    found: Vec<Write>,
+}
+
+impl<'a> Visit<'a> for Writes {
+    fn visit_assignment_expression(&mut self, expression: &AssignmentExpression<'a>) {
+        let plain = expression.operator == AssignmentOperator::Assign;
+        self.found.push(Write {
+            span: expression.span,
+            gives: plain.then(|| expression.right.span()),
+            parenthesize: true,
+        });
+        walk::walk_assignment_expression(self, expression);
+    }
+
+    fn visit_update_expression(&mut self, expression: &UpdateExpression<'a>) {
+        self.found.push(Write {
+            span: expression.span,
+            gives: Some(expression.argument.span()),
+            parenthesize: false,
+        });
+        walk::walk_update_expression(self, expression);
     }
 }
 
@@ -1072,37 +1110,83 @@ impl<'s> Collector<'s> {
     /// operand no copy may stand for, and one that is the result of an
     /// operator. The builtin operators give primitives, which have no
     /// overloads, and `skip` stands for one.
+    ///
+    /// The copy only reads: the checker would type what follows a write in
+    /// it as after the write, and see it written in the function the copy is
+    /// in. A write is copied as what it gives, `n++` as `n` and `v = w` as
+    /// `(w)`. A `yield` may be copied in a generator whose type is declared
+    /// only: elsewhere what the generator is sent is inferred from it.
     fn probe_view(&self, operand: &Expression<'_>) -> String {
         let skip = || self.sentinel("skip");
-        let span = operand.span();
-        let cast = self.cast_before(span.start);
-        if cast.is_none() {
-            if let Some(twin) = self.twin(operand) {
-                return twin;
-            }
+        if let Some(twin) = self.twin(operand) {
+            return twin;
         }
-        match strip_parentheses(operand) {
+        let inner = match strip_parentheses(operand) {
+            Expression::AssignmentExpression(assignment)
+                if assignment.operator == AssignmentOperator::Assign =>
+            {
+                &assignment.right
+            }
             Expression::BinaryExpression(_)
             | Expression::UnaryExpression(_)
             | Expression::UpdateExpression(_)
             | Expression::AssignmentExpression(_)
             | Expression::PrivateInExpression(_) => return skip(),
-            _ => {}
-        }
+            _ => operand,
+        };
         let mut contents = TargetContents::default();
-        contents.visit_expression(operand);
-        if contents.writes || contents.yields || contents.unique {
+        contents.visit_expression(inner);
+        if contents.unique || contents.yields && !self.typed_generator {
             return skip();
         }
-        let copy = self.copy(span.start, span.end);
-        match cast {
-            Some(cast) => {
-                let comment = self.source[cast.start as usize..cast.end as usize]
-                    .replace(['\n', '\r', '\u{2028}', '\u{2029}'], " ");
-                format!("{comment} {copy}")
+        let span = inner.span();
+        let copy = if contents.writes {
+            let mut writes = Writes::default();
+            writes.visit_expression(inner);
+            match self.read_only_copy(span.start, span.end, &writes.found) {
+                Some(copy) => copy,
+                None => return skip(),
             }
-            None => copy,
+        } else {
+            self.copy(span.start, span.end)
+        };
+        let front = match self.cast_before(span.start) {
+            Some(cast) => self.source[cast.start as usize..span.start as usize]
+                .replace(['\n', '\r', '\u{2028}', '\u{2029}'], " "),
+            None => String::new(),
+        };
+        if std::ptr::eq(inner, operand) {
+            format!("{front}{copy}")
+        } else {
+            format!("({front}{copy})")
         }
+    }
+
+    /// [`Self::copy`] of `start..end` with the writes in it replaced by what
+    /// they give (see [`Self::probe_view`]), or none if one of them gives
+    /// what nothing that only reads does.
+    fn read_only_copy(&self, start: u32, end: u32, writes: &[Write]) -> Option<String> {
+        let mut text = String::new();
+        let mut cursor = start;
+        for write in writes {
+            if write.span.start < cursor || end < write.span.end {
+                // Inside one replaced already, or outside this range.
+                continue;
+            }
+            text.push_str(&self.copy(cursor, write.span.start));
+            let given = write.gives.clone()?;
+            let inner = self.read_only_copy(given.start, given.end, writes)?;
+            if write.parenthesize {
+                text.push('(');
+                text.push_str(&inner);
+                text.push(')');
+            } else {
+                text.push_str(&inner);
+            }
+            cursor = write.span.end;
+        }
+        text.push_str(&self.copy(cursor, end));
+        Some(text)
     }
 
     /// In JavaScript, the JSDoc comment right in front of `start`: a cast of
@@ -1702,14 +1786,17 @@ impl<'s> Collector<'s> {
     }
 
     /// `x = a + b`, rewritten: the checker compares the value with the base
-    /// type of the variable's type, and types the variable afterwards by it.
+    /// type of the variable's type, and narrows that base type by the value.
     /// It does so for an assignment of an arithmetic operator expression
     /// only (`isCompoundLikeAssignment`), and the rewritten value is a call.
     /// So in check mode the variable is written once more by such an
-    /// expression, `x = __tsover.any + __tsover.any`, which reads nothing:
-    /// `x = __tsover_add(a , b), x = __tsover.any + __tsover.any` for a
-    /// statement, and `__tsover.widened(x = __tsover_add(a , b), x =
-    /// __tsover.any + __tsover.any)` where the value is used.
+    /// expression, which reads nothing but what the call gave (see
+    /// `globals.d.ts`): `x = (__tsover.value = __tsover_add(a , b)), x =
+    /// __tsover.base(__tsover.value) + __tsover.base(__tsover.value)` for a
+    /// statement, and
+    /// the two writes are the arguments of `__tsover.widened` where the value
+    /// is used. Where the namespace cannot be named, a statement gets `x =
+    /// any + any` instead, which narrows to the base type itself.
     fn compound_like(&mut self, expression: &AssignmentExpression<'_>) {
         let AssignmentTarget::AssignmentTargetIdentifier(_) = &expression.left else {
             return;
@@ -1726,16 +1813,33 @@ impl<'s> Collector<'s> {
         }
         let left = expression.left.span();
         let target = self.copy(left.start, left.end);
-        let any = self.sentinel("any");
-        let write = format!("{target} = {any} + {any}");
-        if self.unused.contains(&key(expression.span)) {
+        let unused = self.unused.contains(&key(expression.span));
+        if self.sentinels == Sentinels::Asserted {
+            if unused {
+                let any = self.sentinel("any");
+                let write = format!(", {target} = {any} + {any}");
+                self.push(expression.span.end, 0, EditKind::Suffix, vec![write]);
+            }
+            return;
+        }
+        let slot = self.sentinel("value");
+        self.push(
+            self.front(value.start),
+            0,
+            EditKind::Prefix,
+            vec![format!("({slot} = ")],
+        );
+        self.push(value.end, 0, EditKind::Suffix, vec![")".to_string()]);
+        let base = self.sentinel("base");
+        let write = format!("{target} = {base}({slot}) + {base}({slot})");
+        if unused {
             self.push(
                 expression.span.end,
                 0,
                 EditKind::Suffix,
                 vec![format!(", {write}")],
             );
-        } else if self.sentinels != Sentinels::Asserted {
+        } else {
             let widened = self.sentinel("widened");
             self.push(
                 self.front(expression.span.start),
@@ -1921,7 +2025,10 @@ impl<'a> Visit<'a> for Collector<'a> {
             .map_or((0, 0), |body| directive_scopes(&body.directives));
         self.tsover_depth += tsover;
         self.gpu_depth += gpu;
+        let typed = function.generator && function.return_type.is_some();
+        let outer = std::mem::replace(&mut self.typed_generator, typed);
         walk::walk_function(self, function, flags);
+        self.typed_generator = outer;
         self.tsover_depth -= tsover;
         self.gpu_depth -= gpu;
     }
@@ -3153,7 +3260,7 @@ mod tests {
             // A variable assigned an operator's value is written once more.
             (
                 "x = a * b;",
-                "x = __tsover_mul(a , b , a satisfies unknown , b satisfies unknown).__tsover_mul(), x = __tsover.any + __tsover.any;",
+                "x = (__tsover.value = __tsover_mul(a , b , a satisfies unknown , b satisfies unknown).__tsover_mul()), x = __tsover.base(__tsover.value) + __tsover.base(__tsover.value);",
             ),
             // The syntax error stays the checker's.
             ("o.x = -a ** 2;", "o.x = -a ** 2;"),
@@ -3306,7 +3413,7 @@ mod tests {
         // What may not be copied is skipped; the syntax is asked about.
         assert_eq!(
             probe("o[i++] + g(j = 1);\nconst c = (a + b, 0);", "file.ts").unwrap(),
-            "__tsover.outside('+', __tsover.skip, __tsover.skip).__tsover_outside(o[i++] + g(j = 1));\n\
+            "__tsover.outside('+', o[i], g((1))).__tsover_outside(o[i++] + g(j = 1));\n\
              const c = (__tsover.outside('+', a satisfies unknown, b satisfies unknown).__tsover_outside(a + b, 4), 0);"
         );
         // Literals and constant contexts stay as they are.
@@ -3317,7 +3424,7 @@ mod tests {
         // In JavaScript a cast stays in front of its operand.
         assert_eq!(
             probe("const c = /** @type {V} */ (z) * 2;", "file.js").unwrap(),
-            "const c = __tsover.outside('*', /** @type {V} */ (z), 2).__tsover_outside(/** @type {V} */ (z) * 2);"
+            "const c = __tsover.outside('*', /** @satisfies {unknown} */ (/** @type {V} */ (z)), 2).__tsover_outside(/** @type {V} */ (z) * 2);"
         );
         // A local `__tsover` is reached through `globalThis`.
         let output = transform_with(

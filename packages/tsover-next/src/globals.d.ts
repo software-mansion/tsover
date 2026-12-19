@@ -134,11 +134,19 @@ declare namespace __tsover {
    */
   const any: any;
   /**
-   * `value`, after `write`: a used assignment `x = a + b` is written
-   * `__tsover.widened(x = <call>, x = __tsover.any + __tsover.any)`. The
-   * second write is an arithmetic operator expression, which the checker
-   * types the variable afterwards by as by `x = a + b`, without reading it.
+   * A plain assignment of an operator expression, `x = a + b`, which the
+   * checker calls compound-like: it compares the value with the base type
+   * of the variable's type, and narrows that base type by the value. The
+   * rewritten value is a call, so the rewrite writes the variable once more
+   * by such an expression, which does not read it:
+   * `x = (__tsover.value = <call>), x = __tsover.base(__tsover.value) +
+   * __tsover.base(__tsover.value)`. `value` is narrowed to what the call
+   * gives, and the sum of its `base` is that as a primitive, or `any` for
+   * an object (whose type is no literal's). Where the assignment is used,
+   * both writes are the arguments of `widened`, which gives the first.
    */
+  let value: string | number | bigint | boolean | symbol | object | null | undefined;
+  function base<T>(value: T): T extends string ? string : T extends bigint ? bigint : T extends number ? number : any;
   function widened<T>(value: T, write: unknown): T;
 
   // ---- What the middleware reports ----------------------------------------

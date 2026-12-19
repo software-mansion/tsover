@@ -184,13 +184,18 @@ fn plain_assignments_of_operators_type_like_the_stock_checker() {
                 source: "export function f(x: 1 | 2) { const r = x = x + 1; return [x, r] as const; }\n\
                          export function g(x: 1 | 2) { const r = x = x + 1; const k: 1 | 2 = x; return [k, r]; }\n\
                          export function h(x: 'a' | 'b', y: 1n | 2n) { return [(x = x + 'c'), x, (y = y * 2n), y] as const; }\n\
-                         export function i(x: 1 | 2) { return ((x = x - 1)); }",
+                         export function i(x: 1 | 2) { return ((x = x - 1)); }\n\
+                         export function j(x: number | string) { const r = (x = x + '!'); return [x, r] as const; }",
             },
             Case {
                 name: "unused",
                 source: "export function f(n: number) { let x: number; x = n + 1; }\n\
                          export function g(n: number) { let x: 1 | 2 = 1; x = n + 1; x; }\n\
-                         export function h(n: number) { let x: 1; for (x = n + 1; ; ) break; }",
+                         export function h(n: number) { let x: 1; for (x = n + 1; ; ) break; }\n\
+                         export function i(x: number | string) { x = x + '!'; return x; }\n\
+                         export function j(x: number | bigint, y: number) { x = y * 2; return x; }\n\
+                         export function k(x: 1 | 'a', a: any) { x = a + a; return x; }\n\
+                         export function l(x: 1 | 2 | string, y: number) { x = y * 2; return x; }",
             },
         ],
     );
@@ -1038,6 +1043,11 @@ export function t() { 'use tsover'; return v * 2; }
 export const y = v *
   w;
 export const z = [v].map((x) => x * x);
+declare let i: number, ar: V[], held: V;
+export const elem = ar[i++] * 2;
+export const assigned = (held = w) * 2;
+export const right = 2 * ar[i++];
+export function* gen(): Generator<number, number, V> { return (yield 1) * 2; }
 ";
 
 const OUTSIDE_DISABLED: &str = "import 'tsover-runtime';
@@ -1109,6 +1119,15 @@ fn outside_probes_warn_like_the_fork() {
                 (26, "TS2362"),
                 (26, "TS95198"),
                 (26, "TS2363"),
+                // Operands that write or yield.
+                (28, "TS2362"),
+                (28, "TS95198"),
+                (29, "TS2362"),
+                (29, "TS95198"),
+                (30, "TS2363"),
+                (30, "TS95198"),
+                (31, "TS2362"),
+                (31, "TS95198"),
             ],
         ),
         (
