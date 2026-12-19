@@ -1280,9 +1280,11 @@ fn stamp_result_id(report: &mut Value, key: &str, view: &View) {
 
 // --- Results that need more than position mapping ---------------------------
 
-/// Semantic tokens are a delta-encoded stream of positions.
+/// Semantic tokens are a delta-encoded stream of positions. They come in
+/// order, so they are mapped in one pass over the text and the edits.
 fn remap_semantic_tokens(result: &mut Value, document: &Document) {
-    let Some(output) = &document.transformed else {
+    let (Some(output), Some(virtual_lines)) = (&document.transformed, &document.virtual_lines)
+    else {
         return;
     };
     let Some(Value::Array(data)) = result.get_mut("data") else {
@@ -1292,12 +1294,16 @@ fn remap_semantic_tokens(result: &mut Value, document: &Document) {
         .iter()
         .filter_map(|item| item.as_u64().map(|n| n as u32))
         .collect();
+    let mut offsets = virtual_lines.offsets(&output.text);
+    let mut ranges = output.map.original_cursor();
+    let mut positions = document.lines.positions(&document.text);
     let mut remapped = Vec::with_capacity(numbers.len());
     let (mut line, mut character) = (0u32, 0u32);
     let mut previous = Position {
         line: 0,
         character: 0,
     };
+    let mut last_end = 0;
     for token in numbers.chunks_exact(5) {
         if token[0] != 0 {
             line += token[0];
@@ -1305,18 +1311,24 @@ fn remap_semantic_tokens(result: &mut Value, document: &Document) {
         } else {
             character += token[1];
         }
-        let start = document.server_offset(Position { line, character });
-        let end = document.server_offset(Position {
+        let start = offsets.offset(Position { line, character });
+        let end = offsets.offset(Position {
             line,
             character: character + token[2],
         });
-        if output.map.is_synthesized(start, end) {
+        // Out of order tokens are not the server's; they would need the
+        // cursor to go back.
+        if start < last_end {
             continue;
         }
-        let (original_start, original_end) = output.map.to_original_range(start, end);
+        last_end = end;
+        let (original_start, original_end, synthesized) = ranges.next_range(start, end);
+        if synthesized {
+            continue;
+        }
         let (from, to) = (
-            document.position(original_start),
-            document.position(original_end),
+            positions.position(original_start),
+            positions.position(original_end),
         );
         if from.line != to.line || to.character <= from.character || from < previous {
             continue;
