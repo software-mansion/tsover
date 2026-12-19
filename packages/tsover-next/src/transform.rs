@@ -13,8 +13,8 @@ use oxc_ast::ast::{
     ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget,
     AwaitExpression, BinaryExpression, BindingPattern, CallExpression, ChainElement, Directive,
     Expression, ExpressionStatement, ForStatement, ForStatementInit, Function, IdentifierReference,
-    LogicalExpression, MemberExpression, Program, SequenceExpression, TSEnumDeclaration,
-    TSEnumMember, TSEnumMemberName, UnaryExpression, UpdateExpression, VariableDeclaration,
+    LogicalExpression, MemberExpression, Program, SequenceExpression, Statement, TSEnumDeclaration,
+    TSEnumMember, TSEnumMemberName, TSType, UnaryExpression, UpdateExpression, VariableDeclaration,
     VariableDeclarationKind, VariableDeclarator, YieldExpression,
 };
 use oxc_ast::AstKind;
@@ -160,6 +160,14 @@ pub struct Rewrite {
     /// `__tsover` of `__tsover.outside(...)` ended up, and `helper` where
     /// the `__tsover_outside` the operator expression is passed to did.
     pub outside: bool,
+    /// Where the second views of the left and the right operand ended up in
+    /// the virtual text, for an operand that has one that copies it:
+    /// `a satisfies unknown`, or `/** @satisfies {unknown} */ (a)`.
+    pub views: [Option<Range<u32>>; 2],
+    /// Where the text the rewrite wrote for the operator expression ends in
+    /// the virtual text: after the result read's arguments, or the closing
+    /// parenthesis of the call or the probe.
+    pub end: u32,
 }
 
 /// What a rewrite does besides the operators inside scopes.
@@ -297,6 +305,12 @@ pub struct Syntactic {
     pub message: &'static str,
 }
 
+/// Where [`Collector::close_call`] put what the rewrite records.
+struct Closed {
+    views: [Option<Inserted>; 2],
+    end: Inserted,
+}
+
 struct PendingRewrite {
     site: OperatorSite,
     callee: Inserted,
@@ -308,6 +322,10 @@ struct PendingRewrite {
     check: Option<Inserted>,
     /// The receiver that reports on the right operand apart.
     right_report: Option<Inserted>,
+    /// The second views that copy an operand.
+    views: [Option<Inserted>; 2],
+    /// The last piece the rewrite wrote after the operator expression.
+    end: Option<Inserted>,
     names: [Option<String>; 2],
     syntactic: Vec<Syntactic>,
     assigned: bool,
@@ -836,7 +854,7 @@ impl<'s> Collector<'s> {
     /// JavaScript `/** @satisfies {unknown} */ (copy)`.
     fn view(&self, copy: &str) -> String {
         if self.javascript {
-            format!("/** @satisfies {{unknown}} */ ({copy})")
+            format!("{JS_OPERAND_ANNOTATION} ({copy})")
         } else {
             format!("{copy} {OPERAND_ANNOTATION}")
         }
@@ -1094,7 +1112,7 @@ impl<'s> Collector<'s> {
         ];
         let sequence = self.push(self.front(span.start), 0, EditKind::Prefix, pieces);
         let close = if syntactic.is_empty() { ")" } else { ", 4)" };
-        self.push(span.end, 0, EditKind::Suffix, vec![close.to_string()]);
+        let end = self.push(span.end, 0, EditKind::Suffix, vec![close.to_string()]);
         self.collected.rewrites.push(PendingRewrite {
             site,
             callee: Inserted {
@@ -1110,6 +1128,12 @@ impl<'s> Collector<'s> {
             read: None,
             check: None,
             right_report: None,
+            views: [None, None],
+            end: Some(Inserted {
+                sequence: end,
+                piece: 0,
+                offset: 0,
+            }),
             names,
             syntactic,
             assigned: false,
@@ -1123,8 +1147,9 @@ impl<'s> Collector<'s> {
     /// makes the checker resolve operands typed by a type parameter through
     /// their constraint (see `globals.d.ts`). Its first argument says what
     /// kind of operator expression this is; `tail` holds the pieces of any
-    /// further ones. Returns where the member's name is, and the sequence
-    /// number of the edit with the index of the first piece of `tail`.
+    /// further ones. Returns where the member's name is, the sequence
+    /// number of the edit with the index of the first piece of `tail`, and
+    /// where the views that copy an operand and the last piece are.
     fn close_call(
         &mut self,
         right_end: u32,
@@ -1132,11 +1157,14 @@ impl<'s> Collector<'s> {
         twins: [Option<String>; 2],
         mode: u8,
         tail: Vec<String>,
-    ) -> (Inserted, usize) {
+    ) -> (Inserted, usize, Closed) {
         let mut pieces = Vec::new();
+        let mut views = [None, None];
         if twins.iter().any(Option::is_some) {
-            for twin in twins {
+            for (side, twin) in twins.into_iter().enumerate() {
                 pieces.push(" , ".to_string());
+                let copies = twin.as_deref().is_some_and(|twin| self.is_view(twin));
+                views[side] = copies.then_some(pieces.len());
                 pieces.push(twin.unwrap_or_else(|| self.sentinel("skip")));
             }
         }
@@ -1154,15 +1182,28 @@ impl<'s> Collector<'s> {
             pieces.extend(tail);
             pieces.push(")".to_string());
         }
+        let last = pieces.len() - 1;
         let sequence = self.push(right_end, 0, EditKind::Suffix, pieces);
-        (
-            Inserted {
-                sequence,
-                piece,
-                offset: 0,
-            },
-            first,
-        )
+        let at = |piece: usize| Inserted {
+            sequence,
+            piece,
+            offset: 0,
+        };
+        let closed = Closed {
+            views: views.map(|view| view.map(at)),
+            end: at(last),
+        };
+        (at(piece), first, closed)
+    }
+
+    /// Whether a second view copies its operand, rather than standing in
+    /// for it.
+    fn is_view(&self, twin: &str) -> bool {
+        if self.javascript {
+            twin.starts_with(JS_OPERAND_ANNOTATION)
+        } else {
+            twin.ends_with(OPERAND_ANNOTATION)
+        }
     }
 
     fn binary(&mut self, expression: &BinaryExpression<'_>, operator: Operator) {
@@ -1242,6 +1283,8 @@ impl<'s> Collector<'s> {
             read: None,
             check: None,
             right_report: None,
+            views: [None, None],
+            end: None,
             names: [
                 entity_name(&expression.left),
                 entity_name(&expression.right),
@@ -1265,16 +1308,27 @@ impl<'s> Collector<'s> {
                 Vec::new()
             };
             let mode = if forced { 4 } else { 0 } + if apart { 16 } else { 0 };
-            let (member, first) = self.close_call(right.end, operator, twins, mode, tail);
+            let (member, first, closed) = self.close_call(right.end, operator, twins, mode, tail);
             let pending = &mut self.collected.rewrites[rewrite];
             pending.member = Some(member);
+            pending.views = closed.views;
+            pending.end = Some(closed.end);
             pending.right_report = apart.then_some(Inserted {
                 sequence: member.sequence,
                 piece: first + 1,
                 offset: 0,
             });
         } else {
-            self.push(right.end, 0, EditKind::Suffix, vec![")".to_string()]);
+            self.collected.rewrites[rewrite].end = Some(self.close_runtime(right.end));
+        }
+    }
+
+    /// Closes a call in runtime mode after the right operand.
+    fn close_runtime(&mut self, right_end: u32) -> Inserted {
+        Inserted {
+            sequence: self.push(right_end, 0, EditKind::Suffix, vec![")".to_string()]),
+            piece: 0,
+            offset: 0,
         }
     }
 
@@ -1357,6 +1411,8 @@ impl<'s> Collector<'s> {
             read: None,
             check: None,
             right_report: None,
+            views: [None, None],
+            end: None,
             names: [name, entity_name(&expression.right)],
             syntactic,
             assigned: false,
@@ -1392,9 +1448,9 @@ impl<'s> Collector<'s> {
                     piece: 1,
                     offset: callee_offset,
                 };
-                self.collected.rewrites.push(pending);
                 self.replace(token, ",");
-                self.push(right.end, 0, EditKind::Suffix, vec![")".to_string()]);
+                pending.end = Some(self.close_runtime(right.end));
+                self.collected.rewrites.push(pending);
             }
             TargetShape::Property { object, property } => {
                 // `o.p += v` becomes a call that evaluates `o`, reads the
@@ -1415,9 +1471,9 @@ impl<'s> Collector<'s> {
                     piece: 0,
                     offset: head.len() as u32 + callee_offset,
                 };
-                self.collected.rewrites.push(pending);
                 self.replace(object.end..token.end, ")(");
-                self.push(right.end, 0, EditKind::Suffix, vec![")".to_string()]);
+                pending.end = Some(self.close_runtime(right.end));
+                self.collected.rewrites.push(pending);
             }
             TargetShape::Element { object, key } => {
                 // The key is passed in parentheses of its own: it may be a
@@ -1443,12 +1499,12 @@ impl<'s> Collector<'s> {
                     piece: 0,
                     offset: head.len() as u32 + callee_offset,
                 };
-                self.collected.rewrites.push(pending);
                 if let Some(object) = object {
                     self.replace(object.end..key.start, ", (");
                 }
                 self.replace(key.end..token.end, "))(");
-                self.push(right.end, 0, EditKind::Suffix, vec![")".to_string()]);
+                pending.end = Some(self.close_runtime(right.end));
+                self.collected.rewrites.push(pending);
             }
         }
     }
@@ -1537,9 +1593,11 @@ impl<'s> Collector<'s> {
         };
         let checked = !tail.is_empty();
         let right_end = expression.right.span().end;
-        let (member, first) = self.close_call(right_end, operator, twins, mode, tail);
+        let (member, first, closed) = self.close_call(right_end, operator, twins, mode, tail);
         let pending = &mut self.collected.rewrites[rewrite];
         pending.member = Some(member);
+        pending.views = closed.views;
+        pending.end = Some(closed.end);
         pending.read = Some(Inserted {
             sequence: read,
             piece: 1,
@@ -2069,6 +2127,7 @@ fn apply(source: &str, collected: Collected) -> Transformed {
                 (len, len)
             };
             let callee = locate(pending.callee, callee_len);
+            let end = pending.end.map_or(callee.end, |end| piece(end).end);
             Rewrite {
                 helper: pending
                     .member
@@ -2077,6 +2136,8 @@ fn apply(source: &str, collected: Collected) -> Transformed {
                 read: pending.read.map(piece),
                 check: pending.check.map(piece),
                 right_report: pending.right_report.map(piece),
+                views: pending.views.map(|view| view.map(piece)),
+                end,
                 names: pending.names,
                 syntactic: pending.syntactic,
                 assigned: pending.assigned,
@@ -2172,6 +2233,11 @@ impl Transformed {
                     .right_report
                     .as_ref()
                     .map(|receiver| shift(receiver, &virtual_range)),
+                views: rewrite
+                    .views
+                    .clone()
+                    .map(|view| view.map(|view| shift(&view, &virtual_range))),
+                end: shift_offset(rewrite.end, &virtual_range, new_len),
                 names: rewrite.names.clone(),
                 assigned: rewrite.assigned,
                 outside: rewrite.outside,
@@ -2197,6 +2263,8 @@ impl Transformed {
 pub const SCAFFOLDING_PREFIX: &str = "__tsover";
 /// The annotation check mode puts on operands.
 const OPERAND_ANNOTATION: &str = "satisfies unknown";
+/// The annotation check mode puts in front of operands in JavaScript.
+const JS_OPERAND_ANNOTATION: &str = "/** @satisfies {unknown} */";
 /// The method a probe of an operator outside scopes passes it to.
 const PROBE_METHOD: &str = "__tsover_outside";
 
@@ -2284,15 +2352,20 @@ impl Operator {
 /// Spacing around a recovered operator is normalised in fresh text only.
 /// Everything else stays exactly as written, `x = x + y` or a `satisfies
 /// unknown` of the user's included, so `untransform(transform(x)) == x`.
-/// Without `scaffold`, any text may be the rewrite's.
+/// Without `scaffold`, any text may be the rewrite's. `fresh_calls` says
+/// whether a helper call in fresh text may be a copy of the rewrite's: not
+/// where the user writes helper calls of their own, which a copy could be
+/// of as well. Such a call then stays as it is.
 ///
-/// `None` when the text does not parse, or when a compound assignment's
-/// two copies of its target no longer agree, so it cannot be folded back.
+/// `None` when the text does not parse, when the copies the rewrite made of
+/// an operand no longer agree with it, so the result would lose an edit, or
+/// when the result does not read as the operators recovered.
 pub fn untransform(
     virtual_text: &str,
     file_name: &str,
     fresh: &[Range<u32>],
     scaffold: Option<&[Range<u32>]>,
+    fresh_calls: bool,
 ) -> Option<Inverse> {
     let source_type = SourceType::from_path(file_name)
         .unwrap_or_else(|_| SourceType::ts())
@@ -2306,6 +2379,7 @@ pub fn untransform(
         source: virtual_text,
         fresh,
         scaffold,
+        fresh_calls,
         context: HashMap::new(),
         edits: Vec::new(),
         operators: Vec::new(),
@@ -2340,17 +2414,96 @@ pub fn untransform(
     text.push_str(&virtual_text[cursor..]);
     let map = SpanMap::new(segments);
     // The operator token replaces the comma, which maps onto its start.
-    let mut operators: Vec<u32> = inverter
+    let mut recovered: Vec<(u32, Operator, bool)> = inverter
         .operators
         .iter()
-        .map(|&(comma, space)| map.to_original(comma) + space)
+        .map(|recovered| {
+            (
+                map.to_original(recovered.at) + recovered.space,
+                recovered.operator,
+                recovered.compound,
+            )
+        })
         .collect();
-    operators.sort_unstable();
+    recovered.sort_unstable_by_key(|&(at, ..)| at);
+    if !recovered.is_empty() && !reads_as(&text, source_type, &recovered) {
+        return None;
+    }
+    let operators = recovered.into_iter().map(|(at, ..)| at).collect();
     Some(Inverse {
         text,
         map,
         operators,
     })
+}
+
+/// Whether `text` parses with each recovered operator, at its offset, the
+/// operator of an expression between its operands: no token ran into a
+/// neighbour, as `+` into the `++` of `++c`, or `/` into a regular
+/// expression.
+fn reads_as(text: &str, source_type: SourceType, recovered: &[(u32, Operator, bool)]) -> bool {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, text, source_type).parse();
+    if parsed.fatal_error || !parsed.diagnostics.is_empty() {
+        return false;
+    }
+    let mut found = OperatorGaps::default();
+    found.visit_program(&parsed.program);
+    // Gaps lie between the operands, so no two of them overlap.
+    found.gaps.sort_unstable_by_key(|gap| gap.0);
+    recovered.iter().all(|&(at, operator, compound)| {
+        let len = operator.token().len() as u32 + u32::from(compound);
+        let before = found.gaps.partition_point(|gap| gap.0 <= at);
+        before.checked_sub(1).is_some_and(|index| {
+            let (_, right_start, found_operator, found_compound) = found.gaps[index];
+            at + len <= right_start && found_operator == operator && found_compound == compound
+        })
+    })
+}
+
+/// The gaps between the operands of the overloadable operator expressions
+/// in a program, and their operators.
+#[derive(Default)]
+struct OperatorGaps {
+    gaps: Vec<(u32, u32, Operator, bool)>,
+}
+
+impl<'a> Visit<'a> for OperatorGaps {
+    fn visit_binary_expression(&mut self, expression: &BinaryExpression<'a>) {
+        if let Some(operator) = Operator::from_binary(expression.operator) {
+            let (left, right) = (expression.left.span(), expression.right.span());
+            self.gaps.push((left.end, right.start, operator, false));
+        }
+        walk::walk_binary_expression(self, expression);
+    }
+
+    fn visit_assignment_expression(&mut self, expression: &AssignmentExpression<'a>) {
+        if let Some(operator) = Operator::from_assignment(expression.operator) {
+            let (left, right) = (expression.left.span(), expression.right.span());
+            self.gaps.push((left.end, right.start, operator, true));
+        }
+        walk::walk_assignment_expression(self, expression);
+    }
+}
+
+/// Whether two characters next to each other would read as one token, or
+/// begin a comment: `+` before `+`, `-` before `-`, `/` before `/` or `*`.
+fn glues(before: u8, after: u8) -> bool {
+    matches!(
+        (before, after),
+        (b'+', b'+') | (b'-', b'-') | (b'/', b'/') | (b'/', b'*')
+    )
+}
+
+/// An operator put back in place of a helper call.
+struct Recovered {
+    /// Where the token went in the virtual text: the comma it replaces, or
+    /// the `+=` of the write of a compound assignment's target.
+    at: u32,
+    /// The space put in front of it.
+    space: u32,
+    operator: Operator,
+    compound: bool,
 }
 
 /// What a parent requires of a child expression, so an operator put in the
@@ -2377,6 +2530,11 @@ struct HelperCall<'c, 'a> {
     /// For a compound assignment, the write of the target the left operand
     /// starts with, and the copy of the target after it.
     write: Option<(&'c AssignmentExpression<'a>, &'c Expression<'a>)>,
+    /// The copies of the left and the right operand the second views hold.
+    views: [Option<Span>; 2],
+    /// The copy of a compound assignment's target the value is written to
+    /// in the function after the mode, `(__tsover_w) => t = __tsover_w`.
+    tail: Option<Span>,
 }
 
 impl HelperCall<'_, '_> {
@@ -2397,9 +2555,10 @@ struct Untransformer<'s> {
     /// Requirements of parents, by the span of the child.
     context: HashMap<(u32, u32), Slot>,
     edits: Vec<UntransformEdit>,
-    /// The commas that became operators, and how much space was put in
-    /// front of each.
-    operators: Vec<(u32, u32)>,
+    /// The operators put back.
+    operators: Vec<Recovered>,
+    /// Whether a helper call in fresh text may be a copy of the rewrite's.
+    fresh_calls: bool,
     /// A rewrite was found that cannot be turned back.
     failed: bool,
 }
@@ -2433,6 +2592,49 @@ fn read_mode(read: &CallExpression<'_>) -> Option<u32> {
             _ => None,
         },
     }
+}
+
+/// The target a result read's function writes the value to, `t` of
+/// `(__tsover_w) => t = __tsover_w` or of `(__tsover_w, __tsover_r) => (t =
+/// __tsover_w, ...)`.
+fn tail_copy(read: &CallExpression<'_>) -> Option<Span> {
+    let Expression::ArrowFunctionExpression(arrow) = read.arguments.get(1)?.as_expression()? else {
+        return None;
+    };
+    let body = match &arrow.body {
+        ArrowFunctionBody::FunctionBody(body) => match body.statements.first()? {
+            Statement::ExpressionStatement(statement) => &statement.expression,
+            _ => return None,
+        },
+        body => body.as_expression()?,
+    };
+    let write = match strip_parentheses(body) {
+        Expression::SequenceExpression(sequence) => sequence.expressions.first()?,
+        body => body,
+    };
+    match write {
+        Expression::AssignmentExpression(write) => Some(write.left.span()),
+        _ => None,
+    }
+}
+
+/// `text` without comments and white space.
+fn without_trivia(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(ch) = rest.chars().next() {
+        if rest.starts_with("//") {
+            rest = rest.find('\n').map_or("", |at| &rest[at..]);
+        } else if rest.starts_with("/*") {
+            rest = rest[2..].find("*/").map_or("", |at| &rest[at + 4..]);
+        } else {
+            if !ch.is_whitespace() {
+                out.push(ch);
+            }
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
 }
 
 fn needs_parentheses(child: Precedence, prefix_like: bool, slot: Option<Slot>) -> bool {
@@ -2481,6 +2683,13 @@ impl Untransformer<'_> {
         self.is_fresh(offset) || self.is_inserted(offset)
     }
 
+    /// Whether the name of a helper call starting at `offset` may be the
+    /// rewrite's: inserted by it, or written by a change where no helper
+    /// call of the user's own could have been copied.
+    fn is_ours_call(&self, offset: u32) -> bool {
+        self.is_inserted(offset) || (self.fresh_calls && self.is_fresh(offset))
+    }
+
     /// The helper call of the shape check mode writes,
     /// `__tsover_add(a, b[, a', b']).__tsover_add(mode?, ...)`, if `call` is
     /// one the rewrite made: its callee and the name it is read through are
@@ -2497,8 +2706,8 @@ impl Untransformer<'_> {
         if member.property.name.as_str() != operator.helper()
             || member.optional
             || inner.optional
-            || !self.is_ours(callee)
-            || !self.is_ours(name)
+            || !self.is_ours_call(callee)
+            || !self.is_ours_call(name)
         {
             return None;
         }
@@ -2507,12 +2716,67 @@ impl Untransformer<'_> {
             return None;
         }
         let left = inner.arguments[0].as_expression()?;
+        let view = |index: usize| {
+            inner
+                .arguments
+                .get(index)
+                .and_then(|argument| self.view_copy(argument.as_expression()?))
+        };
         Some(HelperCall {
             operator,
             left,
             right: inner.arguments[1].as_expression()?,
             write: self.compound_write(left),
+            views: [view(2), view(3)],
+            tail: tail_copy(call),
         })
+    }
+
+    /// The copy of its operand a second view holds: `x` of `x satisfies
+    /// unknown`, or of `/** @satisfies {unknown} */ (x)`.
+    fn view_copy(&self, view: &Expression<'_>) -> Option<Span> {
+        match view {
+            Expression::TSSatisfiesExpression(view)
+                if matches!(view.type_annotation, TSType::TSUnknownKeyword(_)) =>
+            {
+                Some(view.expression.span())
+            }
+            Expression::ParenthesizedExpression(view)
+                if self.source[..view.span.start as usize]
+                    .trim_end()
+                    .ends_with(JS_OPERAND_ANNOTATION) =>
+            {
+                Some(view.expression.span())
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the copies the rewrite made of something still read like
+    /// it, where a change touched any of them. Copies are on one line and
+    /// without comments.
+    fn agree(&self, spans: &[Span]) -> bool {
+        if !spans.iter().any(|span| self.touches_fresh(*span)) {
+            return true;
+        }
+        let text =
+            |span: &Span| without_trivia(&self.source[span.start as usize..span.end as usize]);
+        let first = text(&spans[0]);
+        spans[1..].iter().all(|span| text(span) == first)
+    }
+
+    /// Whether the second views of a helper call still copy its operands,
+    /// `left` standing for the left one. A view that no longer does would
+    /// take a change with it when it goes, so the call is not turned back.
+    fn operands_agree(&mut self, helper: &HelperCall<'_, '_>, left: Span) -> bool {
+        let agree = [left, helper.right.span()]
+            .into_iter()
+            .zip(helper.views)
+            .all(|(operand, view)| view.is_none_or(|view| self.agree(&[operand, view])));
+        if !agree {
+            self.failed = true;
+        }
+        agree
     }
 
     /// The write of the target and the copy of the target after it, if `left`
@@ -2617,25 +2881,47 @@ impl Untransformer<'_> {
         None
     }
 
-    /// Puts the operator token in place of the comma.
-    fn operator(&mut self, comma: u32, token: &str) {
-        let (text, space) = if self.is_fresh(comma) {
-            let bytes = self.source.as_bytes();
-            let before = comma > 0 && bytes[comma as usize - 1].is_ascii_whitespace();
-            let after = bytes
-                .get(comma as usize + 1)
-                .is_some_and(u8::is_ascii_whitespace);
-            let text = format!(
-                "{}{token}{}",
-                if before { "" } else { " " },
-                if after { "" } else { " " }
-            );
-            (text, u32::from(!before))
-        } else {
-            (token.to_string(), 0)
+    /// Where the arguments of a call starting at `start` begin: after its
+    /// opening parenthesis and the white space after it, at `limit` at the
+    /// latest.
+    fn after_open(&self, start: u32, limit: u32) -> u32 {
+        let text = &self.source[start as usize..limit as usize];
+        let Some(open) = text.find('(') else {
+            return limit;
         };
+        let rest = &text[open + 1..];
+        let blank = rest.len() - rest.trim_start().len();
+        start + (open + 1 + blank) as u32
+    }
+
+    /// Puts the operator token in place of the comma. In fresh text it is
+    /// spaced like the rewrite spaces it; anywhere, it is kept apart from a
+    /// neighbour it would run into, as `+` into `++c`.
+    fn operator(&mut self, comma: u32, operator: Operator) {
+        let token = operator.token();
+        let bytes = self.source.as_bytes();
+        let previous = comma.checked_sub(1).map(|at| bytes[at as usize]);
+        let next = bytes.get(comma as usize + 1).copied();
+        let fresh = self.is_fresh(comma);
+        let spaced =
+            |neighbour: Option<u8>| neighbour.is_some_and(|byte| byte.is_ascii_whitespace());
+        let first = token.as_bytes()[0];
+        let last = token.as_bytes()[token.len() - 1];
+        let before =
+            !spaced(previous) && (fresh || previous.is_some_and(|byte| glues(byte, first)));
+        let after = !spaced(next) && (fresh || next.is_some_and(|byte| glues(last, byte)));
+        let text = format!(
+            "{}{token}{}",
+            if before { " " } else { "" },
+            if after { " " } else { "" }
+        );
         self.push(comma..comma + 1, text, EditKind::Replace);
-        self.operators.push((comma, space));
+        self.operators.push(Recovered {
+            at: comma,
+            space: u32::from(before),
+            operator,
+            compound: false,
+        });
     }
 
     /// Handles an operand: parenthesises it if the operator would otherwise
@@ -2667,6 +2953,9 @@ impl Untransformer<'_> {
             return self.compound_call(call, &helper, write, copy);
         }
         let (left, right) = (helper.left, helper.right);
+        if !self.operands_agree(&helper, left.span()) {
+            return false;
+        }
         let Some(comma) = self.comma(left.span().end, right.span().start) else {
             return false;
         };
@@ -2681,7 +2970,9 @@ impl Untransformer<'_> {
                 EditKind::Replace
             }
         };
-        self.push(call.span.start..left.span().start, open, kind(open));
+        // A comment in front of the left operand, as a JSDoc cast, stays.
+        let opened = self.after_open(call.span.start, left.span().start);
+        self.push(call.span.start..opened, open, kind(open));
         self.operand(
             left,
             Some(Slot::Operand {
@@ -2690,7 +2981,7 @@ impl Untransformer<'_> {
             }),
             true,
         );
-        self.operator(comma, helper.operator.token());
+        self.operator(comma, helper.operator);
         self.operand(
             right,
             Some(Slot::Operand {
@@ -2716,19 +3007,17 @@ impl Untransformer<'_> {
     ) -> bool {
         let (left, right) = (helper.left, helper.right);
         let (target, copy) = (write.left.span(), copy.span());
-        if self.touches_fresh(target) || self.touches_fresh(copy) {
-            // The copy keeps the target's text on one line.
-            let text = |span: Span| -> String {
-                self.source[span.start as usize..span.end as usize]
-                    .split_whitespace()
-                    .collect()
-            };
-            if text(target) != text(copy) {
-                // Folding up would lose one of them, and keeping both would
-                // evaluate the target twice.
-                self.failed = true;
-                return false;
-            }
+        // Folding up keeps the target alone: every copy of it must agree.
+        let copies = [Some(target), Some(copy), helper.tail];
+        let copies: Vec<Span> = copies.into_iter().flatten().collect();
+        if !self.agree(&copies) {
+            // Folding up would lose one of them, and keeping both would
+            // evaluate the target twice.
+            self.failed = true;
+            return false;
+        }
+        if !self.operands_agree(helper, target) {
+            return false;
         }
         let Some(comma) = self.comma(left.span().end, right.span().start) else {
             return false;
@@ -2767,7 +3056,12 @@ impl Untransformer<'_> {
             EditKind::Replace,
         );
         self.push(token + 2..comma + 1, "", EditKind::Suffix);
-        self.operators.push((token, 0));
+        self.operators.push(Recovered {
+            at: token,
+            space: 0,
+            operator: helper.operator,
+            compound: true,
+        });
         self.operand(
             right,
             Some(Slot::Operand {
@@ -2836,6 +3130,12 @@ impl<'a> Visit<'a> for Untransformer<'_> {
                 (Some(previous), Expression::AssignmentExpression(write))
                     if self.is_ours(write.span.start) && self.adds_any(write) =>
                 {
+                    // The write goes, its copy of the target with it.
+                    if let Expression::AssignmentExpression(assignment) = previous {
+                        if !self.agree(&[assignment.left.span(), write.left.span()]) {
+                            self.failed = true;
+                        }
+                    }
                     self.push(previous.span().end..write.span.end, "", EditKind::Suffix);
                 }
                 _ => self.visit_expression(element),
@@ -2848,6 +3148,17 @@ impl<'a> Visit<'a> for Untransformer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`super::untransform`] where helper calls in fresh text may be the
+    /// rewrite's.
+    fn untransform(
+        text: &str,
+        file_name: &str,
+        fresh: &[Range<u32>],
+        scaffold: Option<&[Range<u32>]>,
+    ) -> Option<Inverse> {
+        super::untransform(text, file_name, fresh, scaffold, true)
+    }
 
     fn check(source: &str) -> String {
         transform(source, "file.ts", Mode::Check)
@@ -3571,6 +3882,97 @@ mod tests {
             .as_deref(),
             Some("function f() {\n  'use tsover';\n  const y = a + c;\n  return a + b;\n}\nconst z = 0;")
         );
+    }
+
+    #[test]
+    fn a_changed_operand_keeps_apart_from_the_operator() {
+        // `a+++c` would read as `a++ + c`, `a//foo/` as a comment.
+        // `q` is in no name the rewrite writes.
+        for (source, edit, expected) in [
+            ("const x = g+q;", ("q", "++c"), "const x = g+ ++c;"),
+            ("const x = g-q;", ("q", "--c"), "const x = g- --c;"),
+            (
+                "const x = g/q;",
+                ("q", "/foo/.source.length"),
+                "const x = g/ /foo/.source.length;",
+            ),
+            ("const x = g/q;", ("q", "/foo/"), "const x = g/ /foo/;"),
+            ("const x = q/g;", ("q", "/foo/"), "const x = /foo/ /g;"),
+            ("const x = g*q;", ("q", "/foo/"), "const x = g*/foo/;"),
+            ("const x = g+q;", ("q", "c"), "const x = g+c;"),
+        ] {
+            let source = format!("'use tsover';\n{source}");
+            assert_eq!(
+                mapped(&source, edit).as_deref(),
+                Some(format!("'use tsover';\n{expected}").as_str()),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_change_to_one_copy_of_an_operand_is_not_lost() {
+        // The second view, and the copies of a compound assignment's target,
+        // go when the operator comes back: an edit of one of them alone
+        // cannot be carried over.
+        let edit_in = |source: &str, copy: &str, text: &str| {
+            let output = transform(source, "file.ts", Mode::Check).unwrap();
+            let start = output.text.find(copy).unwrap() as u32;
+            let edits = [crate::mapping::TextEdit {
+                range: start..start + 1,
+                text: text.to_string(),
+            }];
+            crate::mapping::map_edits(source, &output.text, &output.map, &edits, &[], &Untransform)
+        };
+        let plain = "'use tsover';\nconst x = a + b;";
+        assert!(edit_in(plain, "a satisfies", "z").is_none());
+        let compound = "'use tsover';\nq += x;";
+        assert!(edit_in(compound, "q satisfies", "z").is_none());
+        assert!(edit_in(compound, "q = __tsover_w", "z").is_none());
+        assert!(edit_in(compound, "q) ,", "z").is_none());
+        let assigned = "'use tsover';\nlet q = 1;\nq = a * b;";
+        assert!(edit_in(assigned, "q += __tsover", "z").is_none());
+        // Every copy at once is a change of the operand.
+        assert_eq!(
+            mapped(compound, ("q", "y")).as_deref(),
+            Some("'use tsover';\ny += x;")
+        );
+        assert_eq!(
+            mapped(assigned, ("q", "y")).as_deref(),
+            Some("'use tsover';\nlet y = 1;\ny = a * b;")
+        );
+    }
+
+    #[test]
+    fn javascript_comes_back_as_it_was() {
+        for source in [
+            "'use tsover';\nconst c = a + b * c;\nt += x;\nx = a - b;\nconst r = (t **= 2);",
+            "'use tsover';\nconst c = /** @type {V} */ (a) + b;",
+        ] {
+            let output = transform(source, "file.js", Mode::Check).unwrap();
+            assert!(output.text.contains("@satisfies"), "{}", output.text);
+            let scaffold = output.map.inserted_ranges();
+            let inverse = untransform(&output.text, "file.js", &[], Some(&scaffold))
+                .unwrap_or_else(|| panic!("{}", output.text));
+            assert_eq!(inverse.text, source);
+            assert!(output
+                .rewrites
+                .iter()
+                .all(|rewrite| rewrite.views.iter().any(Option::is_some)));
+        }
+    }
+
+    #[test]
+    fn helper_calls_the_user_writes_make_copies_ambiguous() {
+        // Where the user calls a helper of their own, a call in fresh text may
+        // be a copy of theirs: it stays a call.
+        let text = format!("export default {};", call("add", "a", "b"));
+        let everything = 0..text.len() as u32;
+        let fresh = std::slice::from_ref(&everything);
+        let kept = super::untransform(&text, "file.ts", fresh, Some(&[]), false).unwrap();
+        assert_eq!(kept.text, text);
+        let taken = super::untransform(&text, "file.ts", fresh, Some(&[]), true).unwrap();
+        assert_eq!(taken.text, "export default a + b;");
     }
 
     fn call_text(operator: &str, left: &str, right: &str) -> String {

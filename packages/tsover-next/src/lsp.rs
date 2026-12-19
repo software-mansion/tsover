@@ -463,7 +463,16 @@ impl Inverter for DocumentInverter<'_> {
         fresh: &[std::ops::Range<u32>],
         scaffold: &[std::ops::Range<u32>],
     ) -> Option<Inverse> {
-        transform::untransform(virtual_text, &self.file_name, fresh, Some(scaffold))
+        // A helper call the user writes may have been copied too.
+        let fresh_calls = !words(&self.document.text)
+            .any(|word| transform::Operator::from_helper(word).is_some());
+        transform::untransform(
+            virtual_text,
+            &self.file_name,
+            fresh,
+            Some(scaffold),
+            fresh_calls,
+        )
     }
 
     fn round_trips(
@@ -4475,15 +4484,26 @@ mod tests {
             let mut state = state_with("file:///p/a.ts", source);
             let document = &state.documents[&document_key("file:///p/a.ts")];
             let text = document.server_text();
-            let start = text.find(operand).unwrap() as u32;
-            let edit = json!({
-                "range": range_json(document.server_position(start), document.server_position(start + 1)),
-                "newText": replacement,
-            });
+            // The operand, and its copy in its second view.
+            let name = &operand[..1];
+            let view = format!("{name} satisfies unknown");
+            let edits: Vec<Value> = [
+                text.find(operand).unwrap(),
+                text.find(&view).unwrap(),
+            ]
+            .into_iter()
+            .map(|start| {
+                let start = start as u32;
+                json!({
+                    "range": range_json(document.server_position(start), document.server_position(start + 1)),
+                    "newText": replacement,
+                })
+            })
+            .collect();
             let routed = from_server(
                 &mut state,
                 json!({ "jsonrpc": "2.0", "id": "s1", "method": "workspace/applyEdit", "params": {
-                    "edit": { "changes": { "file:///p/a.ts": [edit] } },
+                    "edit": { "changes": { "file:///p/a.ts": edits } },
                 } }),
             );
             assert!(!routed.client.is_empty(), "{replacement}: {routed:?}");
