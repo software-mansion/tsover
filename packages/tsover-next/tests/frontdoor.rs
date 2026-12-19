@@ -422,3 +422,299 @@ fn linked_outputs_stay_links() {
         assert!(text.contains(expected), "{text}");
     }
 }
+
+/// Imports `x` of the package `lib` as a number: an error once `lib` is
+/// [`A`], where `x` is a string.
+const LIB_USER: &str = "import {x} from 'lib';export const y:number=x;\n";
+const LIB_USER_ERROR: &str = "a.ts(1,36): error TS2322";
+const FORTY_TWO: &str = "export const x=42;\n";
+
+/// The compiler options of these projects, with `extra` and `rootDir`.
+fn decided_options(root_dir: &str, extra: &str) -> String {
+    format!(
+        r#""compilerOptions": {{ "target": "ES2022", "module": "esnext", "moduleResolution": "bundler", "lib": ["ES2022"], "strict": true, "skipLibCheck": true, "types": [], "rootDir": "{root_dir}", "outDir": "out", "declaration": true{extra} }}"#
+    )
+}
+
+/// A program found not to need tsover is decided again, in compilations
+/// and builds, once anything the compiler looked at to make it changed:
+/// `change` turns the tree of `files` into one that fails with `error`,
+/// which every run after reports. The project is the tree's own, or that of
+/// its directory `p` when it has one.
+fn decided_again(name: &str, files: &[(&str, &str)], change: impl Fn(&Path), error: &str) {
+    for args in [
+        &["-p", ".", "--pretty", "false"][..],
+        &["-b", "--pretty", "false"],
+    ] {
+        let root = project(&format!("{name}{}", args[0]), files);
+        let directory = match root.join("p").is_dir() {
+            true => root.join("p"),
+            false => root.clone(),
+        };
+        for _ in 0..2 {
+            expect_code(&tsover(args, &directory), 0);
+        }
+        change(&root);
+        for _ in 0..2 {
+            let run = tsover(args, &directory);
+            assert!(
+                run.stdout.contains(error),
+                "{name} {args:?}: {}",
+                run.stdout
+            );
+            assert_ne!(run.code, 0, "{name} {args:?}");
+        }
+    }
+}
+
+fn write(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+#[test]
+fn a_new_file_in_a_hidden_include_is_decided_again() {
+    let config = format!(
+        r#"{{ {}, "files": ["a.ts"], "include": [".generated/**/*.ts"] }}"#,
+        decided_options(".", "")
+    );
+    decided_again(
+        "frontdoor-hidden-include",
+        &[
+            ("tsconfig.json", &config),
+            ("a.ts", FORTY_TWO),
+            (".generated/keep.txt", ""),
+        ],
+        |directory| write(&directory.join(".generated/b.ts"), B),
+        "b.ts(1,164): error TS2322",
+    );
+}
+
+#[test]
+fn a_new_file_in_an_outside_include_is_decided_again() {
+    let config = format!(
+        r#"{{ {}, "files": ["a.ts"], "include": ["../src/**/*.ts"] }}"#,
+        decided_options("..", "")
+    );
+    decided_again(
+        "frontdoor-outside-include",
+        &[
+            ("p/tsconfig.json", &config),
+            ("p/a.ts", FORTY_TWO),
+            ("src/keep.txt", ""),
+        ],
+        |directory| write(&directory.join("src/b.ts"), B),
+        "b.ts(1,164): error TS2322",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_file_behind_a_linked_include_is_decided_again() {
+    let config = format!(
+        r#"{{ {}, "files": ["a.ts"], "include": ["link/**/*.ts"] }}"#,
+        decided_options("..", "")
+    );
+    let name = "frontdoor-linked-include";
+    for args in [
+        &["-p", ".", "--pretty", "false"][..],
+        &["-b", "--pretty", "false"],
+    ] {
+        let root = project(
+            &format!("{name}{}", args[0]),
+            &[
+                ("p/tsconfig.json", &config),
+                ("p/a.ts", FORTY_TWO),
+                ("target/keep.txt", ""),
+            ],
+        );
+        let directory = root.join("p");
+        std::os::unix::fs::symlink("../target", directory.join("link")).unwrap();
+        for _ in 0..2 {
+            expect_code(&tsover(args, &directory), 0);
+        }
+        write(&root.join("target/b.ts"), B);
+        let run = tsover(args, &directory);
+        assert!(
+            run.stdout.contains("error TS2322"),
+            "{args:?}: {}",
+            run.stdout
+        );
+    }
+}
+
+/// `lib`, with its sources `old.ts` and `over.ts` and a `package.json`.
+fn library(entry: &str) -> [(&'static str, String); 3] {
+    [
+        (
+            "node_modules/lib/package.json",
+            format!(r#"{{ "name": "lib", "type": "module", "exports": "{entry}" }}"#),
+        ),
+        ("node_modules/lib/old.ts", FORTY_TWO.to_string()),
+        ("node_modules/lib/over.ts", A.to_string()),
+    ]
+}
+
+fn user_project<'a>(
+    config: &'a str,
+    library: &'a [(&'static str, String)],
+) -> Vec<(&'a str, &'a str)> {
+    let mut files = vec![("tsconfig.json", config), ("a.ts", LIB_USER)];
+    files.extend(library.iter().map(|(path, text)| (*path, text.as_str())));
+    files
+}
+
+#[cfg(unix)]
+#[test]
+fn a_retargeted_link_to_an_import_is_decided_again() {
+    let config = format!(r#"{{ {}, "files": ["a.ts"] }}"#, decided_options(".", ""));
+    let library = library("./index.ts");
+    let name = "frontdoor-retargeted-link";
+    for args in [
+        &["-p", ".", "--pretty", "false"][..],
+        &["-b", "--pretty", "false"],
+    ] {
+        let directory = project(
+            &format!("{name}{}", args[0]),
+            &user_project(&config, &library),
+        );
+        let link = directory.join("node_modules/lib/index.ts");
+        std::os::unix::fs::symlink("old.ts", &link).unwrap();
+        for _ in 0..2 {
+            expect_code(&tsover(args, &directory), 0);
+        }
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("over.ts", &link).unwrap();
+        let run = tsover(args, &directory);
+        assert!(
+            run.stdout.contains(LIB_USER_ERROR),
+            "{args:?}: {}",
+            run.stdout
+        );
+    }
+}
+
+#[test]
+fn a_source_ahead_of_a_declaration_is_decided_again() {
+    let config = format!(r#"{{ {}, "files": ["a.ts"] }}"#, decided_options(".", ""));
+    let mut library = library("./index.js").to_vec();
+    library.push((
+        "node_modules/lib/index.d.ts",
+        "export declare const x: number;\n".to_string(),
+    ));
+    decided_again(
+        "frontdoor-source-ahead",
+        &user_project(&config, &library),
+        |directory| write(&directory.join("node_modules/lib/index.ts"), A),
+        LIB_USER_ERROR,
+    );
+}
+
+#[test]
+fn a_nearer_dependency_is_decided_again() {
+    let config = format!(r#"{{ {}, "files": ["a.ts"] }}"#, decided_options(".", ""));
+    let mut library = library("./index.ts").to_vec();
+    library.push((
+        "node_modules/lib/index.ts",
+        "export { x } from 'sub';\n".to_string(),
+    ));
+    library.push((
+        "node_modules/sub/package.json",
+        r#"{ "name": "sub", "type": "module", "exports": "./index.ts" }"#.to_string(),
+    ));
+    library.push(("node_modules/sub/index.ts", FORTY_TWO.to_string()));
+    decided_again(
+        "frontdoor-nearer-dependency",
+        &user_project(&config, &library),
+        |directory| {
+            let nested = directory.join("node_modules/lib/node_modules/sub");
+            write(
+                &nested.join("package.json"),
+                r#"{ "name": "sub", "type": "module", "exports": "./index.ts" }"#,
+            );
+            write(&nested.join("index.ts"), A);
+        },
+        LIB_USER_ERROR,
+    );
+}
+
+#[test]
+fn a_changed_local_manifest_is_decided_again() {
+    let config = format!(r#"{{ {}, "files": ["a.ts"] }}"#, decided_options(".", ""));
+    decided_again(
+        "frontdoor-local-manifest",
+        &[
+            ("tsconfig.json", &config),
+            ("a.ts", "import {x} from './sub';export const y:number=x;\n"),
+            ("sub/package.json", r#"{ "types": "./index.ts" }"#),
+            ("sub/index.ts", FORTY_TWO),
+            ("sub/over.ts", A),
+        ],
+        |directory| {
+            let manifest = directory.join("sub/package.json");
+            fs::write(manifest, r#"{ "types": "./over.ts" }"#).unwrap();
+        },
+        "a.ts(1,38): error TS2322",
+    );
+}
+
+#[test]
+fn a_changed_config_extended_through_a_package_is_decided_again() {
+    let base = format!(
+        r#"{{ {} }}"#,
+        decided_options(".", r#", "paths": { "lib": ["../../lib/index.ts"] }"#)
+            .replace(r#""rootDir": ".", "outDir": "out", "#, "")
+    );
+    decided_again(
+        "frontdoor-package-extends",
+        &[
+            (
+                "tsconfig.json",
+                r#"{ "extends": "my-config/base", "compilerOptions": { "rootDir": ".", "outDir": "out" }, "files": ["a.ts"] }"#,
+            ),
+            ("a.ts", LIB_USER),
+            (
+                "node_modules/my-config/package.json",
+                r#"{ "name": "my-config", "exports": { "./base": "./actual.json" } }"#,
+            ),
+            ("node_modules/my-config/actual.json", &base),
+            ("lib/index.ts", FORTY_TWO),
+            ("lib/over.ts", A),
+        ],
+        |directory| {
+            let actual = directory.join("node_modules/my-config/actual.json");
+            let text = fs::read_to_string(&actual).unwrap();
+            fs::write(&actual, text.replace("lib/index.ts", "lib/over.ts")).unwrap();
+        },
+        LIB_USER_ERROR,
+    );
+}
+
+/// However many directories a project has, a program found not to need
+/// tsover is remembered.
+#[test]
+fn many_directories_do_not_keep_a_program_from_being_remembered() {
+    let cache = scratch("frontdoor-many-directories-cache");
+    let directory = project(
+        "frontdoor-many-directories",
+        &[
+            (
+                "tsconfig.json",
+                &format!(r#"{{ {}, "files": ["a.ts"] }}"#, decided_options(".", "")),
+            ),
+            ("a.ts", PLAIN_SUM),
+        ],
+    );
+    for index in 0..2100 {
+        fs::create_dir(directory.join(format!("d{index}"))).unwrap();
+    }
+    let output = std::process::Command::new(BINARY)
+        .args(["tsc", "-p", "."])
+        .current_dir(&directory)
+        .env("TSOVER_CACHE_DIR", &cache)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let remembered = fs::read_dir(cache.join("plain-programs")).unwrap().count();
+    assert_eq!(remembered, 1);
+}

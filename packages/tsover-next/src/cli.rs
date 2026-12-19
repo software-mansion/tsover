@@ -147,40 +147,23 @@ fn absolute_paths(options: &Map<String, Value>, cwd: &Path) -> Map<String, Value
 }
 
 /// What the finding that the program of `config` does not need tsover
-/// rests on: its files, `names`, but for the compiler's libs, and its
-/// configs. `since` is when the compilation started.
+/// rests on: every look the compiler took at the disk to make it. `since`
+/// is when the compilation started.
 fn plain_evidence(
-    session: &Session,
+    session: &mut Session,
     config: &Path,
-    names: &[String],
     root_files: &[String],
     options: &Map<String, Value>,
     since: SystemTime,
 ) -> handover::Evidence {
     let cwd = Path::new(&session.cwd_text);
     let project = config.parent().unwrap_or(cwd).to_path_buf();
-    let mut files: Vec<String> = names
-        .iter()
-        .filter(|name| !name.starts_with(&session.files.lib_dir))
-        .cloned()
-        .collect();
-    files.extend(
-        handover::config_chain(config)
-            .iter()
-            .map(|path| normalize_path(&cwd.join(path))),
-    );
-    let outputs = ["outDir", "declarationDir"]
-        .iter()
-        .filter_map(|key| options.get(*key)?.as_str())
-        .map(|value| cwd.join(value))
-        .collect();
     let written = build::output_roots(&absolute_paths(options, cwd), root_files);
+    let locks = lock_directories(&project, options, cwd);
     handover::Evidence {
-        files,
-        directories: vec![project.clone()],
-        outputs,
+        lookups: session.api.take_lookups(),
         written,
-        locks: lock_directories(&project, options, cwd),
+        locks,
         since,
     }
 }
@@ -587,7 +570,9 @@ pub struct Session {
 }
 
 impl Session {
-    /// Starts the compiler. Starting gives up once `cancelled` says so.
+    /// Starts the compiler, which looks at the disk through tsover, so that
+    /// what its first programs rest on is known ([`Api::take_lookups`]).
+    /// Starting gives up once `cancelled` says so.
     pub fn start(
         upstream: &Upstream,
         callbacks: &[&str],
@@ -605,7 +590,14 @@ impl Session {
     ) -> Result<Self, String> {
         let cwd = std::env::current_dir()
             .map_err(|error| format!("cannot read the working directory: {error}"))?;
-        let mut api = Api::spawn(upstream, &cwd, callbacks, cancelled)?;
+        let mut all = api::LOOKUPS.to_vec();
+        all.extend(
+            callbacks
+                .iter()
+                .filter(|callback| !api::LOOKUPS.contains(callback)),
+        );
+        let mut api = Api::spawn(upstream, &cwd, &all, cancelled)?;
+        api.record_lookups();
         started(api.stopper());
         let initialized = api.request("initialize", Value::Null)?;
         let cwd_text = initialized
@@ -1976,12 +1968,13 @@ pub fn compile(
     let needed = has_legacy_lib_entry(&config_errors, &mut session.files)
         || needs_tsover(&mut session.files, &names);
     if needed {
+        session.api.take_lookups();
         session.files.probe_outside();
     } else if run.hands_to_stock() {
         let evidence = config_file
             .as_deref()
             .filter(|_| !stopped)
-            .map(|config| plain_evidence(session, config, &names, &root_files, &options, since));
+            .map(|config| plain_evidence(session, config, &root_files, &options, since));
         return Ok(Compilation::Stock(evidence));
     }
     if let Some(config) = incremental {

@@ -20,6 +20,7 @@ use std::time::SystemTime;
 
 use serde_json::{Map, Value};
 
+use crate::api::Lookup;
 use crate::cli::{self, CommandLine};
 use crate::report::{self, Files};
 use crate::upstream;
@@ -276,34 +277,31 @@ pub enum Kind {
 
 /// What a finding that a program does not need tsover rests on.
 pub struct Evidence {
-    /// The program's files, but for the compiler's libs, and its configs.
-    pub files: Vec<String>,
-    /// The directories of its configs, where new sources could appear.
-    pub directories: Vec<PathBuf>,
-    /// Its output directories, which are left out of that look.
-    pub outputs: Vec<PathBuf>,
+    /// Every look the compiler took at the disk to make the program, from
+    /// parsing its configs on: `None` when that is not known.
+    pub lookups: Option<BTreeSet<Lookup>>,
     /// Where the stock compiler writes for it ([`crate::build::output_roots`]).
     pub written: Vec<PathBuf>,
     /// What the stock compiler's run locks ([`cli::lock_projects`]).
     pub locks: Vec<PathBuf>,
-    /// When the finding started. A file changed since may have been read
-    /// before the change or after it, so then nothing is remembered.
+    /// When the finding started. Anything looked at that changed since may
+    /// have been seen before the change or after it, so then nothing is
+    /// remembered.
     pub since: SystemTime,
 }
 
 /// The first line of what [`Known`] remembers, which changes with its form.
-const KNOWN_HEADER: &str = "tsover plain program 1";
+const KNOWN_HEADER: &str = "tsover plain program 2";
 
-/// The most directories looked at for where new sources could appear; a
-/// larger tree is decided anew every time.
-const DIRECTORY_LIMIT: usize = 2000;
-
-/// Programs found not to need tsover, by command line, with the state of
-/// everything the finding rests on: the program's files and configs, the
-/// directories new sources could appear in, the package manifests and
-/// dependency directories imports resolve through, and the stock compiler.
-/// While all of it is as it was, the program is known not to need tsover.
-/// Anything changed, and tsover decides again.
+/// Programs found not to need tsover, by command line, with what each look
+/// the compiler took at the disk to make the program saw (see
+/// [`crate::api::LOOKUPS`]): the files it read, the files and directories
+/// it found or found missing while resolving imports, configs and
+/// packages, the directories it listed for `include` patterns and the
+/// links it followed. While every look sees what it saw, the compiler makes
+/// the same program, which is known not to need tsover; so does tsover
+/// itself and the stock compiler, which are looked at too. Anything else,
+/// and tsover decides again.
 pub struct Known {
     entry: Option<PathBuf>,
 }
@@ -352,13 +350,12 @@ impl Known {
             return None;
         }
         let mut plain = Plain::default();
-        let mut skip = Vec::new();
         for line in lines {
-            match line.split_once('\t')? {
-                ("lock", path) => plain.locks.push(PathBuf::from(path)),
-                ("out", path) => plain.written.push(PathBuf::from(path)),
-                ("skip", path) => skip.push(PathBuf::from(path)),
-                (stamp, path) if stamp == stamp_of(Path::new(path), &skip).0 => {}
+            let mut fields = line.splitn(3, '\t');
+            match (fields.next()?, fields.next()?, fields.next()) {
+                ("lock", path, None) => plain.locks.push(PathBuf::from(path)),
+                ("out", path, None) => plain.written.push(PathBuf::from(path)),
+                (method, seen, Some(path)) if look(method, Path::new(path)).0 == seen => {}
                 _ => return None,
             }
         }
@@ -368,20 +365,31 @@ impl Known {
     /// Remembers that the program `evidence` describes does not need tsover,
     /// unless something it rests on changed while it was found.
     pub fn remember(&self, evidence: &Evidence) {
-        let (Some(entry), Some(paths)) = (&self.entry, vouched_paths(evidence)) else {
+        let (Some(entry), Some(lookups)) = (&self.entry, &evidence.lookups) else {
             return;
         };
         let mut text = format!("{KNOWN_HEADER}\n");
-        // Before the stamps, which leave them out of directories.
-        for output in &evidence.outputs {
-            text.push_str(&format!("skip\t{}\n", output.to_string_lossy()));
-        }
-        for path in paths {
-            let (stamp, changed) = stamp_of(&path, &evidence.outputs);
-            if changed.is_some_and(|changed| changed >= evidence.since) {
+        let programs = [
+            std::env::current_exe().ok(),
+            upstream::find_stock_compiler().ok(),
+        ];
+        let programs = programs.into_iter().flatten().map(|program| {
+            (
+                "readFile".to_string(),
+                program.to_string_lossy().into_owned(),
+            )
+        });
+        let lookups = lookups
+            .iter()
+            .filter(|(_, path)| !is_build_info(path))
+            .cloned()
+            .chain(programs);
+        for (method, path) in lookups {
+            let (seen, changed) = look(&method, Path::new(&path));
+            if changed.is_none_or(|changed| changed >= evidence.since) {
                 return;
             }
-            text.push_str(&format!("{stamp}\t{}\n", path.to_string_lossy()));
+            text.push_str(&format!("{method}\t{seen}\t{path}\n"));
         }
         for lock in &evidence.locks {
             text.push_str(&format!("lock\t{}\n", lock.to_string_lossy()));
@@ -402,138 +410,98 @@ impl Known {
     }
 }
 
-/// Everything a finding rests on, or `None` for a tree too large to look at.
-fn vouched_paths(evidence: &Evidence) -> Option<BTreeSet<PathBuf>> {
-    let mut paths = BTreeSet::new();
-    if let Ok(compiler) = upstream::find_stock_compiler() {
-        paths.insert(compiler);
-    }
-    for file in &evidence.files {
-        let path = PathBuf::from(file);
-        match package_of(file) {
-            // A dependency's manifest says where its imports go.
-            Some(package) => {
-                paths.insert(package.join("package.json"));
-            }
-            // A new file next to a source can be a new source.
-            None => {
-                paths.extend(path.parent().map(Path::to_path_buf));
-            }
-        }
-        paths.insert(path);
-    }
-    for directory in &evidence.directories {
-        // Where imports could resolve that did not before.
-        for ancestor in directory.ancestors() {
-            paths.insert(ancestor.join("package.json"));
-            paths.insert(ancestor.join("node_modules"));
-            paths.insert(ancestor.join("node_modules").join("@types"));
-        }
-        let skip = &evidence.outputs;
-        paths.extend(directories_under(directory, skip)?);
-    }
-    Some(paths)
+/// Whether `path` is build info, which says nothing about which files a
+/// program has, and changes with every build.
+fn is_build_info(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".tsbuildinfo")
 }
 
-/// The package directory a file under `node_modules` belongs to.
-fn package_of(file: &str) -> Option<PathBuf> {
-    let index = file.rfind("/node_modules/")? + "/node_modules/".len();
-    let mut parts = file[index..].split('/');
-    let first = parts.next()?;
-    let name = match first.starts_with('@') {
-        true => format!("{first}/{}", parts.next()?),
-        false => first.to_string(),
+/// What one of the compiler's lookups of `path` sees now, as text, and when
+/// that could last have changed: `None` when that cannot be told. A read
+/// sees a file's identity, size and change time; on Unix that time counts a
+/// change of status, which a rename sets, so a file renamed over another
+/// with an older modification time is a change. Whether a file or directory
+/// is there changes with its directory; a listing is of names and kinds; a
+/// real path changes with the links on the way.
+fn look(method: &str, path: &Path) -> (String, Option<SystemTime>) {
+    // The nearest directory that is there changes when something appears in
+    // it or goes, on the way to `path` too.
+    let directory_changed = || {
+        path.parent()
+            .unwrap_or(path)
+            .ancestors()
+            .find_map(|directory| fs::metadata(directory).ok())
+            .and_then(|metadata| changed_time(&metadata))
     };
-    Some(Path::new(&file[..index]).join(name))
-}
-
-/// `directory` and the directories under it, but for outputs, hidden
-/// directories and dependencies. `None` past [`DIRECTORY_LIMIT`].
-fn directories_under(directory: &Path, skip: &[PathBuf]) -> Option<Vec<PathBuf>> {
-    let mut found = vec![directory.to_path_buf()];
-    let mut index = 0;
-    while let Some(directory) = found.get(index).cloned() {
-        index += 1;
-        let Ok(entries) = fs::read_dir(&directory) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let path = entry.path();
-            let is_directory = entry.file_type().is_ok_and(|kind| kind.is_dir());
-            if !is_directory
-                || name.starts_with('.')
-                || name == "node_modules"
-                || skip.iter().any(|skipped| path.starts_with(skipped))
-            {
-                continue;
-            }
-            if found.len() == DIRECTORY_LIMIT {
-                return None;
-            }
-            found.push(path);
+    match method {
+        "fileExists" => (path.is_file().to_string(), directory_changed()),
+        "directoryExists" => (path.is_dir().to_string(), directory_changed()),
+        "getAccessibleEntries" => {
+            let changed = fs::metadata(path)
+                .ok()
+                .and_then(|metadata| changed_time(&metadata));
+            (listing(path), changed.or_else(directory_changed))
         }
-    }
-    Some(found)
-}
-
-/// A path as it is now, as text, and when it last changed; `-` and no time
-/// for a path that is not there. A file is told by its size and that time;
-/// on Unix a change of status counts too, which a rename sets, so that a
-/// file renamed over another with an older modification time is a change.
-/// A directory is told by what could be a source in it: the names of its
-/// source-like files and of its directories, but for `skip` (outputs),
-/// hidden ones and dependencies, which come and go with every build.
-fn stamp_of(path: &Path, skip: &[PathBuf]) -> (String, Option<SystemTime>) {
-    let Ok(metadata) = fs::metadata(path) else {
-        return ("-".to_string(), None);
-    };
-    let changed = changed_time(&metadata);
-    if metadata.is_dir() {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        source_entries(path, skip).hash(&mut hasher);
-        return (format!("dir.{:016x}", hasher.finish()), changed);
-    }
-    let nanos = changed
-        .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map_or(0, |duration| duration.as_nanos());
-    (format!("{}.{nanos}", metadata.len()), changed)
-}
-
-/// The names in `directory` that could be or hold a source, sorted.
-fn source_entries(directory: &Path, skip: &[PathBuf]) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(directory)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let is_directory = entry.file_type().ok()?.is_dir();
-            let path = entry.path();
-            let wanted = match is_directory {
-                true => {
-                    !name.starts_with('.')
-                        && name != "node_modules"
-                        && !skip.iter().any(|skipped| path.starts_with(skipped))
-                }
-                false => is_source_like(&name),
+        "realpath" => {
+            let real = fs::canonicalize(path).map_or_else(
+                |_| "-".to_string(),
+                |real| real.to_string_lossy().into_owned(),
+            );
+            let link = fs::symlink_metadata(path)
+                .ok()
+                .and_then(|metadata| changed_time(&metadata));
+            let changed = match (link, directory_changed()) {
+                (Some(link), Some(directory)) => Some(link.max(directory)),
+                (link, directory) => link.or(directory),
             };
-            wanted.then_some(name)
+            (real, changed)
+        }
+        // A read, or a look at a file's times.
+        _ => match fs::metadata(path) {
+            Ok(metadata) => (identity(&metadata), changed_time(&metadata)),
+            Err(_) => ("-".to_string(), directory_changed()),
+        },
+    }
+}
+
+/// The names in `directory` with whether each is a directory, following
+/// links, as the compiler lists them: hashed, or `-` when it cannot be read.
+fn listing(directory: &Path) -> String {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return "-".to_string();
+    };
+    let mut names: Vec<(String, bool)> = entries
+        .flatten()
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path().is_dir(),
+            )
         })
         .collect();
     names.sort();
-    names
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    names.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }
 
-/// Whether a file could be a source: TypeScript, JavaScript or JSON.
-fn is_source_like(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [
-        ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json",
-    ]
-    .iter()
-    .any(|extension| lower.ends_with(extension))
+/// A file as a read sees it: which file it is, its size and its change time.
+fn identity(metadata: &fs::Metadata) -> String {
+    let nanos = changed_time(metadata)
+        .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_nanos());
+    format!("{}.{}.{nanos}", inode(metadata), metadata.len())
+}
+
+#[cfg(unix)]
+fn inode(metadata: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    metadata.ino()
+}
+
+#[cfg(not(unix))]
+fn inode(_metadata: &fs::Metadata) -> u64 {
+    0
 }
 
 #[cfg(unix)]
@@ -613,5 +581,24 @@ pub fn compile_config(args: &[String]) -> Option<PathBuf> {
     match project {
         Some(project) => Some(config_file(&project)),
         None => cli::find_config(&std::env::current_dir().ok()?),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_look_can_be_timed_up_to_the_root() {
+        let root = Path::new("/");
+        for method in ["fileExists", "directoryExists", "realpath", "readFile"] {
+            assert!(look(method, root).1.is_some(), "{method}");
+            assert!(
+                look(method, &root.join("tsover-surely-missing/a/b"))
+                    .1
+                    .is_some(),
+                "{method}"
+            );
+        }
     }
 }

@@ -2083,6 +2083,7 @@ impl Builder {
         // Root files decide most builds without making any program.
         let roots: Vec<String> = order.iter().flat_map(Project::root_files).collect();
         if self.legacy_lib || cli::needs_tsover(&mut self.session.files, &roots) {
+            self.session.api.take_lookups();
             self.probes = true;
             return Ok(true);
         }
@@ -2127,50 +2128,31 @@ impl Builder {
         self.release(snapshot);
         let needs_tsover = cli::needs_tsover(&mut self.session.files, &names);
         match needs_tsover {
-            true => self.probes = true,
+            true => {
+                self.session.api.take_lookups();
+                self.probes = true;
+            }
             false => self.plain_names = Some(names),
         }
         Ok(needs_tsover)
     }
 
     /// What the finding that no program of the build needs tsover rests on
-    /// ([`handover::Known`]), once it was found.
-    pub fn plain_evidence(&self) -> Option<handover::Evidence> {
-        let names = self.plain_names.as_ref()?;
-        let lib_dir = &self.session.files.lib_dir;
-        let mut files: Vec<String> = names
-            .iter()
-            .filter(|name| !name.starts_with(lib_dir))
-            .cloned()
-            .collect();
-        files.extend(self.config_files.iter().cloned());
+    /// ([`handover::Known`]), once it was found: every look the compiler
+    /// took at the disk to make the programs.
+    pub fn plain_evidence(&mut self) -> Option<handover::Evidence> {
+        self.plain_names.as_ref()?;
         let order = self
             .decided
             .as_ref()
             .map_or(&self.order, |(order, _)| order);
-        let directories = order
-            .iter()
-            .filter_map(|project| Some(Path::new(&project.config).parent()?.to_path_buf()))
-            .collect();
-        let outputs = order
-            .iter()
-            .flat_map(|project| {
-                let options = project.options();
-                ["outDir", "declarationDir"]
-                    .iter()
-                    .filter_map(|key| options.get(*key)?.as_str().map(PathBuf::from))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
         let written = order.iter().flat_map(Project::output_roots).collect();
         let locks = match self.flags.has("--dry") {
             true => Vec::new(),
             false => order.iter().flat_map(Project::lock_directories).collect(),
         };
         Some(handover::Evidence {
-            files,
-            directories,
-            outputs,
+            lookups: self.session.api.take_lookups(),
             written,
             locks,
             since: self.since,
