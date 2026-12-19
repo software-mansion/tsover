@@ -433,7 +433,6 @@ struct Mismatch {
 /// see. `None` for anything else, which fails the test.
 fn known_difference(
     case: &Case,
-    strict: bool,
     stock: &[Reported],
     tsover: &[Reported],
     stock_type: &str,
@@ -451,20 +450,16 @@ fn known_difference(
     ]) {
         return Some("union-constrained type parameter");
     }
-    // `a op= b` is checked as `a = op(a, b)`. When the operands are wrong,
-    // the stock checker skips the assignment check; the plain assignment
-    // does not.
-    if case.compound && stock_type == tsover_type {
-        if let Some(extra) = tsover
-            .iter()
-            .position(|reported| reported.code == 2322 && !stock.contains(reported))
-        {
-            let mut rest = tsover.to_vec();
-            rest.remove(extra);
-            if rest == stock && !stock.is_empty() {
-                return Some("compound assignment with invalid operands");
-            }
-        }
+    // The value of `a op= b`, with `a` typed by a type parameter or `never`
+    // and operands the operator does not take, is `any` (or `never`): the
+    // assignment the rewrite writes would otherwise complain, which the
+    // stock checker does not.
+    if case.compound
+        && (case.left.starts_with('T') || case.left == "never")
+        && stock == tsover
+        && (tsover_type.contains("any") || tsover_type.contains("never"))
+    {
+        return Some("compound assignment to a generic or never target with invalid operands");
     }
     let same_after = |normalize: &dyn Fn(&str) -> String| {
         let normalized = |reported: &[Reported]| -> Vec<Reported> {
@@ -478,6 +473,12 @@ fn known_difference(
         };
         normalized(stock) == normalized(tsover) && normalize(stock_type) == normalize(tsover_type)
     };
+    // The middleware reports that a compound assignment's value does not fit
+    // its target, but not the elaboration the checker adds to the message.
+    let first_line = |text: &str| text.lines().next().unwrap_or_default().to_string();
+    if case.compound && same_after(&first_line) {
+        return Some("compound assignment error without elaboration");
+    }
     // The base type of an enum member's literal type is its enum. Only the
     // checker knows which enum that is.
     if case.involves(&["NumE.A"]) && same_after(&|text| text.replace("NumE.A", "NumE")) {
@@ -497,11 +498,6 @@ fn known_difference(
     };
     if same_after(&qualified) {
         return Some("identically printed operand types");
-    }
-    // Without strictNullChecks, inference widens `null` and `undefined` to
-    // `any` before the helpers see them.
-    if !strict && case.involves(&["expr:null", "expr:undefined"]) {
-        return Some("null or undefined literal without strictNullChecks");
     }
     None
 }
@@ -573,8 +569,7 @@ fn compare(strict: bool, cases: &[Case]) -> (Vec<Mismatch>, String) {
         };
         let (expected_type, actual_type) = (declared(&stock), declared(&tsover));
         if expected != actual || expected_type != actual_type {
-            let known =
-                known_difference(case, strict, expected, actual, &expected_type, &actual_type);
+            let known = known_difference(case, expected, actual, &expected_type, &actual_type);
             let mut detail = String::new();
             if let Some(known) = known {
                 writeln!(detail, "  known: {known}").unwrap();
@@ -662,17 +657,38 @@ fn builtin_operators_match_the_stock_compiler() {
 }
 
 #[test]
-fn generic_signatures_infer_their_type_arguments() {
-    // `resolve.ts` asserts the result types with `expectType`.
+fn generic_signatures_apply_like_the_fork() {
+    // What the patched checker reports, but for operand types that print
+    // the same, which it qualifies with their file (see `known_difference`).
     let output = tsc("generic-signatures", &[]);
+    let left = "The left-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.";
+    let right = "The right-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.";
+    let operands = |left: &str, right: &str| {
+        format!("error TS2365: Operator '+' cannot be applied to types '{left}' and '{right}'.")
+    };
     assert_eq!(
         lines(&output),
         [
             // `<T extends V2 | V3>(lhs: T, rhs: T): T` takes no `V2` and `V3`.
-            "errors.ts(6,10): error TS2365: Operator '+' cannot be applied to types 'V2' and 'V3'.",
+            format!("errors.ts(6,10): {}", operands("V2", "V3")),
             // No overload takes a string: the builtin `-`.
-            "errors.ts(11,10): error TS2362: The left-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
-            "errors.ts(11,14): error TS2363: The right-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
+            format!("errors.ts(11,10): error TS2362: {left}"),
+            format!("errors.ts(11,14): error TS2363: {right}"),
+            // Generic signatures take no operands of a concrete type.
+            format!("resolve.ts(11,11): {}", operands("V2", "V2")),
+            format!("resolve.ts(11,18): {}", operands("V3", "V3")),
+            format!("resolve.ts(16,11): error TS2362: {left}"),
+            format!("resolve.ts(16,18): error TS2362: {left}"),
+            format!("resolve.ts(25,11): error TS2362: {left}"),
+            format!("resolve.ts(25,15): error TS2363: {right}"),
+            format!("resolve.ts(25,18): error TS2362: {left}"),
+            format!("resolve.ts(25,22): error TS2363: {right}"),
+            // Each pair of members of a union, the same member twice too.
+            format!("resolve.ts(31,10): {}", operands("V2", "V2")),
+            format!("resolve.ts(31,10): {}", operands("V2", "V3")),
+            format!("resolve.ts(31,10): {}", operands("V3", "V2")),
+            format!("resolve.ts(31,10): {}", operands("V3", "V3")),
+            format!("resolve.ts(36,10): {}", operands("T", "T")),
         ]
     );
 }
@@ -706,9 +722,19 @@ fn hovers_tell_how_an_operator_was_resolved() {
         editor.hover(path, line, character)
     };
 
-    let overload = hover(&resolve, &resolve_text, "(a + b)", 3);
-    assert!(overload.contains("(operator) +<V2, V2>: V2"), "{overload}");
+    let overload = hover(&resolve, &resolve_text, "a * 2", 2);
+    assert!(
+        overload.contains("(operator) *<V2, number>: V2"),
+        "{overload}"
+    );
     assert!(overload.contains("Resolved by tsover."), "{overload}");
+
+    let generic = hover(&resolve, &resolve_text, "a + b", 2);
+    assert!(generic.contains("(operator) +<V2, V2>: any"), "{generic}");
+    assert!(
+        generic.contains("Operator '+' cannot be applied to types 'V2' and 'V2'."),
+        "{generic}"
+    );
 
     let builtin = hover(&resolve, &resolve_text, "(n * 2)", 3);
     assert!(

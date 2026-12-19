@@ -1,38 +1,39 @@
 import { expectType } from '../shared/expect';
 import { V2, V3 } from './vectors';
 
+// Like the patched checker, tsover tries a generic signature of an operator
+// method without inferring its type arguments: it is known by its base
+// signature, and takes only operands typed `any` or `never`. Other operands
+// get the builtin operator.
+
 export function sameType(a: V2, b: V2, c: V3, d: V3) {
   'use tsover';
-  expectType<V2>()(a + b);
-  expectType<V3>()(c + d);
+  return [a + b, c + d];
 }
 
 export function genericInOneOperand(a: V2, c: V3) {
   'use tsover';
-  expectType<V2>()(a - 1);
-  expectType<V3>()(c - 1);
+  return [a - 1, c - 1];
 }
 
-export function genericAfterNonGeneric(a: V2, b: V2, c: V3, d: V3) {
+export function genericAfterNonGeneric(a: V2, b: V2, c: V3) {
   'use tsover';
+  // The non-generic signature applies...
   expectType<V2>()(a * 2);
-  // Not inferred: relating an overloaded method to a signature, the checker
-  // erases the type parameters of its signatures. A generic signature among
-  // overloads is resolved through its constraints, as its base signature.
-  expectType<V2 | V3>()(a * b);
-  expectType<V2 | V3>()(c * d);
-  expectType<V2 | V3>()(a * c);
+  expectType<V3>()(c * 3);
+  // ...the generic one does not.
+  return [a * b, a * c];
 }
 
 export function unionOperands(u: V2 | V3) {
   'use tsover';
-  // Two reads of one value: only (V2, V2) and (V3, V3) can occur.
-  expectType<V2 | V3>()(u + u);
+  // Each pair of members fails on its own.
+  return u + u;
 }
 
 export function typeParameter<T extends V2>(v: T, w: T) {
   'use tsover';
-  expectType<V2>()(v + w);
+  return v + w;
 }
 
 export function builtin(n: number) {

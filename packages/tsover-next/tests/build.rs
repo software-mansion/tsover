@@ -126,7 +126,7 @@ fn tsover_does_not_take_a_stock_build_for_its_own() {
     );
 }
 
-const DEFAULT_SOURCE: &str = "'use tsover';\nexport const x = 1 + 2;\n";
+const DEFAULT_SOURCE: &str = "'use tsover';\nconst one = 1;\nexport const x = one + 2;\n";
 
 /// What `tsover tsc -p` emits for `a.ts` in a copy of `files`, without
 /// build mode.
@@ -152,7 +152,7 @@ fn response_files_name_projects_and_flags() {
     let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (*a, b.as_str())).collect();
     let plain = compiled_javascript("build-response-plain", &files, false);
     let rewritten = compiled_javascript("build-response-rewritten", &files, true);
-    assert!(rewritten.contains("__tsover_add(1, 2)"), "{rewritten}");
+    assert!(rewritten.contains("__tsover_add(one, 2)"), "{rewritten}");
 
     let directory = project("build-response", &files);
     let output = tsover(&["-b", "@args"], &directory);
@@ -253,7 +253,7 @@ fn build_info_under_any_name_records_the_mode() {
     assert!(cache.contains("+tsover\""), "{cache}");
     assert_eq!(tsover(&["-b", "--rewriteOperators"], &directory).code, 0);
     let javascript = fs::read_to_string(directory.join("out/a.js")).unwrap();
-    assert!(javascript.contains("__tsover_add(1, 2)"), "{javascript}");
+    assert!(javascript.contains("__tsover_add(one, 2)"), "{javascript}");
     let cache = fs::read_to_string(directory.join("out/cache")).unwrap();
     assert!(cache.contains("+tsover-rewriteOperators\""), "{cache}");
 }

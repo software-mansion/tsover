@@ -1,17 +1,25 @@
 //! Turns what the stock compiler says about rewritten code back into what a
 //! user of operator overloading expects to read.
 //!
-//! The compiler sees `__tsover_add(a, b).__tsover_add()`. The types in
+//! The compiler sees `__tsover_add(a, b).__tsover_add(0)`. The types in
 //! `globals.d.ts` work out what the stock checker would report on `a + b` and
-//! put it in the `this` type of that trailing method, `Report<[...]>`, so the
-//! call is a complaint about the receiver not matching it. This module
-//! recognises those reports and produces the familiar operator diagnostics,
-//! positioned on the code the user actually wrote.
+//! put it in the `this` type of that trailing method (or the type of its
+//! argument), `Report<...>`, so the call is a complaint about the receiver
+//! (or the argument) not matching it. This module recognises those reports
+//! and produces the familiar operator diagnostics, positioned on the code the
+//! user actually wrote.
 
 use std::cell::OnceCell;
 use std::ops::Range;
 
 use crate::transform::{operators_outside_scopes, Operator, OperatorSite, Rewrite, Transformed};
+
+/// `Variable '{0}' is used before being assigned.`
+const USED_BEFORE_ASSIGNED: i64 = 2454;
+/// `Property '{0}' is used before being assigned.`
+const PROPERTY_USED_BEFORE_ASSIGNED: i64 = 2565;
+/// What the rewrite puts in front of a helper a local name could shadow.
+const QUALIFIER: &str = "globalThis.";
 
 /// `Operator '{0}' cannot be applied to types '{1}' and '{2}'.`
 pub const OPERATOR_NOT_APPLICABLE: i64 = 2365;
@@ -167,6 +175,17 @@ pub fn split_top_level(text: &str, separator: u8) -> Vec<&str> {
     parts
 }
 
+/// The compiler elided part of a type: `... 3 more ...`, `{ a: A; ...; }`.
+/// A rest parameter, `(...xs: T[]) => void`, is no elision.
+fn is_truncated(type_text: &str) -> bool {
+    type_text.match_indices("...").any(|(at, _)| {
+        !type_text[at + 3..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$')
+    })
+}
+
 fn widen_literal_member(type_text: &str) -> &str {
     let text = type_text.trim();
     let bytes = text.as_bytes();
@@ -302,7 +321,7 @@ fn find_marker(message: &str) -> Option<Marker<'_>> {
             };
             let operands = parse_type_arguments(rest)
                 .filter(|arguments| arguments.len() >= 3)
-                .filter(|arguments| !arguments[1].contains("...") && !arguments[2].contains("..."))
+                .filter(|arguments| !is_truncated(arguments[1]) && !is_truncated(arguments[2]))
                 .map(|arguments| (arguments[1], arguments[2]));
             found.push((at, Marker { operator, operands }));
         }
@@ -328,8 +347,8 @@ enum Side {
     Right,
 }
 
-/// One entry of a `Report<[...]>`, the `this` type through which
-/// `globals.d.ts` says what the stock checker reports on an operator.
+/// One entry of a `Report<...>`, the type through which `globals.d.ts` says
+/// what the stock checker reports on an operator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Entry<'m> {
     /// The operand may be `null` and/or `undefined`.
@@ -349,8 +368,12 @@ enum Entry<'m> {
         types: Option<(&'m str, &'m str)>,
         widen: bool,
     },
+    /// A compound assignment's value does not fit its target: the two types.
+    Assign(Option<(&'m str, &'m str)>),
     /// Overloading turned off by `tsover-runtime/disable`.
     Disabled,
+    /// Asked for by the rewrite, see [`Rewrite::syntactic`].
+    Forced,
 }
 
 fn unquote(text: &str) -> &str {
@@ -386,31 +409,40 @@ fn parse_entry(text: &str) -> Option<Entry<'_>> {
         "symbol" => Entry::Symbol(side()?),
         "operands" => {
             let (left, right) = (items.get(1)?.trim(), items.get(2)?.trim());
-            let complete = !left.contains("...") && !right.contains("...");
+            let complete = !is_truncated(left) && !is_truncated(right);
             Entry::Operands {
                 types: complete.then_some((left, right)),
                 widen: unquote(items.get(3)?) == "base",
             }
         }
+        "assign" => {
+            let (value, target) = (items.get(1)?.trim(), items.get(2)?.trim());
+            let complete = !is_truncated(value) && !is_truncated(target);
+            Entry::Assign(complete.then_some((value, target)))
+        }
         "disabled" => Entry::Disabled,
+        "forced" => Entry::Forced,
         _ => return None,
     })
 }
 
-/// The entries of the first `Report<[...]>` in `message`, preferring one the
-/// compiler printed in full.
+/// The entries of the first `Report<...>` in `message`, a union of entries,
+/// preferring one the compiler printed in full.
 fn find_report(message: &str) -> Option<Vec<Entry<'_>>> {
     let mut best: Option<Vec<Entry<'_>>> = None;
     for at in occurrences(message, "Report<") {
-        let rest = &message[at + "Report<".len()..];
-        let Some(list) = bracketed(rest).filter(|_| rest.starts_with('[')) else {
+        let rest = &message[at + "Report<".len() - 1..];
+        let Some(list) = bracketed(rest) else {
             continue;
         };
-        let entries: Vec<Entry<'_>> = split_top_level(list, b',')
+        if !list.starts_with('[') {
+            continue;
+        }
+        let entries: Vec<Entry<'_>> = split_top_level(list, b'|')
             .into_iter()
             .filter_map(parse_entry)
             .collect();
-        let complete = !list.contains("...");
+        let complete = !is_truncated(list);
         if complete {
             return Some(entries);
         }
@@ -445,33 +477,18 @@ fn token_text(site: &OperatorSite) -> String {
     }
 }
 
-/// `entityNameToString` of an operand, if it is an entity name expression:
-/// an identifier, or a property access chain on one.
-fn entity_name(text: &str) -> Option<String> {
-    let mut name = String::new();
-    for (index, segment) in text.split('.').enumerate() {
-        let segment = segment.trim();
-        let segment = segment.strip_suffix('?').map_or(segment, str::trim_end);
-        let mut chars = segment.chars();
-        let first = chars.next()?;
-        if !(first.is_alphabetic() || first == '_' || first == '$')
-            || !chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
-        {
-            return None;
-        }
-        if index == 0 && matches!(segment, "this" | "super" | "null" | "true" | "false") {
-            return None;
-        }
-        if index > 0 {
-            name.push('.');
-        }
-        name.push_str(segment);
-    }
-    Some(name)
-}
-
-/// What the stock checker reports for one `Report` entry about `site`.
-fn report_entry(original: &str, site: &OperatorSite, entry: &Entry<'_>) -> Synthetic {
+/// What the stock checker reports for one `Report` entry about a rewritten
+/// operator, if anything.
+fn report_entry(original: &str, rewrite: &Rewrite, entry: &Entry<'_>) -> Option<Synthetic> {
+    let site = &rewrite.site;
+    let name_of = |side: Side| {
+        rewrite.names[match side {
+            Side::Left => 0,
+            Side::Right => 1,
+        }]
+        .clone()
+        .filter(|name| name.len() < 100)
+    };
     let operand = |side: Side| match side {
         Side::Left => site.left.clone(),
         Side::Right => site.right.clone(),
@@ -489,14 +506,14 @@ fn report_entry(original: &str, site: &OperatorSite, entry: &Entry<'_>) -> Synth
         code,
         message,
     };
-    match *entry {
+    Some(match *entry {
         Entry::Nullish {
             side,
             null,
             undefined,
         } => {
             let text = text_of(side);
-            let name = entity_name(text).filter(|name| name.len() < 100);
+            let name = name_of(side);
             let (code, message) = if text == "null" {
                 (18050, "The value 'null' cannot be used here.".to_string())
             } else if name.as_deref() == Some("undefined") {
@@ -531,7 +548,7 @@ fn report_entry(original: &str, site: &OperatorSite, entry: &Entry<'_>) -> Synth
             };
             error(operand(side), code, message)
         }
-        Entry::Unknown(side) => match entity_name(text_of(side)).filter(|name| name.len() < 100) {
+        Entry::Unknown(side) => match name_of(side) {
             Some(name) => error(
                 operand(side),
                 18046,
@@ -583,29 +600,86 @@ fn report_entry(original: &str, site: &OperatorSite, entry: &Entry<'_>) -> Synth
                 ),
             )
         }
+        Entry::Assign(types) => error(
+            site.left.clone(),
+            NOT_ASSIGNABLE,
+            match types {
+                Some((value, target)) => {
+                    format!("Type '{value}' is not assignable to type '{target}'.")
+                }
+                None => "Type is not assignable to the target of the assignment.".to_string(),
+            },
+        ),
         Entry::Disabled => Synthetic {
             range: site.token.clone(),
             severity: Severity::Warning,
             code: WARNING_EXPLICITLY_DISABLED,
             message: disabled_message(&token_text(site)),
         },
+        Entry::Forced => return None,
+    })
+}
+
+/// The diagnostics a `Report` stands for: one per entry, without repeats,
+/// and what the stock checker says about the operator's syntax if asked.
+fn report(original: &str, rewrite: &Rewrite, entries: &[Entry<'_>]) -> Vec<Synthetic> {
+    let mut added: Vec<Synthetic> = Vec::new();
+    for entry in entries {
+        if let Some(synthetic) = report_entry(original, rewrite, entry) {
+            if !added.contains(&synthetic) {
+                added.push(synthetic);
+            }
+        }
     }
+    // The compiler's order: by position, then code, then message.
+    added.sort_by(|a, b| {
+        (a.range.start, a.range.end, a.code, &a.message).cmp(&(
+            b.range.start,
+            b.range.end,
+            b.code,
+            &b.message,
+        ))
+    });
+    if entries.contains(&Entry::Forced) {
+        added.extend(rewrite.syntactic.iter().map(|syntactic| Synthetic {
+            range: syntactic.range.clone(),
+            severity: Severity::Error,
+            code: syntactic.code,
+            message: syntactic.message.to_string(),
+        }));
+    } else if added.is_empty() {
+        added.push(Synthetic {
+            range: rewrite.site.expression.clone(),
+            severity: Severity::Error,
+            code: OPERATOR_NOT_APPLICABLE,
+            message: not_applicable_message(&token_text(&rewrite.site), None),
+        });
+    }
+    added
 }
 
 /// The rewrite whose helper call starts at `virtual_start`: the receiver of
 /// the member the rewritten code calls, which is where the compiler reports
-/// a `Report`.
+/// a `Report` in its `this` type.
 fn rewrite_for_call(transformed: &Transformed, virtual_start: u32) -> Option<&Rewrite> {
-    let rewrites = &transformed.rewrites;
-    rewrites
+    let qualified = transformed
+        .text
+        .get(virtual_start as usize..)
+        .is_some_and(|rest| rest.starts_with(QUALIFIER));
+    let callee = virtual_start + if qualified { QUALIFIER.len() as u32 } else { 0 };
+    transformed
+        .rewrites
         .iter()
-        .find(|rewrite| rewrite.callee.start == virtual_start)
-        // `(__tsover_mul as __tsover.Same<"*">)(v, v)` starts at the parenthesis.
-        .or_else(|| {
-            rewrites
-                .iter()
-                .find(|rewrite| rewrite.callee.start == virtual_start + 1)
-        })
+        .find(|rewrite| rewrite.callee.start == callee)
+}
+
+/// The rewrite a `Report` at `virtual_start` is about: in the `this` type of
+/// the trailing member. A position may come with the whitespace in front of
+/// the node (the API reports `pos`).
+fn rewrite_reporting_at(transformed: &Transformed, virtual_start: u32) -> Option<&Rewrite> {
+    let rest = transformed.text.get(virtual_start as usize..).unwrap_or("");
+    let virtual_start = virtual_start + (rest.len() - rest.trim_start().len()) as u32;
+    rewrite_for_call(transformed, virtual_start)
 }
 
 fn rewrite_for_marker(
@@ -663,31 +737,32 @@ pub fn rewrite(
     let map = &transformed.map;
     let (start, end) = map.to_original_range(virtual_range.start, virtual_range.end);
 
-    // What the stock checker would have reported on the operator.
+    // What the stock checker would have reported on the operator. Only a
+    // complaint where a rewrite puts its report counts: a type of the user's
+    // may be called `Report` too.
     if let Some(entries) = find_report(message) {
-        let rewrite = rewrite_for_call(transformed, virtual_range.start).or_else(|| {
-            transformed
-                .rewrites
-                .iter()
-                .filter(|rewrite| {
-                    rewrite.site.expression.start <= start && start < rewrite.site.expression.end
-                })
-                .min_by_key(|rewrite| rewrite.site.expression.end - rewrite.site.expression.start)
-        });
-        if let Some(rewrite) = rewrite {
-            let mut added: Vec<Synthetic> = entries
-                .iter()
-                .map(|entry| report_entry(context.original, &rewrite.site, entry))
-                .collect();
-            if added.is_empty() {
-                added.push(Synthetic {
-                    range: rewrite.site.expression.clone(),
-                    severity: Severity::Error,
-                    code: OPERATOR_NOT_APPLICABLE,
-                    message: not_applicable_message(&token_text(&rewrite.site), None),
-                });
-            }
-            return Outcome { keep: None, added };
+        if let Some(rewrite) = rewrite_reporting_at(transformed, virtual_range.start) {
+            return Outcome {
+                keep: None,
+                added: report(context.original, rewrite, &entries),
+            };
+        }
+    }
+
+    // A compound assignment's target is read by a copy of it.
+    if matches!(code, USED_BEFORE_ASSIGNED | PROPERTY_USED_BEFORE_ASSIGNED) {
+        if let Some((rewrite, read)) = transformed.rewrites.iter().find_map(|rewrite| {
+            rewrite
+                .read
+                .as_ref()
+                .filter(|read| read.start <= virtual_range.start && virtual_range.end <= read.end)
+                .map(|read| (rewrite, read))
+        }) {
+            let from = rewrite.site.expression.start + (virtual_range.start - read.start);
+            return Outcome {
+                keep: Some(from..from + (virtual_range.end - virtual_range.start)),
+                added: Vec::new(),
+            };
         }
     }
 
@@ -738,6 +813,23 @@ pub fn rewrite(
         };
     }
 
+    // The value of a compound assignment is compared with the base type of
+    // the target as read, which the helper does; the assignment the rewrite
+    // writes compares it with the declared type. A target typed by a type
+    // parameter, or by `never`, is left to the compiler: the helpers cannot
+    // tell it from an operand that is no concrete type.
+    if code == NOT_ASSIGNABLE
+        && !message.contains("could be instantiated with")
+        && not_assignable_types(message).is_none_or(|(_, target)| target != "never")
+        && transformed.rewrites.iter().any(|rewrite| {
+            rewrite.site.compound
+                && start == rewrite.site.expression.start
+                && end <= rewrite.site.token.start
+        })
+    {
+        return Outcome::default();
+    }
+
     if code == NOT_ASSIGNABLE
         && assigns_rewritten_operator(context.original, transformed, start..end)
     {
@@ -768,19 +860,22 @@ pub fn rewrite(
     outcome
 }
 
-/// `target` is assigned the result of a rewritten operator: `a += b`, or
-/// `a = a + b` and the like, which the checker calls compound-like.
+/// The variable `target` is assigned the result of a rewritten operator,
+/// `a = a + b` and the like, which the checker calls compound-like. It then
+/// compares the value with the base type of the variable's declared type.
+/// Properties get no such treatment.
 fn assigns_rewritten_operator(
     original: &str,
     transformed: &Transformed,
     target: Range<u32>,
 ) -> bool {
-    if transformed
-        .rewrites
-        .iter()
-        .any(|rewrite| rewrite.site.compound && rewrite.site.left == target)
+    let name = &original[target.start as usize..target.end as usize];
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
     {
-        return true;
+        return false;
     }
     let rest = &original[target.end as usize..];
     let after_space = rest.trim_start();
@@ -867,7 +962,7 @@ mod tests {
     #[test]
     fn parses_reports() {
         let entries = find_report(
-            "Property '__tsover_report' is missing in type 'Sub<number | null, string[], number, Report<[[\"nullish\", \"left\", \"null\" | \"undefined\"], [\"arithmetic\", \"right\"]]>, \"builtin\">' but required in type 'Report<[[\"nullish\", \"left\", \"null\" | \"undefined\"], [\"arithmetic\", \"right\"]]>'.",
+            "Property '__tsover_report' is missing in type 'Sub<number | null, string[], number, [\"nullish\", \"left\", \"null\" | \"undefined\"] | [\"arithmetic\", \"right\"], \"builtin\">' but required in type 'Report<[\"nullish\", \"left\", \"null\" | \"undefined\"] | [\"arithmetic\", \"right\"]>'.",
         )
         .unwrap();
         assert_eq!(
@@ -883,7 +978,7 @@ mod tests {
         );
 
         let entries = find_report(
-            "'Report<[[\"operands\", Map<string, (a: number) => void>, { x: 1; y: [2, 3]; }, \"as-is\"], [\"disabled\"]]>'",
+            "'Report<[\"operands\", Map<string, (a: number) => void>, { x: 1; y: [2, 3]; }, \"as-is\"] | [\"disabled\"]>'",
         )
         .unwrap();
         assert_eq!(
@@ -899,7 +994,7 @@ mod tests {
 
         // An elided occurrence does not hide a complete one further on.
         let entries = find_report(
-            "'Add<..., Report<[[\"operands\", ..., Vec2f, \"base\"]]>>' ... 'Report<[[\"operands\", 1 | Vec3f, Vec2f, \"base\"]]>'",
+            "'Add<..., Report<[\"operands\", ..., Vec2f, \"base\"]>>' ... 'Report<[\"operands\", 1 | Vec3f, Vec2f, \"base\"]>'",
         )
         .unwrap();
         assert_eq!(
@@ -912,13 +1007,13 @@ mod tests {
 
         assert!(find_report("Type 'string' is not assignable to type 'number'.").is_none());
         // Only whole names count.
-        assert!(find_report("'MyReport<[[\"disabled\"]]>'").is_none());
+        assert!(find_report("'MyReport<[\"disabled\"]>'").is_none());
     }
 
     #[test]
     fn parses_markers() {
         let marker = find_marker(
-            "The 'this' context of type 'GenericLeft<\"*\", T, number, T>' is not assignable to method's 'this' of type 'Report<[[\"arithmetic\", \"left\"]]>'.",
+            "The 'this' context of type 'GenericLeft<\"*\", T, number, T>' is not assignable to method's 'this' of type 'Report<[\"arithmetic\", \"left\"]>'.",
         )
         .unwrap();
         assert_eq!(marker.operator, Operator::Mul);
@@ -955,7 +1050,7 @@ mod tests {
 
     fn report(entries: &str) -> String {
         format!(
-            "Property '__tsover_report' is missing in type 'Sub<A, B, number, Report<[{entries}]>, \"builtin\">' but required in type 'Report<[{entries}]>'."
+            "Property '__tsover_report' is missing in type 'Sub<A, B, number, {entries}, \"builtin\">' but required in type 'Report<{entries}>'."
         )
     }
 
@@ -964,7 +1059,7 @@ mod tests {
         let added = complain_about_call(
             "'use tsover';\nconst c = a.b - text;",
             2741,
-            &report("[\"nullish\", \"left\", \"null\"], [\"arithmetic\", \"right\"]"),
+            &report("[\"nullish\", \"left\", \"null\"] | [\"arithmetic\", \"right\"]"),
         );
         assert_eq!(
             added,
@@ -981,7 +1076,7 @@ mod tests {
         let added = complain_about_call(
             "'use tsover';\nconst c = f() * undefined;",
             2741,
-            &report("[\"nullish\", \"left\", \"null\" | \"undefined\"], [\"nullish\", \"right\", \"undefined\"]"),
+            &report("[\"nullish\", \"left\", \"null\" | \"undefined\"] | [\"nullish\", \"right\", \"undefined\"]"),
         );
         assert_eq!(
             added,
@@ -1071,7 +1166,7 @@ mod tests {
         let added = complain_about_call(
             "'use tsover';\nv *= w;",
             2741,
-            &report("[\"operands\", V, W, \"base\"], [\"disabled\"]"),
+            &report("[\"operands\", V, W, \"base\"] | [\"disabled\"]"),
         );
         assert_eq!(added.len(), 2);
         assert_eq!(
@@ -1089,7 +1184,7 @@ mod tests {
         let added = complain_about_call(
             "'use tsover';\nconst c = a + b;",
             2684,
-            "The 'this' context of type 'GenericBoth<\"+\", T, Vec3f, T, Vec3f>' is not assignable to method's 'this' of type 'Report<[[\"operands\", T, Vec3f, \"base\"]]>'.",
+            "The 'this' context of type 'GenericBoth<\"+\", T, Vec3f, T, Vec3f>' is not assignable to method's 'this' of type 'Report<[\"operands\", T, Vec3f, \"base\"]>'.",
         );
         assert_eq!(
             added,
@@ -1117,14 +1212,23 @@ mod tests {
                 + 1;
             start..start + 1
         };
-        // `let i: 0 | 1` takes `i += 1`.
-        let outcome = rewrite(
-            &context,
-            at(1),
-            2322,
+        // The helper compares a compound assignment's value with its target;
+        // the plain assignment the rewrite writes is not the stock checker's.
+        for message in [
             "Type 'number' is not assignable to type '0 | 1'.",
-        );
-        assert_eq!(outcome, Outcome::default());
+            "Type 'string' is not assignable to type 'number'.",
+        ] {
+            assert_eq!(rewrite(&context, at(1), 2322, message), Outcome::default());
+        }
+        // A target typed by a type parameter or `never` is left to the
+        // compiler.
+        for message in [
+            "Type 'number' is not assignable to type 'T'.\n  'T' could be instantiated with an arbitrary type which could be unrelated to 'number'.",
+            "Type 'number' is not assignable to type 'never'.",
+        ] {
+            assert!(rewrite(&context, at(1), 2322, message).keep.is_some());
+        }
+        // `let j: 0` takes `j = j * 2`...
         let outcome = rewrite(
             &context,
             at(2),
@@ -1135,9 +1239,9 @@ mod tests {
         // ... and complains about the base type.
         let outcome = rewrite(
             &context,
-            at(1),
+            at(2),
             2322,
-            "Type 'string' is not assignable to type '0 | 1'.",
+            "Type 'string' is not assignable to type '0'.",
         );
         assert_eq!(outcome.keep, None);
         assert_eq!(
@@ -1150,13 +1254,6 @@ mod tests {
             at(3),
             2322,
             "Type 'number' is not assignable to type '0'.",
-        );
-        assert!(outcome.keep.is_some());
-        let outcome = rewrite(
-            &context,
-            at(1),
-            2322,
-            "Type 'number' is not assignable to type 'Vec2f'.",
         );
         assert!(outcome.keep.is_some());
     }

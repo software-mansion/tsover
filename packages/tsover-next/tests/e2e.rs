@@ -61,7 +61,9 @@ fn bad_operands_are_reported_as_operator_errors() {
             "errors.ts(10,14): error TS2363: The right-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
             "errors.ts(15,3): error TS2365: Operator '+=' cannot be applied to types 'Vec2f' and 'number'.",
             "errors.ts(21,10): error TS2362: The left-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
-            "errors.ts(29,12): error TS2365: Operator '+' cannot be applied to types 'Vec2f' and 'number | Vec2f'.",
+            // `right` is still `T`: the overload's `Vec2f` result is no `T`.
+            "errors.ts(29,5): error TS2322: Type 'Vec2f' is not assignable to type 'T'.",
+            "  'Vec2f' is assignable to the constraint of type 'T', but 'T' could be instantiated with a different subtype of constraint 'number | Vec2f'.",
             "errors.ts(36,9): error TS2322: Type 'Vec2f' is not assignable to type 'string'.",
             "errors.ts(37,16): error TS2304: Cannot find name 'missing'.",
         ]

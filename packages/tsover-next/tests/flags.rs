@@ -181,7 +181,7 @@ fn line_separators_count_like_the_stock_compiler() {
 
 #[test]
 fn utf16_sources_are_rewritten() {
-    let source = "'use tsover';\nexport const x = 1 + 2;\n";
+    let source = "'use tsover';\nconst one = 1;\nexport const x = one + 2;\n";
     let mut bytes = vec![0xFF, 0xFE];
     bytes.extend(source.encode_utf16().flat_map(u16::to_le_bytes));
     for (name, args) in [
@@ -197,7 +197,7 @@ fn utf16_sources_are_rewritten() {
         assert_eq!((output.code, output.stdout.as_str()), (0, ""), "{args:?}");
         let javascript = std::fs::read_to_string(directory.join("out/a.js")).unwrap();
         assert!(
-            javascript.contains("__tsover_add(1, 2)"),
+            javascript.contains("__tsover_add(one, 2)"),
             "{args:?}: {javascript}"
         );
     }

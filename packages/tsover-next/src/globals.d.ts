@@ -4,15 +4,20 @@
 // This text is appended to TypeScript's own `lib.es5.d.ts` inside tsover's lib
 // overlay, so it is part of every program. Nothing in the compiler is patched:
 // the middleware rewrites `a + b` inside 'use tsover' / 'use gpu' scopes into
-// `__tsover_add(a, b).__tsover_add()`, and the types below resolve it.
+// `__tsover_add(a , b , a satisfies unknown , b satisfies unknown)
+// .__tsover_add()`, and the types below resolve it. The last two arguments
+// are second views of the operands (see `Helper`); `a += b` becomes
+// `a = __tsover_add(a , b , ...).__tsover_add(1)`, the argument telling the
+// method what kind of expression it types (see `Out`).
 //
 // The resolution mirrors the checker patch it replaces:
 //   1. Expand unions into the operand pairs that can actually occur.
 //   2. Try the left operand's overload signatures, then, if it has none or
 //      the match returns `Symbol.deferOperation`, the right operand's.
-//   3. If no pair resolves through an overload, the operator is the builtin
-//      one, and it is typed exactly as the stock checker types it, on the
-//      operand types as a whole (`Stock` below).
+//   3. If no pair resolves through an overload and no operand has one, the
+//      operator is the builtin one, and it is typed exactly as the stock
+//      checker types it, on the operand types as a whole (`Stock` below).
+//      Otherwise each pair no overload resolves gets the builtin operator.
 //
 // Why two calls: the first one captures the operand types and returns an
 // object type whose single method the rewritten code then calls. That method
@@ -66,13 +71,16 @@ declare namespace __tsover {
   type IsAny<T> = 0 extends 1 & T ? true : false;
   type IsNever<T> = [T] extends [never] ? true : false;
   type IsUnknown<T> = IsAny<T> extends true ? false : unknown extends T ? true : false;
-  /** `T` is exactly the marker `M`; `any` and `never` are not. */
+  /**
+   * `T` is exactly `M`; `any` and `never` are not. Both directions count:
+   * without `strictNullChecks`, `null` is assignable to anything.
+   */
   type Is<T, M> =
     IsAny<T> extends true
       ? false
       : IsNever<T> extends true
         ? false
-        : [T] extends [M]
+        : [T, M] extends [M, T]
           ? true
           : false;
   type IsDefer<T> = IsNever<Defer> extends true ? false : Is<T, Defer>;
@@ -102,14 +110,30 @@ declare namespace __tsover {
    * overloads of the helpers that take `T & Concrete<T>` only accept operands
    * whose type is fully known.
    */
-  type Concrete<T> = T extends infer _ ? unknown : never;
+  type Concrete<T> = Is<T, Skip> extends true ? never : T extends infer _ ? unknown : never;
+
+  /**
+   * What the rewrite passes for the second view of an operand that has none
+   * (see the helpers below). It is no concrete operand type.
+   */
+  interface Skip {
+    readonly __tsover_skip: true;
+  }
+  const skip: Skip;
+  /**
+   * Second views of the literals `null` and `undefined`. Without
+   * `strictNullChecks` the literals widen to `any` when inferred from; these
+   * are declared with the types themselves, which do not.
+   */
+  const nul: null;
+  const undef: undefined;
 
   // ---- What the middleware reports ----------------------------------------
 
   /**
    * The diagnostics the stock checker reports on an operator expression, as
-   * the `this` type of the method the rewritten code calls. The middleware
-   * recognises it by name and reports each entry:
+   * the `this` type of the method the rewritten code calls. `D` is a union of
+   * entries; the middleware recognises the name and reports each one:
    *
    * - `['nullish', side, 'null' | 'undefined']`: the operand may be null or
    *   undefined (TS18047-TS18050, TS2531-TS2533).
@@ -119,13 +143,17 @@ declare namespace __tsover {
    * - `['symbol', side]`: `+` on a symbol (TS2469).
    * - `['operands', left, right, 'as-is' | 'base']`: the operator does not
    *   apply to the two types, printed as they are or widened (TS2365).
+   * - `['assign', value, target]`: a compound assignment's value does not fit
+   *   its target (TS2322).
    * - `['disabled']`: overloading is turned off by `tsover-runtime/disable`
    *   although an operand has an overload (warning TS95199).
+   * - `['forced']`: nothing in itself; asked for by the rewrite when the
+   *   stock checker reports something about the operator's syntax.
    */
   interface Report<D> {
     readonly __tsover_report: D;
   }
-  type ReportOf<D> = D extends [] ? unknown : Report<D>;
+  type ReportOf<E> = [E] extends [never] ? unknown : Report<E>;
 
   // ---- The builtin operators ----------------------------------------------
   //
@@ -144,8 +172,12 @@ declare namespace __tsover {
     And<Strict, And<Not<G>, IsUnknown<T>>> extends true ? [any, 'unknown'] : NonNullFacts<T>;
   type NonNullFacts<T> =
     NullishOf<T> extends infer F ? ([F] extends [never] ? [T, never] : [NonNullType<T>, F]) : never;
-  // oxlint-disable-next-line no-restricted-types -- `T & {}` is how the checker removes null and undefined
-  type NonNullType<T> = [T] extends [null | undefined] ? any : Strict extends true ? T & {} : T;
+  /** The checker removes null and undefined with `NonNullable`, and prints it so. */
+  type NonNullType<T> = [T] extends [null | undefined]
+    ? any
+    : Strict extends true
+      ? NonNullable<T>
+      : T;
 
   type NonNullDiagnostics<F, Side> = [F] extends [never]
     ? []
@@ -154,8 +186,7 @@ declare namespace __tsover {
       : [['nullish', Side, F]];
 
   /** How an operand prints once `checkNonNullType` is done with it. */
-  // oxlint-disable-next-line no-restricted-types -- see `NonNullType`
-  type Shown<D, T, F, G> = G extends true ? ([F] extends [never] ? D : D & {}) : T;
+  type Shown<D, T, F, G> = G extends true ? ([F] extends [never] ? D : NonNullable<D>) : T;
 
   /** `isTypeAssignableToKindEx(t, kind, strict = true)`. */
   type KindStrict<T, K, G> = G extends true
@@ -280,7 +311,8 @@ declare namespace __tsover {
    * identical to that, so it stays at the end: the round after it exposes it
    * again. The search then looks one signature further from the end, past
    * the generic ones found so far (`G` counts them). If that is a signature
-   * already seen, it has ended. Up to four generic signatures are followed.
+   * already seen, it has ended. Up to eleven generic signatures are followed:
+   * signatures declared before more of them are not found.
    */
   type Signatures<F, Seen = unknown, Acc extends unknown[] = [], G extends unknown[] = []> =
     FromEnd<Seen & F, [...G, 0]['length']> extends infer E
@@ -294,23 +326,37 @@ declare namespace __tsover {
       : never;
 
   /** The last signature found was exposed again: it is generic, or the search is over. */
-  type Stalled<F, Seen, Acc extends unknown[], G extends unknown[]> = G['length'] extends 4
-    ? Acc
+  type Stalled<F, Seen, Acc extends unknown[], G extends unknown[]> = G['length'] extends 11
+    ? Generic<Acc>
     : FromEnd<Seen & F, [...G, 0, 0]['length']> extends infer E
       ? [E] extends [never]
         ? Acc
-        : Acc extends [[infer A, infer B, infer Result, unknown, infer P], ...infer Rest]
+        : Acc extends [
+              [infer A, infer B, infer Result, unknown, infer P extends unknown[]],
+              ...infer Rest,
+            ]
           ? Includes<Acc, E> extends true
             ? // Over. If one further is the last signature found once more, that
               // is either generic and the method's first signature, or the
-              // method's only signature. Either way it is the only one left to
-              // tell apart, and treating it as generic is exact then.
+              // method's only signature. Only a non-generic one takes its own
+              // base signature: a type parameter accepts none of its
+              // constraint's types.
               SameSignature<E, Acc[0]> extends true
-              ? [[A, B, Result, true, P], ...Rest]
+              ? [(...args: P) => Result] extends [F]
+                ? Acc
+                : [[A, B, Result, true, P], ...Rest]
               : Acc
             : Discover<F, Seen, [[A, B, Result, true, P], ...Rest], [...G, 0], E>
           : Acc
       : never;
+
+  /** The last signature found, marked generic. */
+  type Generic<Acc extends unknown[]> = Acc extends [
+    [infer A, infer B, infer Result, unknown, infer P],
+    ...infer Rest,
+  ]
+    ? [[A, B, Result, true, P], ...Rest]
+    : Acc;
 
   type Discover<F, Seen, Acc extends unknown[], G extends unknown[], E> = E extends [
     infer A,
@@ -327,13 +373,19 @@ declare namespace __tsover {
     ? [A, B, Result, false, P]
     : never;
   type AnySignature = (...args: never) => unknown;
-  /** The `N`th call signature of `X` counted from the end, inferred from. */
+  /**
+   * The `N`th call signature of `X` counted from the end, inferred from. One
+   * pattern per position: an object type with `N` call signatures.
+   */
   type FromEnd<X, N> = N extends 1
     ? X extends (...args: infer P) => infer Result
       ? Found<P, Result>
       : never
     : N extends 2
-      ? X extends { (...args: infer P): infer Result; (...args: never): unknown }
+      ? X extends {
+          (...args: infer P): infer Result;
+          (...args: never): unknown;
+        }
         ? Found<P, Result>
         : never
       : N extends 3
@@ -353,15 +405,133 @@ declare namespace __tsover {
             }
             ? Found<P, Result>
             : never
-          : X extends {
+          : N extends 5
+            ? X extends {
                 (...args: infer P): infer Result;
                 (...args: never): unknown;
                 (...args: never): unknown;
                 (...args: never): unknown;
                 (...args: never): unknown;
               }
-            ? Found<P, Result>
-            : never;
+              ? Found<P, Result>
+              : never
+            : N extends 6
+              ? X extends {
+                  (...args: infer P): infer Result;
+                  (...args: never): unknown;
+                  (...args: never): unknown;
+                  (...args: never): unknown;
+                  (...args: never): unknown;
+                  (...args: never): unknown;
+                }
+                ? Found<P, Result>
+                : never
+              : N extends 7
+                ? X extends {
+                    (...args: infer P): infer Result;
+                    (...args: never): unknown;
+                    (...args: never): unknown;
+                    (...args: never): unknown;
+                    (...args: never): unknown;
+                    (...args: never): unknown;
+                    (...args: never): unknown;
+                  }
+                  ? Found<P, Result>
+                  : never
+                : N extends 8
+                  ? X extends {
+                      (...args: infer P): infer Result;
+                      (...args: never): unknown;
+                      (...args: never): unknown;
+                      (...args: never): unknown;
+                      (...args: never): unknown;
+                      (...args: never): unknown;
+                      (...args: never): unknown;
+                      (...args: never): unknown;
+                    }
+                    ? Found<P, Result>
+                    : never
+                  : N extends 9
+                    ? X extends {
+                        (...args: infer P): infer Result;
+                        (...args: never): unknown;
+                        (...args: never): unknown;
+                        (...args: never): unknown;
+                        (...args: never): unknown;
+                        (...args: never): unknown;
+                        (...args: never): unknown;
+                        (...args: never): unknown;
+                        (...args: never): unknown;
+                      }
+                      ? Found<P, Result>
+                      : never
+                    : N extends 10
+                      ? X extends {
+                          (...args: infer P): infer Result;
+                          (...args: never): unknown;
+                          (...args: never): unknown;
+                          (...args: never): unknown;
+                          (...args: never): unknown;
+                          (...args: never): unknown;
+                          (...args: never): unknown;
+                          (...args: never): unknown;
+                          (...args: never): unknown;
+                          (...args: never): unknown;
+                        }
+                        ? Found<P, Result>
+                        : never
+                      : N extends 11
+                        ? X extends {
+                            (...args: infer P): infer Result;
+                            (...args: never): unknown;
+                            (...args: never): unknown;
+                            (...args: never): unknown;
+                            (...args: never): unknown;
+                            (...args: never): unknown;
+                            (...args: never): unknown;
+                            (...args: never): unknown;
+                            (...args: never): unknown;
+                            (...args: never): unknown;
+                            (...args: never): unknown;
+                          }
+                          ? Found<P, Result>
+                          : never
+                        : N extends 12
+                          ? X extends {
+                              (...args: infer P): infer Result;
+                              (...args: never): unknown;
+                              (...args: never): unknown;
+                              (...args: never): unknown;
+                              (...args: never): unknown;
+                              (...args: never): unknown;
+                              (...args: never): unknown;
+                              (...args: never): unknown;
+                              (...args: never): unknown;
+                              (...args: never): unknown;
+                              (...args: never): unknown;
+                              (...args: never): unknown;
+                            }
+                            ? Found<P, Result>
+                            : never
+                          : N extends 13
+                            ? X extends {
+                                (...args: infer P): infer Result;
+                                (...args: never): unknown;
+                                (...args: never): unknown;
+                                (...args: never): unknown;
+                                (...args: never): unknown;
+                                (...args: never): unknown;
+                                (...args: never): unknown;
+                                (...args: never): unknown;
+                                (...args: never): unknown;
+                                (...args: never): unknown;
+                                (...args: never): unknown;
+                                (...args: never): unknown;
+                                (...args: never): unknown;
+                              }
+                              ? Found<P, Result>
+                              : never
+                            : never;
 
   type SameSignature<E, S> = E extends [infer A, infer B, infer R, unknown, infer P]
     ? S extends [infer A0, infer B0, infer R0, unknown, infer P0]
@@ -390,69 +560,46 @@ declare namespace __tsover {
 
   type SignaturesOf<T, S> = [MethodOf<T, S>] extends [never] ? [] : Signatures<MethodOf<T, S>>;
 
-  interface NoMatch {
-    readonly __tsover_no_match: true;
-  }
-
   /**
-   * The result of the first signature accepting both operands. `F` is the
-   * method they come from.
+   * The result of the first signature accepting both operands, boxed as
+   * `[result]` so that no result type (`null` without `strictNullChecks`,
+   * `unknown`) passes for `false`, no signature.
+   *
+   * Like the patched checker, a signature is tried without inferring its type
+   * arguments: a parameter typed by a type parameter only accepts `any` and
+   * `never`. A generic signature is known by its base signature only, so it
+   * applies when both operands are `any` or `never`.
    */
-  type Match<Sigs, L, R, F> = Sigs extends [
+  type Match<Sigs, L, R> = Sigs extends [
     [infer A, infer B, infer Result, infer Generic, unknown],
     ...infer Rest,
   ]
-    ? [L] extends [A]
-      ? [R] extends [B]
-        ? Generic extends true
-          ? GenericMatch<F, L, R, Result> extends infer M
-            ? Is<M, NoMatch> extends true
-              ? Match<Rest, L, R, F>
-              : M
-            : never
-          : Result
-        : Match<Rest, L, R, F>
-      : Match<Rest, L, R, F>
-    : NoMatch;
+    ? (
+        Generic extends true
+          ? And<AnyOrNever<L>, AnyOrNever<R>>
+          : And<Assignable<L, A>, Assignable<R, B>>
+      ) extends true
+      ? [Result]
+      : Match<Rest, L, R>
+    : false;
+  type AnyOrNever<T> = Or<IsAny<T>, IsNever<T>>;
 
-  /**
-   * A generic signature accepted the operands as far as its base signature
-   * goes. Relating the method to a signature taking the operands makes the
-   * checker infer its type arguments from them, like a call would: whether
-   * it really applies (`<T>(lhs: T, rhs: T)` takes no `Vec2f` and `Vec3f`),
-   * and which members of the base result it can return.
-   */
-  type GenericMatch<F, L, R, Result> = [F] extends [(lhs: L, rhs: R) => unknown]
-    ? Or<IsAny<Result>, Not<IsUnion<Result>>> extends true
-      ? Result
-      : Narrowed<F, L, R, Result> extends infer N
-        ? [N] extends [never]
-          ? Result
-          : N
-        : never
-    : NoMatch;
-  type IsUnion<T, U = T> = T extends unknown ? ([U] extends [T] ? false : true) : never;
-  /** The members of `All` the method returns for the operands. */
-  type Narrowed<F, L, R, All, M = All> = M extends unknown
-    ? [F] extends [(lhs: L, rhs: R) => Exclude<All, M>]
-      ? never
-      : M
-    : never;
+  type FromRight<L, R, S> = Match<SignaturesOf<R, S>, L, R>;
 
-  type FromRight<L, R, S> = Match<SignaturesOf<R, S>, L, R, MethodOf<R, S>>;
-
-  /** What an overload makes of one operand pair, or `NoMatch`. */
+  /** The boxed result an overload gives one operand pair, or `false`. */
   type Overload<L, R, S> =
     SignaturesOf<L, S> extends infer LS
       ? LS extends []
         ? Settled<FromRight<L, R, S>>
-        : Match<LS, L, R, MethodOf<L, S>> extends infer M
-          ? IsDefer<M> extends true
+        : Match<LS, L, R> extends infer M
+          ? Deferred<M> extends true
             ? Settled<FromRight<L, R, S>>
             : M
           : never
       : never;
-  type Settled<M> = IsDefer<M> extends true ? NoMatch : M;
+  /** The match returned `Symbol.deferOperation`. */
+  type Deferred<M> = M extends [infer T] ? IsDefer<T> : false;
+  type Settled<M> = Deferred<M> extends true ? false : M;
 
   /** Some member of `L` or `R` has an overload of the operator. */
   type HasOverload<L, R, S> = Or<
@@ -464,73 +611,94 @@ declare namespace __tsover {
       : false
   >;
 
+  /**
+   * The members of `T`, boxed. `never` is no union to expand: it is an
+   * operand type of its own, which overloads may accept.
+   */
+  type Each<T> = [T] extends [never] ? [never] : T extends unknown ? [T] : never;
+
   /** Each operand pair that can occur, with what an overload makes of it. */
-  type Pairs<L, R, S> = L extends infer A
-    ? R extends infer B
-      ? [A, B, Overload<A, B, S>]
-      : never
-    : never;
-  /** `Pairs` for two reads of the very same value: only (t, t) can occur. */
-  type SamePairs<T, S> = T extends infer A ? [A, A, Overload<A, A, S>] : never;
+  type Pairs<L, R, S> =
+    Each<L> extends infer EA
+      ? EA extends [infer A]
+        ? Each<R> extends infer EB
+          ? EB extends [infer B]
+            ? [A, B, Overload<A, B, S>]
+            : never
+          : never
+        : never
+      : never;
+  /** `Pairs` for operands of the very same type parameter: only (t, t) can occur. */
+  type SamePairs<T, S> =
+    Each<T> extends infer E ? (E extends [infer A] ? [A, A, Overload<A, A, S>] : never) : never;
 
   /** `true` for a union of pairs if an overload resolves any of them. */
   type Overloaded<P> = P extends [unknown, unknown, infer M]
-    ? Is<M, NoMatch> extends true
-      ? never
-      : true
+    ? M extends [unknown]
+      ? true
+      : never
     : never;
 
-  interface PairFailed {
-    readonly __tsover_pair_failed: true;
-  }
-  /** One pair of a partly overloaded expression: its overload, else its builtin. */
-  type PairResult<O extends Op, P> = P extends [infer A, infer B, infer M]
-    ? Is<M, NoMatch> extends true
-      ? Stock<O, A, B, A, B, false, false> extends [infer T, []]
-        ? T
-        : PairFailed
-      : M
+  /**
+   * One pair of a partly overloaded expression, as `[result, entries]`: its
+   * overload, else the builtin operator on the pair, which reports what it
+   * finds wrong with it (the patched checker's `checkDeeper`).
+   */
+  type PairOutcome<O extends Op, P> = P extends [infer A, infer B, infer M]
+    ? M extends [infer T]
+      ? [T, never]
+      : Stock<O, A, B, A, B, false, false> extends [infer T, infer D extends unknown[]]
+        ? [T, D[number]]
+        : never
     : never;
-  type HasFailed<T> = true extends (
-    T extends PairFailed ? (IsAny<T> extends true ? never : true) : never
-  )
-    ? true
-    : false;
+  type ResultOf<X> = X extends [infer T, unknown] ? T : never;
+  type EntriesOf<X> = X extends [unknown, infer E] ? E : never;
 
   // ---- Putting it together ----------------------------------------------------
 
   /**
-   * `l <op> r`. `L` and `R` are the operand types as captured, `LS` / `RS`
-   * what checks are done on (the constraint, for a type parameter), `LG` /
-   * `RG` whether the operand is a type parameter.
+   * `l <op> r`. `L` and `R` are the operand types as written, `LS` / `RS` the
+   * types overloads are looked up on (a type parameter's constraint, narrowed
+   * where the operand is read), `LG` / `RG` whether the operand is typed by a
+   * type parameter.
    */
   type Compute<O extends Op, L, R, LS, RS, LG, RG> = Disabled extends true
     ? Builtin<O, L, R, LS, RS, LG, RG, DisabledWarning<O, LS, RS>>
     : Pairs<LS, RS, Operators[O]> extends infer P
       ? [Overloaded<P>] extends [never]
-        ? Builtin<O, L, R, LS, RS, LG, RG, []>
-        : Mixed<O, L, R, P>
+        ? PairWise<O, LS, RS, P> extends true
+          ? Mixed<O, L, R, P, LG, 'builtin'>
+          : Builtin<O, L, R, LS, RS, LG, RG, []>
+        : Mixed<O, L, R, P, LG, 'overload'>
       : never;
 
-  type SameCompute<O extends Op, T, S, G> = Disabled extends true
-    ? Builtin<O, T, T, S, S, G, G, DisabledWarning<O, S, S>>
+  type SameCompute<O extends Op, T, S> = Disabled extends true
+    ? Builtin<O, T, T, S, S, true, true, DisabledWarning<O, S, S>>
     : SamePairs<S, Operators[O]> extends infer P
       ? [Overloaded<P>] extends [never]
-        ? Builtin<O, T, T, S, S, G, G, []>
-        : Mixed<O, T, T, P>
+        ? PairWise<O, S, S, P> extends true
+          ? Mixed<O, T, T, P, true, 'builtin'>
+          : Builtin<O, T, T, S, S, true, true, []>
+        : Mixed<O, T, T, P, true, 'overload'>
       : never;
+
+  /**
+   * No overload resolves a pair, but some operand has one and there are
+   * several pairs: the patched checker reports on each pair.
+   */
+  type PairWise<O extends Op, L, R, P> =
+    HasOverload<L, R, Operators[O]> extends true ? (true extends IsUnion<P> ? true : false) : false;
+  type IsUnion<T, All = T> = T extends unknown ? ([All] extends [T] ? false : true) : never;
 
   type Builtin<O extends Op, L, R, LS, RS, LG, RG, Extra extends unknown[]> =
     Stock<O, L, R, LS, RS, LG, RG> extends [infer T, infer D extends unknown[]]
-      ? Done<O, L, R, T, [...D, ...Extra], 'builtin'>
+      ? Done<O, L, R, T, D[number] | Extra[number], 'builtin', Assignee<O, L, R, LS, RS>, LG>
       : never;
 
-  /** Some pair resolved through an overload: every other pair must have a builtin. */
-  type Mixed<O extends Op, L, R, P> =
-    PairResult<O, P> extends infer T
-      ? HasFailed<T> extends true
-        ? Done<O, L, R, any, [['operands', L, R, 'base']], 'overload'>
-        : Done<O, L, R, T, [], 'overload'>
+  /** Each pair resolved through its overload or, failing that, the builtin operator. */
+  type Mixed<O extends Op, L, R, P, LG, Via> =
+    PairOutcome<O, P> extends infer X
+      ? Done<O, L, R, ResultOf<X>, EntriesOf<X>, Via, Base<L>, LG>
       : never;
 
   type DisabledWarning<O extends Op, L, R> =
@@ -557,42 +725,167 @@ declare namespace __tsover {
     >
   >;
 
-  // The method the rewritten code calls. Its name is the helper's, so that
-  // hovering the operator can be answered from it. `Lhs` and `Rhs` show the
-  // operand types there, and `Resolution` tells whether an overload is
-  // involved (`'overload'`) or the operator is the builtin one (`'builtin'`).
-  interface Add<L, R, T, This, Via> {
-    __tsover_add<Lhs = L, Rhs = R, Resolution = Via>(this: This): T;
-  }
-  interface Sub<L, R, T, This, Via> {
-    __tsover_sub<Lhs = L, Rhs = R, Resolution = Via>(this: This): T;
-  }
-  interface Mul<L, R, T, This, Via> {
-    __tsover_mul<Lhs = L, Rhs = R, Resolution = Via>(this: This): T;
-  }
-  interface Div<L, R, T, This, Via> {
-    __tsover_div<Lhs = L, Rhs = R, Resolution = Via>(this: This): T;
-  }
-  interface Pow<L, R, T, This, Via> {
-    __tsover_pow<Lhs = L, Rhs = R, Resolution = Via>(this: This): T;
-  }
-  interface Mod<L, R, T, This, Via> {
-    __tsover_mod<Lhs = L, Rhs = R, Resolution = Via>(this: This): T;
-  }
-  interface Results<L, R, T, This, Via> {
-    '+': Add<L, R, T, This, Via>;
-    '-': Sub<L, R, T, This, Via>;
-    '*': Mul<L, R, T, This, Via>;
-    '/': Div<L, R, T, This, Via>;
-    '**': Pow<L, R, T, This, Via>;
-    '%': Mod<L, R, T, This, Via>;
-  }
-  type Done<O extends Op, L, R, T, D, Via> = Results<L, R, T, ReportOf<D>, Via>[O];
+  // ---- The method the rewritten code calls ----------------------------------
+  //
+  // Its name is the helper's, so that hovering the operator can be answered
+  // from it. `Lhs` and `Rhs` show the operand types there, and `Resolution`
+  // tells whether an overload is involved (`'overload'`) or the operator is
+  // the builtin one (`'builtin'`).
+  //
+  // Its argument, left out for a plain binary expression, says what the
+  // operator expression is (`Mode`), as flags:
+  //
+  // - 1: a compound assignment whose value is not used, `a += b;`. The
+  //   checker compares the value with the base type of the target as read,
+  //   and the target keeps that type afterwards (`Base`).
+  // - 2: a compound assignment whose value is used.
+  // - 4 (added): the stock checker reports on the operator's syntax.
 
-  // What the helpers return when an operand is typed by a type parameter. `L`
-  // and `R` are the operand types as written; the defaulted `LX` and `RX` are
-  // what they distribute over, and the checker substitutes the constraint for
-  // them (and only for them) once a member is read. `infer` makes an
+  /**
+   * `getBaseTypeOfLiteralType`: a literal type widens, an enum member stays
+   * itself rather than becoming its enum (a union of all of them, `E`, stays
+   * `E`), and anything else stays as it is.
+   */
+  type Base<T> = T extends null | undefined
+    ? T
+    : T extends string
+      ? Or<Equals<T, string>, And<Equals<T, `${T}`>, Unbranded<T, string>>> extends true
+        ? string
+        : T
+      : T extends number
+        ? Or<Equals<T, number>, And<NumericLiteral<T>, Unbranded<T, number>>> extends true
+          ? number
+          : T
+        : T extends bigint
+          ? bigint
+          : T extends boolean
+            ? boolean
+            : T;
+  /** `T` is a number literal type, not an enum member or a branded number. */
+  type NumericLiteral<T> = `${T & number}` extends `${infer N extends number}`
+    ? Equals<T, N>
+    : false;
+  /** `T` has no members its primitive `P` lacks, as a brand would add. */
+  type Unbranded<T, P> = Equals<keyof T, keyof P>;
+  /** `A` and `B` are the very same type. */
+  type Equals<A, B> =
+    (<X>() => X extends A ? 1 : 2) extends <X>() => X extends B ? 1 : 2 ? true : false;
+
+  /**
+   * What the checker compares a compound assignment's value with: the
+   * target's type as read, widened, and without null and undefined if the
+   * operator checked it for them (`checkNonNullType` replaces the operand's
+   * type). Only for concrete targets: a type parameter is the assignment's
+   * own business (see `Out`).
+   */
+  type Assignee<O extends Op, L, R, LS, RS> = O extends '+'
+    ? Or<Assignable<LS, string>, Assignable<RS, string>> extends true
+      ? Base<L>
+      : NonNullAssignee<L>
+    : NonNullAssignee<L>;
+  type NonNullAssignee<L> = And<Strict, IsUnknown<L>> extends true ? any : WithoutNullish<Base<L>>;
+  /** `T` without null and undefined, printed as itself if it had none. */
+  type WithoutNullish<T> = [Extract<T, null | undefined>] extends [never] ? T : NonNullType<T>;
+
+  /**
+   * Entries that keep the checker from comparing a compound assignment's
+   * value with its target: `+` that does not apply, an arithmetic operand
+   * that is no number.
+   */
+  type Blocking<O extends Op> = O extends '+'
+    ? ['operands' | 'symbol', ...unknown[]]
+    : ['arithmetic', ...unknown[]];
+  type Blocked<O extends Op, E> = [Extract<E, Blocking<O>>] extends [never] ? false : true;
+  /** A compound assignment's value that does not fit its concrete target. */
+  type AssignOf<O extends Op, T, E, B, G, Mode> = Mode extends 1 | 2 | 5 | 6
+    ? Or<G, Blocked<O, E>> extends true
+      ? never
+      : Assignable<T, B> extends true
+        ? never
+        : ['assign', T, Reported<T, B>]
+    : never;
+  /**
+   * The target as an assignability error prints it: without null and
+   * undefined, unless the value may be one of them or nothing else is left.
+   */
+  type Reported<T, B> = [Extract<T, null | undefined>] extends [never]
+    ? [NonNullable<B>] extends [never]
+      ? B
+      : WithoutNullish<B>
+    : B;
+  type ForcedOf<Mode> = Mode extends 4 | 5 | 6 ? ['forced'] : never;
+  /**
+   * The method's result. A compound assignment statement keeps its target's
+   * type (`B`). A target typed by a type parameter (`G`) or by `never` is the
+   * checker's to compare the value with, as the stock
+   * checker does, unless the operator failed: then the value is `any` (or
+   * `never`, which a `never` target takes), where the stock checker's would
+   * be the operator's result.
+   */
+  type Out<O extends Op, L, T, E, B, G, Mode> = Mode extends 0 | 4
+    ? T
+    : Or<G, IsNever<L>> extends true
+      ? Blocked<O, E> extends true
+        ? G extends true
+          ? any
+          : never
+        : T
+      : Mode extends 1 | 5
+        ? B
+        : T;
+
+  interface Add<L, R, T, E, Via, B, G> {
+    __tsover_add<Lhs = L, Rhs = R, Resolution = Via, Mode extends number = 0>(
+      this: ReportOf<E | AssignOf<'+', T, E, B, G, Mode> | ForcedOf<Mode>>,
+      mode?: Mode,
+    ): Out<'+', L, T, E, B, G, Mode>;
+  }
+  interface Sub<L, R, T, E, Via, B, G> {
+    __tsover_sub<Lhs = L, Rhs = R, Resolution = Via, Mode extends number = 0>(
+      this: ReportOf<E | AssignOf<'-', T, E, B, G, Mode> | ForcedOf<Mode>>,
+      mode?: Mode,
+    ): Out<'-', L, T, E, B, G, Mode>;
+  }
+  interface Mul<L, R, T, E, Via, B, G> {
+    __tsover_mul<Lhs = L, Rhs = R, Resolution = Via, Mode extends number = 0>(
+      this: ReportOf<E | AssignOf<'*', T, E, B, G, Mode> | ForcedOf<Mode>>,
+      mode?: Mode,
+    ): Out<'*', L, T, E, B, G, Mode>;
+  }
+  interface Div<L, R, T, E, Via, B, G> {
+    __tsover_div<Lhs = L, Rhs = R, Resolution = Via, Mode extends number = 0>(
+      this: ReportOf<E | AssignOf<'/', T, E, B, G, Mode> | ForcedOf<Mode>>,
+      mode?: Mode,
+    ): Out<'/', L, T, E, B, G, Mode>;
+  }
+  interface Pow<L, R, T, E, Via, B, G> {
+    __tsover_pow<Lhs = L, Rhs = R, Resolution = Via, Mode extends number = 0>(
+      this: ReportOf<E | AssignOf<'**', T, E, B, G, Mode> | ForcedOf<Mode>>,
+      mode?: Mode,
+    ): Out<'**', L, T, E, B, G, Mode>;
+  }
+  interface Mod<L, R, T, E, Via, B, G> {
+    __tsover_mod<Lhs = L, Rhs = R, Resolution = Via, Mode extends number = 0>(
+      this: ReportOf<E | AssignOf<'%', T, E, B, G, Mode> | ForcedOf<Mode>>,
+      mode?: Mode,
+    ): Out<'%', L, T, E, B, G, Mode>;
+  }
+  interface Results<L, R, T, E, Via, B, G> {
+    '+': Add<L, R, T, E, Via, B, G>;
+    '-': Sub<L, R, T, E, Via, B, G>;
+    '*': Mul<L, R, T, E, Via, B, G>;
+    '/': Div<L, R, T, E, Via, B, G>;
+    '**': Pow<L, R, T, E, Via, B, G>;
+    '%': Mod<L, R, T, E, Via, B, G>;
+  }
+  type Done<O extends Op, L, R, T, E, Via, B, LG> = Results<L, R, T, E, Via, B, LG>[O];
+
+  // ---- Operands typed by a type parameter -----------------------------------
+  //
+  // The helpers return a conditional type distributing over such an operand.
+  // `L` and `R` are the operand types as written; the defaulted `LX` and `RX`
+  // are what they distribute over, and the checker substitutes the constraint
+  // for them (and only for them) once a member is read. `infer` makes an
   // unconstrained type parameter stand for `unknown` there.
   //
   // The result is intersected with `{}` (`Untail`), which leaves the object
@@ -605,11 +898,11 @@ declare namespace __tsover {
   // simplified away before that.)
   // oxlint-disable-next-line no-restricted-types -- an empty object type disappears from an intersection with an object type
   type Untail = {};
-  type GenericLeft<O extends Op, L, R, LX = L> = LX extends infer A
-    ? Compute<O, L, R, A, R, true, false> & Untail
+  type GenericLeft<O extends Op, L, R, RS, RG, LX = L> = LX extends infer A
+    ? Compute<O, L, R, A, RS, true, RG> & Untail
     : never;
-  type GenericRight<O extends Op, L, R, RX = R> = RX extends infer B
-    ? Compute<O, L, R, L, B, false, true> & Untail
+  type GenericRight<O extends Op, L, R, LS, LG, RX = R> = RX extends infer B
+    ? Compute<O, L, R, LS, B, LG, true> & Untail
     : never;
   type GenericBoth<O extends Op, L, R, LX = L, RX = R> = LX extends infer A
     ? GenericBothRight<O, L, R, A, RX>
@@ -619,97 +912,102 @@ declare namespace __tsover {
     ? Compute<O, L, R, A, B, true, true> & Untail
     : never;
   type SameGeneric<O extends Op, T, X = T> = X extends infer A
-    ? SameCompute<O, T, A, true> & Untail
+    ? SameCompute<O, T, A> & Untail
     : never;
 
-  /** Signature used when both operands are the same reference, e.g. `v * v`. */
-  interface Same<O extends Op> {
-    <T extends Operand>(lhs: T & Concrete<T>, rhs: T): SameCompute<O, T, T, false>;
-    <T>(lhs: T, rhs: T): SameGeneric<O, T>;
+  /**
+   * An operand as written, unless that is the literal `null` or `undefined`
+   * read as `any` (see `nul`): then its second view `V`.
+   */
+  type Lit<T, V> =
+    IsAny<T> extends true
+      ? [V] extends [null | undefined]
+        ? IsAny<V> extends true
+          ? T
+          : V
+        : T
+      : T;
+
+  /**
+   * The helpers. The rewrite passes each operand twice: as written, and, for
+   * a reference, a second time with a non-generic contextual type
+   * (`satisfies unknown`), which makes the checker read a type parameter with
+   * a union constraint as that constraint, narrowed where it is read. That is
+   * the type the patched checker looked overloads up on. Other operands get
+   * `skip` for a second view, and when both do, the two are left out.
+   *
+   * Each operand is then concrete (`C`: overloads are looked up on it), typed
+   * by a type parameter with a concrete second view (`U`: overloads are
+   * looked up on the view), or generic (`G`: overloads are looked up on its
+   * constraint, see `GenericLeft`). The overloads are tried in that order,
+   * left before right. Two operands of the very same type parameter only
+   * ever pair up member by member.
+   */
+  interface Helper<O extends Op> {
+    <L extends Operand, R extends Operand, LT = Skip, RT = Skip>(
+      lhs: L & Concrete<L>,
+      rhs: R & Concrete<R>,
+      lt?: LT,
+      rt?: RT,
+    ): Compute<O, Lit<L, LT>, Lit<R, RT>, Lit<L, LT>, Lit<R, RT>, false, false>;
+    <L extends Operand, R, LT, RT extends Operand>(
+      lhs: L & Concrete<L>,
+      rhs: R,
+      lt: LT,
+      rt: RT & Concrete<RT>,
+    ): Compute<O, Lit<L, LT>, R, Lit<L, LT>, RT, false, true>;
+    <L extends Operand, R, LT = Skip>(
+      lhs: L & Concrete<L>,
+      rhs: R,
+      lt?: LT,
+      rt?: unknown,
+    ): GenericRight<O, Lit<L, LT>, R, Lit<L, LT>, false>;
+    <L, R extends Operand, LT extends Operand, RT = Skip>(
+      lhs: L,
+      rhs: R & Concrete<R>,
+      lt: LT & Concrete<LT>,
+      rt?: RT,
+    ): Compute<O, L, Lit<R, RT>, LT, Lit<R, RT>, true, false>;
+    <L, R, LT extends Operand>(
+      lhs: L & NoInfer<R>,
+      rhs: R & NoInfer<L>,
+      lt: LT & Concrete<LT>,
+      rt: unknown,
+    ): SameCompute<O, L, LT>;
+    <L, R, LT extends Operand, RT extends Operand>(
+      lhs: L,
+      rhs: R,
+      lt: LT & Concrete<LT>,
+      rt: RT & Concrete<RT>,
+    ): Compute<O, L, R, LT, RT, true, true>;
+    <L, R, LT extends Operand>(
+      lhs: L,
+      rhs: R,
+      lt: LT & Concrete<LT>,
+      rt?: unknown,
+    ): GenericRight<O, L, R, LT, true>;
+    <L, R extends Operand, RT = Skip>(
+      lhs: L,
+      rhs: R & Concrete<R>,
+      lt?: unknown,
+      rt?: RT,
+    ): GenericLeft<O, L, Lit<R, RT>, Lit<R, RT>, false>;
+    <L, R, RT extends Operand>(
+      lhs: L,
+      rhs: R,
+      lt: unknown,
+      rt: RT & Concrete<RT>,
+    ): GenericLeft<O, L, R, RT, true>;
+    <L, R>(lhs: L & NoInfer<R>, rhs: R & NoInfer<L>, lt?: unknown, rt?: unknown): SameGeneric<O, L>;
+    <L, R>(lhs: L, rhs: R, lt?: unknown, rt?: unknown): GenericBoth<O, L, R>;
   }
 }
 
-// Both operands known, the right one generic, the left one generic, both.
-declare function __tsover_add<L extends __tsover.Operand, R extends __tsover.Operand>(
-  lhs: L & __tsover.Concrete<L>,
-  rhs: R & __tsover.Concrete<R>,
-): __tsover.Compute<'+', L, R, L, R, false, false>;
-declare function __tsover_add<L extends __tsover.Operand, R>(
-  lhs: L & __tsover.Concrete<L>,
-  rhs: R,
-): __tsover.GenericRight<'+', L, R>;
-declare function __tsover_add<L, R extends __tsover.Operand>(
-  lhs: L,
-  rhs: R & __tsover.Concrete<R>,
-): __tsover.GenericLeft<'+', L, R>;
-declare function __tsover_add<L, R>(lhs: L, rhs: R): __tsover.GenericBoth<'+', L, R>;
-
-declare function __tsover_sub<L extends __tsover.Operand, R extends __tsover.Operand>(
-  lhs: L & __tsover.Concrete<L>,
-  rhs: R & __tsover.Concrete<R>,
-): __tsover.Compute<'-', L, R, L, R, false, false>;
-declare function __tsover_sub<L extends __tsover.Operand, R>(
-  lhs: L & __tsover.Concrete<L>,
-  rhs: R,
-): __tsover.GenericRight<'-', L, R>;
-declare function __tsover_sub<L, R extends __tsover.Operand>(
-  lhs: L,
-  rhs: R & __tsover.Concrete<R>,
-): __tsover.GenericLeft<'-', L, R>;
-declare function __tsover_sub<L, R>(lhs: L, rhs: R): __tsover.GenericBoth<'-', L, R>;
-
-declare function __tsover_mul<L extends __tsover.Operand, R extends __tsover.Operand>(
-  lhs: L & __tsover.Concrete<L>,
-  rhs: R & __tsover.Concrete<R>,
-): __tsover.Compute<'*', L, R, L, R, false, false>;
-declare function __tsover_mul<L extends __tsover.Operand, R>(
-  lhs: L & __tsover.Concrete<L>,
-  rhs: R,
-): __tsover.GenericRight<'*', L, R>;
-declare function __tsover_mul<L, R extends __tsover.Operand>(
-  lhs: L,
-  rhs: R & __tsover.Concrete<R>,
-): __tsover.GenericLeft<'*', L, R>;
-declare function __tsover_mul<L, R>(lhs: L, rhs: R): __tsover.GenericBoth<'*', L, R>;
-
-declare function __tsover_div<L extends __tsover.Operand, R extends __tsover.Operand>(
-  lhs: L & __tsover.Concrete<L>,
-  rhs: R & __tsover.Concrete<R>,
-): __tsover.Compute<'/', L, R, L, R, false, false>;
-declare function __tsover_div<L extends __tsover.Operand, R>(
-  lhs: L & __tsover.Concrete<L>,
-  rhs: R,
-): __tsover.GenericRight<'/', L, R>;
-declare function __tsover_div<L, R extends __tsover.Operand>(
-  lhs: L,
-  rhs: R & __tsover.Concrete<R>,
-): __tsover.GenericLeft<'/', L, R>;
-declare function __tsover_div<L, R>(lhs: L, rhs: R): __tsover.GenericBoth<'/', L, R>;
-
-declare function __tsover_pow<L extends __tsover.Operand, R extends __tsover.Operand>(
-  lhs: L & __tsover.Concrete<L>,
-  rhs: R & __tsover.Concrete<R>,
-): __tsover.Compute<'**', L, R, L, R, false, false>;
-declare function __tsover_pow<L extends __tsover.Operand, R>(
-  lhs: L & __tsover.Concrete<L>,
-  rhs: R,
-): __tsover.GenericRight<'**', L, R>;
-declare function __tsover_pow<L, R extends __tsover.Operand>(
-  lhs: L,
-  rhs: R & __tsover.Concrete<R>,
-): __tsover.GenericLeft<'**', L, R>;
-declare function __tsover_pow<L, R>(lhs: L, rhs: R): __tsover.GenericBoth<'**', L, R>;
-
-declare function __tsover_mod<L extends __tsover.Operand, R extends __tsover.Operand>(
-  lhs: L & __tsover.Concrete<L>,
-  rhs: R & __tsover.Concrete<R>,
-): __tsover.Compute<'%', L, R, L, R, false, false>;
-declare function __tsover_mod<L extends __tsover.Operand, R>(
-  lhs: L & __tsover.Concrete<L>,
-  rhs: R,
-): __tsover.GenericRight<'%', L, R>;
-declare function __tsover_mod<L, R extends __tsover.Operand>(
-  lhs: L,
-  rhs: R & __tsover.Concrete<R>,
-): __tsover.GenericLeft<'%', L, R>;
-declare function __tsover_mod<L, R>(lhs: L, rhs: R): __tsover.GenericBoth<'%', L, R>;
+// oxlint-disable no-var -- only `var` declarations are properties of `globalThis`, which the rewrite calls them through where a local name would shadow them
+declare var __tsover_add: __tsover.Helper<'+'>;
+declare var __tsover_sub: __tsover.Helper<'-'>;
+declare var __tsover_mul: __tsover.Helper<'*'>;
+declare var __tsover_div: __tsover.Helper<'/'>;
+declare var __tsover_pow: __tsover.Helper<'**'>;
+declare var __tsover_mod: __tsover.Helper<'%'>;
+// oxlint-enable no-var

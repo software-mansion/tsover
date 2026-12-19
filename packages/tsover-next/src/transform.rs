@@ -5,20 +5,24 @@
 //! every edit is recorded in a [`SpanMap`] so positions can be translated in
 //! both directions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    AssignmentExpression, AssignmentTarget, BinaryExpression, CallExpression, Directive,
-    Expression, FunctionBody, Program, TSEnumMember, TSSatisfiesExpression, TSType,
+    ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget,
+    BinaryExpression, BindingPattern, CallExpression, Directive, Expression, ExpressionStatement,
+    ForStatement, ForStatementInit, Function, LogicalExpression, Program, SequenceExpression,
+    TSEnumDeclaration, TSEnumMemberName, TSSatisfiesExpression, TSType, VariableDeclaration,
+    VariableDeclarationKind,
 };
 use oxc_ast::AstKind;
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
-use oxc_syntax::operator::{AssignmentOperator, BinaryOperator};
+use oxc_syntax::operator::{AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator};
 use oxc_syntax::precedence::{GetPrecedence, Precedence};
+use oxc_syntax::scope::ScopeFlags;
 
 use crate::mapping::{shift_offset, EditKind, Inverse, Segment, SpanMap};
 
@@ -126,6 +130,15 @@ pub struct Rewrite {
     pub helper: Range<u32>,
     /// Where the name of the called helper ended up in the virtual text.
     pub callee: Range<u32>,
+    /// Where the copy of a compound assignment's target that reads it ended
+    /// up in the virtual text.
+    pub read: Option<Range<u32>>,
+    /// `entityNameToString` of the left and right operand, where they are
+    /// entity names.
+    pub names: [Option<String>; 2],
+    /// What the stock checker reports on the syntax of the operator
+    /// expression, which the rewritten call does not have.
+    pub syntactic: Vec<Syntactic>,
 }
 
 #[derive(Clone, Debug)]
@@ -203,24 +216,44 @@ struct Edit {
 }
 
 enum EditText {
-    Text(String),
-    /// `prefix`, then a copy of the already-rewritten assignment target,
-    /// then `suffix`.
-    Duplicate {
-        prefix: String,
-        target: u32,
-        suffix: String,
-    },
-    /// Marks where an assignment target begins in the output.
+    /// Text, and copies of marked ranges of the output written before it.
+    Pieces(Vec<Piece>),
+    /// Marks where a copied range begins in the output.
     Mark(u32),
+    /// Marks where a copied range ends in the output.
+    MarkEnd(u32),
 }
 
-/// A name inserted by an edit: its offset inside the edit's text, and the
-/// edit's sequence number.
+impl EditText {
+    fn text(text: impl Into<String>) -> Self {
+        EditText::Pieces(vec![Piece::Text(text.into())])
+    }
+}
+
+enum Piece {
+    Text(String),
+    /// The output between `Mark(id)` and `MarkEnd(id)`, or up to this edit
+    /// when the end is not marked.
+    Copy(u32),
+}
+
+/// A name inserted by an edit: its offset inside one piece of the edit's
+/// text, and the edit's sequence number.
 #[derive(Clone, Copy, Default)]
 struct Inserted {
-    offset: u32,
     sequence: u32,
+    piece: usize,
+    offset: u32,
+}
+
+/// A diagnostic the stock checker reports on an operator expression because
+/// of its syntax, which the rewritten call no longer has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Syntactic {
+    pub code: i64,
+    /// Where it belongs in the original text.
+    pub range: Range<u32>,
+    pub message: &'static str,
 }
 
 struct PendingRewrite {
@@ -228,6 +261,10 @@ struct PendingRewrite {
     callee: Inserted,
     /// The trailing member read in check mode.
     member: Option<Inserted>,
+    /// The copy of a compound assignment's target that reads it.
+    read: Option<Inserted>,
+    names: [Option<String>; 2],
+    syntactic: Vec<Syntactic>,
 }
 
 struct Collected {
@@ -248,11 +285,18 @@ fn collect(source: &str, file_name: &str, mode: Option<Mode>) -> Option<Collecte
     let mut collector = Collector {
         source,
         mode,
+        // A local binding may shadow a helper. User code has no business
+        // naming anything like them, so any mention is reason enough.
+        qualify: source.contains(SCAFFOLDING_PREFIX),
         tsover_depth: 0,
         gpu_depth: 0,
         constant_depth: 0,
         sequence: 0,
-        targets: 0,
+        marks: 0,
+        unused: HashSet::new(),
+        statements: HashSet::new(),
+        syntactic: HashMap::new(),
+        constants: HashSet::new(),
         collected: Collected {
             edits: Vec::new(),
             rewrites: Vec::new(),
@@ -267,12 +311,23 @@ struct Collector<'s> {
     source: &'s str,
     /// `None` collects operators outside scopes instead of rewriting.
     mode: Option<Mode>,
+    /// Call the helpers as `globalThis.__tsover_add`.
+    qualify: bool,
     tsover_depth: u32,
     gpu_depth: u32,
     /// Inside an expression that must stay a compile-time constant.
     constant_depth: u32,
     sequence: u32,
-    targets: u32,
+    marks: u32,
+    /// Expressions whose value is not used, by span.
+    unused: HashSet<(u32, u32)>,
+    /// Expressions that start an expression statement, by start.
+    statements: HashSet<u32>,
+    /// What the stock checker says about the syntax of an operator
+    /// expression, by span.
+    syntactic: HashMap<(u32, u32), Syntactic>,
+    /// Names of constants initialized with literals only.
+    constants: HashSet<&'s str>,
     collected: Collected,
 }
 
@@ -294,6 +349,21 @@ fn strip_parentheses<'e, 'a>(mut expression: &'e Expression<'a>) -> &'e Expressi
         expression = &inner.expression;
     }
     expression
+}
+
+/// `skipOuterExpressions`: parentheses, type assertions and the like.
+fn strip_outer<'e, 'a>(mut expression: &'e Expression<'a>) -> &'e Expression<'a> {
+    loop {
+        expression = match expression {
+            Expression::ParenthesizedExpression(inner) => &inner.expression,
+            Expression::TSAsExpression(inner) => &inner.expression,
+            Expression::TSSatisfiesExpression(inner) => &inner.expression,
+            Expression::TSNonNullExpression(inner) => &inner.expression,
+            Expression::TSTypeAssertion(inner) => &inner.expression,
+            Expression::TSInstantiationExpression(inner) => &inner.expression,
+            _ => return expression,
+        }
+    }
 }
 
 /// References the checker narrows by control flow. Annotating them with
@@ -321,6 +391,144 @@ fn is_stable_reference(expression: &Expression<'_>) -> bool {
     }
 }
 
+/// `entityNameToString` of an operand, if it is an entity name expression:
+/// an identifier, or a property access chain on one.
+fn entity_name(expression: &Expression<'_>) -> Option<String> {
+    match expression {
+        Expression::Identifier(identifier) => Some(identifier.name.to_string()),
+        Expression::StaticMemberExpression(member) => Some(format!(
+            "{}.{}",
+            entity_name(&member.object)?,
+            member.property.name
+        )),
+        _ => None,
+    }
+}
+
+/// An operator expression of literals only. It types the same with or
+/// without overloading, and must stay a constant expression where one is
+/// expected.
+fn is_literal_only(
+    expression: &Expression<'_>,
+    constant: &dyn Fn(&Expression<'_>) -> bool,
+) -> bool {
+    match strip_parentheses(expression) {
+        Expression::NumericLiteral(_)
+        | Expression::StringLiteral(_)
+        | Expression::BigIntLiteral(_) => true,
+        Expression::TemplateLiteral(template) => template.expressions.is_empty(),
+        Expression::UnaryExpression(unary) => {
+            matches!(
+                unary.operator,
+                UnaryOperator::UnaryPlus | UnaryOperator::UnaryNegation | UnaryOperator::BitwiseNot
+            ) && is_literal_only(&unary.argument, constant)
+        }
+        Expression::BinaryExpression(binary) => {
+            is_literal_only(&binary.left, constant) && is_literal_only(&binary.right, constant)
+        }
+        other => constant(other),
+    }
+}
+
+/// `isSideEffectFree` of the stock checker, on the text as written.
+fn is_side_effect_free(expression: &Expression<'_>) -> bool {
+    match strip_parentheses(expression) {
+        Expression::Identifier(_)
+        | Expression::StringLiteral(_)
+        | Expression::RegExpLiteral(_)
+        | Expression::TaggedTemplateExpression(_)
+        | Expression::TemplateLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::FunctionExpression(_)
+        | Expression::ClassExpression(_)
+        | Expression::ArrowFunctionExpression(_)
+        | Expression::ArrayExpression(_)
+        | Expression::ObjectExpression(_)
+        | Expression::TSNonNullExpression(_)
+        | Expression::JSXElement(_)
+        | Expression::JSXFragment(_) => true,
+        Expression::UnaryExpression(unary) => matches!(
+            unary.operator,
+            UnaryOperator::LogicalNot
+                | UnaryOperator::UnaryPlus
+                | UnaryOperator::UnaryNegation
+                | UnaryOperator::BitwiseNot
+                | UnaryOperator::Typeof
+        ),
+        Expression::ConditionalExpression(conditional) => {
+            is_side_effect_free(&conditional.consequent)
+                && is_side_effect_free(&conditional.alternate)
+        }
+        Expression::BinaryExpression(binary) => {
+            is_side_effect_free(&binary.left) && is_side_effect_free(&binary.right)
+        }
+        Expression::LogicalExpression(logical) => {
+            is_side_effect_free(&logical.left) && is_side_effect_free(&logical.right)
+        }
+        Expression::SequenceExpression(sequence) => {
+            sequence.expressions.iter().all(is_side_effect_free)
+        }
+        _ => false,
+    }
+}
+
+/// `getSyntacticNullishnessSemantics` says "never" of the expression, and it
+/// is an operator the rewrite turns into a call, which it says "sometimes" of.
+fn rewritten_never_nullish<'e, 'a>(expression: &'e Expression<'a>) -> Option<&'e Expression<'a>> {
+    let inner = strip_outer(expression);
+    match inner {
+        Expression::BinaryExpression(binary)
+            if Operator::from_binary(binary.operator).is_some() =>
+        {
+            Some(inner)
+        }
+        Expression::AssignmentExpression(assignment)
+            if Operator::from_assignment(assignment.operator).is_some() =>
+        {
+            Some(inner)
+        }
+        Expression::SequenceExpression(sequence) => sequence
+            .expressions
+            .last()
+            .and_then(rewritten_never_nullish),
+        _ => None,
+    }
+}
+
+fn key(span: Span) -> (u32, u32) {
+    (span.start, span.end)
+}
+
+/// The text a check-mode helper call passes as an operand's second view.
+enum Twin {
+    /// A copy of the operand, annotated.
+    Copy(u32),
+    Text(&'static str),
+}
+
+/// How a compound assignment's target is evaluated once at runtime.
+enum TargetShape<'e, 'a> {
+    /// A variable, or a member of a value that can be read twice.
+    Repeatable,
+    /// `o.p` / `o.#p`: the `.` and the property name.
+    Property { dot: Range<u32>, name: Range<u32> },
+    /// `o[k]`, or `super[k]` without an object.
+    Element {
+        object: Option<&'e Expression<'a>>,
+        open: Range<u32>,
+        close: Range<u32>,
+    },
+}
+
+const SIDE_EFFECT_FREE_COMMA: &str =
+    "Left side of comma operator is unused and has no side effects.";
+const NEVER_NULLISH_LEFT: &str =
+    "Right operand of ?? is unreachable because the left operand is never nullish.";
+const NEVER_NULLISH: &str = "This expression is never nullish.";
+
 impl<'s> Collector<'s> {
     fn in_scope(&self) -> bool {
         match self.mode {
@@ -329,11 +537,8 @@ impl<'s> Collector<'s> {
         }
     }
 
-    fn text(&self, span: Span) -> &'s str {
-        &self.source[span.start as usize..span.end as usize]
-    }
-
-    fn push(&mut self, position: u32, delete: u32, kind: EditKind, text: EditText) {
+    /// Records an edit and returns its sequence number.
+    fn push(&mut self, position: u32, delete: u32, kind: EditKind, text: EditText) -> u32 {
         self.sequence += 1;
         self.collected.edits.push(Edit {
             position,
@@ -342,78 +547,161 @@ impl<'s> Collector<'s> {
             text,
             sequence: self.sequence,
         });
+        self.sequence
     }
 
-    /// Locates the operator token between two operands, skipping comments.
-    fn find_token(&self, from: u32, to: u32, token: &str) -> Option<Range<u32>> {
+    fn replace(&mut self, range: Range<u32>, text: &str) {
+        self.push(
+            range.start,
+            range.end - range.start,
+            EditKind::Replace,
+            EditText::text(text),
+        );
+    }
+
+    /// Marks `start..end` of the output so that later edits can copy it.
+    fn mark(&mut self, start: u32, end: u32) -> u32 {
+        self.marks += 1;
+        let id = self.marks;
+        self.push(start, 0, EditKind::Prefix, EditText::Mark(id));
+        self.push(end, 0, EditKind::Suffix, EditText::MarkEnd(id));
+        id
+    }
+
+    /// The name a helper is called by, and where the helper's own name
+    /// starts in it.
+    fn helper_name(&self, operator: Operator) -> (String, u32) {
+        if self.qualify {
+            (
+                format!("globalThis.{}", operator.helper()),
+                "globalThis.".len() as u32,
+            )
+        } else {
+            (operator.helper().to_string(), 0)
+        }
+    }
+
+    /// Skips whitespace and comments from `index`, up to `end`.
+    fn skip_trivia(&self, mut index: usize, end: usize) -> usize {
         let bytes = self.source.as_bytes();
-        let mut index = from as usize;
-        let end = to as usize;
         while index < end {
-            let byte = bytes[index];
-            if byte.is_ascii_whitespace() {
-                index += 1;
-            } else if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'/') {
                 while index < end && bytes[index] != b'\n' {
                     index += 1;
                 }
-            } else if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            } else if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
                 index += 2;
                 while index + 1 < end && !(bytes[index] == b'*' && bytes[index + 1] == b'/') {
                     index += 1;
                 }
-                index += 2;
-            } else if self.source[index..end].starts_with(token) {
-                return Some(index as u32..(index + token.len()) as u32);
-            } else if !byte.is_ascii() {
-                // Unicode whitespace between operands.
-                index += 1;
+                index = (index + 2).min(end);
             } else {
-                return None;
+                match self.source[index..end].chars().next() {
+                    Some(c) if c.is_whitespace() || c == '\u{feff}' => index += c.len_utf8(),
+                    _ => break,
+                }
             }
         }
-        None
+        index
     }
 
-    fn operand_suffix(&self, operand: &Expression<'_>, close: bool) -> String {
-        let mut suffix = String::new();
-        if self.mode == Some(Mode::Check) && is_reference(operand) {
-            suffix.push_str(" satisfies unknown");
+    /// Locates `token` between `from` and `to`, skipping comments, and the
+    /// closing parentheses of a parenthesized operand before it.
+    fn find_token(&self, from: u32, to: u32, token: &str) -> Option<Range<u32>> {
+        let end = to as usize;
+        let mut index = from as usize;
+        loop {
+            index = self.skip_trivia(index, end);
+            if index >= end {
+                return None;
+            }
+            if self.source[index..end].starts_with(token) {
+                return Some(index as u32..(index + token.len()) as u32);
+            }
+            if self.source.as_bytes()[index] != b')' {
+                return None;
+            }
+            index += 1;
         }
-        if close {
-            suffix.push(')');
+    }
+
+    /// Where an operand written as `(x)` ends: after the last closing
+    /// parenthesis between `from` and the operator token at `token`.
+    fn after_parentheses(&self, from: u32, token: u32) -> u32 {
+        let mut index = from as usize;
+        let mut end = from;
+        loop {
+            index = self.skip_trivia(index, token as usize);
+            if index < token as usize && self.source.as_bytes()[index] == b')' {
+                index += 1;
+                end = index as u32;
+            } else {
+                return end;
+            }
         }
-        suffix
+    }
+
+    /// The second view of an operand the check-mode helpers take: a
+    /// reference annotated, or a stand-in where the operand's own type is
+    /// widened when inferred from.
+    fn twin(&mut self, operand: &Expression<'_>) -> Option<Twin> {
+        match strip_parentheses(operand) {
+            Expression::NullLiteral(_) => Some(Twin::Text("__tsover.nul")),
+            Expression::Identifier(identifier) if identifier.name == "undefined" => {
+                Some(Twin::Text("__tsover.undef"))
+            }
+            Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::Void => {
+                Some(Twin::Text("__tsover.undef"))
+            }
+            inner if is_reference(inner) => {
+                let span = operand.span();
+                Some(Twin::Copy(self.mark(span.start, span.end)))
+            }
+            _ => None,
+        }
     }
 
     /// Closes the helper call after the right operand. In check mode the
-    /// result is then read from a member named like the helper: reading a
-    /// member is what makes the checker resolve operands typed by a type
-    /// parameter through their constraint (see `globals.d.ts`).
-    fn close_call(&mut self, right: &Expression<'_>, operator: Operator, rewrite: usize) {
-        let mut suffix = self.operand_suffix(right, true);
-        if self.mode == Some(Mode::Check) {
-            let offset = suffix.len() as u32 + 1;
-            suffix.push('.');
-            suffix.push_str(operator.helper());
-            suffix.push_str("()");
-            self.push(
-                right.span().end,
-                0,
-                EditKind::Suffix,
-                EditText::Text(suffix),
-            );
-            self.collected.rewrites[rewrite].member = Some(Inserted {
-                offset,
-                sequence: self.sequence,
-            });
+    /// call also takes the operands' second views, and the result is then
+    /// read from a member named like the helper: reading a member is what
+    /// makes the checker resolve operands typed by a type parameter through
+    /// their constraint (see `globals.d.ts`). Its argument says what kind of
+    /// operator expression this is.
+    fn close_call(
+        &mut self,
+        right_end: u32,
+        operator: Operator,
+        twins: [Option<Twin>; 2],
+        mode: u8,
+    ) -> Inserted {
+        let mut pieces = Vec::new();
+        if twins.iter().any(Option::is_some) {
+            for twin in twins {
+                pieces.push(Piece::Text(" , ".to_string()));
+                match twin {
+                    Some(Twin::Copy(id)) => {
+                        pieces.push(Piece::Copy(id));
+                        pieces.push(Piece::Text(format!(" {OPERAND_ANNOTATION}")));
+                    }
+                    Some(Twin::Text(text)) => pieces.push(Piece::Text(text.to_string())),
+                    None => pieces.push(Piece::Text("__tsover.skip".to_string())),
+                }
+            }
+        }
+        pieces.push(Piece::Text(").".to_string()));
+        let piece = pieces.len();
+        pieces.push(Piece::Text(operator.helper().to_string()));
+        // A plain binary expression needs no mode.
+        pieces.push(Piece::Text(if mode == 0 {
+            "()".to_string()
         } else {
-            self.push(
-                right.span().end,
-                0,
-                EditKind::Suffix,
-                EditText::Text(suffix),
-            );
+            format!("({mode})")
+        }));
+        let sequence = self.push(right_end, 0, EditKind::Suffix, EditText::Pieces(pieces));
+        Inserted {
+            sequence,
+            piece,
+            offset: 0,
         }
     }
 
@@ -431,7 +719,23 @@ impl<'s> Collector<'s> {
             token: token.clone(),
             right: right.start..right.end,
         };
-        if self.constant_depth > 0 {
+        let literal = |_: &Expression<'_>| false;
+        if self.constant_depth > 0
+            || is_literal_only(&expression.left, &literal)
+                && is_literal_only(&expression.right, &literal)
+        {
+            return;
+        }
+        // `-a ** b` is a syntax error the stock compiler reports on the
+        // operator; a call would hide it.
+        if operator == Operator::Pow
+            && matches!(
+                expression.left,
+                Expression::UnaryExpression(_)
+                    | Expression::AwaitExpression(_)
+                    | Expression::TSTypeAssertion(_)
+            )
+        {
             return;
         }
         if !self.in_scope() {
@@ -440,66 +744,86 @@ impl<'s> Collector<'s> {
         }
         let Some(mode) = self.mode else { return };
 
-        // `v * v` reads one value twice, so only matching pairs can occur.
-        let same = mode == Mode::Check
-            && is_stable_reference(&expression.left)
-            && is_stable_reference(&expression.right)
-            && self.text(strip_parentheses(&expression.left).span())
-                == self.text(strip_parentheses(&expression.right).span());
-        let (prefix, helper_offset) = if same {
-            (
-                format!(
-                    "({} as __tsover.Same<\"{}\">)(",
-                    operator.helper(),
-                    operator.token()
-                ),
-                1,
-            )
-        } else {
-            (format!("{}(", operator.helper()), 0)
-        };
-
-        let rewrite_index = self.collected.rewrites.len();
-        self.push(
+        let (helper, callee_offset) = self.helper_name(operator);
+        let sequence = self.push(
             expression.span.start,
             0,
             EditKind::Prefix,
-            EditText::Text(prefix),
+            EditText::text(format!("{helper}(")),
         );
+        let syntactic = self
+            .syntactic
+            .remove(&key(expression.span))
+            .into_iter()
+            .collect::<Vec<_>>();
+        let forced = !syntactic.is_empty();
+        let rewrite = self.collected.rewrites.len();
         self.collected.rewrites.push(PendingRewrite {
             site,
             callee: Inserted {
-                offset: helper_offset,
-                sequence: self.sequence,
+                sequence,
+                piece: 0,
+                offset: callee_offset,
             },
             member: None,
+            read: None,
+            names: [
+                entity_name(&expression.left),
+                entity_name(&expression.right),
+            ],
+            syntactic,
         });
 
-        let left_suffix = self.operand_suffix(&expression.left, false);
-        if !left_suffix.is_empty() {
-            self.push(left.end, 0, EditKind::Suffix, EditText::Text(left_suffix));
+        let check = mode == Mode::Check;
+        let left_twin = if check {
+            self.twin(&expression.left)
+        } else {
+            None
+        };
+        self.replace(token, ",");
+        if check {
+            let right_twin = self.twin(&expression.right);
+            let member = self.close_call(
+                right.end,
+                operator,
+                [left_twin, right_twin],
+                if forced { 4 } else { 0 },
+            );
+            self.collected.rewrites[rewrite].member = Some(member);
+        } else {
+            self.push(right.end, 0, EditKind::Suffix, EditText::text(")"));
         }
-        self.push(
-            token.start,
-            token.end - token.start,
-            EditKind::Replace,
-            EditText::Text(",".to_string()),
-        );
-        self.close_call(&expression.right, operator, rewrite_index);
     }
 
     fn assignment(&mut self, expression: &AssignmentExpression<'_>, operator: Operator) {
-        // Only plain references are duplicated; anything fancier is left to
-        // the compiler's builtin handling.
-        if !matches!(
-            expression.left,
-            AssignmentTarget::AssignmentTargetIdentifier(_)
-                | AssignmentTarget::StaticMemberExpression(_)
-                | AssignmentTarget::ComputedMemberExpression(_)
-                | AssignmentTarget::PrivateFieldExpression(_)
-        ) {
-            return;
-        }
+        // Only references are rewritten; patterns are left to the
+        // compiler's builtin handling.
+        let name = match &expression.left {
+            AssignmentTarget::AssignmentTargetIdentifier(identifier) => {
+                Some(identifier.name.to_string())
+            }
+            AssignmentTarget::StaticMemberExpression(member) => entity_name(&member.object)
+                .map(|object| format!("{object}.{}", member.property.name)),
+            AssignmentTarget::ComputedMemberExpression(_)
+            | AssignmentTarget::PrivateFieldExpression(_) => None,
+            AssignmentTarget::TSAsExpression(it) if is_reference(strip_outer(&it.expression)) => {
+                None
+            }
+            AssignmentTarget::TSSatisfiesExpression(it)
+                if is_reference(strip_outer(&it.expression)) =>
+            {
+                None
+            }
+            AssignmentTarget::TSNonNullExpression(it)
+                if is_reference(strip_outer(&it.expression)) =>
+            {
+                None
+            }
+            AssignmentTarget::TSTypeAssertion(it) if is_reference(strip_outer(&it.expression)) => {
+                None
+            }
+            _ => return,
+        };
         let left = expression.left.span();
         let right = expression.right.span();
         let token_text = format!("{}=", operator.token());
@@ -522,49 +846,237 @@ impl<'s> Collector<'s> {
             return;
         }
         let Some(mode) = self.mode else { return };
-
-        // `a += b` becomes `a = __tsover_add(a, b)`.
-        self.targets += 1;
-        let target = self.targets;
-        self.push(left.start, 0, EditKind::Prefix, EditText::Mark(target));
-
-        let prefix = format!(" = {}(", operator.helper());
-        let helper_offset = 3;
-        let suffix = if mode == Mode::Check {
-            " satisfies unknown".to_string()
+        let syntactic = self
+            .syntactic
+            .remove(&key(expression.span))
+            .into_iter()
+            .collect::<Vec<_>>();
+        let rewrite = self.collected.rewrites.len();
+        let shape = if mode == Mode::Runtime {
+            self.target_shape(&expression.left)
         } else {
-            String::new()
+            TargetShape::Repeatable
         };
-        let rewrite_index = self.collected.rewrites.len();
-        self.push(
-            left.end,
-            0,
-            EditKind::Suffix,
-            EditText::Duplicate {
-                prefix,
-                target,
-                suffix,
-            },
-        );
-        self.collected.rewrites.push(PendingRewrite {
+        let (helper, callee_offset) = self.helper_name(operator);
+        let mut pending = PendingRewrite {
             site,
-            callee: Inserted {
-                offset: helper_offset,
-                sequence: self.sequence,
-            },
+            callee: Inserted::default(),
             member: None,
+            read: None,
+            names: [name, entity_name(&expression.right)],
+            syntactic,
+        };
+        let guard = if self.statements.contains(&expression.span.start) {
+            ";"
+        } else {
+            ""
+        };
+        match shape {
+            TargetShape::Repeatable => {
+                // `a += b` becomes `a = __tsover_add(a, b)`.
+                let target_end = self.after_parentheses(left.end, token.start);
+                let target = self.mark(expression.span.start, target_end);
+                let sequence = self.push(
+                    target_end,
+                    0,
+                    EditKind::Suffix,
+                    EditText::Pieces(vec![
+                        Piece::Text(" = ".to_string()),
+                        Piece::Text(format!("{helper}(")),
+                        Piece::Copy(target),
+                    ]),
+                );
+                pending.callee = Inserted {
+                    sequence,
+                    piece: 1,
+                    offset: callee_offset,
+                };
+                pending.read = Some(Inserted {
+                    sequence,
+                    piece: 2,
+                    offset: 0,
+                });
+                self.collected.rewrites.push(pending);
+                self.replace(token, ",");
+                if mode == Mode::Check {
+                    let right_twin = self.twin(&expression.right);
+                    let kind = if self.unused.contains(&key(expression.span)) {
+                        1
+                    } else {
+                        2
+                    };
+                    let forced = !self.collected.rewrites[rewrite].syntactic.is_empty();
+                    let member = self.close_call(
+                        right.end,
+                        operator,
+                        [Some(Twin::Copy(target)), right_twin],
+                        kind + if forced { 4 } else { 0 },
+                    );
+                    self.collected.rewrites[rewrite].member = Some(member);
+                } else {
+                    self.push(right.end, 0, EditKind::Suffix, EditText::text(")"));
+                }
+            }
+            TargetShape::Property { dot, name } => {
+                // `o.p += v` becomes a call that evaluates `o`, reads the
+                // property, then evaluates `v`, like the operator does.
+                let property = format!(".{}", &self.source[name.start as usize..name.end as usize]);
+                let head = format!(
+                    "{guard}((__tsover_o, __tsover_r = __tsover_o{property}) => (__tsover_v) => __tsover_o{property} = "
+                );
+                let sequence = self.push(
+                    expression.span.start,
+                    0,
+                    EditKind::Prefix,
+                    EditText::text(format!("{head}{helper}(__tsover_r, __tsover_v))(")),
+                );
+                pending.callee = Inserted {
+                    sequence,
+                    piece: 0,
+                    offset: head.len() as u32 + callee_offset,
+                };
+                self.collected.rewrites.push(pending);
+                self.replace(dot, "");
+                self.replace(name, "");
+                self.replace(token, ")(");
+                self.push(right.end, 0, EditKind::Suffix, EditText::text(")"));
+            }
+            TargetShape::Element {
+                object,
+                open,
+                close,
+            } => {
+                let (params, object_name) = if object.is_some() {
+                    ("__tsover_o, __tsover_k", "__tsover_o")
+                } else {
+                    ("__tsover_k", "super")
+                };
+                let head = format!(
+                    "{guard}(({params}, __tsover_r = {object_name}[__tsover_k]) => (__tsover_v) => {object_name}[__tsover_k] = "
+                );
+                let start = expression.span.start;
+                // `super` itself is no value to pass: the call replaces it.
+                let replaced = if object.is_some() {
+                    0
+                } else {
+                    open.start - start
+                };
+                let sequence = self.push(
+                    start,
+                    replaced,
+                    EditKind::Prefix,
+                    EditText::text(format!("{head}{helper}(__tsover_r, __tsover_v))(")),
+                );
+                pending.callee = Inserted {
+                    sequence,
+                    piece: 0,
+                    offset: head.len() as u32 + callee_offset,
+                };
+                self.collected.rewrites.push(pending);
+                self.replace(open, if object.is_some() { ", " } else { "" });
+                self.replace(close, "");
+                self.replace(token, ")(");
+                self.push(right.end, 0, EditKind::Suffix, EditText::text(")"));
+            }
+        }
+    }
+
+    /// How a compound assignment's target can be evaluated once at runtime.
+    fn target_shape<'e, 'a>(&self, target: &'e AssignmentTarget<'a>) -> TargetShape<'e, 'a> {
+        match target {
+            AssignmentTarget::StaticMemberExpression(member)
+                if !is_stable_reference(&member.object)
+                    && !matches!(member.object, Expression::Super(_)) =>
+            {
+                let property = member.property.span;
+                match self.find_token(member.object.span().end, property.start, ".") {
+                    Some(dot) => TargetShape::Property {
+                        dot,
+                        name: property.start..property.end,
+                    },
+                    None => TargetShape::Repeatable,
+                }
+            }
+            AssignmentTarget::PrivateFieldExpression(member)
+                if !is_stable_reference(&member.object) =>
+            {
+                let field = member.field.span;
+                match self.find_token(member.object.span().end, field.start, ".") {
+                    Some(dot) => TargetShape::Property {
+                        dot,
+                        name: field.start..field.end,
+                    },
+                    None => TargetShape::Repeatable,
+                }
+            }
+            AssignmentTarget::ComputedMemberExpression(member) => {
+                let key = &member.expression;
+                let simple_key = matches!(
+                    strip_parentheses(key),
+                    Expression::Identifier(_)
+                        | Expression::NumericLiteral(_)
+                        | Expression::StringLiteral(_)
+                );
+                let is_super = matches!(member.object, Expression::Super(_));
+                if !is_super && simple_key && is_stable_reference(&member.object) {
+                    return TargetShape::Repeatable;
+                }
+                let open = self.find_token(member.object.span().end, key.span().start, "[");
+                let close = self.find_token(key.span().end, member.span.end, "]");
+                match (open, close) {
+                    (Some(open), Some(close)) => TargetShape::Element {
+                        object: (!is_super).then_some(&member.object),
+                        open,
+                        close,
+                    },
+                    _ => TargetShape::Repeatable,
+                }
+            }
+            _ => TargetShape::Repeatable,
+        }
+    }
+
+    /// Notes that the value of `expression` is not used.
+    fn mark_unused(&mut self, expression: &Expression<'_>) {
+        let inner = strip_parentheses(expression);
+        self.unused.insert(key(inner.span()));
+        if let Expression::SequenceExpression(sequence) = inner {
+            for element in &sequence.expressions {
+                self.mark_unused(element);
+            }
+        }
+    }
+
+    /// The operator the rewrite turns into a call at the top of `expression`.
+    fn rewritten_operator(&self, expression: &Expression<'_>) -> Option<Span> {
+        let literal = |_: &Expression<'_>| false;
+        match strip_parentheses(expression) {
+            Expression::BinaryExpression(binary)
+                if Operator::from_binary(binary.operator).is_some()
+                    && !(is_literal_only(&binary.left, &literal)
+                        && is_literal_only(&binary.right, &literal)) =>
+            {
+                Some(binary.span)
+            }
+            Expression::AssignmentExpression(assignment)
+                if Operator::from_assignment(assignment.operator).is_some() =>
+            {
+                Some(assignment.span)
+            }
+            _ => None,
+        }
+    }
+
+    fn note_syntactic(&mut self, operator: Span, code: i64, range: Span, message: &'static str) {
+        self.syntactic.entry(key(operator)).or_insert(Syntactic {
+            code,
+            range: range.start..range.end,
+            message,
         });
-        self.push(
-            token.start,
-            token.end - token.start,
-            EditKind::Replace,
-            EditText::Text(",".to_string()),
-        );
-        self.close_call(&expression.right, operator, rewrite_index);
     }
 }
 
-impl<'a> Visit<'a> for Collector<'_> {
+impl<'a> Visit<'a> for Collector<'a> {
     fn visit_program(&mut self, program: &Program<'a>) {
         let (tsover, gpu) = directive_scopes(&program.directives);
         self.tsover_depth += tsover;
@@ -574,20 +1086,162 @@ impl<'a> Visit<'a> for Collector<'_> {
         self.gpu_depth -= gpu;
     }
 
-    fn visit_function_body(&mut self, body: &FunctionBody<'a>) {
-        let (tsover, gpu) = directive_scopes(&body.directives);
+    // A function's directive covers its parameters too, defaults included.
+    fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
+        let (tsover, gpu) = function
+            .body
+            .as_ref()
+            .map_or((0, 0), |body| directive_scopes(&body.directives));
         self.tsover_depth += tsover;
         self.gpu_depth += gpu;
-        walk::walk_function_body(self, body);
+        walk::walk_function(self, function, flags);
         self.tsover_depth -= tsover;
         self.gpu_depth -= gpu;
     }
 
-    fn visit_ts_enum_member(&mut self, member: &TSEnumMember<'a>) {
-        // Enum initializers must remain constant expressions.
-        self.constant_depth += 1;
-        walk::walk_ts_enum_member(self, member);
-        self.constant_depth -= 1;
+    fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
+        let (tsover, gpu) = match &arrow.body {
+            ArrowFunctionBody::FunctionBody(body) => directive_scopes(&body.directives),
+            _ => (0, 0),
+        };
+        self.tsover_depth += tsover;
+        self.gpu_depth += gpu;
+        walk::walk_arrow_function_expression(self, arrow);
+        self.tsover_depth -= tsover;
+        self.gpu_depth -= gpu;
+    }
+
+    fn visit_variable_declaration(&mut self, declaration: &VariableDeclaration<'a>) {
+        if declaration.kind == VariableDeclarationKind::Const {
+            for declarator in &declaration.declarations {
+                if let (BindingPattern::BindingIdentifier(id), Some(init)) =
+                    (&declarator.id, &declarator.init)
+                {
+                    let constants = &self.constants;
+                    let constant = |expression: &Expression<'_>| matches!(expression, Expression::Identifier(it) if constants.contains(it.name.as_str()));
+                    if is_literal_only(init, &constant) {
+                        self.constants.insert(id.name.as_str());
+                    }
+                }
+            }
+        }
+        walk::walk_variable_declaration(self, declaration);
+    }
+
+    fn visit_ts_enum_declaration(&mut self, declaration: &TSEnumDeclaration<'a>) {
+        // A const enum's members must all be constant expressions. In a
+        // regular enum, a member whose operands are all constants is one,
+        // and later members may count on it; any other may be computed.
+        let enum_name = declaration.id.name.as_str();
+        let members: Vec<&str> = declaration
+            .body
+            .members
+            .iter()
+            .filter_map(|member| match &member.id {
+                TSEnumMemberName::Identifier(name) => Some(name.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        let constants = &self.constants;
+        let constant = |expression: &Expression<'_>| match expression {
+            Expression::Identifier(it) => {
+                constants.contains(it.name.as_str()) || members.contains(&it.name.as_str())
+            }
+            Expression::StaticMemberExpression(member) => {
+                matches!(&member.object, Expression::Identifier(object) if object.name == enum_name)
+            }
+            _ => false,
+        };
+        let fixed: Vec<bool> = declaration
+            .body
+            .members
+            .iter()
+            .map(|member| {
+                declaration.r#const
+                    || member
+                        .initializer
+                        .as_ref()
+                        .is_none_or(|init| is_literal_only(init, &constant))
+            })
+            .collect();
+        self.visit_binding_identifier(&declaration.id);
+        for (member, fixed) in declaration.body.members.iter().zip(fixed) {
+            self.constant_depth += u32::from(fixed);
+            self.visit_ts_enum_member(member);
+            self.constant_depth -= u32::from(fixed);
+        }
+    }
+
+    fn visit_expression_statement(&mut self, statement: &ExpressionStatement<'a>) {
+        self.statements.insert(statement.span.start);
+        self.mark_unused(&statement.expression);
+        walk::walk_expression_statement(self, statement);
+    }
+
+    fn visit_for_statement(&mut self, statement: &ForStatement<'a>) {
+        if let Some(init) = statement
+            .init
+            .as_ref()
+            .and_then(ForStatementInit::as_expression)
+        {
+            self.mark_unused(init);
+        }
+        if let Some(update) = &statement.update {
+            self.mark_unused(update);
+        }
+        walk::walk_for_statement(self, statement);
+    }
+
+    fn visit_sequence_expression(&mut self, sequence: &SequenceExpression<'a>) {
+        // `a, b, c` is `(a, b), c` to the checker: each comma's left side is
+        // reported if it has no side effects.
+        let elements = &sequence.expressions;
+        let first = elements.first().map(GetSpan::span);
+        for (index, element) in elements
+            .iter()
+            .enumerate()
+            .take(elements.len().saturating_sub(1))
+        {
+            if !elements[..=index].iter().all(is_side_effect_free) {
+                break;
+            }
+            let operator = elements[..=index]
+                .iter()
+                .find_map(|element| self.rewritten_operator(element));
+            if let (Some(operator), Some(first)) = (operator, first) {
+                let range = Span::new(first.start, element.span().end);
+                self.note_syntactic(operator, 2695, range, SIDE_EFFECT_FREE_COMMA);
+            }
+        }
+        walk::walk_sequence_expression(self, sequence);
+    }
+
+    fn visit_logical_expression(&mut self, expression: &LogicalExpression<'a>) {
+        if expression.operator == LogicalOperator::Coalesce {
+            if let Some(left) = rewritten_never_nullish(&expression.left) {
+                if let Some(operator) = self.rewritten_operator(left).or_else(|| match left {
+                    Expression::SequenceExpression(sequence) => sequence
+                        .expressions
+                        .last()
+                        .and_then(|last| self.rewritten_operator(last)),
+                    _ => None,
+                }) {
+                    let range = strip_outer(&expression.left).span();
+                    self.note_syntactic(operator, 2869, range, NEVER_NULLISH_LEFT);
+                }
+            }
+            if let Expression::LogicalExpression(inner) = &expression.left {
+                if inner.operator == LogicalOperator::Coalesce {
+                    if let Some(operator) = rewritten_never_nullish(&inner.right)
+                        .and_then(|right| self.rewritten_operator(right))
+                    {
+                        let range = strip_outer(&inner.right).span();
+                        self.note_syntactic(operator, 2881, range, NEVER_NULLISH);
+                    }
+                }
+            }
+        }
+        walk::walk_logical_expression(self, expression);
     }
 
     fn visit_binary_expression(&mut self, expression: &BinaryExpression<'a>) {
@@ -636,8 +1290,8 @@ fn apply(source: &str, collected: Collected) -> Transformed {
 
     let mut text = String::with_capacity(source.len() + edits.len() * 16);
     let mut segments = Vec::with_capacity(edits.len());
-    let mut marks: Vec<(u32, usize)> = Vec::new();
-    let mut inserted_at: Vec<(u32, u32)> = Vec::with_capacity(edits.len());
+    let mut marks: HashMap<u32, (usize, Option<usize>)> = HashMap::new();
+    let mut pieces_at: HashMap<u32, Vec<Range<u32>>> = HashMap::with_capacity(edits.len());
     let mut cursor = 0usize;
 
     for edit in &edits {
@@ -646,29 +1300,35 @@ fn apply(source: &str, collected: Collected) -> Transformed {
         cursor = position + edit.delete as usize;
         let virtual_start = text.len();
         match &edit.text {
-            EditText::Text(inserted) => text.push_str(inserted),
-            EditText::Duplicate {
-                prefix,
-                target,
-                suffix,
-            } => {
-                let start = marks
-                    .iter()
-                    .rev()
-                    .find(|(id, _)| id == target)
-                    .map(|(_, start)| *start)
-                    .unwrap_or(virtual_start);
-                let copy = text[start..virtual_start].to_string();
-                text.push_str(prefix);
-                text.push_str(&copy);
-                text.push_str(suffix);
-            }
-            EditText::Mark(target) => {
-                marks.push((*target, virtual_start));
+            EditText::Mark(id) => {
+                marks.insert(*id, (virtual_start, None));
                 continue;
             }
+            EditText::MarkEnd(id) => {
+                if let Some(mark) = marks.get_mut(id) {
+                    mark.1 = Some(virtual_start);
+                }
+                continue;
+            }
+            EditText::Pieces(pieces) => {
+                let mut ranges = Vec::with_capacity(pieces.len());
+                for piece in pieces {
+                    let start = text.len();
+                    match piece {
+                        Piece::Text(inserted) => text.push_str(inserted),
+                        Piece::Copy(id) => {
+                            let (from, to) = marks
+                                .get(id)
+                                .map_or((start, start), |&(from, to)| (from, to.unwrap_or(start)));
+                            let copy = text[from..to].to_string();
+                            text.push_str(&copy);
+                        }
+                    }
+                    ranges.push(start as u32..text.len() as u32);
+                }
+                pieces_at.insert(edit.sequence, ranges);
+            }
         }
-        inserted_at.push((edit.sequence, virtual_start as u32));
         segments.push(Segment {
             kind: edit.kind,
             original_start: edit.position,
@@ -679,12 +1339,15 @@ fn apply(source: &str, collected: Collected) -> Transformed {
     }
     text.push_str(&source[cursor..]);
 
+    let piece = |inserted: Inserted| {
+        pieces_at
+            .get(&inserted.sequence)
+            .and_then(|ranges| ranges.get(inserted.piece))
+            .cloned()
+            .unwrap_or(0..0)
+    };
     let locate = |inserted: Inserted, len: u32| {
-        let start = inserted_at
-            .iter()
-            .find(|(edit, _)| *edit == inserted.sequence)
-            .map(|(_, start)| start + inserted.offset)
-            .unwrap_or(0);
+        let start = piece(inserted).start + inserted.offset;
         start..start + len
     };
     let rewrites = rewrites
@@ -697,6 +1360,9 @@ fn apply(source: &str, collected: Collected) -> Transformed {
                     .member
                     .map_or_else(|| callee.clone(), |member| locate(member, len)),
                 callee,
+                read: pending.read.map(piece),
+                names: pending.names,
+                syntactic: pending.syntactic,
                 site: pending.site,
             }
         })
@@ -766,6 +1432,19 @@ impl Transformed {
                 },
                 helper: shift(&rewrite.helper, &virtual_range),
                 callee: shift(&rewrite.callee, &virtual_range),
+                read: rewrite
+                    .read
+                    .as_ref()
+                    .map(|read| shift(read, &virtual_range)),
+                names: rewrite.names.clone(),
+                syntactic: rewrite
+                    .syntactic
+                    .iter()
+                    .map(|syntactic| Syntactic {
+                        range: shift(&syntactic.range, &original),
+                        ..syntactic.clone()
+                    })
+                    .collect(),
             })
             .collect();
         Some(Transformed {
@@ -887,26 +1566,23 @@ struct Untransformer<'s> {
     edits: Vec<UntransformEdit>,
 }
 
-/// The helper a call invokes, if it is one: `__tsover_add(...)` or
-/// `(__tsover_add as __tsover.Same<"+">)(...)`.
+/// The helper a call invokes, if it is one: `__tsover_add(...)`, or
+/// `globalThis.__tsover_add(...)` where a local name could shadow it.
 fn helper_of(call: &CallExpression<'_>) -> Option<Operator> {
-    let mut callee = &call.callee;
-    loop {
-        match callee {
-            Expression::ParenthesizedExpression(inner) => callee = &inner.expression,
-            Expression::TSAsExpression(inner) => callee = &inner.expression,
-            Expression::Identifier(identifier) => {
-                return Operator::from_helper(identifier.name.as_str())
-            }
-            _ => return None,
+    match &call.callee {
+        Expression::Identifier(identifier) => Operator::from_helper(identifier.name.as_str()),
+        Expression::StaticMemberExpression(member) if matches!(&member.object, Expression::Identifier(object) if object.name == "globalThis") => {
+            Operator::from_helper(member.property.name.as_str())
         }
+        _ => None,
     }
 }
 
-/// The helper call inside `__tsover_add(a, b).__tsover_add()`, the shape check
-/// mode writes: the result is read through a member named like the helper.
+/// The helper call inside `__tsover_add(a, b).__tsover_add(0)`, the shape
+/// check mode writes: the result is read through a member named like the
+/// helper, which takes what kind of operator expression it is.
 fn result_read<'c, 'a>(call: &'c CallExpression<'a>) -> Option<&'c CallExpression<'a>> {
-    if !call.arguments.is_empty() {
+    if call.arguments.len() > 1 {
         return None;
     }
     let Expression::StaticMemberExpression(member) = &call.callee else {
@@ -920,13 +1596,14 @@ fn result_read<'c, 'a>(call: &'c CallExpression<'a>) -> Option<&'c CallExpressio
 }
 
 /// The two operands of a rewritten operator, with or without the trailing
-/// read of its result. Either way the operands sit at the start of `call`.
+/// read of its result. Either way the operands sit at the start of `call`;
+/// in check mode their second views follow them.
 fn helper_operands<'c, 'a>(
     call: &'c CallExpression<'a>,
 ) -> Option<(Operator, &'c Expression<'a>, &'c Expression<'a>)> {
     let call = result_read(call).unwrap_or(call);
     let operator = helper_of(call)?;
-    if call.arguments.len() != 2 {
+    if call.arguments.len() != 2 && call.arguments.len() != 4 {
         return None;
     }
     let left = call.arguments[0].as_expression()?;
@@ -994,10 +1671,6 @@ fn is_prefix_like(expression: &Expression<'_>) -> bool {
             | Expression::AwaitExpression(_)
             | Expression::TSTypeAssertion(_)
     )
-}
-
-fn key(span: Span) -> (u32, u32) {
-    (span.start, span.end)
 }
 
 impl Untransformer<'_> {
@@ -1257,7 +1930,7 @@ mod tests {
         let source = "const x = a + b;\nfunction f() { 'use tsover'; return a + b; }\nconst y = () => { 'use gpu'; return () => a * 2; };";
         assert_eq!(
             check(source),
-            "const x = a + b;\nfunction f() { 'use tsover'; return __tsover_add(a satisfies unknown , b satisfies unknown).__tsover_add(); }\nconst y = () => { 'use gpu'; return () => __tsover_mul(a satisfies unknown , 2).__tsover_mul(); };"
+            "const x = a + b;\nfunction f() { 'use tsover'; return __tsover_add(a , b , a satisfies unknown , b satisfies unknown).__tsover_add(); }\nconst y = () => { 'use gpu'; return () => __tsover_mul(a , 2 , a satisfies unknown , __tsover.skip).__tsover_mul(); };"
         );
     }
 
@@ -1313,15 +1986,80 @@ mod tests {
         );
         assert_eq!(
             check("'use tsover';\nthis.p.v **= 2;"),
-            "'use tsover';\nthis.p.v = __tsover_pow(this.p.v satisfies unknown , 2).__tsover_pow();"
+            "'use tsover';\nthis.p.v = __tsover_pow(this.p.v , 2 , this.p.v satisfies unknown , __tsover.skip).__tsover_pow(1);"
         );
     }
 
     #[test]
-    fn duplicated_assignment_targets_are_rewritten_too() {
+    fn check_mode_passes_second_views_and_modes() {
+        for (source, expected) in [
+            // References are read twice; literal `null` and `undefined` have
+            // views of their own; anything else has none.
+            (
+                "x = a + null;",
+                "x = __tsover_add(a , null , a satisfies unknown , __tsover.nul).__tsover_add();",
+            ),
+            (
+                "x = f() * undefined;",
+                "x = __tsover_mul(f() , undefined , __tsover.skip , __tsover.undef).__tsover_mul();",
+            ),
+            (
+                "x = void 0 - a.b;",
+                "x = __tsover_sub(void 0 , a.b , __tsover.undef , a.b satisfies unknown).__tsover_sub();",
+            ),
+            ("x = f() % g();", "x = __tsover_mod(f() , g()).__tsover_mod();"),
+            // A compound assignment, its value unused and used.
+            (
+                "a += b;",
+                "a = __tsover_add(a , b , a satisfies unknown , b satisfies unknown).__tsover_add(1);",
+            ),
+            (
+                "y = (a -= b);",
+                "y = (a = __tsover_sub(a , b , a satisfies unknown , b satisfies unknown).__tsover_sub(2));",
+            ),
+            // The checker reports on the syntax around the operator.
+            (
+                "x = (a + 1, 0);",
+                "x = (__tsover_add(a , 1 , a satisfies unknown , __tsover.skip).__tsover_add(4), 0);",
+            ),
+            // The syntax error stays the checker's.
+            ("x = -a ** 2;", "x = -a ** 2;"),
+            // A local of the helper's name does not hide the helper.
+            (
+                "function g(__tsover_add: number) { return a + 1; }",
+                "function g(__tsover_add: number) { return globalThis.__tsover_add(a , 1 , a satisfies unknown , __tsover.skip).__tsover_add(); }",
+            ),
+        ] {
+            assert_eq!(
+                check(&format!("'use tsover';\n{source}")),
+                format!("'use tsover';\n{expected}")
+            );
+        }
+    }
+
+    #[test]
+    fn super_element_targets_pass_only_the_key() {
+        // A statement that starts with a parenthesis gets a semicolon in
+        // front, which a statement without one before it would need.
+        assert_eq!(
+            runtime("'use tsover';\nclass D extends B { m() { super[k()] -= 1; } }"),
+            "'use tsover';\nclass D extends B { m() { ;((__tsover_k, __tsover_r = super[__tsover_k]) => (__tsover_v) => super[__tsover_k] = __tsover_sub(__tsover_r, __tsover_v))(k() )( 1); } }"
+        );
+    }
+
+    #[test]
+    fn tolerates_unicode_whitespace_around_operators() {
+        assert_eq!(
+            runtime("'use tsover';\nx = a\u{a0}+\u{feff}b;"),
+            "'use tsover';\nx = __tsover_add(a\u{a0},\u{feff}b);"
+        );
+    }
+
+    #[test]
+    fn computed_targets_are_evaluated_once() {
         assert_eq!(
             runtime("'use tsover';\nm[(a + b).x] -= (c);"),
-            "'use tsover';\nm[(__tsover_add(a , b)).x] = __tsover_sub(m[(__tsover_add(a , b)).x] , (c));"
+            "'use tsover';\n;((__tsover_o, __tsover_k, __tsover_r = __tsover_o[__tsover_k]) => (__tsover_v) => __tsover_o[__tsover_k] = __tsover_sub(__tsover_r, __tsover_v))(m, (__tsover_add(a , b)).x )( (c));"
         );
     }
 
@@ -1329,11 +2067,11 @@ mod tests {
     fn marks_two_reads_of_one_reference() {
         assert_eq!(
             check("'use tsover';\nx = v * v;"),
-            "'use tsover';\nx = (__tsover_mul as __tsover.Same<\"*\">)(v satisfies unknown , v satisfies unknown).__tsover_mul();"
+            "'use tsover';\nx = __tsover_mul(v , v , v satisfies unknown , v satisfies unknown).__tsover_mul();"
         );
         assert_eq!(
             check("'use tsover';\nx = a.b + (a.b);"),
-            "'use tsover';\nx = (__tsover_add as __tsover.Same<\"+\">)(a.b satisfies unknown , (a.b) satisfies unknown).__tsover_add();"
+            "'use tsover';\nx = __tsover_add(a.b , (a.b) , a.b satisfies unknown , (a.b) satisfies unknown).__tsover_add();"
         );
         // Calls may return something different each time.
         assert_eq!(
@@ -1380,7 +2118,7 @@ mod tests {
             &output.text[rewrite.callee.start as usize..rewrite.callee.end as usize],
             "__tsover_add"
         );
-        assert!(output.text[rewrite.callee.end as usize..].starts_with("(a satisfies"));
+        assert!(output.text[rewrite.callee.end as usize..].starts_with("(a , b , a satisfies"));
         // Runtime text has no member read.
         let runtime = transform(source, "file.ts", Mode::Runtime).unwrap();
         assert_eq!(runtime.rewrites[0].helper, runtime.rewrites[0].callee);
@@ -1467,11 +2205,15 @@ mod tests {
             "const f = () => a + b;"
         );
         assert_eq!(
-            untransformed("x = (__tsover_mul as __tsover.Same<\"*\">)(v satisfies unknown, v satisfies unknown);"),
+            untransformed(
+                "x = __tsover_mul(v, v, v satisfies unknown, v satisfies unknown).__tsover_mul();"
+            ),
             "x = v * v;"
         );
         assert_eq!(
-            untransformed("p = __tsover_add(p satisfies unknown,q);"),
+            untransformed(
+                "p = __tsover_add(p,q,p satisfies unknown,__tsover.skip).__tsover_add(1);"
+            ),
             "p += q;"
         );
         assert_eq!(

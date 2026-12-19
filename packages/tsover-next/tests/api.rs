@@ -349,7 +349,7 @@ fn files_the_client_supplies_are_rewritten() {
 fn positions_count_utf16_units_of_the_users_text() {
     // A byte order mark and characters outside ASCII and the BMP before the
     // operators: positions on the wire are UTF-16 offsets of this text.
-    let text = format!("\u{feff}// π ≈ 3.14 🙂\n{SUPPLIED}");
+    let text = format!("\u{feff}// π ≈ 3.14 🙂\n{SUPPLIED}export const wrong: string = 1;\n");
     // The compiler drops the byte order mark; positions start after it.
     let parsed = text.trim_start_matches('\u{feff}');
     let utf16 = |needle: &str| {
@@ -372,6 +372,10 @@ fn positions_count_utf16_units_of_the_users_text() {
         assert_eq!(diagnostic["end"], utf16("sum + 1") + 7, "{mode}");
         assert_eq!(diagnostic["line"], 5, "{mode}");
         assert_eq!(diagnostic["character"], 9, "{mode}");
+        // An ordinary diagnostic is placed in the same coordinates.
+        let wrong = &overlay["diagnostics"][1];
+        assert_eq!(wrong["code"], 2322, "{mode}");
+        assert_eq!(wrong["pos"], utf16("wrong"), "{mode}");
     }
 }
 
@@ -394,7 +398,7 @@ fn snapshots_follow_edits_and_keep_their_own_state() {
             (10, 2363),
             (15, 2365),
             (21, 2362),
-            (29, 2365),
+            (29, 2322),
             (36, 2322),
             (37, 2304),
         ];

@@ -171,9 +171,10 @@ struct ProjectInfo {
 
 /// One file the checked snapshot sees rewritten.
 ///
-/// The compiler drops a leading byte order mark when it parses a file, and
+/// The compiler drops a leading byte order mark when it reads a file, and
 /// every position on the wire is a UTF-16 offset into the text after it. So
-/// are the texts here; only the layer tsover writes keeps the mark.
+/// are the texts here; only the layer tsover writes keeps the mark, and the
+/// compiler counts it in positions of the rewrite (see `bom_units`).
 struct PairedFile {
     file_name: String,
     /// A project whose program contains the file.
@@ -216,18 +217,29 @@ impl PairedFile {
         }
     }
 
+    /// The UTF-16 units the byte order mark of the layer adds in front of
+    /// positions in the rewrite: the compiler keeps it in a file it is given.
+    fn bom_units(&self) -> u32 {
+        u32::from(self.bom)
+    }
+
     /// A UTF-16 position in the user's text, as a position in the rewrite.
     fn virtual_position(&self, original: u32) -> u32 {
         let byte = self.original_offsets.to_utf8(original);
         self.virtual_offsets
             .to_utf16(self.transformed.map.to_virtual(byte))
+            + self.bom_units()
     }
 
     /// A UTF-16 range of the rewrite, as UTF-8 offsets (the coordinates of
     /// the span map).
     fn virtual_bytes(&self, start: u32, end: u32) -> (u32, u32) {
-        let start = self.virtual_offsets.to_utf8(start);
-        let end = self.virtual_offsets.to_utf8(end);
+        let start = self
+            .virtual_offsets
+            .to_utf8(start.saturating_sub(self.bom_units()));
+        let end = self
+            .virtual_offsets
+            .to_utf8(end.saturating_sub(self.bom_units()));
         (start, end.max(start))
     }
 
