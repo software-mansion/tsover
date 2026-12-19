@@ -111,7 +111,7 @@ declare namespace __tsover {
    * overloads of the helpers that take `T & Concrete<T>` only accept operands
    * whose type is fully known.
    */
-  type Concrete<T> = Is<T, Skip> extends true ? never : T extends infer _ ? unknown : never;
+  type Concrete<T> = [T] extends [infer _] ? (Is<T, Skip> extends true ? never : unknown) : never;
 
   /**
    * What the rewrite passes for the second view of an operand that has none
@@ -886,10 +886,12 @@ declare namespace __tsover {
   >;
   /** A compound assignment's value that does not fit what its target reads as. */
   type AssignOf<O extends Op, L, T, E, B, G, Mode> =
-    And<Compound<Mode>, Not<Or<ByTarget<L, G, Mode>, Blocked<O, E>>>> extends true
-      ? Assignable<T, B> extends true
+    Compound<Mode> extends true
+      ? Or<ByTarget<L, G, Mode>, Blocked<O, E>> extends true
         ? never
-        : ['assign', T, Reported<T, B>]
+        : Assignable<T, B> extends true
+          ? never
+          : ['assign', T, Reported<T, B>]
       : never;
   /**
    * The target as an assignability error prints it: without null and
