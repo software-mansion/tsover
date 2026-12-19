@@ -6,8 +6,9 @@ Today tsover is a fork: `scripts/patch.ts` clones `microsoft/TypeScript`, inject
 
 This package gets the same result without touching the compiler:
 
-- `tsc` type-checks operator overloads, reports the same kind of errors, and emits.
-- The language server gives the same answers in the editor.
+- `tsc` type-checks operator overloads, reports the fork's errors and warnings, and emits. `-p`, `-b`, `--watch` and incremental builds work.
+- The language server answers in the editor as the stock one does, with working operators.
+- The programmatic API (`tsc --api`, what the `typescript` package's API clients talk to) sees the files as written.
 - The stock compiler binary runs unmodified, straight from `typescript@7.1` on npm.
 
 ```ts
@@ -17,7 +18,32 @@ function lerp(a: Vec2f, b: Vec2f, t: number) {
 }
 ```
 
-## Trying it
+## Using it
+
+Nothing changes for a user of the fork: replace the `typescript` package.
+
+```jsonc
+{
+  "devDependencies": {
+    "typescript": "npm:@tsover/typescript@<version>",
+    "tsover-runtime": "^0.0.8",
+  },
+}
+```
+
+`npx tsc`, `tsc -b`, the editor and tools that import `typescript` then run tsover. This is tested from packed tarballs with npm, pnpm and yarn (`scripts/e2e.mjs`). The alias has to name `@tsover/typescript`, a scoped name: VS Code's TypeScript (Native Preview) extension derives where the native executable lives from the `name` in the tsdk's `package.json`, and with a scoped name it finds `@tsover/typescript-<platform>-<arch>/lib/tsc` with no setting and no extension of ours. Under Yarn Plug'n'Play the editor needs the Yarn SDK, as stock TypeScript does.
+
+The packages (`npm/`, built by `scripts/pack.mjs`):
+
+| Package                                | What it is                                                                                            |
+| -------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `@tsover/typescript`                   | The JavaScript files of `typescript@7.1.2` unchanged, with `tsc` pointing at tsover                   |
+| `@tsover/typescript-<platform>-<arch>` | The `tsover` binary, installed under the name `tsc`. Depends on the stock compiler's platform package |
+| `tsover`                               | The `tsover` command and the bundler plugins, for use next to a stock `typescript`                    |
+
+Installed, the compiler is about 4 MB larger than stock `typescript@7.1.2` (38.6 MB against 34.5 MB).
+
+### From this checkout
 
 ```sh
 pnpm install --ignore-scripts
@@ -25,85 +51,86 @@ pnpm --filter tsover-runtime build
 cd packages/tsover-next
 pnpm run build:native
 
-# Type-check a project
-./target/release/tsover tsc -p tests/fixtures/errors
-# or through the Node launcher, the way an installed package would be invoked
-node bin/tsc.js -p tests/fixtures/errors
+./target/release/tsover tsc -p tests/fixtures/errors   # type-check a project
+./target/release/tsover tsc -b tests/fixtures/build     # a build with references
+./target/release/tsover transform src.ts                # print the runtime rewrite
+./target/release/tsover where                           # the compiler and lib overlay in use
 
-# Everything, including end-to-end tests against the real compiler and language server
-pnpm run test:native
+pnpm run test:native   # everything, against the real compiler and language server
+pnpm run test:e2e      # pack, install with npm, pnpm and yarn, run
 ```
 
-Requires Rust 1.97 or newer. The scripts are deliberately not called `build` and `test`, so the repository's CI does not pick them up yet.
-
-To use it as a language server, point any LSP client at `tsover lsp` (same as `tsover tsc --lsp --stdio`).
+Requires Rust 1.97 or newer. `tsover --help` lists the commands and environment variables.
 
 ## How it works
 
 ```
               ┌──────────────────────── tsover (Rust) ────────────────────────┐
  tsc args ───▶│ rewrite 'use tsover' / 'use gpu' scopes   map positions back  │───▶ diagnostics
- editor  ◀──▶ │ a + b  ──▶  __tsover_add(a, b)            rewrite diagnostics │◀──▶ files, edits
+ editor  ◀──▶ │ a + b  ──▶  __tsover_add(a , b , …)       rewrite diagnostics │◀──▶ files, edits
+ API     ◀──▶ │                                           hide the rewrite    │◀──▶ trees, types
               └───────────────┬───────────────────────────────▲───────────────┘
-                              │ JSON-RPC                      │
+                              │ JSON-RPC, MessagePack          │
                               ▼                               │
-                 stock `tsc --api` / `tsc --lsp`, with tsover's declarations in its libs
+        stock `tsc --api` / `tsc --lsp`, with tsover's declarations in its libs
 ```
-
-There are three ingredients.
 
 ### 1. A syntactic rewrite
 
-Inside a `'use tsover'` or `'use gpu'` scope, the middleware rewrites the six overloadable operators and their compound assignments into calls (`src/transform.rs`, built on [oxc](https://oxc.rs)):
+Inside a `'use tsover'` or `'use gpu'` scope, the six overloadable operators and their compound assignments become calls (`src/transform.rs`, built on [oxc](https://oxc.rs)). There are two rewrites of the same file.
 
-| Written    | What the compiler checks                                                         |
-| ---------- | -------------------------------------------------------------------------------- |
-| `a + b`    | `__tsover_add(a satisfies unknown, b satisfies unknown)`                         |
-| `v * v`    | `(__tsover_mul as __tsover.Same<"*">)(v satisfies unknown, v satisfies unknown)` |
-| `a.b += c` | `a.b = __tsover_add(a.b satisfies unknown, c satisfies unknown)`                 |
-| `f() ** 2` | `__tsover_pow(f(), 2)`                                                           |
+**For the checker**, where everything added is erasable or never runs:
 
-The rewrite needs no type information, never adds or removes a line break, and records every edit in a span map (`src/mapping.rs`) so positions can be translated both ways.
+| Written     | What the compiler checks                                                                                                         |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `a + b`     | `__tsover_add(a , b , a satisfies unknown , b satisfies unknown).__tsover_add()`                                                 |
+| `x = a * t` | `x = __tsover.value = __tsover_mul(a , t , …).__tsover_mul(), x = __tsover.base(__tsover.value) + __tsover.base(__tsover.value)` |
+| `o.v += b`  | `__tsover_add((o.v += __tsover.any, o.v) , b , …).__tsover_add(9, (__tsover_w) => o.v = __tsover_w)`                             |
+| `1 + 2`     | `1 + 2`: operators on literals, and constant contexts such as enum initialisers, stay as they are                                |
 
-The two annotations are erased at emit and exist to reproduce details of the checker patch:
+The first call captures the operand types and returns an object with a single method; the second call, of that method, returns the result. The method's `this` parameter carries a report of what the stock checker would have said about the operator, so when there is something to say the receiver does not match, the compiler complains, and the middleware turns the complaint back into the stock diagnostics. The last two arguments are second views of the operands: `x satisfies unknown` gives a reference a non-generic contextual type, which makes the checker substitute a type parameter's constraint and apply narrowing, as the patch did by hand. The pieces around an assignment reproduce what the checker does for assignments: definite assignment, narrowing by assignment, the write check against a setter's type, `const` and `readonly` errors, unused-variable reports.
 
-- `x satisfies unknown` gives a reference a non-generic contextual type. That makes the checker substitute a type parameter's union constraint and apply control flow narrowing, which is what the patch did for operands by hand.
-- The `Same` cast is used when both operands are the same reference. Two reads of one value can only produce matching pairs, so `vec * vec` with `vec: Vec2f | Vec3f` is `Vec2f | Vec3f` and not an error about `Vec2f * Vec3f`.
+**For run time**, where the helpers come from `tsover-runtime`:
+
+| Written       | What runs                                         |
+| ------------- | ------------------------------------------------- |
+| `a + b`       | `__tsover_add(a , b)`                             |
+| `o.v += b`    | `o.v = __tsover_add(o.v , b)`                     |
+| `m[i++] -= c` | a small closure that evaluates `m` and `i++` once |
+
+The rewrite needs no type information, never adds or removes a line break, runs in linear time (64,000 lines in 0.3 s for run time, 0.7 s for the checker) and records every edit in a span map (`src/mapping.rs`) so positions translate both ways. JavaScript files are rewritten too, with JSDoc in place of `satisfies`.
+
+Operators outside a scope are left alone. In a program that includes `tsover-runtime`, the ones whose operands could have an overload are wrapped in a probe, `__tsover.outside('+', a, b).__tsover_outside(a + b)`, which is how the fork's warning about overloads used outside a scope is reproduced.
 
 ### 2. Overload resolution in the type system
 
-`__tsover_add` and friends are plain declarations (`src/globals.d.ts`):
+`__tsover_add` and friends are plain declarations (`src/globals.d.ts`, about 1,500 lines of conditional types). They follow the same steps as the checker patch: expand unions into the operand pairs that can occur, try the left operand's `[Symbol.operatorPlus]` signatures in order, fall back to the right operand's if there are none or the match returns `Symbol.deferOperation`, and otherwise type the operator exactly as the stock checker types the builtin one. `typeof globalThis extends { __tsover__disabled: true }` turns it all off, so `tsover-runtime/disable` keeps working.
 
-```ts
-declare function __tsover_add<L, R>(
-  lhs: L,
-  rhs: R & NoInfer<__tsover.Check<L, R, '+'>>,
-): __tsover.Result<L, R, '+'>;
-```
-
-`Result` and `Check` are conditional types that follow the same steps as the checker patch: expand unions into operand pairs, try the left operand's `[Symbol.operatorPlus]` signatures in order, fall back to the right operand's if there are none or the match returns `Symbol.deferOperation`, and otherwise behave like the builtin operator. `typeof globalThis extends { __tsover__disabled: true }` turns it all off, so `tsover-runtime/disable` keeps working.
-
-These declarations are appended to `lib.es5.d.ts`. The native compiler looks for its lib files next to its own executable, so tsover keeps a private directory with a hard link to the stock executable and patched lib files (`src/upstream.rs`), built on first use. This is what makes the declarations part of every program, including in the language server, with no `"lib": ["tsover"]` in the tsconfig. An existing `"tsover"` entry is tolerated.
+The declarations are appended to `lib.es5.d.ts`. The native compiler looks for its lib files next to its own executable, so tsover keeps a private directory with a link to the stock executable and the patched lib (`src/upstream.rs`), built on first use in the user's cache directory. That makes the declarations part of every program with no `"lib": ["tsover"]` in the tsconfig; an existing entry is tolerated.
 
 ### 3. Speaking the compiler's protocols
 
-**`tsc`** (`src/cli.rs`) drives `tsc --api`, the JSON-RPC interface TypeScript 7 exposes. Its snapshots accept a virtual file system layer, which is the feature this design leans on:
+**`tsc`** (`src/cli.rs`, `src/build.rs`, `src/report.rs`). tsover first decides whether a program needs it at all: it does if one of its files is a `tsover-runtime` declaration or a source with a scope, or the config has the legacy lib entry. A program that does not is handed to the real stock compiler, untouched, so plain projects get stock's output, build info and speed. One that does is compiled through `tsc --api`, the interface TypeScript 7 exposes, whose snapshots accept a virtual file system layer:
 
-1. Create a snapshot of the program as it is on disk, and ask which files it contains.
-2. Create a second snapshot with a layer that holds the rewritten text of every file that has an operator scope. Diagnostics and `.d.ts` files come from this one.
-3. Emit JavaScript from the first snapshot, so the output is byte for byte what stock `tsc` produces, like with the fork. With `--rewriteOperators` it comes from a third snapshot in which only `'use tsover'` scopes are rewritten, and the output runs without a bundler plugin.
+1. A snapshot of the program as it is on disk says which files it has.
+2. A second snapshot, with a layer that holds the rewritten text of every file with a scope, gives diagnostics and declarations.
+3. JavaScript comes from the first snapshot, so it is byte for byte what stock `tsc` writes. With `--rewriteOperators` it comes from the runtime rewrite, bound to `tsover-runtime`, and runs without a bundler plugin; operators the checker resolved to the builtin one on primitives stay native.
 
-Nothing is written to a temp directory and the compiler is never told that it is looking at different text.
+`-b` uses the API's build orchestrator with the same layers, and writes build info marked as tsover's so a later stock or tsover run knows whose outputs it is looking at. Watchers of plain programs run the stock watcher under supervision and take over when a scope appears. Nothing is written to a temp directory in the project, tsover never deletes a file in the user's tree, and the compiler is never told that it is looking at different text.
 
-**The language server** (`src/lsp.rs`) has no virtual file system, so the middleware is a proxy in front of `tsc --lsp --stdio`. It replaces document contents on `didOpen` and `didChange`, translates positions in every request and response, and remaps semantic tokens. Files with an operator scope that are not open in the editor are opened on the server by the proxy itself ("shadow documents"), because otherwise the server would read them from disk and infer the wrong types for everything they export.
+**The language server** (`src/lsp.rs`) has no virtual file system, so the middleware is a proxy in front of `tsc --lsp --stdio`. It sends rewritten documents, translates positions in every request and answer, turns edits the server makes to rewritten text back into operators or refuses them, and hides the helpers. Files with a scope that are not open in the editor are opened on the server by the proxy ("shadow documents"), because otherwise the server would read them from disk and infer the wrong types for what they export.
 
-**Diagnostics** (`src/diagnostics.rs`) are the last step. A bad operand pair comes back from the compiler as `Argument of type 'Vec3f' is not assignable to parameter of type 'Vec3f & NoInfer<OperatorNotApplicable<"+", Vec2f, Vec3f>>'`. The middleware recognises the marker type and reports what the fork would have:
+**The API** (`src/api_server/`) is a middleware in front of `tsc --api` for programmatic clients, on both transports. A client gets the tree, text, positions, symbols and types of the file as written; nodes and names of the rewrite never show.
+
+**Diagnostics** (`src/diagnostics.rs`) are the last step. A bad operand pair comes back from the compiler as a complaint about a `Report<…>` type; the middleware reports what the fork would have:
 
 ```
 errors.ts(5,10): error TS2365: Operator '+' cannot be applied to types 'Vec2f' and 'Vec3f'.
 ```
 
-Hovering a rewritten operator shows the overload that was picked, `(operator) +<Vec2f, Vec2f>: Vec2f`.
+### 4. Bundlers
+
+`tsover transform --stdio` serves the runtime rewrite to bundler plugins (`plugin/`, built on unplugin: Vite, Rollup, Rolldown, webpack, Rspack, esbuild). The rewrite is syntactic, so it runs per file with no program, which fits esbuild-style pipelines and `isolatedModules`. A rewritten file binds the helpers it calls itself (`src/bind.rs`): an `import` in a module, a `require` in CommonJS, chosen from the file's own syntax after type stripping, then the bundler's hint, then the nearest `package.json`. The binding goes on an existing line, so no line moves. Vue components are rewritten under plugin-vue and vue-loader, Svelte components under vite-plugin-svelte. `npm/tsover/README.md` has the details.
 
 ### A dead end worth knowing about
 
@@ -111,33 +138,53 @@ TypeScript 7.1 also ships _content mappers_: a tsconfig entry names an external 
 
 ## Parity with the fork
 
-Tests ported from `packages/tsover/tests` live in `tests/fixtures` and run against the real compiler in `tests/e2e.rs`.
+The tests run against the real compiler, language server and API on Linux, macOS and Windows (`.github/workflows/native.yml`), and against the fork's own compiler where `TSOVER_FORK_TSC` points at it (`tests/parity.rs`).
 
-| Behaviour                                                                | Status                                                    |
-| ------------------------------------------------------------------------ | --------------------------------------------------------- |
-| `+ - * / ** %` and their compound assignments                            | ✅                                                        |
-| `'use tsover'` and `'use gpu'` scopes, file level and function level     | ✅                                                        |
-| Left operand first, then right, `Symbol.deferOperation`                  | ✅                                                        |
-| Union operands, narrowing, union-constrained type parameters             | ✅                                                        |
-| Branded numerics (`F32Class & number`)                                   | ✅                                                        |
-| Builtin semantics for operands without overloads                         | ✅                                                        |
-| Operator errors at the operator expression (`TS2365`)                    | ✅                                                        |
-| `tsover-runtime/disable`, with its warning                               | ✅                                                        |
-| Declarations (`.d.ts`) typed through overloads                           | ✅                                                        |
-| Editor: diagnostics, hover, definitions, references, rename, completions | ✅                                                        |
-| Warning for overloadable operands outside a scope                        | ⚠️ only when the compiler reports an operator error there |
-| Type parameters with a non-union constraint (`T extends Vec2f`)          | ⚠️ usable as `Vec2f`, displayed as a deferred type        |
-| `tsc --build`, `tsc --watch`                                             | ❌ not yet                                                |
+| Behaviour                                                                                                           | Status                                                                 |
+| ------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `+ - * / ** %` and their compound assignments                                                                       | ✅                                                                     |
+| `'use tsover'` and `'use gpu'` scopes, file level and function level                                                | ✅                                                                     |
+| Left operand first, then right, `Symbol.deferOperation`                                                             | ✅                                                                     |
+| Union operands, narrowing, type parameters with union and non-union constraints                                     | ✅                                                                     |
+| Branded numerics (`F32Class & number`)                                                                              | ✅                                                                     |
+| Builtin semantics for operands without overloads, with stock's own diagnostics                                      | ✅                                                                     |
+| Operator errors at the operator (`TS2365`), every failing pair of a union reported                                  | ✅                                                                     |
+| `tsover-runtime/disable`, with its warning                                                                          | ✅                                                                     |
+| Warning for overloaded operands outside a scope (`TS95198`, `TS95199`)                                              | ✅ in `tsc`; in the editor behind `TSOVER_PROBE_OUTSIDE=1` (see below) |
+| Declarations (`.d.ts`) typed through overloads                                                                      | ✅                                                                     |
+| JavaScript files with `checkJs`                                                                                     | ✅                                                                     |
+| `tsc -p`, `tsc -b` with references, `--watch`, `--incremental`                                                      | ✅                                                                     |
+| Source maps with `--rewriteOperators`, columns included                                                             | ✅                                                                     |
+| Editor: diagnostics, hover, definitions, references, rename, completions, code actions, formatting, semantic tokens | ✅                                                                     |
+| Programmatic API                                                                                                    | ✅                                                                     |
 
-Known gaps, in more detail:
+On the fork's own test corpus, 667 of the compared diagnostics still differ, all in four known kinds: a compound-assignment error without its elaboration line (255), an enum member printed as the member where the fork prints the enum (208), union-constrained type parameters (180), and operand types that print identically (24).
 
-- **Type parameters with a non-union constraint.** The patch resolved `vec * 2` for `vec: T extends Vec2f` through the constraint. A conditional type cannot do that while `T` is unknown, so the result is a deferred type. It is assignable to `Vec2f`, but hovers show `__tsover.ResultOf<...>`, and an _inferred_ return type of an exported generic function would leak that name into a `.d.ts` file. The helper declarations could take an extra non-generic overload to cover the common cases.
-- **The out-of-scope warning** used to be precise because the checker knew whether an operand carries an overload. The middleware attaches it to operator errors the compiler reports on operators a directive would have changed. Asking the API for operand types would restore the original behaviour in `tsc`.
-- **`--build` and `--watch`** are rejected with a message. The API has a build orchestrator and snapshot updates, so both are reachable.
-- More than 12 overloads of one operator on one type are not seen. JavaScript files are not rewritten. A failing union reports its first failing pair.
-- A formatter only ever sees `__tsover_add(a , b)`, so formatting skips overloaded expressions instead of mangling them.
-- With `--rewriteOperators`, source map columns inside rewritten expressions are those of the rewritten text.
-- The `--api` protocol is new in TypeScript 7 and may still change between releases. Only macOS has been tested.
+## Where it differs
+
+- **Cost in the checker.** A scoped file of 2,000 lines of mixed operators checks in about 85 ms against 21 ms for the same file through stock, roughly 4×. About half of that is process and API overhead, the rest is two generic calls per operator. An operand typed by a type parameter costs about 440 type instantiations per operator. A chain of 1,000 operators checks in quadratic time in the compiler (85 ms against 3 ms).
+- **The out-of-scope warning in the editor is off by default.** A probe costs the server about 15 µs per probed operator whatever its types are. Operators whose operands cannot have an overload by their syntax are skipped, which keeps a file of plain numbers at its unprobed cost, but a 5,000-operator file whose operand types cannot be told from syntax goes from about 20–90 ms per diagnostics pull to 75–320 ms. `TSOVER_PROBE_OUTSIDE=1` turns it on.
+- **Directives.** The compiler applies `@ts-expect-error` and `@ts-ignore` by the line in the rewritten text. With an operand that spans lines, or a compound assignment split over lines, a directive can miss a report it would cover in the original, or cover one it would not.
+- **Type-level limits.** More than 24 generic signatures of one operator in front of a concrete one are not followed. A write in the right operand does not change the overload chosen for the left one (`x + (x = y, 1)`). A boxed primitive that carries an overload is treated as its primitive, as in the fork. With a getter and setter of different types, `o['v'] += 1` is checked against the getter's type.
+- **The helpers are globals.** Their names (`__tsover_add` …, the `__tsover` namespace) are declared in every program, so a user who writes one by hand gets no "cannot find name" error, and editors do not offer to import the runtime's functions of the same names.
+- **Scripts.** With `--rewriteOperators`, a file that is a script (no `import` or `export`) stays a script and calls the helpers as globals: load `tsover-runtime` first (`node --import tsover-runtime`), or make the file a module.
+- **Refused by name for programs with scopes**: `--generateTrace`, `--traceResolution`, `--extendedDiagnostics`, a non-English `--locale`, `--pprofDir` while watching. The API cannot provide them. Plain programs get them from stock.
+- **Bundlers.** Astro frontmatter is warned about, not rewritten. Under vue-loader, source-map columns on a rewritten line are off. Importing `tsover-runtime` keeps all six helpers (about 1.9 KB minified), because the runtime installs its globals when it loads.
+
+## Speed
+
+Measured on an M-series Mac under load from parallel builds, median of 7 runs, so compare within a row.
+
+| Case                                                                          |      Stock |                tsover |
+| ----------------------------------------------------------------------------- | ---------: | --------------------: |
+| 300 plain files, `tsc -p`, cold / warm                                        | 42 / 23 ms |            49 / 30 ms |
+| 300 plain files, `tsc -b`, cold / warm                                        | 41 / 12 ms |            59 / 18 ms |
+| 300 files with scopes, `tsc -p`, cold / warm                                  | 40 / 22 ms |           115 / 51 ms |
+| 300 files with scopes, `tsc -b`, cold / warm                                  | 39 / 11 ms |            91 / 27 ms |
+| 100 projects with scopes, `tsc -b`, cold / warm                               | 82 / 24 ms |           775 / 84 ms |
+| API, one request                                                              |   20–50 µs |             +14–52 µs |
+| Editor, 5,000 operators in a scope: diagnostics / hover / completion / rename |            | 28 / 0.1 / 43 / 44 ms |
+| Editor, rename in a 16,000-line file                                          |      47 ms |                134 ms |
 
 ## What this could mean for adoption
 
@@ -145,13 +192,11 @@ The user story this POC was built to preserve works as it does today: replace th
 
 ### Keep the swap, change what is behind it
 
-`"typescript": "npm:tsover@..."` can stay. A release would consist of the Rust binary per platform plus a pinned dependency on the stock `@typescript/typescript-<platform>-<arch>` packages, or a copy of the executable with the lib overlay prebuilt. Supporting a new TypeScript version becomes bumping a version and running the tests, not rebasing a patch against a moving checker and recompiling a Go toolchain for six targets.
-
-One detail matters for editors. VS Code's TypeScript extension finds the native executable from the `name` in the tsdk's `package.json`: for an unscoped name it looks in the `@typescript` scope, and it expects the binary to be called `tsc` only when the base name is `typescript`. A scoped name such as `@tsover/typescript`, with platform packages named `@tsover/typescript-<platform>-<arch>` that ship `lib/tsc`, is picked up by the stock extension with no custom extension at all. The install line stays one line: `"typescript": "npm:@tsover/typescript@^7.1"`.
+A release is the Rust binary per platform plus a pinned dependency on the stock `@typescript/typescript-<platform>-<arch>` packages. Supporting a new TypeScript version becomes bumping a version and running the tests, not rebasing a patch against a moving checker and recompiling a Go toolchain for six targets.
 
 ### Install tsover next to TypeScript instead of in place of it
 
-Because the compiler is untouched, tsover no longer has to _be_ the `typescript` package. This POC already works that way: it finds the stock compiler in `node_modules` and wraps it.
+Because the compiler is untouched, tsover no longer has to _be_ the `typescript` package. The `tsover` package finds the stock compiler in `node_modules` and wraps it:
 
 ```jsonc
 {
@@ -165,31 +210,15 @@ Because the compiler is untouched, tsover no longer has to _be_ the `typescript`
 }
 ```
 
-No alias, no `overrides` / `resolutions` block that differs per package manager, no peer dependency warnings from tools that insist on a real `typescript`, and the TypeScript version is the user's choice. The editor is pointed at tsover with one setting, or by a small extension that contributes the binary. Editors configured by command (Neovim, Helix, Zed) just run `tsover lsp`.
+No alias, no `overrides` / `resolutions` block that differs per package manager, no peer dependency warnings from tools that insist on a real `typescript`, and the TypeScript version is the user's choice. The editor is pointed at tsover with one setting, or by a small extension that contributes the binary. Editors configured by command (Neovim, Helix, Zed) run `tsover lsp`; `editors/neovim` has a config.
 
 ### A bundler plugin that does not need a type checker
 
-The current unplugin builds a TypeScript program with the patched checker to decide what to rewrite. The rewrite here is purely syntactic, so it can run per file, in parallel, with no program:
-
-```sh
-tsover transform src/math.ts
-```
-
-That fits esbuild, Rolldown, Bun, and SWC style pipelines, and `isolatedModules`. The same Rust code could be published as a native or WebAssembly plugin. The trade-off is that every overloadable operator inside a `'use tsover'` scope goes through `tsover-runtime`, including plain number arithmetic, where the typed plugin leaves primitives alone. A hybrid that asks the compiler API for operand types only when asked to optimise would give both.
-
-A rewritten file binds the helpers it calls itself (`src/bind.rs`), so they survive tree-shaking and nothing depends on globals:
-
-| The file                                                                                      | Gets                                                                                     |
-| --------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `.mts`, or `import`/`export` declarations, or no module syntax under Vite, Rollup or Rolldown | `import { __tsover_add } from "tsover-runtime";`                                         |
-| `.cts`, or `module.exports`, `exports.x`, `require(...)`, `export =`, `import x = require()`  | `const { __tsover_add } = require("tsover-runtime");`                                    |
-| No module syntax under webpack, Rspack or esbuild                                             | what webpack's module type says, else the nearest `package.json` `"type"`, else `import` |
-
-The binding goes after a byte order mark, a hashbang, header comments (`// @ts-nocheck`, `/** @jsx h */`, licences) and the directive prologue, in front of the first statement's own JSDoc or `#__PURE__` annotation, and on an existing line, so no line moves. A file that declares a helper's name itself is reported instead of rewritten.
+The current unplugin builds a TypeScript program with the patched checker to decide what to rewrite. The plugins here ask a long-lived `tsover transform --stdio` for a syntactic rewrite per file. The trade-off is that every operator inside a `'use tsover'` scope goes through `tsover-runtime`, including plain number arithmetic; `tsc --rewriteOperators`, which has the types, leaves primitives native.
 
 ### No bundler plugin at all
 
-`tsc --rewriteOperators` emits JavaScript that already calls `tsover-runtime`. Libraries can publish it, scripts and tests can run it, and nothing in the toolchain after `tsc` needs to know about tsover. `tests/e2e.rs` runs the emitted output under Node to prove the point.
+`tsc --rewriteOperators` emits JavaScript that already calls `tsover-runtime`. Libraries can publish it, scripts and tests can run it, and nothing in the toolchain after `tsc` needs to know about tsover.
 
 ### Typed fallbacks for people who cannot switch at all
 
@@ -197,4 +226,6 @@ The overload resolution is now ordinary TypeScript. If `tsover-runtime` exported
 
 ### Worth raising upstream
 
-Content mappers are the extension point TypeScript 7 offers for exactly this kind of tool, and they are one check away from being usable: the restriction on built-in extensions. If mappers were allowed for `.ts` behind an explicit opt-in, tsover would be a line in `tsconfig.json` that works with the stock CLI and the stock editor extension, and nothing would need swapping or proxying.
+- Content mappers are the extension point TypeScript 7 offers for this kind of tool, and they are one check away from being usable: the restriction on built-in extensions. If mappers were allowed for `.ts` behind an explicit opt-in, tsover would be a line in `tsconfig.json` that works with the stock CLI and the stock editor extension, and nothing would need swapping or proxying.
+- The API's build orchestrator cannot write build info or compile a root without its references, which is what keeps a scoped `tsc -p` on a project with references from being incremental.
+- A way to add declarations to every program without editing a lib file would remove the lib overlay.
