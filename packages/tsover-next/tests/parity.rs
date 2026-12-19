@@ -1479,3 +1479,39 @@ export function y(v:V){let x; x=v*2; return x.foo;}
         ],
     );
 }
+
+#[test]
+fn targets_written_in_loops_check_like_the_fork() {
+    // The value is assigned to a copy of the target in a function, where a
+    // variable assigned in the loop is no longer narrowed: an operator in
+    // the copy says nothing about its operands, and only whether the value
+    // fits counts.
+    forked_files(
+        "parity-loop-targets",
+        &declaring(""),
+        &[Recorded {
+            case: Case {
+                name: "loops",
+                source: "'use tsover';
+import 'tsover-runtime';
+interface V { next?:V; [Symbol.operatorPlus](a:V,b:number):{n:number} }
+export function update(xs:number[], idx:number[]){
+  let i: number|undefined;
+  while((i=idx.pop())!==undefined) xs[i+1]+=1;
+}
+export function wrong(xs:number[], idx:number[]){
+  let i: number|undefined;
+  while((i=idx.pop())!==undefined) xs[i+1]+='s';
+}
+export function walk(v?:V){
+  while(v){(v+1).n+=1; v=v.next;}
+}
+",
+            },
+            diagnostics: &[
+                "(10,36): error TS2322: Type 'string' is not assignable to type 'number'.",
+            ],
+            declarations: &["export declare function update(xs: number[], idx: number[]): void;"],
+        }],
+    );
+}
