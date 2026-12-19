@@ -29,9 +29,9 @@ use oxc_ast::ast::ImportOrExportKind;
 use oxc_ast::ast::{
     ArrowFunctionExpression, AwaitExpression, BindingIdentifier, Comment, CommentContent,
     ExportDefaultDeclarationKind, Expression, ForOfStatement, Function, IdentifierReference,
-    ImportDeclaration, ImportDeclarationSpecifier, ImportMeta, ModuleDeclaration, ModuleExportName,
-    Program, Statement, TSModuleReference, TryStatement, UnaryExpression, VariableDeclaration,
-    VariableDeclarationKind,
+    ImportDeclaration, ImportDeclarationSpecifier, ImportMeta, MemberExpression, ModuleDeclaration,
+    ModuleExportName, Program, Statement, TSModuleReference, TryStatement, UnaryExpression,
+    VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
@@ -660,6 +660,21 @@ impl<'a> Visit<'a> for Scan<'_> {
         }
     }
 
+    /// A member of `module` other than `exports`, named as it is written
+    /// (`module.hot`, `module['id']`), is no use of the CommonJS module
+    /// object: webpack and Vite give ES modules a `module.hot` too.
+    fn visit_member_expression(&mut self, it: &MemberExpression<'a>) {
+        if let Expression::Identifier(object) = it.object().get_inner_expression() {
+            let other_member = it
+                .static_property_name()
+                .is_some_and(|name| name != "exports");
+            if object.name == "module" && other_member && self.is_module_system(object) {
+                return;
+            }
+        }
+        walk::walk_member_expression(self, it);
+    }
+
     fn visit_unary_expression(&mut self, it: &UnaryExpression<'a>) {
         if it.operator == UnaryOperator::Typeof {
             // `typeof (require)` too, and `typeof (module as any)`.
@@ -1092,6 +1107,31 @@ mod tests {
         assert!(commonjs(tested[1]));
         assert!(commonjs(tested[2]));
         assert!(!commonjs(tested[3]));
+    }
+
+    /// `module.hot` is webpack's and Vite's hot module API, which ES
+    /// modules have too: reading it, or any member of `module` other than
+    /// `exports`, says nothing of CommonJS.
+    #[test]
+    fn other_members_of_module_say_nothing() {
+        let hot = [
+            "'use tsover'; if (typeof window !== 'undefined' && module.hot) module.hot.accept(); x = a + b;",
+            "'use tsover'; if (process.env.NODE_ENV !== 'production' && module['hot']) module['hot'].accept(); x = a + b;",
+            "'use tsover'; (module as any).hot?.dispose(() => {}); console.log(module.id, a + b);",
+        ];
+        for code in hot {
+            for assumed in [Some(ModuleKind::Esm), None] {
+                assert!(
+                    bound("/a.ts", code, assumed).unwrap().contains("import {"),
+                    "{assumed:?}: {code}"
+                );
+            }
+        }
+        // Next to a use of the exports object, it is CommonJS all the same.
+        let both = "'use tsover'; if (module.hot) module.hot.accept(); module.exports = a + b;";
+        assert!(bound("/a.ts", both, Some(ModuleKind::Esm))
+            .unwrap()
+            .contains("= require("));
     }
 
     #[test]

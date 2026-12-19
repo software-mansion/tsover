@@ -441,8 +441,9 @@ ${print}
     },
     expected,
   },
-  // A file that tests for CommonJS, however it spells the test, is not
-  // CommonJS: the module runs as an ES module, where there is no `require`.
+  // A file that tests for CommonJS, however it spells the test, or that
+  // reads `module.hot`, is not CommonJS: the module runs as an ES module,
+  // where there is no `require`.
   guard: {
     kinds: {
       esm: {
@@ -472,11 +473,18 @@ ${print}
         type: 'module',
         files: { 'main.ts': guarded("try {\n  require('node:path');\n} catch {}") },
       },
+      // webpack's and Vite's hot module API, which ES modules have too.
+      hot: {
+        type: 'module',
+        files: {
+          'main.ts': guarded("if (typeof window !== 'undefined' && module.hot) module.hot.accept();"),
+        },
+      },
     },
     builds: {
-      vite: ['esm ssr', 'paren ssr', 'exports ssr', 'umd ssr', 'try ssr'],
-      rollup: ['esm', 'paren', 'exports', 'umd', 'try'],
-      webpack: ['esm', 'paren', 'exports', 'umd', 'try'],
+      vite: ['esm ssr', 'paren ssr', 'exports ssr', 'umd ssr', 'try ssr', 'hot ssr'],
+      rollup: ['esm', 'paren', 'exports', 'umd', 'try', 'hot'],
+      webpack: ['esm', 'paren', 'exports', 'umd', 'try', 'hot'],
     },
     // As when it is installed from the registry rather than linked.
     vite: { ssr: { external: ['tsover-runtime'] } },
