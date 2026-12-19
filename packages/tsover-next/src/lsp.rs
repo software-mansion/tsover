@@ -223,6 +223,11 @@ impl Document {
             edits.push((from..to, new_text.to_string()));
             text.replace_range(from as usize..to as usize, new_text);
         }
+        // The same text again is the same state: what was reported on it,
+        // and the ids that say so, still hold.
+        if text == self.text {
+            return applied;
+        }
         let transformed = match transform::try_transform(&text, &self.file_name(), Mode::Check) {
             Outcome::Rewritten(output) => Some(output),
             Outcome::Unchanged => None,
@@ -5731,6 +5736,25 @@ mod tests {
         );
         let sent = from_client(&mut state, pull(4, Some(&result_id))).server;
         assert_eq!(previous_of(&sent), None);
+    }
+
+    #[test]
+    fn the_same_text_again_keeps_the_state_of_the_document() {
+        let uri = "file:///p/a.ts";
+        let mut state = state_with(uri, SOURCE);
+        let before = state.document(&document_key(uri)).unwrap().generation;
+        from_client(&mut state, change(uri, 2, json!([{ "text": SOURCE }])));
+        let document = state.document(&document_key(uri)).unwrap();
+        assert_eq!(document.generation, before);
+        assert_eq!(document.version, 2);
+        from_client(
+            &mut state,
+            change(uri, 3, json!([{ "text": format!("{SOURCE} ") }])),
+        );
+        assert_ne!(
+            state.document(&document_key(uri)).unwrap().generation,
+            before
+        );
     }
 
     #[test]
