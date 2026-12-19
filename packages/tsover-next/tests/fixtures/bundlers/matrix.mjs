@@ -138,6 +138,41 @@ ${awaits ? 'await Promise.resolve();\n' : ''}const sum = props.a + props.b;
 `;
 };
 
+/** A Svelte component in TypeScript or JavaScript, and what renders it. */
+function svelteFiles(lang) {
+  const type = (text) => (lang === 'ts' ? text : '');
+  return {
+    'main.ts': `import { render } from 'svelte/server';
+import Widget, { plain } from './Widget.svelte';
+import { Vec } from './vec';
+
+const { body } = render(Widget, { props: { a: new Vec(1, 2), b: new Vec(3, 4) } });
+const [x, y] = body.replace(/<[^>]*>/g, '').split(',').map(Number);
+const result = { plain: plain(7), overloaded: [x, y] };
+${print}
+`,
+    'vec.ts': `import 'tsover-runtime';
+${vec}
+export { Vec };
+`,
+    'Widget.svelte': `<script module${type(' lang="ts"')}>
+'use tsover';
+export function plain(seven${type(': number')}) {
+  return seven + 2;
+}
+</script>
+
+<script${type(' lang="ts"')}>
+'use tsover';
+let { a, b } = $props();
+const sum = $derived(a + b);
+</script>
+
+<p>{sum.x},{sum.y}</p>
+`,
+  };
+}
+
 const legacy = (loadRuntime) => `${loadRuntime}
 ${vec}
 const sum = __tsover_add(new Vec(1, 2), new Vec(3, 4));
@@ -460,6 +495,17 @@ ${print}
     },
     expected,
     warnings: ['at the start of `<script setup>` or of a function'],
+  },
+  // A Svelte component's scripts, which vite-plugin-svelte compiles into
+  // the component from its source: tsover rewrites them there.
+  svelte: {
+    kinds: {
+      ts: { type: 'module', files: svelteFiles('ts') },
+      js: { type: 'module', files: svelteFiles('js') },
+    },
+    builds: { vite: ['ts ssr', 'js ssr'] },
+    plugins: { vite: async () => [(await load('@sveltejs/vite-plugin-svelte')).svelte()] },
+    expected,
   },
 };
 

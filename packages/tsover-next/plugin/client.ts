@@ -50,6 +50,11 @@ export interface Request {
    * units, when `code` is a whole component. The rest is left as it is.
    */
   block?: [number, number];
+  /**
+   * Helpers the module the code ends up in imports already, as an earlier
+   * script of the same component does: the code gets no import of them.
+   */
+  bound?: string[];
   /** The module rewritten code imports the operator helpers from. */
   runtime: string;
   /**

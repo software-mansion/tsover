@@ -17,7 +17,8 @@ import {
   type SourceMap,
 } from './client.ts';
 import { compose } from './compose.ts';
-import { leadingDirective, sourceScripts, type VueCompiler, vueParser } from './vue.ts';
+import { type ScriptBlock, svelteScripts } from './svelte.ts';
+import { sourceScripts, type VueCompiler, type VueParse, vueParser } from './vue.ts';
 import type { LoaderOptions } from './loader.ts';
 import type {
   EsbuildPlugin,
@@ -134,7 +135,7 @@ interface Rewritten {
  * How a bundler loads a module, in the transform server's terms, and, for a
  * component, which part of it is a script in which language.
  */
-type Loading = Pick<Request, 'moduleKind' | 'typeOnlyEsm' | 'lang' | 'block'>;
+type Loading = Pick<Request, 'moduleKind' | 'typeOnlyEsm' | 'lang' | 'block' | 'bound'>;
 
 /** What every bundler's adapter shares. */
 interface Core {
@@ -336,13 +337,15 @@ function isComponent(id: string): boolean {
 
 /**
  * Rewrites the scripts of a component that its framework's plugin compiles
- * into the component's own module, where tsover, whose transform runs
- * first, would otherwise not see them: Vue's, in the component's source
- * (see ./vue.ts). Svelte's and Astro's it cannot, and says so.
+ * from the component's source into the component's own module, where tsover
+ * would otherwise not see them: Vue's (see ./vue.ts) and Svelte's (see
+ * ./svelte.ts), in the component's source, which tsover sees first. Each
+ * script is rewritten as a module of its own. Astro's frontmatter it does
+ * not, and says so.
  */
 function components(rewrite: Core['rewrite'], root: string) {
-  let parseVue: ReturnType<typeof vueParser> | null = null;
-  // Every block Vue compiles is an ES module.
+  let parseVue: VueParse | undefined | null = null;
+  // Every script these frameworks compile is an ES module.
   const loading: Loading = { moduleKind: 'esm' };
   return async (
     code: string,
@@ -356,40 +359,49 @@ function components(rewrite: Core['rewrite'], root: string) {
     const file = fileOf(id);
     const unseen = (reason: string) =>
       warn(`[tsover] ${id}: its 'use tsover' scope is not rewritten: ${reason}`);
-    if (!file.endsWith('.vue')) {
-      const reason = unseenScope(code, file);
-      if (reason) {
-        unseen(reason);
+    let blocks: ScriptBlock[];
+    if (file.endsWith('.vue')) {
+      parseVue ??= vueParser(root);
+      if (!parseVue) {
+        unseen('vue/compiler-sfc, which reads Vue components, is not installed.');
+        return null;
       }
+      blocks = sourceScripts(parseVue(code, { filename: file }).descriptor, compiler);
+    } else if (file.endsWith('.svelte')) {
+      blocks = svelteScripts(code);
+    } else {
+      const frontmatter = /^\s*---([\s\S]*?)---/.exec(code)?.[1] ?? '';
+      if (frontmatter.includes('use tsover')) {
+        unseen(
+          'Astro compiles the frontmatter into the component. Move the code into a module of its own.',
+        );
+      }
+      // Astro's `<script>` tags become modules of their own.
       return null;
     }
-    parseVue ??= vueParser(root);
-    if (!parseVue) {
-      unseen('vue/compiler-sfc, which reads Vue components, is not installed.');
-      return null;
-    }
-    const { descriptor } = parseVue(code, { filename: file });
     let current = code;
     let map: SourceMap | undefined;
     // Where the blocks after a rewritten one have moved to.
     let shift = 0;
-    for (const block of sourceScripts(descriptor, compiler)) {
-      const start = block.loc.start.offset + shift;
-      const end = block.loc.end.offset + shift;
+    for (const block of blocks) {
+      const start = block.start + shift;
+      const end = block.end + shift;
       let sent = current;
-      const directive = leadingDirective(block.content);
-      if (!block.setup && descriptor.scriptSetup && directive) {
-        // Vue puts `<script setup>` in the same module, behind it, so a
-        // directive here would take in what `<script setup>` says too; and
-        // where plugin-vue makes a module of the two, imports go in front
-        // of it and it is none. It is left out here as it is there.
+      if (block.misplaced) {
         warn(
           `[tsover] ${id}: 'use tsover' at the top of <script> is not a directive once Vue adds <script setup> to its module, so the operators it was meant for were not rewritten. Put it at the start of \`<script setup>\` or of a function instead.`,
         );
-        sent = blank(current, start + directive[0], start + directive[1]);
+        sent = blank(current, block.misplaced[0] + shift, block.misplaced[1] + shift);
       }
-      const lang = block.lang || 'js';
-      const result = await rewrite(sent, id, { ...loading, lang, block: [start, end] }, warn);
+      // An earlier script's imports are in the same module.
+      const bound = [...new Set(current.match(/\b__tsover_(?:add|sub|mul|div|pow|mod)\b/g))];
+      const request = {
+        ...loading,
+        lang: block.lang,
+        block: [start, end] as [number, number],
+        bound,
+      };
+      const result = await rewrite(sent, id, request, warn);
       if (result) {
         result.map.sourcesContent = [current];
         map = map ? (compose(result.map, map) as SourceMap) : result.map;
@@ -425,29 +437,6 @@ function vueLoaderComponents(component: ReturnType<typeof components>) {
 /** `text` with spaces from `start` to `end`. */
 function blank(text: string, start: number, end: number): string {
   return text.slice(0, start) + ' '.repeat(end - start) + text.slice(end);
-}
-
-/**
- * Why the code of a `'use tsover'` scope in a Svelte or Astro component
- * never reaches tsover as a script, if it does not: its framework's plugin
- * compiles it inside its own transform, which runs after tsover's, from
- * the component's source. Svelte compiles every script into the component,
- * and Astro its frontmatter (its `<script>` tags become modules of their
- * own).
- */
-function unseenScope(code: string, file: string): string | undefined {
-  if (file.endsWith('.astro')) {
-    const frontmatter = /^\s*---([\s\S]*?)---/.exec(code)?.[1] ?? '';
-    return frontmatter.includes('use tsover')
-      ? 'Astro compiles the frontmatter into the component. Move the code into a module of its own.'
-      : undefined;
-  }
-  const unseen = [...code.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)].some(
-    ([, attributes = '', body = '']) => body.includes('use tsover') && !/\bsrc=/.test(attributes),
-  );
-  return unseen
-    ? 'Svelte compiles its scripts into the component. Move the code into a module of its own.'
-    : undefined;
 }
 
 /**

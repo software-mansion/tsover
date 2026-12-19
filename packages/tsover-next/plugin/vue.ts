@@ -8,9 +8,10 @@
 
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
+import type { ScriptBlock } from './svelte.ts';
 
 /** A script block, as vue/compiler-sfc parses it. */
-export interface VueBlock {
+interface VueBlock {
   content: string;
   lang?: string;
   src?: string;
@@ -18,12 +19,15 @@ export interface VueBlock {
   loc: { start: { offset: number }; end: { offset: number } };
 }
 
-interface VueDescriptor {
+export interface VueDescriptor {
   script: VueBlock | null;
   scriptSetup: VueBlock | null;
 }
 
-type VueParse = (source: string, options: { filename: string }) => { descriptor: VueDescriptor };
+export type VueParse = (
+  source: string,
+  options: { filename: string },
+) => { descriptor: VueDescriptor };
 
 /** vue/compiler-sfc's `parse`, from the project's own Vue, if it has one. */
 export function vueParser(root: string): VueParse | undefined {
@@ -51,7 +55,7 @@ export type VueCompiler = 'vite build' | 'vite serve' | 'vue-loader';
  * (`Widget.vue?vue&type=script&setup=true&lang.ts`), which tsover rewrites
  * like any other: then there are none here.
  */
-export function sourceScripts(descriptor: VueDescriptor, compiler: VueCompiler): VueBlock[] {
+export function sourceScripts(descriptor: VueDescriptor, compiler: VueCompiler): ScriptBlock[] {
   const { script, scriptSetup } = descriptor;
   if (script?.src || scriptSetup?.src) {
     return [];
@@ -69,16 +73,28 @@ export function sourceScripts(descriptor: VueDescriptor, compiler: VueCompiler):
     (block): block is VueBlock => block !== null && block.content.includes('use tsover'),
   );
   const [first, second] = blocks;
-  return first && second && second.loc.start.offset < first.loc.start.offset
-    ? [second, first]
-    : blocks;
+  const ordered =
+    first && second && second.loc.start.offset < first.loc.start.offset ? [second, first] : blocks;
+  return ordered.map((block) => {
+    const start = block.loc.start.offset;
+    const directive = leadingDirective(block.content);
+    // Vue puts `<script setup>` in the same module, behind `<script>`, so a
+    // directive at the top of `<script>` would take in what `<script
+    // setup>` says too; and where plugin-vue makes a module of the two,
+    // imports go in front of it and it is none. It is left out here too.
+    const misplaced =
+      !block.setup && scriptSetup && directive
+        ? ([start + directive[0], start + directive[1]] as [number, number])
+        : undefined;
+    return { start, end: block.loc.end.offset, lang: block.lang || 'js', misplaced };
+  });
 }
 
 /**
  * Where a `'use tsover'` directive at the top of a block is, relative to
  * the block, if there is one.
  */
-export function leadingDirective(content: string): [number, number] | undefined {
+function leadingDirective(content: string): [number, number] | undefined {
   const found = /^((?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*)(['"])use tsover\2;?/.exec(content);
   return found ? [found[1]!.length, found[0].length] : undefined;
 }

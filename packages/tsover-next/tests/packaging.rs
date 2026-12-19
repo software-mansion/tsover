@@ -877,9 +877,9 @@ fn link_dev_dependencies(dir: &Path, dependencies: &[&str]) {
 
 /// Vue script blocks that plugin-vue compiles into the component, as the
 /// dev server does with TypeScript and every build with JavaScript, are
-/// rewritten in the component's source; a `'use tsover'` scope in a Svelte
-/// script or in Astro's frontmatter, which tsover never sees, gets a
-/// warning instead of being left alone silently.
+/// rewritten in the component's source, and so are Svelte scripts; a
+/// `'use tsover'` scope in Astro's frontmatter, which tsover never sees,
+/// gets a warning instead of being left alone silently.
 #[test]
 fn vite_rewrites_component_scripts_or_warns_of_them() {
     let dir = project("packaging-components");
@@ -995,13 +995,12 @@ process.exit(0);
             "{name}: {warning}"
         );
     };
-    warning("svelte", "Svelte compiles");
     warning("astro", "frontmatter");
     // A build makes a module of the TypeScript block, rewritten as that.
     for quiet in ["astroScript", "vueBuild", "none"] {
         assert_eq!(report[quiet], serde_json::json!([]), "{quiet}");
     }
-    for rewritten in ["vueServe", "vueWithoutLang"] {
+    for rewritten in ["svelte", "vueServe", "vueWithoutLang"] {
         assert_eq!(report[rewritten], "rewritten", "{rewritten}: {report}");
     }
     assert_eq!(report["excluded"], "excluded");
@@ -1045,6 +1044,8 @@ fn bundled_output_runs_under_every_bundler() {
             "@vitejs/plugin-vue",
             "vue",
             "vue-loader",
+            "svelte",
+            "@sveltejs/vite-plugin-svelte",
         ],
     );
     let script =
@@ -1165,6 +1166,8 @@ fn bundled_output_runs_under_every_bundler() {
             "vue: rspack ts",
             "vue: rspack ts-await",
             "vue: rspack js",
+            "svelte: vite ts ssr",
+            "svelte: vite js ssr",
         ]
     );
 }
