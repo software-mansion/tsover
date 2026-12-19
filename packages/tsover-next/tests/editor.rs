@@ -1816,6 +1816,24 @@ fn members_of_a_compound_target_are_completed() {
 }
 
 #[test]
+fn names_inside_nested_operators_are_renamed() {
+    let probing = [("TSOVER_PROBE_OUTSIDE", std::ffi::OsStr::new("1"))];
+    for (text, environment) in [
+        ("'use tsover';\nlet a = 1, b = 2, arr = [1];\narr[a + b] += b;\n", &[][..]),
+        ("'use tsover';\nlet a = 1, b = 2, arr = [[1]];\narr[a * b][b - a] -= a + b;\n", &[][..]),
+        ("function f(n: number) { return n; }\nlet a = 1, b = 2;\na + f(a + b);\n", &probing[..]),
+    ] {
+        let mut pair = Pair::open_in(&fixture("editor"), "unsaved-nested.ts", text, json!({}), environment);
+        for (line, character) in name_starts(text) {
+            let mut rename = pair.at(line, character);
+            rename["newName"] = json!("total");
+            let renamed = pair.same("textDocument/rename", rename);
+            assert!(!renamed.is_null(), "{text} at {line}:{character}");
+        }
+    }
+}
+
+#[test]
 fn a_target_in_parentheses_is_reported_whole() {
     for target in ["(arr[i++] as number)", "(o.x)", "((o).x)", "( o.x )", "o.x"] {
         let text =
