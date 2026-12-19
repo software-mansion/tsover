@@ -876,3 +876,70 @@ fn every_kind_of_compound_target_runs_like_stock() {
     assert!(expected.starts_with("{\"log\""), "{expected}");
     assert_eq!(outcome(&ours), expected, "{javascript}");
 }
+
+/// JavaScript checked with `checkJs`: the rewrite annotates it with JSDoc,
+/// and adds no line. The fork's diagnostics are recorded; its declarations
+/// for JavaScript are laid out by an older emitter, so only their types are.
+#[test]
+fn javascript_checks_like_the_fork() {
+    let types = "import 'tsover-runtime';\nexport interface V { [Symbol.operatorPlus](a: V, b: V | number): V; [Symbol.operatorStar](a: V, b: number): V }\nexport declare const v: V;\n";
+    let source = "'use tsover';\nimport { v } from './v';\n\nexport const a = v + v;\n\
+                  /** @param {number} n */\nexport function f(n) { return v * n; }\n\
+                  /** @param {number | undefined} n */\nexport function g(n) { return v + n; }\n\
+                  /** @param {string} s */\nexport function h(s) { return v * s; }\n\
+                  export function k() { let x = v; x += 1; x *= 's'; return x; }\n\
+                  /** @template {import('./v').V} T @param {T} t */\nexport function m(t) { return t * 2; }\n\
+                  /** @param {number} n */\nexport function p(n) { return n * 2 + (n ?? 1); }\n";
+    let options = options_with(
+        r#", "allowJs": true, "checkJs": true, "declaration": true, "emitDeclarationOnly": true"#,
+    );
+    let files = [
+        ("v.ts", types),
+        ("x.js", source),
+        ("tsconfig.json", options.as_str()),
+    ];
+    let expected = [
+        "x.js(8,35): error TS18048: 'n' is possibly 'undefined'.",
+        "x.js(10,31): error TS2362: The left-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
+        "x.js(10,35): error TS2363: The right-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
+        "x.js(11,42): error TS2362: The left-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
+        "x.js(11,47): error TS2363: The right-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
+    ];
+    let ours = project("ours/parity-javascript", &files);
+    let output = tsover(&["-p", ".", "--pretty", "false"], &ours);
+    assert_eq!(output.stdout.lines().collect::<Vec<_>>(), expected);
+    let declarations = fs::read_to_string(ours.join("out/x.d.ts")).unwrap();
+    for line in [
+        "export declare const a: import(\"./v\").V;",
+        "export declare function f(n: number): import(\"./v\").V;",
+        "export declare function g(n: number | undefined): any;",
+        "export declare function h(s: string): number;",
+        "export declare function k(): import(\"./v\").V;",
+        "export declare function m<T extends import('./v').V>(t: T): import(\"./v\").V;",
+        "export declare function p(n: number): number;",
+    ] {
+        assert!(declarations.contains(line), "{line}\n{declarations}");
+    }
+
+    if let Some(fork) = std::env::var_os("TSOVER_FORK_TSC") {
+        let directory = scratch("fork/parity-javascript");
+        write_files(&directory, &files);
+        let run = run(
+            Path::new("node"),
+            &[
+                PathBuf::from(fork).to_str().unwrap(),
+                "-p",
+                ".",
+                "--pretty",
+                "false",
+            ],
+            &directory,
+        );
+        let fork: Vec<&str> = run
+            .stdout
+            .lines()
+            .filter(|line| !line.starts_with("[tsover-debug]"))
+            .collect();
+        assert_eq!(fork, expected);
+    }
+}

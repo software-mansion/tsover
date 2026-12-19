@@ -14,8 +14,8 @@ use oxc_ast::ast::{
     AwaitExpression, BinaryExpression, BindingPattern, CallExpression, ChainElement, Directive,
     Expression, ExpressionStatement, ForStatement, ForStatementInit, Function, IdentifierReference,
     LogicalExpression, MemberExpression, Program, SequenceExpression, TSEnumDeclaration,
-    TSEnumMemberName, TSSatisfiesExpression, TSType, UpdateExpression, VariableDeclaration,
-    VariableDeclarationKind, YieldExpression,
+    TSEnumMember, TSEnumMemberName, TSSatisfiesExpression, TSType, UpdateExpression,
+    VariableDeclaration, VariableDeclarationKind, VariableDeclarator, YieldExpression,
 };
 use oxc_ast::AstKind;
 use oxc_ast_visit::{walk, Visit};
@@ -187,14 +187,24 @@ pub fn may_contain_scope(source: &str) -> bool {
     source.contains("use tsover") || source.contains("use gpu")
 }
 
-/// File kinds the rewrite applies to. Declaration files have no expressions,
-/// and JavaScript files cannot carry the erasable annotations check mode adds.
+/// File kinds the rewrite applies to: all but declaration files, which have
+/// no expressions. In JavaScript, check mode writes its annotations as JSDoc.
 pub fn is_supported_file(file_name: &str) -> bool {
     let lower = file_name.to_ascii_lowercase();
     if lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts") {
         return false;
     }
     [".ts", ".tsx", ".mts", ".cts"]
+        .iter()
+        .chain(JAVASCRIPT)
+        .any(|extension| lower.ends_with(extension))
+}
+
+const JAVASCRIPT: &[&str] = &[".js", ".jsx", ".mjs", ".cjs"];
+
+fn is_javascript(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    JAVASCRIPT
         .iter()
         .any(|extension| lower.ends_with(extension))
 }
@@ -295,6 +305,10 @@ fn collect(source: &str, file_name: &str, mode: Option<Mode>) -> Option<Collecte
             .as_ref()
             .is_some_and(|scoping| scoping.symbol_names().any(|declared| declared == name))
     };
+    let enum_constants = scoping
+        .as_ref()
+        .map(|scoping| EnumConstants::of(&parsed.program, scoping))
+        .unwrap_or_default();
     let mut collector = Collector {
         source,
         mode,
@@ -305,6 +319,7 @@ fn collect(source: &str, file_name: &str, mode: Option<Mode>) -> Option<Collecte
         qualify: mode == Some(Mode::Check)
             && source.contains(SCAFFOLDING_PREFIX)
             && !declares("globalThis"),
+        javascript: is_javascript(file_name),
         sentinels: if !declares(SCAFFOLDING_PREFIX) {
             Sentinels::Namespace
         } else if !declares("globalThis") {
@@ -333,6 +348,7 @@ fn collect(source: &str, file_name: &str, mode: Option<Mode>) -> Option<Collecte
         syntactic: HashMap::new(),
         constants: HashSet::new(),
         constant_symbols: HashSet::new(),
+        enum_constants,
         enums: HashSet::new(),
         collected: Collected {
             edits: Vec::new(),
@@ -344,6 +360,76 @@ fn collect(source: &str, file_name: &str, mode: Option<Mode>) -> Option<Collecte
     Some(collector.collected)
 }
 
+/// The constants enum members refer to, directly or through the
+/// initializers of other constants.
+struct EnumConstants<'s> {
+    scoping: &'s Scoping,
+    in_enum: u32,
+    constant: Option<SymbolId>,
+    roots: Vec<SymbolId>,
+    uses: HashMap<SymbolId, Vec<SymbolId>>,
+}
+
+impl<'s> EnumConstants<'s> {
+    fn of(program: &Program<'_>, scoping: &'s Scoping) -> HashSet<SymbolId> {
+        let mut found = Self {
+            scoping,
+            in_enum: 0,
+            constant: None,
+            roots: Vec::new(),
+            uses: HashMap::new(),
+        };
+        found.visit_program(program);
+        let mut reached = HashSet::new();
+        let mut pending = found.roots;
+        while let Some(symbol) = pending.pop() {
+            if reached.insert(symbol) {
+                pending.extend(found.uses.get(&symbol).into_iter().flatten());
+            }
+        }
+        reached
+    }
+}
+
+impl<'a> Visit<'a> for EnumConstants<'_> {
+    fn visit_ts_enum_member(&mut self, member: &TSEnumMember<'a>) {
+        self.in_enum += 1;
+        walk::walk_ts_enum_member(self, member);
+        self.in_enum -= 1;
+    }
+
+    fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
+        let constant = match &declarator.id {
+            BindingPattern::BindingIdentifier(id) => id.symbol_id.get().filter(|symbol| {
+                self.scoping
+                    .symbol_flags(*symbol)
+                    .contains(SymbolFlags::ConstVariable)
+            }),
+            _ => None,
+        };
+        let inner = constant.or(self.constant);
+        let outer = std::mem::replace(&mut self.constant, inner);
+        walk::walk_variable_declarator(self, declarator);
+        self.constant = outer;
+    }
+
+    fn visit_identifier_reference(&mut self, identifier: &IdentifierReference<'a>) {
+        let Some(symbol) = identifier
+            .reference_id
+            .get()
+            .and_then(|reference| self.scoping.get_reference(reference).symbol_id())
+        else {
+            return;
+        };
+        if self.in_enum > 0 {
+            self.roots.push(symbol);
+        }
+        if let Some(constant) = self.constant {
+            self.uses.entry(constant).or_default().push(symbol);
+        }
+    }
+}
+
 struct Collector<'s> {
     source: &'s str,
     /// `None` collects operators outside scopes instead of rewriting.
@@ -352,6 +438,8 @@ struct Collector<'s> {
     qualify: bool,
     /// How the values in the `__tsover` namespace are referred to.
     sentinels: Sentinels,
+    /// Annotations are written as JSDoc.
+    javascript: bool,
     /// Where the comments are.
     comments: Vec<Span>,
     /// Some comment may be a `@ts-expect-error` or `@ts-ignore` directive.
@@ -374,6 +462,9 @@ struct Collector<'s> {
     /// not resolved, and their symbols where they are (check mode).
     constants: HashSet<&'s str>,
     constant_symbols: HashSet<SymbolId>,
+    /// Constants enum members refer to, directly or through other
+    /// constants (check mode).
+    enum_constants: HashSet<SymbolId>,
     /// Names of the enums declared so far, where names are not resolved.
     enums: HashSet<&'s str>,
     collected: Collected,
@@ -652,12 +743,36 @@ impl<'s> Collector<'s> {
         match self.sentinels {
             Sentinels::Namespace => format!("{SCAFFOLDING_PREFIX}.{name}"),
             Sentinels::Global => format!("globalThis.{SCAFFOLDING_PREFIX}.{name}"),
-            Sentinels::Asserted => match name {
-                "skip" => format!("(0 as any as {SCAFFOLDING_PREFIX}.Skip)"),
-                "nul" => "(0 as any as null)".to_string(),
-                "undef" => "(0 as any as undefined)".to_string(),
-                _ => "(0 as any)".to_string(),
-            },
+            Sentinels::Asserted => {
+                let target = match name {
+                    "skip" => format!("{SCAFFOLDING_PREFIX}.Skip"),
+                    "nul" => "null".to_string(),
+                    "undef" => "undefined".to_string(),
+                    _ => return self.cast("0", "any"),
+                };
+                self.cast(&self.cast("0", "any"), &target)
+            }
+        }
+    }
+
+    /// `(value as target)`, in JavaScript `/** @type {target} */ (value)`.
+    fn cast(&self, value: &str, target: &str) -> String {
+        if self.javascript {
+            format!("/** @type {{{target}}} */ ({value})")
+        } else if let Some(inner) = value.strip_prefix('(').and_then(|v| v.strip_suffix(')')) {
+            format!("({inner} as {target})")
+        } else {
+            format!("({value} as {target})")
+        }
+    }
+
+    /// The second view of an operand, `copy satisfies unknown`: in
+    /// JavaScript `/** @satisfies {unknown} */ (copy)`.
+    fn view(&self, copy: &str) -> String {
+        if self.javascript {
+            format!("/** @satisfies {{unknown}} */ ({copy})")
+        } else {
+            format!("{copy} {OPERAND_ANNOTATION}")
         }
     }
 
@@ -819,8 +934,7 @@ impl<'s> Collector<'s> {
                 let mut contents = TargetContents::default();
                 contents.visit_expression(inner);
                 let span = operand.span();
-                (!contents.writes)
-                    .then(|| format!("{} {OPERAND_ANNOTATION}", self.copy(span.start, span.end)))
+                (!contents.writes).then(|| self.view(&self.copy(span.start, span.end)))
             }
             _ => None,
         }
@@ -888,12 +1002,10 @@ impl<'s> Collector<'s> {
             token: token.clone(),
             right: right.start..right.end,
         };
-        // Only where names are resolved: a parameter may shadow a constant.
-        let constant =
-            |operand: &Expression<'_>| self.scoping.is_some() && self.is_constant(operand);
+        let literal = |_: &Expression<'_>| false;
         if self.constant_depth > 0
-            || is_literal_only(&expression.left, &constant)
-                && is_literal_only(&expression.right, &constant)
+            || is_literal_only(&expression.left, &literal)
+                && is_literal_only(&expression.right, &literal)
         {
             return;
         }
@@ -1180,7 +1292,7 @@ impl<'s> Collector<'s> {
         let mut contents = TargetContents::default();
         contents.visit_assignment_target(&expression.left);
         let twins = [
-            (!contents.writes).then(|| format!("{target} {OPERAND_ANNOTATION}")),
+            (!contents.writes).then(|| self.view(&target)),
             self.twin(&expression.right),
         ];
         let mode = if self.unused.contains(&key(expression.span)) {
@@ -1541,6 +1653,19 @@ impl<'a> Visit<'a> for Collector<'a> {
         walk::walk_variable_declaration(self, declaration);
     }
 
+    fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
+        // An enum member may count on a constant initialized with literals
+        // and other such constants: its initializer stays as it is.
+        let fixed = matches!(&declarator.id, BindingPattern::BindingIdentifier(id)
+                if id.symbol_id.get().is_some_and(|symbol| self.enum_constants.contains(&symbol)))
+            && declarator.init.as_ref().is_some_and(|init| {
+                is_literal_only(init, &|operand: &Expression<'_>| self.is_constant(operand))
+            });
+        self.constant_depth += u32::from(fixed);
+        walk::walk_variable_declarator(self, declarator);
+        self.constant_depth -= u32::from(fixed);
+    }
+
     fn visit_ts_enum_declaration(&mut self, declaration: &TSEnumDeclaration<'a>) {
         // A const enum's members must all be constant expressions. In a
         // regular enum, a member whose operands are all constants is one,
@@ -1769,12 +1894,7 @@ pub enum Outcome {
 ///
 /// Runtime mode adds no type annotations, so it rewrites JavaScript files too.
 pub fn try_transform(source: &str, file_name: &str, mode: Mode) -> Outcome {
-    let javascript = [".js", ".jsx", ".mjs", ".cjs"]
-        .iter()
-        .any(|extension| file_name.to_ascii_lowercase().ends_with(extension));
-    if !may_contain_scope(source)
-        || !(is_supported_file(file_name) || mode == Mode::Runtime && javascript)
-    {
+    if !may_contain_scope(source) || !is_supported_file(file_name) {
         return Outcome::Unchanged;
     }
     match collect(source, file_name, Some(mode)) {
@@ -2734,11 +2854,25 @@ mod tests {
     }
 
     #[test]
-    fn skips_declaration_and_javascript_files() {
+    fn skips_declaration_files() {
         let source = "'use tsover';\nconst c = a + b;";
         assert!(transform(source, "file.d.ts", Mode::Check).is_none());
-        assert!(transform(source, "file.js", Mode::Check).is_none());
+        assert!(transform(source, "file.js", Mode::Check).is_some());
         assert!(transform(source, "file.tsx", Mode::Check).is_some());
+    }
+
+    #[test]
+    fn annotates_javascript_with_jsdoc() {
+        let check = |source: &str| transform(source, "file.js", Mode::Check).unwrap().text;
+        assert_eq!(
+            check("'use tsover';\nconst c = a +\n  b;\nx -= null;"),
+            "'use tsover';\nconst c = __tsover_add(a ,\n  b , /** @satisfies {unknown} */ (a) , /** @satisfies {unknown} */ (b)).__tsover_add();\n\
+             __tsover_sub((x += __tsover.any, x) , null , /** @satisfies {unknown} */ (x) , __tsover.nul).__tsover_sub(1, (__tsover_w) => x = __tsover_w);"
+        );
+        assert_eq!(
+            check("'use tsover';\nconst __tsover = 1;\nfunction f(globalThis) { return a * null; }"),
+            "'use tsover';\nconst __tsover = 1;\nfunction f(globalThis) { return __tsover_mul(a , null , /** @satisfies {unknown} */ (a) , /** @type {null} */ (/** @type {any} */ (0))).__tsover_mul(); }"
+        );
     }
 
     #[test]
