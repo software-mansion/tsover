@@ -51,14 +51,84 @@ impl Segment {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SpanMap {
     segments: Vec<Segment>,
+    /// How much longer the virtual text is than the original one before
+    /// each segment, and after the last: lookups by virtual offset are a
+    /// binary search rather than a pass over every segment before.
+    deltas: Vec<i64>,
+    /// For each segment, the one up to it that replaces original text
+    /// furthest along: the only one before an original offset that can
+    /// contain it, replaced text never overlapping.
+    furthest: Vec<usize>,
 }
 
 impl SpanMap {
     pub fn new(segments: Vec<Segment>) -> Self {
-        debug_assert!(segments
-            .windows(2)
-            .all(|pair| pair[0].virtual_end() <= pair[1].virtual_start));
-        Self { segments }
+        debug_assert!(segments.windows(2).all(|pair| {
+            pair[0].virtual_end() <= pair[1].virtual_start
+                && pair[0].original_start <= pair[1].original_start
+        }));
+        let mut deltas = Vec::with_capacity(segments.len() + 1);
+        let mut furthest = Vec::with_capacity(segments.len());
+        let mut delta = 0;
+        deltas.push(delta);
+        for (index, segment) in segments.iter().enumerate() {
+            delta += i64::from(segment.virtual_len) - i64::from(segment.original_len);
+            deltas.push(delta);
+            let before = furthest.last().copied().filter(|&before: &usize| {
+                segments[before].original_end() >= segment.original_end()
+            });
+            furthest.push(before.unwrap_or(index));
+        }
+        Self {
+            segments,
+            deltas,
+            furthest,
+        }
+    }
+
+    /// Maps an original offset into the virtual text, past the segments
+    /// that start at it for which `passes` holds, up to the first that does
+    /// not. Inside replaced text, the replacement's start.
+    fn to_virtual_passing(&self, original: u32, passes: impl Fn(&Segment) -> bool) -> u32 {
+        let before = self
+            .segments
+            .partition_point(|segment| segment.original_start < original);
+        if let Some(&containing) = before
+            .checked_sub(1)
+            .and_then(|last| self.furthest.get(last))
+        {
+            let segment = &self.segments[containing];
+            if original < segment.original_end() {
+                return segment.virtual_start;
+            }
+        }
+        let passed = self.segments[before..]
+            .iter()
+            .take_while(|segment| segment.original_start == original && passes(segment))
+            .count();
+        (i64::from(original) + self.delta_before(before + passed)) as u32
+    }
+
+    /// How much longer the virtual text is than the original one before
+    /// the segment at `index`.
+    fn delta_before(&self, index: usize) -> i64 {
+        self.deltas.get(index).copied().unwrap_or(0)
+    }
+
+    /// The segment that starts last at or before a virtual offset: the only
+    /// one that can contain it, the segments being disjoint and in order.
+    fn last_starting_by(&self, virtual_offset: u32) -> Option<(usize, &Segment)> {
+        let index = self
+            .segments
+            .partition_point(|segment| segment.virtual_start <= virtual_offset)
+            .checked_sub(1)?;
+        Some((index, &self.segments[index]))
+    }
+
+    /// The first segment that ends after a virtual offset, by index.
+    fn first_ending_after(&self, virtual_offset: u32) -> usize {
+        self.segments
+            .partition_point(|segment| segment.virtual_end() <= virtual_offset)
     }
 
     /// Maps an original offset into the virtual text.
@@ -68,45 +138,15 @@ impl SpanMap {
     /// offset and leading insertions stay ahead of it, so the result always
     /// touches the same original characters the input did.
     pub fn to_virtual(&self, original: u32) -> u32 {
-        let mut delta: i64 = 0;
-        for segment in &self.segments {
-            if segment.original_start > original {
-                break;
-            }
-            if segment.original_start == original {
-                match segment.kind {
-                    // Stop in front of everything inserted here.
-                    EditKind::Suffix | EditKind::Replace => break,
-                    EditKind::Prefix => {}
-                }
-            } else if original < segment.original_end() {
-                // Inside replaced text: clamp to the start of the replacement.
-                return segment.virtual_start;
-            }
-            delta += i64::from(segment.virtual_len) - i64::from(segment.original_len);
-        }
-        (i64::from(original) + delta) as u32
+        // Stop in front of everything inserted here but what leads it.
+        self.to_virtual_passing(original, |segment| segment.kind == EditKind::Prefix)
     }
 
     /// Maps an original offset to where the token that starts there starts in
     /// the virtual text: past anything inserted at the offset, on either
     /// side. A replaced token is not passed.
     pub fn to_virtual_token(&self, original: u32) -> u32 {
-        let mut delta: i64 = 0;
-        for segment in &self.segments {
-            if segment.original_start > original {
-                break;
-            }
-            if segment.original_start == original {
-                if segment.original_len > 0 {
-                    break;
-                }
-            } else if original < segment.original_end() {
-                return segment.virtual_start;
-            }
-            delta += i64::from(segment.virtual_len) - i64::from(segment.original_len);
-        }
-        (i64::from(original) + delta) as u32
+        self.to_virtual_passing(original, |segment| segment.original_len == 0)
     }
 
     /// Maps an original offset that bounds a range into the virtual text. Text
@@ -114,38 +154,21 @@ impl SpanMap {
     /// that opens one starting here is not, so a range covering an operator
     /// expression covers the whole call it was rewritten into.
     pub fn to_virtual_boundary(&self, original: u32) -> u32 {
-        let mut delta: i64 = 0;
-        for segment in &self.segments {
-            if segment.original_start > original {
-                break;
-            }
-            if segment.original_start == original {
-                if segment.kind != EditKind::Suffix {
-                    break;
-                }
-            } else if original < segment.original_end() {
-                return segment.virtual_start;
-            }
-            delta += i64::from(segment.virtual_len) - i64::from(segment.original_len);
-        }
-        (i64::from(original) + delta) as u32
+        self.to_virtual_passing(original, |segment| segment.kind == EditKind::Suffix)
     }
 
     /// Maps a virtual offset back to the original text. Offsets that fall
     /// inside inserted text collapse onto the original offset it was inserted
     /// at.
     pub fn to_original(&self, virtual_offset: u32) -> u32 {
-        let mut delta: i64 = 0;
-        for segment in &self.segments {
-            if segment.virtual_start > virtual_offset {
-                break;
-            }
-            if virtual_offset < segment.virtual_end() {
+        let after = match self.last_starting_by(virtual_offset) {
+            Some((_, segment)) if virtual_offset < segment.virtual_end() => {
                 return segment.original_start;
             }
-            delta += i64::from(segment.virtual_len) - i64::from(segment.original_len);
-        }
-        (i64::from(virtual_offset) - delta) as u32
+            Some((index, _)) => index + 1,
+            None => 0,
+        };
+        (i64::from(virtual_offset) - self.delta_before(after)) as u32
     }
 
     /// A [`to_original`](Self::to_original) for offsets in increasing order,
@@ -209,12 +232,12 @@ impl SpanMap {
     }
 
     fn to_original_end(&self, virtual_end: u32) -> u32 {
-        let mut delta: i64 = 0;
-        for segment in &self.segments {
-            if segment.virtual_start >= virtual_end {
-                break;
-            }
-            if virtual_end <= segment.virtual_end() {
+        // The segments before end before the offset.
+        let index = self
+            .segments
+            .partition_point(|segment| segment.virtual_end() < virtual_end);
+        if let Some(segment) = self.segments.get(index) {
+            if segment.virtual_start < virtual_end {
                 // Ends inside (or exactly at the end of) this edit.
                 return if virtual_end == segment.virtual_end() {
                     segment.original_end()
@@ -222,35 +245,35 @@ impl SpanMap {
                     segment.original_start
                 };
             }
-            delta += i64::from(segment.virtual_len) - i64::from(segment.original_len);
         }
-        (i64::from(virtual_end) - delta) as u32
+        (i64::from(virtual_end) - self.delta_before(index)) as u32
     }
 
     /// Whether a virtual range lies entirely inside text that has no original
     /// counterpart. Results pointing there (a rename location in a duplicated
     /// operand, say) should be dropped rather than mapped.
     pub fn is_synthesized(&self, virtual_start: u32, virtual_end: u32) -> bool {
-        self.segments.iter().any(|segment| {
-            segment.original_len == 0
-                && segment.virtual_start <= virtual_start
-                && virtual_end <= segment.virtual_end()
-                && virtual_start < virtual_end
-        })
+        virtual_start < virtual_end
+            && self
+                .last_starting_by(virtual_start)
+                .is_some_and(|(_, segment)| {
+                    segment.original_len == 0 && virtual_end <= segment.virtual_end()
+                })
     }
 
     /// Whether a virtual range can be mapped without losing anything: it
     /// neither overlaps virtual text that stands in for something else nor
     /// starts or ends inside it. Touching an edit at its boundary is fine.
     pub fn is_clean(&self, virtual_start: u32, virtual_end: u32) -> bool {
-        self.segments.iter().all(|segment| {
-            let (start, end) = (segment.virtual_start, segment.virtual_end());
-            if virtual_start == virtual_end {
-                !(start < virtual_start && virtual_start < end)
-            } else {
-                end <= virtual_start || virtual_end <= start
-            }
-        })
+        // The one segment that could contain or overlap the range first.
+        let Some(segment) = self.segments.get(self.first_ending_after(virtual_start)) else {
+            return true;
+        };
+        if virtual_start == virtual_end {
+            segment.virtual_start >= virtual_start
+        } else {
+            virtual_end <= segment.virtual_start
+        }
     }
 
     /// Whether a virtual range touches an edit from outside: it ends where a
@@ -258,13 +281,21 @@ impl SpanMap {
     /// there joins the rewritten expression as a whole, `f(a, b).x`, while in
     /// the original it would join an operand, `a + b.x`.
     pub fn touches_from_outside(&self, virtual_start: u32, virtual_end: u32) -> bool {
-        self.segments.iter().any(|segment| {
-            let outer_end = matches!(segment.kind, EditKind::Suffix | EditKind::Replace)
-                && virtual_start == segment.virtual_end();
-            let outer_start = matches!(segment.kind, EditKind::Prefix | EditKind::Replace)
-                && virtual_end == segment.virtual_start;
-            outer_end || outer_start
-        })
+        let ending = self
+            .segments
+            .partition_point(|segment| segment.virtual_end() < virtual_start);
+        let outer_end = self.segments[ending..]
+            .iter()
+            .take_while(|segment| segment.virtual_end() == virtual_start)
+            .any(|segment| matches!(segment.kind, EditKind::Suffix | EditKind::Replace));
+        let starting = self
+            .segments
+            .partition_point(|segment| segment.virtual_start < virtual_end);
+        let outer_start = self.segments[starting..]
+            .iter()
+            .take_while(|segment| segment.virtual_start == virtual_end)
+            .any(|segment| matches!(segment.kind, EditKind::Prefix | EditKind::Replace));
+        outer_end || outer_start
     }
 
     /// The virtual text each edit put in place, in order.
@@ -310,10 +341,12 @@ impl SpanMap {
     /// Whether a virtual offset lies strictly inside inserted text, as opposed
     /// to on one of its edges.
     pub fn is_inside_insertion(&self, virtual_offset: u32) -> bool {
-        self.segments.iter().any(|segment| {
-            segment.original_len == 0
-                && segment.virtual_start < virtual_offset
-                && virtual_offset < segment.virtual_end()
+        let index = self
+            .segments
+            .partition_point(|segment| segment.virtual_start < virtual_offset);
+        index.checked_sub(1).is_some_and(|index| {
+            let segment = &self.segments[index];
+            segment.original_len == 0 && virtual_offset < segment.virtual_end()
         })
     }
 
@@ -548,34 +581,44 @@ pub trait Inverter {
 }
 
 /// Where `ranges` of a text end up after `edits` (sorted, not overlapping):
-/// the parts no edit replaced, moved along.
+/// the parts no edit replaced, moved along. The ranges are in order too, so
+/// each edit is looked at for the ranges it cuts, and found by a binary
+/// search for the rest.
 fn carry_ranges(ranges: &[Range<u32>], edits: &[&TextEdit]) -> Vec<Range<u32>> {
+    // How much longer the text is before each edit, and after the last.
+    let mut deltas = Vec::with_capacity(edits.len() + 1);
+    let mut delta: i64 = 0;
+    deltas.push(delta);
+    for edit in edits {
+        delta += edit.text.len() as i64 - i64::from(edit.range.end - edit.range.start);
+        deltas.push(delta);
+    }
     // `before`: whether text inserted exactly at `offset` comes before it.
+    // The edits that apply to an offset come first.
     let shift = |offset: u32, before: bool| {
-        let mut delta: i64 = 0;
-        for edit in edits {
-            let empty = edit.range.start == edit.range.end;
-            let applies = if empty {
+        let applied = edits.partition_point(|edit| {
+            if edit.range.start == edit.range.end {
                 edit.range.start < offset || (before && edit.range.start == offset)
             } else {
                 edit.range.end <= offset
-            };
-            if applies {
-                delta += edit.text.len() as i64 - i64::from(edit.range.end - edit.range.start);
             }
-        }
-        (i64::from(offset) + delta) as u32
+        });
+        (i64::from(offset) + deltas[applied]) as u32
     };
     let mut carried = Vec::new();
     for range in ranges {
         let mut cursor = range.start;
         let mut pieces = Vec::new();
-        for edit in edits {
+        let first = edits.partition_point(|edit| edit.range.end <= range.start);
+        for edit in edits[first..]
+            .iter()
+            .take_while(|edit| edit.range.start < range.end)
+        {
             let (start, end) = (edit.range.start, edit.range.end);
             let cuts = if start == end {
-                range.start < start && start < range.end
+                range.start < start
             } else {
-                start < range.end && end > range.start
+                end > range.start
             };
             if cuts {
                 if start > cursor {
@@ -624,13 +667,27 @@ pub fn map_edits(
     inverter: &dyn Inverter,
 ) -> Option<Vec<MappedEdit>> {
     let edited = apply_edits(virtual_text, edits)?;
+    // The guarded ranges in order, and how far the ones up to each reach.
+    let mut guarded = guarded.to_vec();
+    guarded.sort_unstable_by_key(|range| range.start);
+    let reach: Vec<u32> = guarded
+        .iter()
+        .scan(0, |reach, range| {
+            *reach = range.end.max(*reach);
+            Some(*reach)
+        })
+        .collect();
+    let is_guarded = |start: u32, end: u32| {
+        let starting = guarded.partition_point(|range| range.start <= end);
+        starting
+            .checked_sub(1)
+            .is_some_and(|last| reach[last] >= start)
+    };
     let simple = edits.iter().all(|edit| {
         let (start, end) = (edit.range.start, edit.range.end);
         map.is_clean(start, end)
             && !map.touches_from_outside(start, end)
-            && !guarded
-                .iter()
-                .any(|range| start <= range.end && range.start <= end)
+            && !is_guarded(start, end)
             && inverter.scaffolding(&edit.text) == 0
     });
     if simple {

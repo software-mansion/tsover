@@ -4364,6 +4364,80 @@ mod tests {
     }
 
     #[test]
+    fn renames_and_references_in_a_large_file_are_mapped_quickly() {
+        // Each location was mapped through every edit before it, and every
+        // piece of scaffolding cut by every edit: 16,000 uses took seconds.
+        let (uri, count) = ("file:///p/a.ts", 32_000);
+        let source = format!(
+            "'use tsover';\nlet a = 1, b = 2;\n{}",
+            "a + b;\n".repeat(count)
+        );
+        let mut state = state_with(uri, &source);
+        let document = state.document(&document_key(uri)).unwrap();
+        let text = document.server_text().to_string();
+        let ranges: Vec<Value> = text
+            .match_indices('a')
+            .map(|(at, _)| at as u32)
+            .filter(|&at| {
+                let word = |c: char| c.is_alphanumeric() || c == '_';
+                !text[..at as usize].ends_with(word) && !text[at as usize + 1..].starts_with(word)
+            })
+            .map(|at| {
+                range_json(
+                    document.server_position(at),
+                    document.server_position(at + 1),
+                )
+            })
+            .collect();
+        let started = Instant::now();
+        let id = ask(
+            &mut state,
+            request(
+                json!(1),
+                "textDocument/references",
+                json!({ "textDocument": { "uri": uri }, "position": position_json(at(1, 4)), "context": { "includeDeclaration": true } }),
+            ),
+        );
+        let locations: Vec<Value> = ranges
+            .iter()
+            .map(|range| json!({ "uri": uri, "range": range }))
+            .collect();
+        let reply = from_server(
+            &mut state,
+            json!({ "jsonrpc": "2.0", "id": id, "result": locations }),
+        )
+        .client
+        .remove(0);
+        let references = started.elapsed();
+        assert_eq!(reply["result"].as_array().unwrap().len(), count + 1);
+
+        let started = Instant::now();
+        let id = ask(
+            &mut state,
+            request(
+                json!(2),
+                "textDocument/rename",
+                json!({ "textDocument": { "uri": uri }, "position": position_json(at(1, 4)), "newName": "c" }),
+            ),
+        );
+        let edits: Vec<Value> = ranges
+            .iter()
+            .map(|range| json!({ "range": range, "newText": "c" }))
+            .collect();
+        let reply = from_server(
+            &mut state,
+            json!({ "jsonrpc": "2.0", "id": id, "result": { "changes": { uri: edits } } }),
+        )
+        .client
+        .remove(0);
+        let rename = started.elapsed();
+        assert_eq!(apply_rename(&source, &reply), source.replace('a', "c"));
+        eprintln!("references {references:?}, rename {rename:?}");
+        assert!(references < Duration::from_secs(1), "{references:?}");
+        assert!(rename < Duration::from_secs(2), "{rename:?}");
+    }
+
+    #[test]
     fn semantic_tokens_of_a_large_file_are_mapped_in_linear_time() {
         // Mapped one token at a time from the start of the file, 32,000
         // operators took over ten seconds.

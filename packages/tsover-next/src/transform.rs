@@ -2450,8 +2450,8 @@ pub fn untransform(
     }
     let mut inverter = Untransformer {
         source: virtual_text,
-        fresh,
-        scaffold,
+        fresh: Ranges::new(fresh),
+        scaffold: scaffold.map(Ranges::new),
         fresh_calls,
         context: HashMap::new(),
         edits: Vec::new(),
@@ -2623,8 +2623,10 @@ impl HelperCall<'_, '_> {
 
 struct Untransformer<'s> {
     source: &'s str,
-    fresh: &'s [Range<u32>],
-    scaffold: Option<&'s [Range<u32>]>,
+    /// Text the edits wrote, and what is left of the text the rewrite
+    /// inserted (all of it, where nothing is known): [`Ranges`].
+    fresh: Ranges,
+    scaffold: Option<Ranges>,
     /// Requirements of parents, by the span of the child.
     context: HashMap<(u32, u32), Slot>,
     edits: Vec<UntransformEdit>,
@@ -2634,6 +2636,28 @@ struct Untransformer<'s> {
     fresh_calls: bool,
     /// A rewrite was found that cannot be turned back.
     failed: bool,
+}
+
+/// Disjoint ranges of a text, the empty ones left out, in order: whether a
+/// range touches one is a binary search.
+struct Ranges(Vec<Range<u32>>);
+
+impl Ranges {
+    fn new(ranges: &[Range<u32>]) -> Self {
+        let mut ranges: Vec<Range<u32>> = ranges
+            .iter()
+            .filter(|range| range.start < range.end)
+            .cloned()
+            .collect();
+        ranges.sort_unstable_by_key(|range| range.start);
+        Self(ranges)
+    }
+
+    /// Whether any of the ranges shares a character with `range`.
+    fn touch(&self, range: Range<u32>) -> bool {
+        let first = self.0.partition_point(|own| own.end <= range.start);
+        self.0.get(first).is_some_and(|own| own.start < range.end)
+    }
 }
 
 /// The helper a call invokes, if it is one: `__tsover_add(...)`, or
@@ -2735,19 +2759,15 @@ fn is_prefix_like(expression: &Expression<'_>) -> bool {
 
 impl Untransformer<'_> {
     fn is_fresh(&self, offset: u32) -> bool {
-        self.fresh
-            .iter()
-            .any(|range| range.start <= offset && offset < range.end)
+        self.fresh.touch(offset..offset + 1)
     }
 
     /// Whether text starting at `offset` was inserted by the rewrite, as far
     /// as is known.
     fn is_inserted(&self, offset: u32) -> bool {
-        self.scaffold.is_none_or(|scaffold| {
-            scaffold
-                .iter()
-                .any(|range| range.start <= offset && offset < range.end)
-        })
+        self.scaffold
+            .as_ref()
+            .is_none_or(|scaffold| scaffold.touch(offset..offset + 1))
     }
 
     /// Whether text starting at `offset` is the rewrite's own, or came with
@@ -2885,9 +2905,7 @@ impl Untransformer<'_> {
     /// Whether any of the text in `span` came with a change, rather than
     /// from the rewrite.
     fn touches_fresh(&self, span: Span) -> bool {
-        self.fresh
-            .iter()
-            .any(|range| range.start < span.end && span.start < range.end)
+        self.fresh.touch(span.start..span.end)
     }
 
     /// How tightly an expression binds, as an operand on the given side.
