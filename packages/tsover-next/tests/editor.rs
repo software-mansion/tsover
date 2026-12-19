@@ -1863,6 +1863,33 @@ fn a_target_in_parentheses_is_reported_whole() {
 }
 
 #[test]
+fn directives_apply_by_the_lines_written() {
+    // The rewrite checks an assigned property on the right operand's line,
+    // so a directive there must not hide it, and one above the target must.
+    let texts = [
+        "let o = { x: 1 };\no.x +=\n// @ts-expect-error\n  \"bad\";\n",
+        "let o = { x: 1 };\no.x +=\n// @ts-ignore\n  \"bad\";\n",
+        "let o = { x: 1 };\n// @ts-expect-error\no.x +=\n  \"bad\";\n",
+        "let o = { x: 1 };\n/* @ts-ignore */\n\n// note\no.x +=\n  \"bad\";\n",
+        "let o = { x: 1 };\n// @ts-expect-error\nconst n = o.x + o.x;\nlet u = 1;\n",
+        "let o = { x: 1 };\nlet a = o.x + o.x;\n// @ts-expect-error\nconst q: number = \"x\";\n// @ts-expect-error\nconst r: number = 1;\n",
+    ];
+    for text in texts {
+        let text = format!("'use tsover';\n{text}");
+        let mut pair = Pair::open(
+            &fixture("editor"),
+            "unsaved-directives.ts",
+            &text,
+            json!({}),
+        );
+        pair.same(
+            "textDocument/diagnostic",
+            json!({ "textDocument": text_document(&pair.path) }),
+        );
+    }
+}
+
+#[test]
 fn an_added_assertion_keeps_what_it_asserts() {
     // The quick fix for an export without a declared type asserts the
     // whole operator expression, a compound assignment included.

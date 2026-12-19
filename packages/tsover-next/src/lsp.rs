@@ -32,6 +32,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Map, Value};
 
 use crate::diagnostics::{self, FileContext, Severity};
+use crate::directives::Moved;
 use crate::mapping::{self, Encoding, Inverse, Inverter, LineIndex, Position, SpanMap, TextEdit};
 use crate::rpc;
 use crate::transform::{self, Mode, Outcome, Rewrite, Transformed};
@@ -96,6 +97,9 @@ struct Document {
     lines: LineIndex,
     transformed: Option<Transformed>,
     virtual_lines: Option<LineIndex>,
+    /// The directives next to rewrites, which are applied to what the
+    /// server reports by the lines the user wrote rather than by the server.
+    directives: Option<Moved>,
     /// Open in the editor, as opposed to opened by the proxy alone.
     client_open: bool,
     /// For documents only the proxy opened: the file's modification time when
@@ -167,6 +171,7 @@ impl Document {
             text,
             transformed: None,
             virtual_lines: None,
+            directives: None,
             client_open: true,
             disk_modified: None,
             encoding,
@@ -217,6 +222,10 @@ impl Document {
         self.virtual_lines = transformed
             .as_ref()
             .map(|output| LineIndex::with_encoding(&output.text, self.encoding));
+        let file_name = self.file_name();
+        self.directives = transformed
+            .as_ref()
+            .and_then(|output| Moved::find(&text, output, &file_name));
         self.transformed = transformed;
         self.lines = LineIndex::with_encoding(&text, self.encoding);
         self.text = text;
@@ -303,6 +312,9 @@ impl Document {
 
     /// The text the server is given for this document.
     fn server_text(&self) -> &str {
+        if let Some(moved) = &self.directives {
+            return &moved.server_text;
+        }
         match &self.transformed {
             Some(output) => &output.text,
             None => &self.text,
@@ -1517,9 +1529,12 @@ fn rewrite_diagnostics(items: &mut Vec<Value>, key: &str, view: &View) {
         false,
     );
     let mut result = Vec::with_capacity(items.len());
+    // Where each starts in the user's text, if a directive could hide it.
+    let mut starts = Vec::with_capacity(items.len());
     for mut diagnostic in std::mem::take(items) {
         let Some((start, end)) = diagnostic.get("range").and_then(as_range) else {
             result.push(diagnostic);
+            starts.push(None);
             continue;
         };
         let range = document.server_offset(start)..document.server_offset(end);
@@ -1537,6 +1552,7 @@ fn rewrite_diagnostics(items: &mut Vec<Value>, key: &str, view: &View) {
             if let Some(related) = diagnostic.get_mut("relatedInformation") {
                 map_to_client(related, Some(key), view);
             }
+            starts.push(directives_hide(&diagnostic).then_some(kept.start));
             result.push(diagnostic);
         }
         for synthetic in outcome.added {
@@ -1550,10 +1566,75 @@ fn rewrite_diagnostics(items: &mut Vec<Value>, key: &str, view: &View) {
                 (Severity::Error, Some(source)) => source.clone(),
                 _ => json!("tsover"),
             };
+            starts.push(directives_hide(&added).then_some(synthetic.range.start));
             result.push(added);
         }
     }
+    if let Some(moved) = &document.directives {
+        apply_directives(&mut result, &starts, moved, document);
+    }
     *items = result;
+}
+
+/// Whether the compiler would let a directive hide a diagnostic: what it
+/// checks and binds, but no suggestion, nothing declaration emit reports, and
+/// nothing tsover adds.
+fn directives_hide(diagnostic: &Value) -> bool {
+    let code = diagnostic_code(diagnostic);
+    let declaration_emit =
+        (4000..4100).contains(&code) || (9005..9040).contains(&code) || matches!(code, 2742 | 2883);
+    matches!(
+        diagnostic.get("severity").and_then(Value::as_i64),
+        Some(1 | 2)
+    ) && diagnostic.get("source").and_then(Value::as_str) != Some("tsover")
+        && !declaration_emit
+}
+
+/// Hides what the directives next to rewrites cover in the user's text, and
+/// reports those `@ts-expect-error` that hide nothing, among what the
+/// compiler checks, where it sorts them.
+fn apply_directives(
+    items: &mut Vec<Value>,
+    starts: &[Option<u32>],
+    moved: &Moved,
+    document: &Document,
+) {
+    let (keep, unused) = moved.apply(starts);
+    let (kept, mut starts): (Vec<Value>, Vec<Option<u32>>) = std::mem::take(items)
+        .into_iter()
+        .zip(starts.iter().copied())
+        .zip(keep)
+        .filter_map(|(item, keep)| keep.then_some(item))
+        .unzip();
+    *items = kept;
+    for range in unused {
+        let at = starts
+            .iter()
+            .position(|start| start.is_some_and(|start| start > range.start))
+            .or_else(|| {
+                starts
+                    .iter()
+                    .rposition(Option::is_some)
+                    .map(|last| last + 1)
+            })
+            .or_else(|| {
+                items.iter().position(|item| {
+                    !matches!(item.get("severity").and_then(Value::as_i64), Some(1 | 2))
+                })
+            })
+            .unwrap_or(items.len());
+        items.insert(
+            at,
+            json!({
+                "range": range_json(document.position(range.start), document.position(range.end)),
+                "severity": 1,
+                "code": 2578,
+                "source": "ts",
+                "message": "Unused '@ts-expect-error' directive.",
+            }),
+        );
+        starts.insert(at, Some(range.start));
+    }
 }
 
 /// Rewrites one document's diagnostic report. Its result id is tied to the

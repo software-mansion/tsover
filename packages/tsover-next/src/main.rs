@@ -16,6 +16,7 @@ mod build;
 mod builtins;
 mod cli;
 mod diagnostics;
+mod directives;
 mod lsp;
 mod mapping;
 mod report;
