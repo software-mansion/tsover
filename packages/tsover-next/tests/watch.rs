@@ -70,8 +70,8 @@ impl Watcher {
     }
 
     /// Compilations up to the first that `wanted` accepts, all their lines.
-    /// A watcher may compile more than once for one save, e.g. the stock
-    /// compiler's for the copy an editor writes before renaming it.
+    /// A watcher may compile more than once for one save, e.g. for the copy
+    /// an editor writes before renaming it.
     fn wait_for_compilation(&mut self, wanted: impl Fn(&[String]) -> bool) -> Vec<String> {
         let mut lines = Vec::new();
         loop {
@@ -281,8 +281,6 @@ fn build_watch_finds_new_files_next_to_outputs() {
         .ends_with("Found 0 errors. Watching for file changes."));
     assert!(directory.join("a.js").is_file());
     save(&directory.join("b.ts"), "export const x: string = 1;\n");
-    // The stock compiler also compiles for changes beside the project, such
-    // as another test's new scratch project.
     let lines =
         watcher.wait_for_compilation(|lines| lines.iter().any(|line| line.starts_with("b.ts")));
     expect_line(&lines, "b.ts(1,14): error TS2322");
@@ -317,8 +315,7 @@ fn watch_resolves_an_import_once_its_file_appears() {
     );
 }
 
-/// A source with an operator scope: a program without one is the stock
-/// compiler's to watch.
+/// A source with an operator scope.
 const SCOPED: &str = "'use tsover';\nconst one = 1; export const a = one + 1;\n";
 
 #[test]
@@ -518,11 +515,11 @@ fn watching_an_incremental_project_keeps_build_info() {
     }
 }
 
-/// A program without operator scopes is watched by the stock compiler, which
-/// goes when tsover is killed: its guard ends it once tsover is gone.
+/// A program without operator scopes is watched by tsover too, and the
+/// compiler it asks goes when tsover is killed.
 #[cfg(unix)]
 #[test]
-fn a_watcher_handed_to_the_stock_compiler_goes_with_tsover() {
+fn a_plain_watcher_goes_with_tsover() {
     let directory = project(
         "watch-plain-handover",
         &[
@@ -539,10 +536,6 @@ fn a_watcher_handed_to_the_stock_compiler_goes_with_tsover() {
         processes.extend(common::child_processes(pid));
         index += 1;
     }
-    assert!(
-        processes.len() >= 2,
-        "a guard and a compiler: {processes:?}"
-    );
     processes.push(watcher.child.id());
     drop(watcher);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -554,13 +547,11 @@ fn a_watcher_handed_to_the_stock_compiler_goes_with_tsover() {
     }
 }
 
-/// A watched program that gains an operator scope is taken over from the
-/// stock compiler's watcher before the stock compiler reports it: its error
-/// for the overload is never shown, and tsover reports from then on. The
-/// plain program has an error of its own, so that a compilation without
-/// errors is tsover's, however many times the stock compiler compiles.
+/// A watched program that gains an operator scope is rewritten from the
+/// next compilation on: the stock compiler's error for the overload is
+/// never shown.
 #[test]
-fn a_scope_added_to_a_watched_plain_program_is_taken_over() {
+fn a_scope_added_to_a_watched_plain_program_is_rewritten() {
     // The stock compiler's error for the overload.
     const OVERLOAD: &str = "a.ts(5,14)";
     let has =
@@ -579,11 +570,6 @@ fn a_scope_added_to_a_watched_plain_program_is_taken_over() {
         let mut watcher = Watcher::start(args, &directory);
         let first = settle(&mut watcher);
         expect_line(&first, "a.ts(1,14): error TS2322");
-        assert_eq!(
-            watcher.compilers().len(),
-            1,
-            "a guard over the stock compiler"
-        );
         save(
             &directory.join("a.ts"),
             "'use tsover';\nimport { Operator } from 'tsover-runtime';\ntype N = number & { [Operator.plus](a: N, b: number): string };\ndeclare const n: N;\nexport const a: string = n + 1;\n",
@@ -601,8 +587,7 @@ fn a_scope_added_to_a_watched_plain_program_is_taken_over() {
 }
 
 /// A watched program that comes to need tsover and fails under it keeps
-/// the outputs of its last good compilation, as the fork leaves them, though
-/// the stock compiler's watcher compiled it first.
+/// the outputs of its last good compilation, as the fork leaves them.
 #[test]
 fn a_scope_that_fails_keeps_the_last_good_outputs() {
     const B: &str = "'use tsover'; import {Operator} from 'tsover-runtime'; type N=number & {[Operator.plus](a:N,b:number):string}; declare const a:N; export const x=a+1; export const y:number=x;\n";
@@ -630,11 +615,6 @@ fn a_scope_that_fails_keeps_the_last_good_outputs() {
         );
         let mut watcher = Watcher::start(args, &directory);
         settle(&mut watcher);
-        assert_eq!(
-            watcher.compilers().len(),
-            1,
-            "a guard over the stock compiler"
-        );
         save(&directory.join("a.ts"), B);
         watcher.wait_for_compilation(|lines| {
             lines
@@ -648,12 +628,96 @@ fn a_scope_that_fails_keeps_the_last_good_outputs() {
     }
 }
 
+/// A plain program that gains a file needing tsover, which fails under it,
+/// writes none of that file's outputs and leaves alone what another tool
+/// wrote after the watcher started, as the fork does: no compilation of the
+/// program reaches the disk before tsover has decided.
+#[test]
+fn a_new_file_that_fails_under_tsover_writes_nothing() {
+    const B: &str = "'use tsover'; import {Operator} from 'tsover-runtime'; type N=number & {[Operator.plus](a:N,b:number):string}; declare const a:N; export const x=a+1; export const y:number=x;\n";
+    const SENTINEL: &str = "// another tool wrote this\n";
+    for (name, args) in [
+        (
+            "watch-late-file",
+            &["-p", ".", "-w", "--preserveWatchOutput"][..],
+        ),
+        (
+            "build-watch-late-file",
+            &["-b", "-w", "--preserveWatchOutput"],
+        ),
+    ] {
+        for sentinel in [true, false] {
+            let name = format!("{name}{}", if sentinel { "-sentinel" } else { "" });
+            let directory = project(
+                &name,
+                &[
+                    (
+                        "tsconfig.json",
+                        &options_with(
+                            r#", "incremental": true, "declaration": true, "noEmitOnError": true"#,
+                        ),
+                    ),
+                    ("a.ts", "export const x=42;\n"),
+                ],
+            );
+            let mut watcher = Watcher::start(args, &directory);
+            settle(&mut watcher);
+            if sentinel {
+                save(&directory.join("out/b.js"), SENTINEL);
+            }
+            save(&directory.join("b.ts"), B);
+            watcher.wait_for_compilation(|lines| {
+                lines
+                    .iter()
+                    .any(|line| line.contains("b.ts(1,164): error TS2322"))
+            });
+            let written = fs::read_to_string(directory.join("out/b.js")).ok();
+            assert_eq!(written.as_deref(), sentinel.then_some(SENTINEL), "{name}");
+            assert!(!directory.join("out/b.d.ts").exists(), "{name}");
+            let kept = fs::read_to_string(directory.join("out/a.js")).unwrap();
+            assert!(kept.contains("x = 42"), "{name}: {kept}");
+        }
+    }
+}
+
+/// With `noEmitOnError`, a warning stops a watcher's emit as an error does,
+/// though the watcher counts no error, as the fork's watchers do.
+#[test]
+fn warnings_stop_a_watchers_emit() {
+    let runs = [
+        (
+            "watch-probed-stop",
+            &["-p", ".", "-w", "--preserveWatchOutput"][..],
+        ),
+        (
+            "build-watch-probed-stop",
+            &["-b", "-w", "--preserveWatchOutput"],
+        ),
+    ]
+    .map(|(name, args)| {
+        let directory = common::probed_project(name, r#", "noEmitOnError": true"#);
+        (name, args, directory)
+    });
+    for (name, args, directory) in runs {
+        let mut watcher = Watcher::start(args, &directory);
+        watcher.wait_for("Watching for file changes.");
+        edit(&directory.join("main.ts"), "c += a;\n", "");
+        let lines =
+            watcher.wait_for_compilation(|lines| !lines.iter().any(|line| line.contains("TS2365")));
+        assert!(
+            lines.iter().any(|line| line.contains("Found 0 errors")),
+            "{name}: {lines:?}"
+        );
+        assert!(!directory.join("out/main.js").exists(), "{name}");
+    }
+}
+
 /// Both watchers report the warnings about operators outside scopes, after
 /// an edit too.
 #[test]
 fn watchers_get_the_forks_warnings() {
-    // Both projects are made first: the stock compiler watching one compiles
-    // again when the other appears beside it.
+    // Both projects are made first: a watcher compiles again when another
+    // project appears beside it.
     let runs = [
         (
             "watch-probed",

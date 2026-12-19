@@ -5,6 +5,7 @@
 //! back into this process for file system operations (`--callbacks`), which is
 //! how build mode hands the compiler rewritten text it reads from "disk".
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
@@ -40,11 +41,31 @@ impl Callbacks for UseOs {
     }
 }
 
+/// The file system callbacks through which the compiler looks at the disk
+/// to make a program: everything a program's files rest on.
+pub const LOOKUPS: &[&str] = &[
+    "readFile",
+    "fileExists",
+    "directoryExists",
+    "getAccessibleEntries",
+    "realpath",
+    "stat",
+];
+
+/// One look the compiler took at the disk: the callback and its path.
+pub type Lookup = (String, String);
+
+/// What a look at the disk sees, as text.
+pub type Observe = fn(&str, &Path) -> String;
+
 pub struct Api {
     child: Arc<Mutex<Child>>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
+    /// The compiler's [`LOOKUPS`] so far, with what each saw first, while
+    /// they are recorded.
+    lookups: Option<(Observe, BTreeMap<Lookup, String>)>,
 }
 
 /// Parses `Version 7.1.2` (the output of `tsc --version`).
@@ -168,7 +189,23 @@ impl Api {
             stdin,
             stdout: BufReader::new(stdout),
             next_id: 0,
+            lookups: None,
         })
+    }
+
+    /// Records the compiler's [`LOOKUPS`] from now on, for a server started
+    /// with those callbacks, with what `observe` sees of each as the
+    /// compiler asks.
+    pub fn record_lookups(&mut self, observe: Observe) {
+        self.lookups = Some((observe, BTreeMap::new()));
+    }
+
+    /// Every lookup recorded since [`Api::record_lookups`], with what it
+    /// saw, and no more recording. `None` when nothing was recorded, or was
+    /// taken before: what the server knows already, it does not look up
+    /// again.
+    pub fn take_lookups(&mut self) -> Option<BTreeMap<Lookup, String>> {
+        self.lookups.take().map(|(_, lookups)| lookups)
     }
 
     fn child(&self) -> MutexGuard<'_, Child> {
@@ -208,6 +245,15 @@ impl Api {
             if let Some(callback) = reply.get("method").and_then(Value::as_str) {
                 if let Some(callback_id) = reply.get("id") {
                     let params = reply.get("params").cloned().unwrap_or(Value::Null);
+                    if let (Some((observe, lookups)), Some(path)) =
+                        (&mut self.lookups, params.as_str())
+                    {
+                        if LOOKUPS.contains(&callback) {
+                            lookups
+                                .entry((callback.to_string(), path.to_string()))
+                                .or_insert_with(|| observe(callback, Path::new(path)));
+                        }
+                    }
                     let result = callbacks.call(callback, &params);
                     let answer = json!({ "jsonrpc": "2.0", "id": callback_id, "result": result });
                     rpc::write_message(&mut self.stdin, &answer)

@@ -32,10 +32,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Map, Value};
 
 use crate::diagnostics::{self, FileContext, Severity};
+use crate::directives::{Directives, Moved};
 use crate::mapping::{self, Encoding, Inverse, Inverter, LineIndex, Position, SpanMap, TextEdit};
 use crate::rpc;
 use crate::transform::{self, Mode, Outcome, Rewrite, Transformed};
-use crate::upstream::Upstream;
+use crate::unbound::{self, Names};
+use crate::upstream::{self, Upstream};
 
 /// Directories that never hold a project's own sources.
 const SKIPPED_DIRECTORIES: &[&str] =
@@ -96,6 +98,12 @@ struct Document {
     lines: LineIndex,
     transformed: Option<Transformed>,
     virtual_lines: Option<LineIndex>,
+    /// The directives next to rewrites, which are applied to what the
+    /// server reports by the lines the user wrote rather than by the server.
+    directives: Option<Moved>,
+    /// What the stock compiler reports on the names only tsover declares
+    /// that the user wrote, which the server knows.
+    names: Names,
     /// Open in the editor, as opposed to opened by the proxy alone.
     client_open: bool,
     /// For documents only the proxy opened: the file's modification time when
@@ -167,6 +175,8 @@ impl Document {
             text,
             transformed: None,
             virtual_lines: None,
+            directives: None,
+            names: Names::default(),
             client_open: true,
             disk_modified: None,
             encoding,
@@ -217,6 +227,18 @@ impl Document {
         self.virtual_lines = transformed
             .as_ref()
             .map(|output| LineIndex::with_encoding(&output.text, self.encoding));
+        let file_name = self.file_name();
+        let directives = Directives::of(&text, &file_name);
+        self.directives = transformed
+            .as_ref()
+            .zip(directives.as_ref())
+            .and_then(|(output, all)| Moved::find(all, output, &file_name));
+        self.names = Names::find(
+            &text,
+            &file_name,
+            directives.as_ref(),
+            self.directives.as_ref(),
+        );
         self.transformed = transformed;
         self.lines = LineIndex::with_encoding(&text, self.encoding);
         self.text = text;
@@ -285,8 +307,12 @@ impl Document {
     }
 
     /// The current rewrite carried through `edits`, applied in order, if it
-    /// can be without parsing the result.
+    /// can be without parsing the result. An edit of a scope directive may
+    /// change what is in scope anywhere after it, so it cannot.
     fn carried(&self, edits: &[(std::ops::Range<u32>, String)]) -> Option<Transformed> {
+        if touches_a_directive(&self.text, edits) {
+            return None;
+        }
         edits
             .iter()
             .try_fold(self.transformed.clone()?, |output, (range, text)| {
@@ -299,6 +325,9 @@ impl Document {
 
     /// The text the server is given for this document.
     fn server_text(&self) -> &str {
+        if let Some(moved) = &self.directives {
+            return &moved.server_text;
+        }
         match &self.transformed {
             Some(output) => &output.text,
             None => &self.text,
@@ -328,10 +357,32 @@ impl Document {
     }
 
     fn to_server(&self, position: Position) -> Position {
-        match &self.transformed {
-            Some(output) => self.server_position(output.map.to_virtual(self.offset(position))),
-            None => position,
-        }
+        let Some(output) = &self.transformed else {
+            return position;
+        };
+        let offset = self.offset(position);
+        let virtual_offset = if self.starts_a_name(offset) {
+            // The server looks at the name starting here, past what the
+            // rewrite inserted in front of it: after a compact `a+=b`, the
+            // read of the target.
+            output.map.to_virtual_token(offset)
+        } else {
+            output.map.to_virtual(offset)
+        };
+        self.server_position(virtual_offset)
+    }
+
+    /// Whether a name starts at `offset`, with none ending there.
+    fn starts_a_name(&self, offset: u32) -> bool {
+        let is_name = |ch: char| ch.is_alphanumeric() || ch == '_' || ch == '$';
+        let (Some(before), Some(after)) = (
+            self.text.get(..offset as usize),
+            self.text.get(offset as usize..),
+        ) else {
+            return false;
+        };
+        after.chars().next().is_some_and(is_name)
+            && !before.chars().next_back().is_some_and(is_name)
     }
 
     /// Maps a range the editor sent. A rewritten expression the range covers
@@ -461,6 +512,30 @@ fn edits_a_copy(output: &Transformed, edit: std::ops::Range<u32>) -> bool {
                 .zip(&rewrite.views)
                 .any(|(operand, view)| view.is_some() && inside(operand))
     })
+}
+
+/// Whether any of `edits`, applied to `text` in order, changes or writes
+/// what may be a scope directive, quotes included.
+fn touches_a_directive(text: &str, edits: &[(std::ops::Range<u32>, String)]) -> bool {
+    let near = |text: &str, range: std::ops::Range<u32>| {
+        ["use tsover", "use gpu"].iter().any(|directive| {
+            text.match_indices(directive).any(|(at, _)| {
+                let (start, end) = (at as u32, (at + directive.len()) as u32);
+                start <= range.end + 1 && range.start <= end + 1
+            })
+        })
+    };
+    let mut text = text.to_string();
+    for (range, inserted) in edits {
+        if near(&text, range.clone()) {
+            return true;
+        }
+        text.replace_range(range.start as usize..range.end as usize, inserted);
+        if near(&text, range.start..range.start + inserted.len() as u32) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Turns a document's virtual text back into what the user wrote.
@@ -1112,30 +1187,38 @@ fn map_text_edits(document: &Document, edits: &[Value], writer: Writer) -> Optio
         .transformed
         .as_ref()
         .map_or(&identity, |output| &output.map);
-    // The targets of compound assignments, which the rewrite copies: an edit
-    // of one copy alone cannot be mapped one to one. And where an edit may
-    // put any expression in place of an operand, the edges of operands: the
-    // helper call keeps it apart, the operator might not.
+    // Where the server edits the workspace: the targets the rewrite copies,
+    // of compound assignments and of plain ones it writes once more, where
+    // an edit of one copy alone cannot be mapped one to one; and the edges
+    // of operands, where an edit may put any expression: the helper call
+    // keeps it apart, the operator might not. A completion is the user's
+    // own edit of the text, wherever the rewrite copied it to.
     let mut guarded: Vec<std::ops::Range<u32>> = Vec::new();
     for rewrite in document
         .transformed
         .iter()
         .flat_map(|output| &output.rewrites)
+        .filter(|_| matches!(writer, Writer::Workspace(_)))
     {
         let site = &rewrite.site;
-        if site.compound {
-            guarded.push(map.to_virtual(site.left.start)..map.to_virtual(site.left.end));
+        let targets = [
+            site.compound.then(|| site.left.clone()),
+            rewrite
+                .target
+                .as_ref()
+                .map(|target| target.original.clone()),
+        ];
+        for target in targets.into_iter().flatten() {
+            guarded.push(map.to_virtual(target.start)..map.to_virtual(target.end));
         }
-        if matches!(writer, Writer::Workspace(_)) {
-            for edge in [
-                site.left.start,
-                site.left.end,
-                site.right.start,
-                site.right.end,
-            ] {
-                let edge = map.to_virtual(edge);
-                guarded.push(edge..edge);
-            }
+        for edge in [
+            site.left.start,
+            site.left.end,
+            site.right.start,
+            site.right.end,
+        ] {
+            let edge = map.to_virtual(edge);
+            guarded.push(edge..edge);
         }
     }
     let inverter = DocumentInverter {
@@ -1459,9 +1542,12 @@ fn rewrite_diagnostics(items: &mut Vec<Value>, key: &str, view: &View) {
         false,
     );
     let mut result = Vec::with_capacity(items.len());
+    // Where each starts in the user's text, if a directive could hide it.
+    let mut starts = Vec::with_capacity(items.len());
     for mut diagnostic in std::mem::take(items) {
         let Some((start, end)) = diagnostic.get("range").and_then(as_range) else {
             result.push(diagnostic);
+            starts.push(None);
             continue;
         };
         let range = document.server_offset(start)..document.server_offset(end);
@@ -1473,12 +1559,18 @@ fn rewrite_diagnostics(items: &mut Vec<Value>, key: &str, view: &View) {
         let outcome = diagnostics::rewrite(&context, range, diagnostic_code(&diagnostic), &message);
         let source = diagnostic.get("source").cloned();
 
-        if let Some(kept) = outcome.keep {
+        let code = diagnostic_code(&diagnostic);
+        if let Some(kept) = outcome
+            .keep
+            .filter(|kept| !document.names.replace(code, kept))
+        {
+            unbind_suggestion(&mut diagnostic);
             diagnostic["range"] =
                 range_json(document.position(kept.start), document.position(kept.end));
             if let Some(related) = diagnostic.get_mut("relatedInformation") {
                 map_to_client(related, Some(key), view);
             }
+            starts.push(directives_hide(&diagnostic).then_some(kept.start));
             result.push(diagnostic);
         }
         for synthetic in outcome.added {
@@ -1492,10 +1584,114 @@ fn rewrite_diagnostics(items: &mut Vec<Value>, key: &str, view: &View) {
                 (Severity::Error, Some(source)) => source.clone(),
                 _ => json!("tsover"),
             };
+            starts.push(directives_hide(&added).then_some(synthetic.range.start));
             result.push(added);
         }
     }
+    for unbound in &document.names.unbound {
+        let added = json!({
+            "range": range_json(document.position(unbound.range.start), document.position(unbound.range.end)),
+            "severity": 1,
+            "code": unbound.code,
+            "source": "ts",
+            "message": unbound.message,
+        });
+        insert_checked(&mut result, &mut starts, added, unbound.range.start);
+    }
+    if let Some(moved) = &document.directives {
+        apply_directives(&mut result, &starts, moved, document);
+    }
     *items = result;
+}
+
+/// A name the server cannot find, where it suggests one only tsover
+/// declares, is reported as the stock compiler does when it has no other
+/// name to suggest.
+fn unbind_suggestion(diagnostic: &mut Value) {
+    const CANNOT_FIND_NAME_DID_YOU_MEAN: i64 = 2552;
+    if diagnostic_code(diagnostic) != CANNOT_FIND_NAME_DID_YOU_MEAN {
+        return;
+    }
+    let Some(message) = diagnostic.get("message").and_then(Value::as_str) else {
+        return;
+    };
+    let Some((name, suggested)) = message.split_once(" Did you mean '") else {
+        return;
+    };
+    if suggested
+        .strip_suffix("'?")
+        .is_some_and(unbound::is_declared_by_tsover)
+    {
+        diagnostic["message"] = json!(name);
+        diagnostic["code"] = json!(2304);
+    }
+}
+
+/// Inserts a diagnostic the compiler checks where it sorts them: by where
+/// they start, ahead of suggestions and what declaration emit reports.
+/// `starts` says where each of `items` starts, for those a directive could
+/// hide, and has the new one inserted as well.
+fn insert_checked(items: &mut Vec<Value>, starts: &mut Vec<Option<u32>>, item: Value, start: u32) {
+    let at = starts
+        .iter()
+        .position(|other| other.is_some_and(|other| other > start))
+        .or_else(|| {
+            starts
+                .iter()
+                .rposition(Option::is_some)
+                .map(|last| last + 1)
+        })
+        .or_else(|| {
+            items.iter().position(|item| {
+                !matches!(item.get("severity").and_then(Value::as_i64), Some(1 | 2))
+            })
+        })
+        .unwrap_or(items.len());
+    items.insert(at, item);
+    starts.insert(at, Some(start));
+}
+
+/// Whether the compiler would let a directive hide a diagnostic: what it
+/// checks and binds, but no suggestion, nothing declaration emit reports, and
+/// nothing tsover adds.
+fn directives_hide(diagnostic: &Value) -> bool {
+    let code = diagnostic_code(diagnostic);
+    let declaration_emit =
+        (4000..4100).contains(&code) || (9005..9040).contains(&code) || matches!(code, 2742 | 2883);
+    matches!(
+        diagnostic.get("severity").and_then(Value::as_i64),
+        Some(1 | 2)
+    ) && diagnostic.get("source").and_then(Value::as_str) != Some("tsover")
+        && !declaration_emit
+}
+
+/// Hides what the directives next to rewrites cover in the user's text, and
+/// reports those `@ts-expect-error` that hide nothing, among what the
+/// compiler checks, where it sorts them.
+fn apply_directives(
+    items: &mut Vec<Value>,
+    starts: &[Option<u32>],
+    moved: &Moved,
+    document: &Document,
+) {
+    let (keep, unused) = moved.apply(starts);
+    let (kept, mut starts): (Vec<Value>, Vec<Option<u32>>) = std::mem::take(items)
+        .into_iter()
+        .zip(starts.iter().copied())
+        .zip(keep)
+        .filter_map(|(item, keep)| keep.then_some(item))
+        .unzip();
+    *items = kept;
+    for range in unused {
+        let unused = json!({
+            "range": range_json(document.position(range.start), document.position(range.end)),
+            "severity": 1,
+            "code": 2578,
+            "source": "ts",
+            "message": "Unused '@ts-expect-error' directive.",
+        });
+        insert_checked(items, &mut starts, unused, range.start);
+    }
 }
 
 /// Rewrites one document's diagnostic report. Its result id is tied to the
@@ -2428,6 +2624,14 @@ fn relative_imports(text: &str, file: &Path) -> Vec<PathBuf> {
     let Some(directory) = file.parent() else {
         return Vec::new();
     };
+    import_specifiers(text)
+        .into_iter()
+        .filter_map(|specifier| resolve_relative(directory, specifier))
+        .collect()
+}
+
+/// The relative module specifiers a text imports, as written.
+fn import_specifiers(text: &str) -> Vec<&str> {
     let mut found = Vec::new();
     let mut index = 0;
     while let Some(offset) = text[index..].find(['\'', '"']) {
@@ -2443,19 +2647,34 @@ fn relative_imports(text: &str, file: &Path) -> Vec<PathBuf> {
         if !(specifier.starts_with("./") || specifier.starts_with("../")) {
             continue;
         }
-        let before = text[..start].trim_end();
-        let before = before.strip_suffix('(').map_or(before, str::trim_end);
-        let imports = ["from", "import", "require"]
+        let before = without_trailing_comments(&text[..start]);
+        let before = before
+            .strip_suffix('(')
+            .map_or(before, without_trailing_comments);
+        if ["from", "import", "require"]
             .iter()
-            .any(|word| before.ends_with(word));
-        if let Some(path) = imports
-            .then(|| resolve_relative(directory, specifier))
-            .flatten()
+            .any(|word| before.ends_with(word))
         {
-            found.push(path);
+            found.push(specifier);
         }
     }
     found
+}
+
+/// `text` without the white space and comments it ends with.
+fn without_trailing_comments(mut text: &str) -> &str {
+    loop {
+        text = text.trim_end();
+        if let Some(open) = text.strip_suffix("*/").and_then(|rest| rest.rfind("/*")) {
+            text = &text[..open];
+            continue;
+        }
+        let line = text.rfind('\n').map_or(0, |at| at + 1);
+        match text[line..].find("//") {
+            Some(comment) => text = &text[..line + comment],
+            None => return text,
+        }
+    }
 }
 
 /// The file a relative module specifier names, as the compiler resolves it:
@@ -2497,7 +2716,7 @@ fn resolve_relative(directory: &Path, specifier: &str) -> Option<PathBuf> {
 }
 
 /// Opens shadows for the files outside the workspace roots that `files`
-/// import, and that those import in turn. Inside the roots the scan finds
+/// import, directly or through other files. Inside the roots the scan finds
 /// them; outside, a file that imports one is the only way to know of it.
 fn shadow_imports(state: &mut State, files: Vec<PathBuf>, messages: &mut Vec<Value>) {
     let mut queue = files;
@@ -2513,11 +2732,14 @@ fn shadow_imports(state: &mut State, files: Vec<PathBuf>, messages: &mut Vec<Val
             },
         };
         for imported in relative_imports(&text, &file) {
-            let outside = !state.roots.iter().any(|root| imported.starts_with(root));
-            if outside && seen.insert(imported.clone()) {
-                refresh_shadow(state, &path_to_uri(&imported), messages);
-                queue.push(imported);
+            if !seen.insert(imported.clone()) {
+                continue;
             }
+            // A file in the workspace may import one outside it in turn.
+            if !state.roots.iter().any(|root| imported.starts_with(root)) {
+                refresh_shadow(state, &path_to_uri(&imported), messages);
+            }
+            queue.push(imported);
         }
     }
 }
@@ -2908,10 +3130,10 @@ fn generations(documents: &Documents) -> HashSet<u64> {
 fn operator_inside(document: &Document, position: Position) -> Option<&transform::Rewrite> {
     let output = document.transformed.as_ref()?;
     let offset = document.offset(position);
-    output
-        .rewrites
-        .iter()
-        .find(|rewrite| rewrite.site.token.start < offset && offset < rewrite.site.token.end)
+    // A probed operator is where it was, and so is what the server finds.
+    output.rewrites.iter().find(|rewrite| {
+        !rewrite.outside && rewrite.site.token.start < offset && offset < rewrite.site.token.end
+    })
 }
 
 /// The rewritten operator whose token starts at or contains `position`:
@@ -3159,6 +3381,10 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
                 return routed;
             };
             let was_rewritten = document.transformed.is_some();
+            let imported: Vec<String> = import_specifiers(&document.text)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
             let changes = message
                 .pointer("/params/contentChanges")
                 .and_then(Value::as_array)
@@ -3184,6 +3410,15 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
                 if let Some(params) = message.get_mut("params") {
                     set_member(params, "contentChanges", text);
                 }
+            }
+            // An import written since may bring a file outside the workspace.
+            let imports_changed = import_specifiers(&document.text) != imported;
+            if let Some(file) = uri
+                .as_deref()
+                .and_then(uri_to_path)
+                .filter(|_| imports_changed)
+            {
+                shadow_imports(state, vec![PathBuf::from(file)], &mut routed.server);
             }
             routed.server.push(message);
             return routed;
@@ -3398,7 +3633,10 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
 
     if matches!(
         method.as_str(),
-        "completionItem/resolve" | "textDocument/diagnostic" | "workspace/diagnostic"
+        "completionItem/resolve"
+            | "textDocument/diagnostic"
+            | "workspace/diagnostic"
+            | "textDocument/documentHighlight"
     ) {
         pending.original = message.get("params").cloned();
     }
@@ -3640,6 +3878,32 @@ fn map_result(
             }
             return None;
         }
+        "textDocument/references" => {
+            if let Value::Array(locations) = result {
+                locations.retain(|location| {
+                    let uri = location.get("uri").and_then(Value::as_str);
+                    let line = location
+                        .pointer("/range/start/line")
+                        .and_then(Value::as_u64);
+                    !uri.zip(line)
+                        .is_some_and(|(uri, line)| is_tsovers_own_lib_line(uri, line))
+                });
+            }
+        }
+        "textDocument/documentHighlight" => {
+            let uri = pending
+                .original
+                .as_ref()
+                .and_then(|params| params.pointer("/textDocument/uri").and_then(Value::as_str));
+            if let (Some(uri), Value::Array(highlights)) = (uri, &mut *result) {
+                highlights.retain(|highlight| {
+                    let line = highlight
+                        .pointer("/range/start/line")
+                        .and_then(Value::as_u64);
+                    !line.is_some_and(|line| is_tsovers_own_lib_line(uri, line))
+                });
+            }
+        }
         // Workspace symbols come from declarations, which the rewrite adds
         // none of; the helpers' own are in a library file.
         "textDocument/prepareCallHierarchy" => {
@@ -3680,6 +3944,23 @@ fn map_result(
         *result = Value::Null;
     }
     None
+}
+
+/// Whether a line of a file is part of what tsover appends to the
+/// compiler's `lib.es5.d.ts`: its declarations are no program's without
+/// tsover, so nothing found in them is shown.
+fn is_tsovers_own_lib_line(uri: &str, line: u64) -> bool {
+    static APPENDED: OnceLock<Mutex<HashMap<String, Option<u64>>>> = OnceLock::new();
+    if !uri.ends_with("/lib.es5.d.ts") {
+        return false;
+    }
+    let mut appended = lock(APPENDED.get_or_init(Default::default));
+    let first = *appended.entry(uri.to_string()).or_insert_with(|| {
+        let text = fs::read_to_string(uri_to_path(uri)?).ok()?;
+        let start = text.rfind(upstream::GLOBALS)?;
+        Some(LineIndex::new(&text).position(&text, start as u32).line as u64)
+    });
+    first.is_some_and(|first| line >= first)
 }
 
 /// How many diagnostics of each code a report holds.
@@ -4333,9 +4614,11 @@ fn watch_workspace(session: &Session, mut known: HashMap<PathBuf, Stamp>) {
             }
             thread::sleep(Duration::from_millis(100));
         }
-        let started = Instant::now();
         // The editor may have added or removed folders since.
         let roots = lock(&session.state).roots.clone();
+        // The walk alone sets the pace: time spent waiting for the state,
+        // which a busy editor holds, says nothing of the workspace's size.
+        let started = Instant::now();
         let now = walk_workspace(&roots);
         interval = POLL_INTERVAL.max(started.elapsed() * 20);
         let mut changed: Vec<&PathBuf> = now
@@ -5395,6 +5678,91 @@ mod tests {
                 Ok(expected),
                 "{source}"
             );
+        }
+    }
+
+    #[test]
+    fn a_directive_changed_while_the_text_does_not_parse_takes_its_scope_along() {
+        let source =
+            "'use tsover';\nlet a = 1;\nexport const c = a + a;\nfunction g() { 'use tsover'; }\n";
+        let uri = "file:///p/directive.ts";
+        let rewritten = |state: &State| {
+            let document = state.document(&document_key(uri)).unwrap();
+            document.transformed.as_ref().is_some_and(|output| {
+                output.rewrites.iter().any(|rewrite| {
+                    &document.text[rewrite.site.expression.start as usize
+                        ..rewrite.site.expression.end as usize]
+                        == "a + a"
+                })
+            })
+        };
+        let edit = |state: &mut State, version: i64, start: Position, end: Position, text: &str| {
+            from_client(
+                state,
+                change(
+                    uri,
+                    version,
+                    json!([{ "range": range_json(start, end), "text": text }]),
+                ),
+            );
+        };
+        // The scope goes with its directive, replaced or cut into.
+        for (start, end, text) in [
+            (at(0, 0), at(0, 12), "'use strict'"),
+            (at(0, 10), at(0, 11), ""),
+        ] {
+            let mut state = state_with(uri, source);
+            assert!(rewritten(&state));
+            // Unfinished elsewhere, the rewrite is carried along.
+            edit(&mut state, 2, at(4, 0), at(4, 0), "const broken =");
+            assert!(rewritten(&state));
+            edit(&mut state, 3, start, end, text);
+            assert!(!rewritten(&state), "{text}");
+        }
+    }
+
+    #[test]
+    fn imports_are_found_past_comments() {
+        let text = "import { a } from /* here */ './a';\nexport * from // there\n  '../b';\nconst c = require( /* c */ './c');\nconst d = './d';\n";
+        assert_eq!(import_specifiers(text), ["./a", "../b", "./c"]);
+    }
+
+    #[test]
+    fn a_rename_of_one_copy_of_an_assigned_variable_is_refused() {
+        // `foo = bar + baz` writes `foo` once more after the statement.
+        let source = "'use tsover';\nlet foo=1,bar=2,baz=3;\nfoo = bar + baz;\n";
+        let uri = "file:///p/r.ts";
+        let mut state = state_with(uri, source);
+        let document = state.document(&document_key(uri)).unwrap();
+        let text = document.server_text().to_string();
+        let ranges: Vec<Value> = text
+            .match_indices("foo =")
+            .map(|(at, _)| {
+                let start = at as u32;
+                range_json(
+                    document.server_position(start),
+                    document.server_position(start + 3),
+                )
+            })
+            .collect();
+        assert_eq!(ranges.len(), 2, "{text}");
+        for range in ranges {
+            let edit = json!({ "range": range, "newText": "foo_one" });
+            let id = ask(
+                &mut state,
+                request(
+                    json!(1),
+                    "textDocument/rename",
+                    json!({ "textDocument": { "uri": uri }, "position": position_json(at(2, 0)), "newName": "foo_one" }),
+                ),
+            );
+            let reply = from_server(
+                &mut state,
+                json!({ "jsonrpc": "2.0", "id": id, "result": { "changes": { uri: [edit] } } }),
+            )
+            .client
+            .remove(0);
+            assert!(reply.get("error").is_some(), "{reply}");
         }
     }
 

@@ -40,8 +40,9 @@ use crate::api::{self, Callbacks};
 use crate::cli::handover::{self, Handover};
 use crate::cli::{
     self, normalized_flag, outputs_of, passthrough, source_file_names, without_flag, CommandLine,
-    Output, Parsed, Rewritten, Session, SourceDirs,
+    Output, Parsed, Remember, Rewritten, Session, SourceDirs,
 };
+use crate::diagnostics::directives;
 use crate::report::{self, Diagnostic, Files, Printer};
 use crate::transform;
 use crate::upstream::Upstream;
@@ -381,19 +382,13 @@ pub fn front_door(stock: &handover::Stock, args: &[String]) -> Handover {
     }
 }
 
-/// Runs a build command line the front door left to tsover; a watcher
-/// starts as `start` says.
-pub fn run(upstream: &Upstream, args: &[String], start: watch::Start) -> i32 {
+/// Runs a build command line the front door left to tsover.
+pub fn run(upstream: &Upstream, args: &[String]) -> i32 {
     match route(args) {
         Route::Stock(args) => passthrough(upstream, &args),
-        Route::Watch(line, flags) => watch::build(
-            upstream,
-            &line.words,
-            &flags,
-            line.rewrite_operators,
-            &line.stock,
-            start,
-        ),
+        Route::Watch(line, flags) => {
+            watch::build(upstream, &line.words, &flags, line.rewrite_operators)
+        }
         Route::Build(line, flags) => build_through_tsover(
             upstream,
             &line.words,
@@ -413,7 +408,13 @@ fn build_through_tsover(
     rewrite_operators: bool,
     stock: &[String],
 ) -> i32 {
-    let mut builder = match Builder::start(upstream, args, flags, rewrite_operators) {
+    let known = handover::Known::new(handover::Kind::Build, args);
+    let needed_before = known.needed_before();
+    let remember = match needed_before {
+        true => Remember::No,
+        false => Remember::Yes,
+    };
+    let mut builder = match Builder::start(upstream, args, flags, rewrite_operators, remember) {
         Ok(builder) => builder,
         Err(error) => {
             eprintln!("tsover: {error}");
@@ -424,10 +425,10 @@ fn build_through_tsover(
         Ok(true) => {
             let evidence = builder.plain_evidence();
             drop(builder);
-            let known = handover::Known::new(handover::Kind::Build, args);
             let plain = cli::remember_plain(&known, evidence);
             return cli::exec_plain(&cli::stock_compiler(upstream), stock, &plain);
         }
+        Ok(false) if !needed_before => known.needed(),
         Ok(false) => {}
         Err(error) => {
             eprintln!("tsover: {error}");
@@ -711,65 +712,6 @@ fn served_build_info(text: &str, rewrite_operators: bool) -> Option<String> {
     })
 }
 
-/// The configs of the projects in `scope` that errors stop from emitting
-/// (`noEmitOnError`). An error is a project's when it is in one of its root
-/// files or its config; one in no project's is every project's.
-fn stopped_by_errors(scope: &[Project], diagnostics: &[Diagnostic]) -> HashSet<String> {
-    let stops = |project: &&Project| cli::is_true(&project.options(), "noEmitOnError");
-    let mut stopped = HashSet::new();
-    for error in diagnostics
-        .iter()
-        .filter(|diagnostic| diagnostic.is_error())
-    {
-        let file = error
-            .location
-            .as_ref()
-            .map(|location| location.file.as_str());
-        let owners: Vec<&Project> = scope
-            .iter()
-            .filter(|project| {
-                file.is_some_and(|file| {
-                    project.config == file || project.root_files().iter().any(|root| root == file)
-                })
-            })
-            .collect();
-        let owners = match owners.is_empty() {
-            true => scope.iter().collect(),
-            false => owners,
-        };
-        stopped.extend(
-            owners
-                .into_iter()
-                .filter(stops)
-                .map(|project| project.config.clone()),
-        );
-    }
-    stopped
-}
-
-/// Whether the output at `file` is of a project in `stopped`: of the
-/// projects of `scope`, those with the deepest output directory holding it,
-/// or any when none holds it.
-fn is_stopped(scope: &[Project], stopped: &HashSet<String>, file: &str) -> bool {
-    let depth = |project: &Project| {
-        project
-            .output_roots()
-            .iter()
-            .filter(|root| Path::new(file).starts_with(root))
-            .map(|root| root.components().count())
-            .max()
-    };
-    let depths: Vec<(Option<usize>, &Project)> = scope
-        .iter()
-        .map(|project| (depth(project), project))
-        .collect();
-    let deepest = depths.iter().filter_map(|(depth, _)| *depth).max();
-    depths
-        .iter()
-        .filter(|(depth, _)| deepest.is_none() || *depth == deepest)
-        .any(|(_, project)| stopped.contains(&project.config))
-}
-
 /// A config's text with `"tsover"` entries of `compilerOptions.lib` blanked
 /// out, along with a comma, so every other character keeps its position.
 /// The entry used to name the fork's declarations, which every program has
@@ -807,37 +749,12 @@ fn without_tsover_lib(text: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// A config's text with `compilerOptions.noEmitOnError` set to `true`
-/// unset: `null`, as long as `true`, so every other character keeps its
-/// position. An option unset in a config is unset over the configs it
-/// extends, too.
-fn without_no_emit_on_error(text: &str) -> Option<String> {
-    let tokens = jsonc::tokens(text)?;
-    let mut bytes = text.as_bytes().to_vec();
-    let mut changed = false;
-    for (start, end) in jsonc::values_at(text, &tokens, &["compilerOptions", "noEmitOnError"]) {
-        let token = &tokens[start];
-        if start == end && &text[token.start..token.end] == "true" {
-            bytes[token.start..token.end].copy_from_slice(b"null");
-            changed = true;
-        }
-    }
-    changed.then(|| String::from_utf8(bytes).ok()).flatten()
-}
-
 /// A config as the compiler is given it: decoded the way the compiler
 /// decodes it (a byte order mark, UTF-16), and without its legacy lib
-/// entry. With `own_emit`, tsover decides which projects errors stop from
-/// emitting, and the compiler is given no `noEmitOnError` (see
-/// [`Builder::build_request`]). `None` when nothing changes, and the
-/// compiler reads the file itself.
-fn served_config(path: &str, own_emit: bool) -> Option<String> {
-    let text = report::read_source(path).ok()?;
-    let served = without_tsover_lib(&text);
-    if !own_emit {
-        return served;
-    }
-    without_no_emit_on_error(served.as_deref().unwrap_or(&text)).or(served)
+/// entry. `None` when nothing changes, and the compiler reads the file
+/// itself.
+fn served_config(path: &str) -> Option<String> {
+    without_tsover_lib(&report::read_source(path).ok()?)
 }
 
 /// Just enough of a JSON-with-comments reader to find one array in a
@@ -944,7 +861,7 @@ mod jsonc {
 
     /// The indices of the first and last token of the values found at
     /// `path`, a chain of keys from the top-level object of `text`.
-    pub fn values_at(text: &str, tokens: &[Token], path: &[&str]) -> Vec<(usize, usize)> {
+    fn values_at(text: &str, tokens: &[Token], path: &[&str]) -> Vec<(usize, usize)> {
         let mut reader = Reader {
             text,
             tokens,
@@ -1016,6 +933,9 @@ enum Phase {
     Plain,
     /// JavaScript is re-emitted from the runtime rewrite.
     Runtime,
+    /// A project is checked again with the directives of its checked
+    /// rewrites neutralized ([`directives`]).
+    Unsuppressed,
 }
 
 fn use_os() -> Value {
@@ -1062,13 +982,16 @@ struct Host<'a> {
     /// project is rebuilt from scratch, and its build info on disk stays
     /// until replaced.
     forced: &'a HashSet<String>,
-    /// Whether tsover decides which projects errors stop from emitting
-    /// ([`Scratch::own_emit`]).
-    own_emit: bool,
-    /// Outputs other than held JavaScript, until tsover decides.
-    deferred: &'a mut Vec<Output>,
     /// The operators the runtime rewrite leaves to the builtin operator.
     natives: &'a cli::Natives,
+}
+
+/// What a check with directives neutralized reports
+/// ([`Builder::unsuppressed`]): the rewritten files with directives it
+/// checked, and their semantic diagnostics as the compiler gives them.
+struct Unsuppressed {
+    files: Vec<String>,
+    raw: Vec<Value>,
 }
 
 /// The parts of a [`Host`] that only matter while building.
@@ -1083,13 +1006,6 @@ struct Scratch {
     options: Map<String, Value>,
     binding_errors: Vec<Diagnostic>,
     forced: HashSet<String>,
-    /// Whether tsover, not the compiler, decides which projects errors
-    /// stop from emitting: a project of the build has `noEmitOnError`,
-    /// and to the compiler the probes of operators outside scopes are
-    /// errors. Configs then read without the option, and every output
-    /// waits for the request's diagnostics.
-    own_emit: bool,
-    deferred: Vec<Output>,
     natives: cli::Natives,
 }
 
@@ -1119,19 +1035,8 @@ impl Host<'_> {
                 None => use_os(),
             };
         }
-        if self.own_emit {
-            // What this build emitted so far, though not on disk yet.
-            if let Some(output) = self
-                .deferred
-                .iter()
-                .rev()
-                .find(|output| output.file == path)
-            {
-                return value(output.text.clone());
-            }
-        }
         if self.config_files.contains(path) {
-            return match served_config(path, self.own_emit) {
+            return match served_config(path) {
                 Some(text) => value(text),
                 None => use_os(),
             };
@@ -1180,6 +1085,11 @@ impl Host<'_> {
                 text.push_str(&format!("\n;{};", report::BINDING_MARKER));
             }
         }
+        if self.phase == Phase::Unsuppressed {
+            if let Some(neutral) = directives::neutralized(&text, path) {
+                text = neutral;
+            }
+        }
         value(text)
     }
 
@@ -1211,10 +1121,6 @@ impl Host<'_> {
             return json!({ "kind": "noop" });
         }
         self.checked.remap(&mut output, self.sources);
-        if self.own_emit {
-            self.deferred.push(output);
-            return written();
-        }
         match cli::write_output(&output) {
             Ok(()) => {
                 self.written.push(output.file);
@@ -1346,7 +1252,7 @@ impl Callbacks for ConfigReads<'_> {
         match (method, params.as_str()) {
             ("readFile", Some(path)) if is_config_read(path) => {
                 self.configs.insert(path.to_string());
-                match served_config(path, false) {
+                match served_config(path) {
                     Some(text) => {
                         *self.legacy_lib = true;
                         value(text)
@@ -2008,8 +1914,6 @@ pub struct Builder {
     decided: Option<(Vec<Project>, bool)>,
     /// Build info this build rebuilds that tsover wrote in the other mode.
     other_mode: HashSet<String>,
-    /// When the build started, for what [`Builder::plain_evidence`] vouches.
-    since: SystemTime,
     /// The files of the build's programs, once they were found not to need
     /// tsover.
     plain_names: Option<Vec<String>>,
@@ -2026,8 +1930,17 @@ impl Builder {
         args: &[String],
         flags: Flags,
         rewrite_operators: bool,
+        remember: Remember,
     ) -> Result<Self, String> {
-        Self::start_with(upstream, args, flags, rewrite_operators, |_| {}, api::never)
+        Self::start_with(
+            upstream,
+            args,
+            flags,
+            rewrite_operators,
+            remember,
+            |_| {},
+            api::never,
+        )
     }
 
     /// [`Builder::start`], calling `started` as soon as the compiler runs and
@@ -2037,12 +1950,12 @@ impl Builder {
         args: &[String],
         flags: Flags,
         rewrite_operators: bool,
+        remember: Remember,
         started: impl FnOnce(api::Stopper),
         cancelled: api::Cancelled,
     ) -> Result<Self, String> {
-        let since = SystemTime::now();
-        let mut session =
-            Session::start_with(upstream, &["readFile", "writeFile"], started, cancelled)?;
+        let callbacks = ["readFile", "writeFile"];
+        let mut session = Session::start_with(upstream, &callbacks, remember, started, cancelled)?;
         // The orchestrator parses the command line itself. Watching is done
         // here: the orchestrator's own watch loop would never return. When
         // projects are built one request at a time, each request would force
@@ -2084,7 +1997,6 @@ impl Builder {
             decided: None,
             other_mode: HashSet::new(),
             file_options: HashMap::new(),
-            since,
             plain_names: None,
             probes: false,
         })
@@ -2194,6 +2106,7 @@ impl Builder {
         // Root files decide most builds without making any program.
         let roots: Vec<String> = order.iter().flat_map(Project::root_files).collect();
         if self.legacy_lib || cli::needs_tsover(&mut self.session.files, &roots) {
+            self.session.api.take_lookups();
             self.probes = true;
             return Ok(true);
         }
@@ -2238,53 +2151,33 @@ impl Builder {
         self.release(snapshot);
         let needs_tsover = cli::needs_tsover(&mut self.session.files, &names);
         match needs_tsover {
-            true => self.probes = true,
+            true => {
+                self.session.api.take_lookups();
+                self.probes = true;
+            }
             false => self.plain_names = Some(names),
         }
         Ok(needs_tsover)
     }
 
     /// What the finding that no program of the build needs tsover rests on
-    /// ([`handover::Known`]), once it was found.
-    pub fn plain_evidence(&self) -> Option<handover::Evidence> {
-        let names = self.plain_names.as_ref()?;
-        let lib_dir = &self.session.files.lib_dir;
-        let mut files: Vec<String> = names
-            .iter()
-            .filter(|name| !name.starts_with(lib_dir))
-            .cloned()
-            .collect();
-        files.extend(self.config_files.iter().cloned());
+    /// ([`handover::Known`]), once it was found: every look the compiler
+    /// took at the disk to make the programs.
+    pub fn plain_evidence(&mut self) -> Option<handover::Evidence> {
+        self.plain_names.as_ref()?;
         let order = self
             .decided
             .as_ref()
             .map_or(&self.order, |(order, _)| order);
-        let directories = order
-            .iter()
-            .filter_map(|project| Some(Path::new(&project.config).parent()?.to_path_buf()))
-            .collect();
-        let outputs = order
-            .iter()
-            .flat_map(|project| {
-                let options = project.options();
-                ["outDir", "declarationDir"]
-                    .iter()
-                    .filter_map(|key| options.get(*key)?.as_str().map(PathBuf::from))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
         let written = order.iter().flat_map(Project::output_roots).collect();
         let locks = match self.flags.has("--dry") {
             true => Vec::new(),
             false => order.iter().flat_map(Project::lock_directories).collect(),
         };
         Some(handover::Evidence {
-            files,
-            directories,
-            outputs,
+            lookups: self.session.api.take_lookups(),
             written,
             locks,
-            since: self.since,
         })
     }
 
@@ -2555,14 +2448,19 @@ impl Builder {
         rebuilt
     }
 
-    /// Notes that the build info at `path` no longer describes the outputs
-    /// of its project, which this build began to replace.
-    fn unfinished(&self, paths: impl IntoIterator<Item = String>) {
+    /// Notes that the build info at `paths` no longer describes the outputs
+    /// of its project, which this build began to replace and then failed
+    /// with `error`; the error, with why that could not be noted if so.
+    fn unfinished(&self, paths: impl IntoIterator<Item = String>, error: String) -> String {
         for path in paths {
-            if let Some(project) = self.project_of(&path) {
-                writers::unfinished(&project.output_roots(), &path);
+            let Some(project) = self.project_of(&path) else {
+                continue;
+            };
+            if let Err(note) = writers::unfinished(&project.output_roots(), &path) {
+                return format!("{error}\n{note}");
             }
         }
+        error
     }
 
     /// The project whose build info is at `path`.
@@ -2811,8 +2709,6 @@ impl Builder {
                 binding_errors: &mut scratch.binding_errors,
                 file_options,
                 forced: &scratch.forced,
-                own_emit: scratch.own_emit,
-                deferred: &mut scratch.deferred,
                 natives: &scratch.natives,
             },
         )
@@ -2878,6 +2774,130 @@ impl Builder {
         result
     }
 
+    /// Puts what a request's `diagnostics` say about each rewritten file
+    /// with directives under the directives of its original text
+    /// ([`cli::directed_diagnostics`]), from a check with the directives
+    /// neutralized of each project the request built or reported on. The build itself
+    /// checks the rewrites as they are: to the orchestrator, what a
+    /// directive hides is no error, as it is to the compiler on the
+    /// original text wherever the rewrite keeps the lines. Returns whether
+    /// a failure the build did not count came to light.
+    fn under_directives(
+        &mut self,
+        request: Option<&str>,
+        scratch: &Scratch,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Result<bool, String> {
+        let directed = scratch.checked.with_directives();
+        if directed.is_empty() {
+            return Ok(false);
+        }
+        // Projects built, and projects whose build info told of diagnostics
+        // in those files again.
+        let reported: HashSet<&String> = diagnostics
+            .iter()
+            .filter_map(|diagnostic| diagnostic.location.as_ref())
+            .map(|location| &location.file)
+            .filter(|file| directed.contains(file))
+            .collect();
+        let definitions: Vec<Value> = self
+            .scope(request)
+            .into_iter()
+            .filter(|project| {
+                let built = project
+                    .build_info
+                    .as_ref()
+                    .is_some_and(|info| scratch.staged.iter().any(|(path, _)| path == info));
+                built
+                    || project
+                        .root_files()
+                        .iter()
+                        .any(|file| reported.contains(file))
+            })
+            .filter_map(|project| project.definition)
+            .collect();
+        let mut covered: HashSet<String> = HashSet::new();
+        let mut replacing = Vec::new();
+        for definition in definitions {
+            let checked = self.unsuppressed(&definition, &directed)?;
+            let Some(Unsuppressed { files, raw }) = checked else {
+                continue;
+            };
+            let options = definition["compilerOptions"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            replacing.extend(cli::directed_diagnostics(
+                &mut self.session.files,
+                &scratch.checked,
+                &files,
+                cli::checking_of(&options),
+                &raw,
+            ));
+            covered.extend(files);
+        }
+        let (removed, kept): (Vec<Diagnostic>, Vec<Diagnostic>) = diagnostics
+            .drain(..)
+            .partition(|diagnostic| cli::is_in(diagnostic, &covered));
+        *diagnostics = kept;
+        let revealed = replacing
+            .iter()
+            .any(|diagnostic| diagnostic.fails() && !removed.contains(diagnostic));
+        diagnostics.extend(replacing);
+        Ok(revealed)
+    }
+
+    /// What a check of the program of `definition` with the directives of
+    /// its checked rewrites neutralized reports about those of `directed`
+    /// it has: the files, and their semantic diagnostics as the compiler
+    /// gives them. `None` when the program has syntactic, option or global
+    /// diagnostics, which keep a build from checking it.
+    fn unsuppressed(
+        &mut self,
+        definition: &Value,
+        directed: &[String],
+    ) -> Result<Option<Unsuppressed>, String> {
+        let mut scratch = Scratch::default();
+        let (snapshot, handle) = self.snapshot(definition, Phase::Unsuppressed, &mut scratch)?;
+        let result = match handle {
+            Some(handle) => self.unsuppressed_of(&snapshot, &handle, directed),
+            None => Ok(None),
+        };
+        self.release(snapshot);
+        result
+    }
+
+    fn unsuppressed_of(
+        &mut self,
+        snapshot: &Value,
+        project: &Value,
+        directed: &[String],
+    ) -> Result<Option<Unsuppressed>, String> {
+        let api = &mut self.session.api;
+        let program = json!({ "snapshot": snapshot, "project": project });
+        for method in [
+            "getSyntacticDiagnostics",
+            "getProgramDiagnostics",
+            "getGlobalDiagnostics",
+        ] {
+            if !api::diagnostics(method, Some(&api.request(method, program.clone())?))?.is_empty() {
+                return Ok(None);
+            }
+        }
+        let files: Vec<String> = source_file_names(api, snapshot, project)?
+            .into_iter()
+            .filter(|name| directed.contains(name))
+            .collect();
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let mut params = program;
+        params["files"] = json!(files);
+        let response = api.request("getSemanticDiagnostics", params)?;
+        let raw = api::diagnostics("getSemanticDiagnostics", Some(&response))?;
+        Ok(Some(Unsuppressed { files, raw }))
+    }
+
     fn release(&mut self, snapshot: Value) {
         if !snapshot.is_null() {
             let _ = self
@@ -2919,10 +2939,6 @@ impl Builder {
     ) -> Result<Step, String> {
         let mut scratch = Scratch {
             forced,
-            own_emit: self
-                .order
-                .iter()
-                .any(|project| cli::is_true(&project.options(), "noEmitOnError")),
             ..Scratch::default()
         };
         let mut params = json!({ "buildOrchestratorID": self.orchestrator });
@@ -2953,8 +2969,8 @@ impl Builder {
         let (status, raw, statistics) = match answer {
             Ok(answer) => answer,
             Err(error) => {
-                self.unfinished(scratch.staged.into_iter().map(|(path, _)| path));
-                return Err(error);
+                let staged = scratch.staged.into_iter().map(|(path, _)| path);
+                return Err(self.unfinished(staged, error));
             }
         };
         self.statistics.add(statistics.as_ref());
@@ -2963,15 +2979,17 @@ impl Builder {
             .iter()
             .any(|diagnostic| diagnostic.get("category").and_then(Value::as_i64) == Some(1));
         let mut diagnostics = report::convert_all(&raw, &mut self.session.files, true);
+        let revealed = match self.under_directives(project, &scratch, &mut diagnostics) {
+            Ok(revealed) => revealed,
+            Err(error) => {
+                let staged = scratch.staged.into_iter().map(|(path, _)| path);
+                return Err(self.unfinished(staged, error));
+            }
+        };
         report::sort_within_files(&mut diagnostics);
         diagnostics.dedup();
         // Errors about the checked rewrite that tsover explains away.
-        let explained_away = raw_errors && !diagnostics.iter().any(Diagnostic::is_error);
-        let scope = self.scope(project);
-        let stopped = match scratch.own_emit {
-            true => stopped_by_errors(&scope, &diagnostics),
-            false => HashSet::new(),
-        };
+        let explained_away = raw_errors && !diagnostics.iter().any(Diagnostic::fails);
         for old in already_reported {
             if let Some(index) = diagnostics.iter().position(|new| new == old) {
                 diagnostics.remove(index);
@@ -2983,7 +3001,6 @@ impl Builder {
             staged,
             mut written,
             reads,
-            mut deferred,
             ..
         } = scratch;
 
@@ -3000,13 +3017,15 @@ impl Builder {
         } = match replaced {
             Ok(replaced) => replaced,
             Err(error) => {
-                self.unfinished(staged.into_iter().map(|(path, _)| path));
-                return Err(error);
+                let staged = staged.into_iter().map(|(path, _)| path);
+                return Err(self.unfinished(staged, error));
             }
         };
         // JavaScript that is not what the user's program means is never
         // written, and neither is build info that would call it current.
-        let mut complete = unwritten.is_empty() && errors.is_empty();
+        // Nor is build info that calls a project free of the errors a
+        // directive in the checked rewrite hid from the compiler.
+        let mut complete = unwritten.is_empty() && errors.is_empty() && !revealed;
         diagnostics.extend(errors);
         let mut removed: Vec<(usize, bool)> = unwritten
             .iter()
@@ -3023,14 +3042,7 @@ impl Builder {
                 )));
             }
         }
-        let mut maps = maps;
-        if !stopped.is_empty() {
-            let kept = |output: &Output| !is_stopped(&scope, &stopped, &output.file);
-            for outputs in [&mut deferred, &mut held, &mut maps] {
-                outputs.retain(kept);
-            }
-        }
-        for output in deferred.iter().chain(&held).chain(&maps) {
+        for output in held.iter().chain(&maps) {
             match cli::write_output(output) {
                 Ok(()) if !written.contains(&output.file) => written.push(output.file.clone()),
                 Ok(()) => {}
@@ -3043,14 +3055,6 @@ impl Builder {
         // Build info that cannot be written stays as it was, like the
         // compiler leaves it, but no longer describes the outputs.
         for (path, text) in latest(staged) {
-            // The build info of a project errors stopped from emitting
-            // stays as it was, like the outputs it describes.
-            if self
-                .project_of(&path)
-                .is_some_and(|project| stopped.contains(&project.config))
-            {
-                continue;
-            }
             let text = text.map(|text| self.mark_of_outputs(&path, text));
             let committed = match text.filter(|_| complete) {
                 Some(text) => {
@@ -3062,7 +3066,11 @@ impl Builder {
                 (Ok(()), Some(project)) => {
                     writers::committed(&project.output_roots(), &path, &project.root_files())
                 }
-                (Err(()), Some(project)) => writers::unfinished(&project.output_roots(), &path),
+                (Err(()), Some(project)) => {
+                    if let Err(error) = writers::unfinished(&project.output_roots(), &path) {
+                        diagnostics.push(cli::write_error(error));
+                    }
+                }
                 _ => {}
             }
             if committed.is_ok() {
@@ -3072,12 +3080,11 @@ impl Builder {
         self.reads.extend(reads.iter().cloned());
         self.writes.extend(written.iter().cloned());
 
-        let has_errors = diagnostics.iter().any(Diagnostic::is_error);
+        let has_errors = diagnostics.iter().any(Diagnostic::fails);
         // A build that failed only for errors tsover explains away
         // succeeded, and one with errors tsover found itself failed. A build
         // whose outputs were skipped stays failed.
         let status = match status {
-            _ if !stopped.is_empty() => 1,
             2 if explained_away && !has_errors => 0,
             0 if has_errors => 2,
             status => status,
@@ -3524,24 +3531,6 @@ mod tests {
             "{\"compilerOptions\": {\"lib\": \"tsover\"}}",
         ] {
             assert_eq!(without_tsover_lib(text), None, "{text}");
-        }
-    }
-
-    #[test]
-    fn unsets_no_emit_on_error_in_place() {
-        let config =
-            "{ 'compilerOptions': { /* x */ \"noEmitOnError\" : true, \"strict\": true } }";
-        let served = without_no_emit_on_error(config).unwrap();
-        assert_eq!(
-            served,
-            "{ 'compilerOptions': { /* x */ \"noEmitOnError\" : null, \"strict\": true } }"
-        );
-        for text in [
-            "{\"compilerOptions\": {\"noEmitOnError\": false}}",
-            "{\"noEmitOnError\": true}",
-            "{\"compilerOptions\": {\"paths\": {\"noEmitOnError\": true}}}",
-        ] {
-            assert_eq!(without_no_emit_on_error(text), None, "{text}");
         }
     }
 

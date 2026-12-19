@@ -8,6 +8,7 @@ use std::io::{self, IsTerminal, Write};
 
 use serde_json::Value;
 
+use crate::diagnostics::directives::{self, Checking, Directives};
 use crate::diagnostics::{self, FileContext, Severity};
 use crate::mapping::Position;
 use crate::transform::{self, Mode, Transformed};
@@ -189,6 +190,19 @@ impl Diagnostic {
     pub fn is_error(&self) -> bool {
         self.severity == Severity::Error
     }
+
+    /// Whether it fails a compilation: an error, or one of the fork's
+    /// warnings about operators outside scopes, which fail it like errors
+    /// do (`noEmitOnError` and the exit status) though they are not counted
+    /// with them.
+    pub fn fails(&self) -> bool {
+        self.is_error()
+            || [
+                diagnostics::WARNING_OUT_OF_SCOPE,
+                diagnostics::WARNING_EXPLICITLY_DISABLED,
+            ]
+            .contains(&self.code)
+    }
 }
 
 /// The files diagnostics point into, read once and rewritten the way the
@@ -339,7 +353,7 @@ pub fn convert(raw: &Value, files: &mut Files, virtual_text: bool, out: &mut Vec
             return;
         }
     }
-    let disabled = files.disabled;
+    let (disabled, probed) = (files.disabled, files.outside);
     let Some(file) = files.get(file_name) else {
         out.push(Diagnostic {
             location: None,
@@ -381,7 +395,7 @@ pub fn convert(raw: &Value, files: &mut Files, virtual_text: bool, out: &mut Vec
         full_message.push('\n');
         full_message.push_str(line);
     }
-    let context = FileContext::new(file_name, &file.original, transformed, disabled);
+    let context = FileContext::new(file_name, &file.original, transformed, disabled).probed(probed);
     let outcome = diagnostics::rewrite(&context, range, code, &full_message);
 
     if let Some(range) = outcome.keep {
@@ -408,10 +422,50 @@ pub fn convert(raw: &Value, files: &mut Files, virtual_text: bool, out: &mut Vec
             severity: synthetic.severity,
             code: synthetic.code,
             message: synthetic.message,
-            chain: Vec::new(),
+            chain: synthetic.chain,
             related: Vec::new(),
         });
     }
+}
+
+/// The directives pass over one rewritten file, `path`, with `original`
+/// its text: `unsuppressed` is what the checker reports on it with its
+/// directives neutralized, converted, and what is returned is what it
+/// reports under the directives of the original text, as it applies them
+/// ([`directives`]). This is how the checker's view of the rewritten text
+/// is made the user's in every reader of it: the command line, builds, the
+/// language server and the API.
+pub fn under_directives(
+    path: &str,
+    original: &str,
+    checking: Checking,
+    unsuppressed: Vec<Diagnostic>,
+) -> Vec<Diagnostic> {
+    let Some(mut directives) =
+        Directives::of(original, path).filter(|directives| directives.apply_in(path, checking))
+    else {
+        return unsuppressed;
+    };
+    let mut kept: Vec<Diagnostic> = unsuppressed
+        .into_iter()
+        .filter(|diagnostic| match &diagnostic.location {
+            Some(location) if location.file == path => !directives.hides(location.start),
+            _ => true,
+        })
+        .collect();
+    kept.extend(directives.unused().map(|range| Diagnostic {
+        location: Some(Location {
+            file: path.to_string(),
+            start: range.start,
+            end: range.end,
+        }),
+        severity: Severity::Error,
+        code: directives::UNUSED,
+        message: directives::UNUSED_MESSAGE.to_string(),
+        chain: Vec::new(),
+        related: Vec::new(),
+    }));
+    kept
 }
 
 /// Converts a list of diagnostics, keeping the compiler's order.
