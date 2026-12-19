@@ -473,6 +473,10 @@ fn judge_build_info(files: &mut Files, path: &Path, verified: &Verified) -> Buil
     if verified.holds(path, &metadata) {
         return BuildInfo::Plain;
     }
+    // tsover's own: tsover answers, whatever the program needs now.
+    if build_info_head(path).is_some_and(|head| is_tsover_build_info(&head)) {
+        return BuildInfo::NeedsTsover;
+    }
     let Ok(text) = fs::read_to_string(path) else {
         return BuildInfo::NeedsTsover;
     };
