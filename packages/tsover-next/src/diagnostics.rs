@@ -65,6 +65,9 @@ pub struct Synthetic {
     pub severity: Severity,
     pub code: i64,
     pub message: String,
+    /// Elaboration lines under the message, with their nesting depth (1 for
+    /// the first level), as the compiler prints its message chains.
+    pub chain: Vec<(usize, String)>,
 }
 
 /// What to do with one compiler diagnostic.
@@ -84,6 +87,9 @@ pub struct FileContext<'a> {
     pub transformed: Option<&'a Transformed>,
     /// `tsover-runtime/disable` is known to be part of the program.
     pub disabled: bool,
+    /// Whether the checker was given probes of the operators outside scopes,
+    /// which report exactly where the fork warns.
+    probed: bool,
     outside: OnceCell<Vec<OperatorSite>>,
 }
 
@@ -99,8 +105,17 @@ impl<'a> FileContext<'a> {
             original,
             transformed,
             disabled,
+            probed: false,
             outside: OnceCell::new(),
         }
+    }
+
+    /// The context of a file of a program whose checker was given probes
+    /// of the operators outside scopes when `probed` says so: then no
+    /// warning about them is guessed from the compiler's operator errors.
+    pub fn probed(mut self, probed: bool) -> Self {
+        self.probed = probed;
+        self
     }
 
     fn outside(&self) -> &[OperatorSite] {
@@ -540,6 +555,7 @@ fn report_entry(original: &str, rewrite: &Rewrite, entry: &Entry<'_>) -> Option<
         severity: Severity::Error,
         code,
         message,
+        chain: Vec::new(),
     };
     Some(match *entry {
         Entry::Nullish {
@@ -635,27 +651,34 @@ fn report_entry(original: &str, rewrite: &Rewrite, entry: &Entry<'_>) -> Option<
                 ),
             )
         }
-        Entry::Assign(types) => error(
-            site.left.clone(),
-            NOT_ASSIGNABLE,
-            match types {
-                Some((value, target)) => {
-                    format!("Type '{value}' is not assignable to type '{target}'.")
-                }
-                None => "Type is not assignable to the target of the assignment.".to_string(),
-            },
-        ),
+        Entry::Assign(types) => Synthetic {
+            chain: types.map_or_else(Vec::new, |(value, target)| {
+                intersection_elaboration(value, target)
+            }),
+            ..error(
+                site.left.clone(),
+                NOT_ASSIGNABLE,
+                match types {
+                    Some((value, target)) => {
+                        format!("Type '{value}' is not assignable to type '{target}'.")
+                    }
+                    None => "Type is not assignable to the target of the assignment.".to_string(),
+                },
+            )
+        },
         Entry::Disabled => Synthetic {
             range: site.token.clone(),
             severity: Severity::Warning,
             code: WARNING_EXPLICITLY_DISABLED,
             message: disabled_message(&token_text(site)),
+            chain: Vec::new(),
         },
         Entry::Outside => Synthetic {
             range: site.token.clone(),
             severity: Severity::Warning,
             code: WARNING_OUT_OF_SCOPE,
             message: out_of_scope_message(&token_text(site)),
+            chain: Vec::new(),
         },
         Entry::Forced => return None,
     })
@@ -687,6 +710,7 @@ fn report(original: &str, rewrite: &Rewrite, entries: &[Entry<'_>]) -> Vec<Synth
             severity: Severity::Error,
             code: syntactic.code,
             message: syntactic.message.to_string(),
+            chain: Vec::new(),
         }));
     } else if added.is_empty() {
         added.push(Synthetic {
@@ -694,6 +718,7 @@ fn report(original: &str, rewrite: &Rewrite, entries: &[Entry<'_>]) -> Vec<Synth
             severity: Severity::Error,
             code: OPERATOR_NOT_APPLICABLE,
             message: not_applicable_message(&token_text(&rewrite.site), None),
+            chain: Vec::new(),
         });
     }
     added
@@ -839,6 +864,7 @@ pub fn rewrite(
                     &token_text(site),
                     operands.as_ref().map(|(l, r)| (l.as_str(), r.as_str())),
                 ),
+                chain: Vec::new(),
             }],
         };
     }
@@ -959,6 +985,7 @@ fn compared_with_base_type(range: Range<u32>, message: &str) -> Outcome {
                     severity: Severity::Error,
                     code: NOT_ASSIGNABLE,
                     message: format!("Type '{source}' is not assignable to type '{base}'."),
+                    chain: intersection_elaboration(source, &base),
                 }],
             };
         }
@@ -967,6 +994,25 @@ fn compared_with_base_type(range: Range<u32>, message: &str) -> Outcome {
         keep: Some(range),
         added: Vec::new(),
     }
+}
+
+/// How the compiler elaborates `source` not being assignable to an
+/// intersection: with the first member it is not assignable to.
+fn intersection_elaboration(source: &str, target: &str) -> Vec<(usize, String)> {
+    let members = split_top_level(target, b'&');
+    if members.len() < 2 {
+        return Vec::new();
+    }
+    members
+        .iter()
+        .find(|member| !fits(source, member))
+        .map(|member| {
+            vec![(
+                1,
+                format!("Type '{source}' is not assignable to type '{member}'."),
+            )]
+        })
+        .unwrap_or_default()
 }
 
 /// The variable `target` is assigned the result of a rewritten operator,
@@ -1045,13 +1091,15 @@ fn add_out_of_scope_hint(
         _ => site.right == *original_range,
     });
     let Some(site) = site else { return };
-    // A probed operator reports what the patched checker said about it.
-    let probed = context.transformed.is_some_and(|transformed| {
-        transformed
-            .rewrites
-            .iter()
-            .any(|rewrite| rewrite.outside && rewrite.site == *site)
-    });
+    // A probed operator reports what the patched checker said about it, and
+    // a program with probes has every operator that can overload probed.
+    let probed = context.probed
+        || context.transformed.is_some_and(|transformed| {
+            transformed
+                .rewrites
+                .iter()
+                .any(|rewrite| rewrite.outside && rewrite.site == *site)
+        });
     if probed {
         return;
     }
@@ -1062,6 +1110,7 @@ fn add_out_of_scope_hint(
             severity: Severity::Warning,
             code: WARNING_EXPLICITLY_DISABLED,
             message: disabled_message(&operator),
+            chain: Vec::new(),
         }
     } else {
         Synthetic {
@@ -1069,6 +1118,7 @@ fn add_out_of_scope_hint(
             severity: Severity::Warning,
             code: WARNING_OUT_OF_SCOPE,
             message: out_of_scope_message(&operator),
+            chain: Vec::new(),
         }
     });
 }
@@ -1600,6 +1650,32 @@ mod tests {
         );
         assert_eq!(outcome.keep, Some(10..15));
         assert!(outcome.added.is_empty());
+    }
+
+    #[test]
+    fn guesses_nothing_in_a_program_with_probes() {
+        let source = "const c = a + b;";
+        let context = FileContext::new("file.ts", source, None, false).probed(true);
+        let outcome = rewrite(
+            &context,
+            10..15,
+            2365,
+            "Operator '+' cannot be applied to types 'V' and 'V'.",
+        );
+        assert_eq!(outcome.keep, Some(10..15));
+        assert!(outcome.added.is_empty());
+    }
+
+    #[test]
+    fn elaborates_on_an_intersection_like_the_compiler() {
+        assert_eq!(
+            intersection_elaboration("bigint", "bigint & { tag: 1; }"),
+            [(
+                1,
+                "Type 'bigint' is not assignable to type '{ tag: 1; }'.".to_string()
+            )]
+        );
+        assert!(intersection_elaboration("string", "number").is_empty());
     }
 
     #[test]

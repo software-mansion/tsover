@@ -2094,7 +2094,7 @@ pub fn compile(
                 &mut all,
             ));
         }
-        let has_errors = all.iter().any(Diagnostic::is_error);
+        let has_errors = all.iter().any(Diagnostic::fails);
         let project_directory = config_file
             .as_deref()
             .and_then(Path::parent)
@@ -2248,7 +2248,7 @@ pub fn compile(
         name_root_files_as_given(&mut all, args, &session.cwd_text);
     }
     report::sort_and_dedup(&mut all);
-    let has_errors = all.iter().any(Diagnostic::is_error);
+    let has_errors = all.iter().any(Diagnostic::fails);
     let exit_code = if !has_errors {
         0
     } else if (emit_skipped && !no_emit) || stopped {

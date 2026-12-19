@@ -1870,20 +1870,73 @@ fn builds_get_the_forks_warnings_in_order() {
     }
 }
 
-/// With `noEmitOnError`, a build whose only findings are warnings emits.
+/// A build whose only findings are warnings fails like one with errors, as
+/// the fork's does: with `noEmitOnError` only build info is written, and the
+/// exit status is 1; otherwise everything is, and it is 2. A retry fails
+/// the same way.
 #[test]
-fn a_build_with_only_warnings_emits() {
-    let directory = probed_project(
-        "build-probed-warnings",
-        r#", "declaration": true, "noEmitOnError": true"#,
+fn a_build_with_only_warnings_fails() {
+    for (no_emit_on_error, code, emitted) in [(true, 1, false), (false, 2, true)] {
+        let directory = probed_project(
+            &format!("build-probed-warnings-{no_emit_on_error}"),
+            &format!(
+                r#", "declaration": true, "incremental": true, "noEmitOnError": {no_emit_on_error}"#
+            ),
+        );
+        let main = directory.join("main.ts");
+        let text = fs::read_to_string(&main).unwrap();
+        fs::write(&main, text.replace("c += a;\n", "")).unwrap();
+        for _ in 0..2 {
+            let output = tsover(&["-b", "--pretty", "false"], &directory);
+            assert_eq!(reported(&output.stdout), PROBED_REPORT[..1]);
+            assert_eq!(output.code, code, "{}", output.stdout);
+            for file in ["out/main.js", "out/main.d.ts"] {
+                assert_eq!(directory.join(file).is_file(), emitted, "{file}");
+            }
+            assert!(directory.join("out/tsconfig.tsbuildinfo").is_file());
+        }
+    }
+}
+
+/// A warning stops the projects that depend on its own, with
+/// `--stopBuildOnErrors`, and the build fails, every time.
+#[test]
+fn a_warning_that_stops_a_build_fails_it() {
+    let options = |extra: &str| options_with(&format!(r#", "composite": true{extra}"#));
+    let directory = project(
+        "build-warning-stops",
+        &[
+            (
+                "tsconfig.json",
+                r#"{ "files": [], "references": [{ "path": "y" }] }"#,
+            ),
+            ("x/tsconfig.json", &options("")),
+            (
+                "x/a.ts",
+                "import { Operator } from 'tsover-runtime';\n\
+                 export class V {\n  [Operator.plus](x: V, y: V): V { return x; }\n}\n\
+                 const a = new V();\n\
+                 export const s = a + 'x';\n",
+            ),
+            (
+                "y/tsconfig.json",
+                &options_with(r#", "composite": true"#).replacen(
+                    '{',
+                    r#"{ "references": [{ "path": "../x" }], "#,
+                    1,
+                ),
+            ),
+            ("y/a.ts", DEFAULT_SOURCE),
+        ],
     );
-    let main = directory.join("main.ts");
-    let text = fs::read_to_string(&main).unwrap();
-    fs::write(&main, text.replace("c += a;\n", "")).unwrap();
-    let output = tsover(&["-b", "--pretty", "false"], &directory);
-    assert_eq!(output.code, 0, "{}", output.stdout);
-    for file in ["out/main.js", "out/main.d.ts", "out/vec.js", "out/vec.d.ts"] {
-        assert!(directory.join(file).is_file(), "{file}");
+    for _ in 0..2 {
+        let output = tsover(
+            &["-b", "--stopBuildOnErrors", "--pretty", "false"],
+            &directory,
+        );
+        assert_eq!(reported(&output.stdout), ["x/a.ts(6,20): warning TS95198"]);
+        assert_ne!(output.code, 0, "{}", output.stdout);
+        assert!(!directory.join("y/out").exists());
     }
 }
 
@@ -1999,4 +2052,42 @@ fn options_that_repeat_the_config_keep_a_compilation_incremental() {
         &directory,
     );
     assert!(output.stdout.contains("TSFILE"), "{}", output.stdout);
+}
+
+/// A scoped build that fails writes the build info that holds its errors,
+/// as the fork's does, so that a retry has nothing to write; a sibling
+/// that succeeded is written too.
+#[test]
+fn a_failed_build_keeps_its_errors_in_build_info() {
+    const FAILING: &str = "'use tsover'; import {Operator} from 'tsover-runtime'; type N=number & {[Operator.plus](a:N,b:number):string}; declare const a:N; export const x=a+1; export const y:number=x;\n";
+    let options = |name: &str| {
+        options_with(&format!(
+            r#", "composite": true, "noEmitOnError": true, "outDir": "../out/{name}""#
+        ))
+        .replace(r#""outDir": "out", "#, "")
+    };
+    let directory = project(
+        "build-failed-keeps-errors",
+        &[
+            (
+                "tsconfig.json",
+                r#"{ "files": [], "references": [{ "path": "a" }, { "path": "b" }] }"#,
+            ),
+            ("a/tsconfig.json", &options("a")),
+            ("a/a.ts", FAILING),
+            ("b/tsconfig.json", &options("b")),
+            ("b/b.ts", DEFAULT_SOURCE),
+        ],
+    );
+    let args = ["-b", "--listEmittedFiles", "--pretty", "false"];
+    let first = tsover(&args, &directory);
+    assert_eq!(first.code, 1, "{}", first.stdout);
+    assert!(first.stdout.contains("error TS2322"), "{}", first.stdout);
+    assert!(directory.join("out/a/tsconfig.tsbuildinfo").is_file());
+    assert!(!directory.join("out/a/a.js").exists());
+    assert!(directory.join("out/b/b.js").is_file());
+    let retry = tsover(&args, &directory);
+    assert_eq!(retry.code, 1, "{}", retry.stdout);
+    assert!(retry.stdout.contains("error TS2322"), "{}", retry.stdout);
+    assert!(!retry.stdout.contains("TSFILE"), "{}", retry.stdout);
 }

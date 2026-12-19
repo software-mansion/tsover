@@ -648,6 +648,38 @@ fn a_scope_that_fails_keeps_the_last_good_outputs() {
     }
 }
 
+/// With `noEmitOnError`, a warning stops a watcher's emit as an error does,
+/// though the watcher counts no error, as the fork's watchers do.
+#[test]
+fn warnings_stop_a_watchers_emit() {
+    let runs = [
+        (
+            "watch-probed-stop",
+            &["-p", ".", "-w", "--preserveWatchOutput"][..],
+        ),
+        (
+            "build-watch-probed-stop",
+            &["-b", "-w", "--preserveWatchOutput"],
+        ),
+    ]
+    .map(|(name, args)| {
+        let directory = common::probed_project(name, r#", "noEmitOnError": true"#);
+        (name, args, directory)
+    });
+    for (name, args, directory) in runs {
+        let mut watcher = Watcher::start(args, &directory);
+        watcher.wait_for("Watching for file changes.");
+        edit(&directory.join("main.ts"), "c += a;\n", "");
+        let lines =
+            watcher.wait_for_compilation(|lines| !lines.iter().any(|line| line.contains("TS2365")));
+        assert!(
+            lines.iter().any(|line| line.contains("Found 0 errors")),
+            "{name}: {lines:?}"
+        );
+        assert!(!directory.join("out/main.js").exists(), "{name}");
+    }
+}
+
 /// Both watchers report the warnings about operators outside scopes, after
 /// an edit too.
 #[test]

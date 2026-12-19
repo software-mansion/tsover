@@ -611,21 +611,80 @@ fn operators_outside_scopes_get_the_forks_warnings() {
     }
 }
 
-/// A warning is no error: it neither fails the compilation nor, with
-/// `noEmitOnError`, stops its emit.
+/// A warning fails the compilation like an error, as the fork's do: with
+/// `noEmitOnError` nothing is emitted and the exit status is 1, otherwise
+/// it is 2. It is not counted with the errors.
 #[test]
-fn warnings_alone_neither_fail_nor_stop_emit() {
-    let directory = common::probed_project(
-        "probed-warnings",
-        r#", "declaration": true, "noEmitOnError": true"#,
-    );
-    let main = directory.join("main.ts");
-    let text = fs::read_to_string(&main).unwrap();
-    fs::write(&main, text.replace("c += a;\n", "")).unwrap();
-    let output = common::tsover(&["-p", ".", "--pretty", "false"], &directory);
-    assert_eq!(common::reported(&output.stdout), common::PROBED_REPORT[..1]);
-    assert_eq!(output.code, 0);
-    for file in ["out/main.js", "out/main.d.ts", "out/vec.js", "out/vec.d.ts"] {
-        assert!(directory.join(file).is_file(), "{file}");
+fn warnings_fail_like_errors() {
+    for (no_emit_on_error, code, emitted) in [(true, 1, false), (false, 2, true)] {
+        let directory = common::probed_project(
+            &format!("probed-warnings-{no_emit_on_error}"),
+            &format!(r#", "declaration": true, "noEmitOnError": {no_emit_on_error}"#),
+        );
+        let main = directory.join("main.ts");
+        let text = fs::read_to_string(&main).unwrap();
+        fs::write(&main, text.replace("c += a;\n", "")).unwrap();
+        let output = common::tsover(&["-p", ".", "--pretty", "false"], &directory);
+        assert_eq!(common::reported(&output.stdout), common::PROBED_REPORT[..1]);
+        assert_eq!(output.code, code);
+        for file in ["out/main.js", "out/main.d.ts", "out/vec.js", "out/vec.d.ts"] {
+            assert_eq!(directory.join(file).is_file(), emitted, "{file}");
+        }
+        let output = common::tsover(&["-p", ".", "--pretty", "true"], &directory);
+        assert_eq!(output.code, code);
+        assert!(!output.stdout.contains("Found"), "{}", output.stdout);
     }
+}
+
+/// An operator whose operand is an assignment is probed like any other: it
+/// gets the fork's warning, and a directive above it is used.
+#[test]
+fn operators_on_assignments_are_probed() {
+    let source = |directive: &str| {
+        format!(
+            "import {{ Operator }} from 'tsover-runtime';\n\
+             export class V {{\n  [Operator.plus](x: V, y: V): V {{ return x; }}\n}}\n\
+             const a = new V();\n\
+             let z: V;\n\
+             {directive}\n\
+             export const r = (z = a) + '!';\n"
+        )
+    };
+    let directory = common::project(
+        "probed-assignment",
+        &[
+            ("tsconfig.json", &common::options_with("")),
+            ("a.ts", &source("")),
+        ],
+    );
+    let output = common::tsover(&["-p", ".", "--pretty", "false"], &directory);
+    assert_eq!(
+        common::reported(&output.stdout),
+        ["a.ts(8,26): warning TS95198"]
+    );
+    assert_eq!(output.code, 2);
+    fs::write(directory.join("a.ts"), source("// @ts-expect-error")).unwrap();
+    let output = common::tsover(&["-p", ".", "--pretty", "false"], &directory);
+    assert_eq!((output.code, output.stdout.as_str()), (0, ""));
+}
+
+/// An error tsover words itself carries the compiler's elaboration, as the
+/// fork prints it.
+#[test]
+fn synthesized_errors_are_elaborated() {
+    let directory = common::project(
+        "synthesized-elaboration",
+        &[
+            ("tsconfig.json", &common::options_with("")),
+            (
+                "x.ts",
+                "'use tsover';\nexport function f(x: bigint & { tag: 1 }) { x += 1n; return x; }\n",
+            ),
+        ],
+    );
+    let output = common::tsover(&["-p", ".", "--pretty", "false"], &directory);
+    assert_eq!(
+        output.stdout,
+        "x.ts(2,45): error TS2322: Type 'bigint' is not assignable to type 'bigint & { tag: 1; }'.\n  Type 'bigint' is not assignable to type '{ tag: 1; }'.\n"
+    );
 }

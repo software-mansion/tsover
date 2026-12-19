@@ -189,6 +189,19 @@ impl Diagnostic {
     pub fn is_error(&self) -> bool {
         self.severity == Severity::Error
     }
+
+    /// Whether it fails a compilation: an error, or one of the fork's
+    /// warnings about operators outside scopes, which fail it like errors
+    /// do (`noEmitOnError` and the exit status) though they are not counted
+    /// with them.
+    pub fn fails(&self) -> bool {
+        self.is_error()
+            || [
+                diagnostics::WARNING_OUT_OF_SCOPE,
+                diagnostics::WARNING_EXPLICITLY_DISABLED,
+            ]
+            .contains(&self.code)
+    }
 }
 
 /// The files diagnostics point into, read once and rewritten the way the
@@ -339,7 +352,7 @@ pub fn convert(raw: &Value, files: &mut Files, virtual_text: bool, out: &mut Vec
             return;
         }
     }
-    let disabled = files.disabled;
+    let (disabled, probed) = (files.disabled, files.outside);
     let Some(file) = files.get(file_name) else {
         out.push(Diagnostic {
             location: None,
@@ -381,7 +394,7 @@ pub fn convert(raw: &Value, files: &mut Files, virtual_text: bool, out: &mut Vec
         full_message.push('\n');
         full_message.push_str(line);
     }
-    let context = FileContext::new(file_name, &file.original, transformed, disabled);
+    let context = FileContext::new(file_name, &file.original, transformed, disabled).probed(probed);
     let outcome = diagnostics::rewrite(&context, range, code, &full_message);
 
     if let Some(range) = outcome.keep {
@@ -408,7 +421,7 @@ pub fn convert(raw: &Value, files: &mut Files, virtual_text: bool, out: &mut Vec
             severity: synthetic.severity,
             code: synthetic.code,
             message: synthetic.message,
-            chain: Vec::new(),
+            chain: synthetic.chain,
             related: Vec::new(),
         });
     }
