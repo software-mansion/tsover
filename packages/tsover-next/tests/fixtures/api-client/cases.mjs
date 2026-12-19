@@ -1601,6 +1601,48 @@ const cases = {
     );
   },
 
+  // Helper names written in a rewritten file and in an unscoped one beside
+  // it, under ES5 libraries, where `SymbolConstructor` is one of them: the
+  // diagnostics of one clean file, of the others and of the project, the
+  // types at the names, and emit under noEmitOnError.
+  async 'written-siblings'() {
+    const clean = path.join(cwd, 'c.ts');
+    const access = 'export const h = globalThis.__tsover_add;\n';
+    const sibling = `export type T = SymbolConstructor;\n${access}`;
+    return run(
+      async (snapshot, { program, checker }) => {
+        const diagnostics = async (files) =>
+          (await program.getSemanticDiagnostics(files)).map((d) => [
+            base(d.fileName),
+            d.code,
+            d.pos,
+            d.end,
+          ]);
+        const sourceFile = await program.getSourceFile(other);
+        const emitted = await program.emitToString();
+        return {
+          clean: await diagnostics(clean),
+          listed: await diagnostics([clean]),
+          sibling: await diagnostics([other, clean]),
+          all: await diagnostics(),
+          types: [
+            await typeText(checker, await checker.getTypeAtPosition(other, 15)),
+            await typeText(
+              checker,
+              await checker.getTypeAtLocation(nodes(sourceFile, PROPERTY_ACCESS)[0]),
+            ),
+          ],
+          emit: [emitted.emitSkipped, names(emitted), emitted.diagnostics.map((d) => d.code)],
+        };
+      },
+      {
+        text: PLAIN + access,
+        more: { [other]: sibling, [clean]: 'export const ok = 42;\n' },
+        options: { ...GATE, lib: ['es5'] },
+      },
+    );
+  },
+
   // Helpers the user names, which the stock checker does not know, in a
   // rewritten file: no symbol, `any`, and its diagnostics. Answers about
   // several items keep a slot for each.

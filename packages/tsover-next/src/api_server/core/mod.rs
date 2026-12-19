@@ -315,6 +315,15 @@ struct ProjectInfo {
     id: Value,
     handle: Value,
     dirty: bool,
+    /// The compiler options of its config (`parsedCommandLine.options`).
+    options: Value,
+}
+
+impl ProjectInfo {
+    /// Whether a boolean compiler option is set.
+    fn option(&self, name: &str) -> bool {
+        self.options.get(name).and_then(Value::as_bool) == Some(true)
+    }
 }
 
 /// One file the checked snapshot sees rewritten: its text and the rewrite,
@@ -475,11 +484,21 @@ struct Snap {
     /// signature, once asked (see [`Core::unknown_signature_stand_in`]), by
     /// the project's handle key.
     stand_ins: Mutex<HashMap<String, String>>,
+    /// The user's files that have names of the helper file, once asked (see
+    /// [`written::Written`]).
+    written: Mutex<written::Written>,
 }
 
 impl Snap {
     fn is_paired(&self) -> bool {
         self.files.values().any(|files| !files.is_empty())
+    }
+
+    /// The project the client names by `handle`.
+    fn project(&self, handle: &Value) -> Option<&ProjectInfo> {
+        self.projects
+            .iter()
+            .find(|project| project.handle == *handle)
     }
 
     /// The rewritten file at a path key, as `project` sees it, or as any

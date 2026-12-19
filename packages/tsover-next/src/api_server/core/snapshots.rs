@@ -42,6 +42,10 @@ impl Core {
                     .get("dirty")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                options: project
+                    .pointer("/parsedCommandLine/options")
+                    .cloned()
+                    .unwrap_or(Value::Null),
             })
             .collect()
     }
@@ -190,6 +194,7 @@ impl Core {
             pins: HashMap::new(),
             used: Mutex::new(Vec::new()),
             stand_ins: Mutex::new(HashMap::new()),
+            written: Mutex::new(written::Written::default()),
         };
         let previous = base.as_ref().map(|base| &**base.snap);
         let found = self

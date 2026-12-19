@@ -842,6 +842,19 @@ fn helper_names_the_user_writes_are_unknown() {
     assert_eq!(seen["all"], json!([[7017, 42], [2304, 73], [2304, 104]]));
 }
 
+/// Helper names written in any file of a project with rewrites are unknown
+/// as without tsover, diagnostics stay inside the files asked about, and
+/// noEmitOnError holds back emit for them.
+#[test]
+fn helper_names_written_beside_a_rewrite_are_unknown() {
+    let seen = same_as_stock("written-siblings", &MODES);
+    assert_eq!(seen["clean"], json!([]));
+    assert_eq!(seen["listed"], json!([]));
+    assert_eq!(seen["sibling"].as_array().unwrap().len(), 2, "{seen}");
+    assert_eq!(seen["types"], json!(["SymbolConstructor", "any"]));
+    assert_eq!(seen["emit"][0], json!(true));
+}
+
 #[test]
 fn global_members_named_like_helpers_are_not_listed() {
     let seen = same_as_stock("global-members", &MODES);
