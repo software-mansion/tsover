@@ -5548,7 +5548,7 @@ mod tests {
             (
                 "c = a * b;",
                 "c = a * b",
-                "c = __tsover_mul(a … .__tsover_mul()",
+                "c = __tsover.value = __tsover_mul(a … .__tsover_mul()",
             ),
         ] {
             let source = format!("{head}{code}");
@@ -6800,7 +6800,7 @@ mod tests {
         assert!(runtime_resolves(&root.join("x.ts").to_string_lossy()));
         assert!(!runtime_resolves("/tsover-nowhere/x.ts"));
 
-        let text = "declare const v: number;\nexport const c = v + 1;\n";
+        let text = "declare const v: unknown;\nexport const c = v + 1;\n";
         let uri = path_to_uri(&root.join("open.ts"));
         let key = document_key(&uri);
         let probed = |state: &State| {
