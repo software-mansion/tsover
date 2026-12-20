@@ -373,6 +373,23 @@ fn link_or_copy(from: &Path, to: &Path) -> io::Result<()> {
     fs::copy(from, to).map(|_| ())
 }
 
+/// Puts the compiler's executable at `to`. On macOS that is a copy, which
+/// APFS makes a clone sharing the original's blocks, and not a hard link: a
+/// link made to or taken from a signed executable has the system check the
+/// signature again on the launches that follow, of every link to that file,
+/// and a package manager's store links one file into every project. While
+/// links came and went, launches of the stock compiler took some fourteen
+/// times as long and about one in three hundred was ended by SIGKILL.
+fn place_executable(from: &Path, to: &Path) -> io::Result<()> {
+    if cfg!(target_os = "macos") {
+        if fs::copy(from, to).is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(to);
+    }
+    link_or_copy(from, to)
+}
+
 /// Like [`link_or_copy`], but a symbolic link is good enough: the compiler
 /// only reads these files.
 fn link_lib(from: &Path, to: &Path) -> io::Result<()> {
@@ -393,7 +410,7 @@ fn build_overlay(compiler: &Path, target: &Path, key: &str) -> io::Result<()> {
     fs::create_dir_all(target)?;
     // The executable must be a real file in the overlay: the compiler resolves
     // symlinks before looking for its libs.
-    link_or_copy(compiler, &target.join(EXE_NAME))?;
+    place_executable(compiler, &target.join(EXE_NAME))?;
     let mut marker = format!("{key}\n{}\n{}\n", compiler.display(), file_stamp(compiler));
     for name in lib_files(source_dir)? {
         let source = source_dir.join(&name);
@@ -1274,6 +1291,29 @@ mod tests {
             fs::read_to_string(overlay.join("lib.es5.d.ts")).unwrap(),
             patched
         );
+    }
+
+    /// A new hard link to a signed executable has macOS check its signature
+    /// again on the launches that follow, of every link to it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_overlays_executable_is_no_link_to_the_compilers() {
+        use std::os::unix::fs::MetadataExt;
+        let root = temp("exe-clone");
+        let compiler = platform_package_at(&root.join("compiler"), "v1");
+        let links = fs::metadata(&compiler).unwrap().nlink();
+        let upstream = prepare_in(
+            &root.join("cache"),
+            &compiler,
+            &overlay_key(&compiler).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fs::metadata(&compiler).unwrap().nlink(), links);
+        assert_ne!(
+            fs::metadata(&upstream.exe).unwrap().ino(),
+            fs::metadata(&compiler).unwrap().ino()
+        );
+        assert_eq!(fs::read_to_string(&upstream.exe).unwrap(), "v1");
     }
 
     #[test]
