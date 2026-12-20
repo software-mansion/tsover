@@ -3042,3 +3042,64 @@ fn files_outside_the_workspace_that_it_imports_are_shadowed() {
         assert_eq!(codes, [&json!(2322)], "{removed}: {diagnostics:?}");
     }
 }
+
+/// Types `typed` at `line` and `character` of `text`, a file named `name`
+/// in the editor fixture's project, in both servers, then opens what that
+/// gives afresh in both: `check` sees each pair, the one typed in first.
+fn typed_and_afresh(
+    name: &str,
+    text: &str,
+    (line, character): (u32, u32),
+    typed: &str,
+    mut check: impl FnMut(&mut Pair),
+) {
+    let mut live = Pair::open(&fixture("editor"), name, text, json!({}));
+    let at = json!({ "line": line, "character": character });
+    let change = json!([{ "range": { "start": at, "end": at }, "text": typed }]);
+    for editor in [&mut live.tsover, &mut live.stock] {
+        editor.change(&live.path, 2, change.clone());
+    }
+    check(&mut live);
+    drop(live);
+    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+    let edited = &mut lines[line as usize];
+    let split = edited
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain([edited.len()])
+        .nth(character as usize)
+        .unwrap();
+    edited.insert_str(split, typed);
+    let mut fresh = Pair::open(&fixture("editor"), name, &lines.join("\n"), json!({}));
+    check(&mut fresh);
+}
+
+/// Both servers' diagnostics for the pair's file, insisting they agree.
+fn same_diagnostics(pair: &mut Pair) -> Value {
+    pair.same(
+        "textDocument/diagnostic",
+        json!({ "textDocument": text_document(&pair.path) }),
+    )
+}
+
+#[test]
+fn errors_at_the_end_of_a_file_with_a_moved_directive_are_reported() {
+    for operand in ["missing", "a"] {
+        let text = format!("'use tsover';\nlet a = 1;\n// @ts-expect-error\n{operand} +\n a;");
+        for typed in [
+            "\nMath.abs(",
+            "\nfunction f() {",
+            "\nlet y = [",
+            "\n/*",
+            "\nlet t = `",
+            "\nlet s = 'x\\",
+        ] {
+            typed_and_afresh("unsaved-end.ts", &text, (4, 3), typed, |pair| {
+                let report = same_diagnostics(pair);
+                assert!(report["items"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty()));
+            });
+        }
+    }
+}
