@@ -283,7 +283,11 @@ mod tests {
     fn only_directives_by_rewrites_across_lines_are_moved_and_those_stacked_with_them() {
         let text = "'use tsover';\nlet a = 1;\n// @ts-ignore\nlet s: string = a + a;\n// @ts-ignore\n// @ts-expect-error\na +=\n  // @ts-ignore\n  2;\n";
         let (moved, server_text) = moved(text).unwrap();
-        assert_eq!(server_text.matches("@ts_").count(), 3, "{server_text}");
+        assert_eq!(
+            server_text.matches(shared::DISARMED).count(),
+            3,
+            "{server_text}"
+        );
         assert!(server_text.contains("// @ts-ignore\nlet s"));
         let ranges: Vec<_> = moved
             .ranges

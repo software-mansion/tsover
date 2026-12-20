@@ -230,14 +230,33 @@ pub fn neutralized(text: &str, path: &str) -> Option<String> {
 }
 
 /// `text` with the directives whose `@` is at one of `at` made plain
-/// comments of the same length, as [`neutralized`] makes them.
+/// comments of the same length, spelled as nobody writes them
+/// ([`DISARMED`]), so that where the comment's text is shown, as a
+/// declaration's documentation, it can be given back ([`rearmed`]).
 pub fn disarmed(text: &str, at: &[u32]) -> String {
     let mut bytes = text.as_bytes().to_vec();
     for &at in at {
-        bytes[at as usize + 3] = b'_';
+        let at = at as usize;
+        bytes[at..at + DISARMED.len()].copy_from_slice(DISARMED.as_bytes());
     }
-    // Only an ASCII byte was replaced by another.
+    // Only ASCII bytes were replaced by others.
     String::from_utf8(bytes).expect("still UTF-8")
+}
+
+/// What a directive [`disarmed`] starts with in place of `@ts-`: still a
+/// documentation tag, of the same length.
+pub const DISARMED: &str = "@xq_";
+
+/// `text` with the directives [`disarmed`] spelled as they were again, if
+/// it has any.
+pub fn rearmed(text: &str) -> Option<String> {
+    text.contains(DISARMED).then(|| {
+        ["expect-error", "ignore"]
+            .iter()
+            .fold(text.to_string(), |text, name| {
+                text.replace(&format!("{DISARMED}{name}"), &format!("@ts-{name}"))
+            })
+    })
 }
 
 /// Whether the checker reports semantic errors in `text`, a file named
@@ -501,6 +520,8 @@ mod tests {
         let disarmed = disarmed(text, &at);
         assert!(Directives::of(&disarmed, "a.ts").is_none(), "{disarmed}");
         assert_eq!(disarmed.len(), text.len());
+        assert_eq!(rearmed(&disarmed).as_deref(), Some(text));
+        assert_eq!(rearmed("'@ts_ignore'"), None);
     }
 
     #[test]

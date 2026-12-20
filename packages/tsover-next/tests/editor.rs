@@ -3103,3 +3103,30 @@ fn errors_at_the_end_of_a_file_with_a_moved_directive_are_reported() {
         }
     }
 }
+
+#[test]
+fn what_the_user_spells_like_a_disarmed_directive_reaches_the_editor_as_written() {
+    let text = "'use tsover';\nlet a = 1;\n// @ts-expect-error\nmissing +\n a;";
+    let typed = "\n/** Keep @ts_ignore */\nexport function demo(text: '@ts_ignore') { return text; }\ndemo('@ts_ignore');\nexport const text = '@ts_ignore';";
+    typed_and_afresh("unsaved-spelled.ts", text, (4, 3), typed, |pair| {
+        same_diagnostics(pair);
+        let (list, stock_list) = pair.ask("textDocument/completion", pair.at(7, 6));
+        let find = |list: &Value| {
+            list["items"]
+                .as_array()
+                .and_then(|items| items.iter().find(|item| item["label"] == "@ts_ignore"))
+                .cloned()
+                .unwrap_or_else(|| panic!("{list}"))
+        };
+        let (item, stock_item) = (find(&list), find(&stock_list));
+        assert_eq!(item["textEdit"], stock_item["textEdit"]);
+        let resolved = pair.tsover.request("completionItem/resolve", item);
+        let stock_resolved = pair.stock.request("completionItem/resolve", stock_item);
+        assert_eq!(resolved["detail"], stock_resolved["detail"]);
+        for (line, character) in [(7, 0), (8, 13)] {
+            let hover = pair.same("textDocument/hover", pair.at(line, character));
+            assert!(hover.to_string().contains("@ts_ignore"), "{hover}");
+        }
+        pair.same("textDocument/signatureHelp", pair.at(7, 5));
+    });
+}

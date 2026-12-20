@@ -178,10 +178,8 @@ fn restore_spellings(value: &mut Value) {
             if text.contains(RESPELLED) {
                 *text = text.replace(RESPELLED, SCAFFOLDING_PREFIX);
             }
-            if text.contains("@ts_") {
-                *text = text
-                    .replace("@ts_expect-error", "@ts-expect-error")
-                    .replace("@ts_ignore", "@ts-ignore");
+            if let Some(rearmed) = shared_directives::rearmed(text) {
+                *text = rearmed;
             }
         }
         Value::Array(items) => items.iter_mut().for_each(restore_spellings),
