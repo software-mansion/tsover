@@ -2495,3 +2495,31 @@ fn names_only_tsover_declares_are_unknown_to_the_user() {
         }
     }
 }
+
+/// Of two directives on one line, the compiler applies the last.
+#[test]
+fn two_directives_on_a_line_apply_like_the_compilers() {
+    let (expect, ignore) = ("/* @ts-expect-error */", "/* @ts-ignore */");
+    for (index, (directives, operation)) in [
+        (format!("{expect} {ignore}"), "a +\n a;"),
+        (format!("{ignore} {expect}"), "a +\n a;"),
+        (format!("{expect} {ignore}"), "a +=\n \"x\";"),
+        (format!("{ignore} {expect}"), "a +=\n \"x\";"),
+        (format!("{ignore} {expect}"), "a + a;"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!("'use tsover';\nexport let a = 1;\n{directives}\n{operation}\n");
+        let config = options_with("");
+        let files = [
+            ("tsconfig.json", config.as_str()),
+            ("x.ts", source.as_str()),
+        ];
+        same_as_stock_for(
+            &format!("two-directives-{index}"),
+            &files,
+            &["--pretty", "false"],
+        );
+    }
+}

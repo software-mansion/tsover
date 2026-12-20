@@ -3173,3 +3173,26 @@ fn closing_a_file_the_disk_has_changed_shadows_what_it_now_imports() {
         assert_eq!(codes, [&json!(2322)], "{diagnostics:?}");
     }
 }
+
+#[test]
+fn two_directives_on_a_line_apply_like_the_stock_servers() {
+    let (expect, ignore) = ("/* @ts-expect-error */", "/* @ts-ignore */");
+    for (directives, operator, operand) in [
+        (format!("{expect} {ignore}"), "a +", " a;"),
+        (format!("{ignore} {expect}"), "a +", " a;"),
+        (format!("{expect} {ignore}"), "a +=", " \"x\";"),
+        (format!("{ignore} {expect}"), "a +=", " \"x\";"),
+    ] {
+        let text = format!("'use tsover';\nlet a = 1;\n{directives}\n{operator}");
+        let end = operator.len() as u32;
+        typed_and_afresh(
+            "unsaved-two.ts",
+            &text,
+            (3, end),
+            &format!("\n{operand}"),
+            |pair| {
+                same_diagnostics(pair);
+            },
+        );
+    }
+}
