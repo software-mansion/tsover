@@ -11,6 +11,7 @@ name = "tsover"
 path = "src/main.rs"
 
 [dependencies]
+notify = "9.0.1"
 oxc_allocator = "0.158.0"
 oxc_ast = "0.158.0"
 oxc_ast_visit = "0.158.0"

@@ -5,7 +5,7 @@
 //! back into this process for file system operations (`--callbacks`), which is
 //! how build mode hands the compiler rewritten text it reads from "disk".
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
@@ -66,6 +66,17 @@ pub struct Api {
     /// The compiler's [`LOOKUPS`] so far, with what each saw first, while
     /// they are recorded.
     lookups: Option<(Observe, BTreeMap<Lookup, String>)>,
+    /// Requests sent ahead ([`Api::send`]) and not yet received, by id,
+    /// with their method and their answers once they came while another
+    /// was awaited.
+    ahead: HashMap<u64, (String, Option<Result<Value, String>>)>,
+}
+
+/// A request sent ahead of its answer ([`Api::send`]).
+#[must_use = "a request sent ahead is received"]
+pub struct Pending {
+    id: u64,
+    method: String,
 }
 
 /// Parses `Version 7.1.2` (the output of `tsc --version`).
@@ -190,6 +201,7 @@ impl Api {
             stdout: BufReader::new(stdout),
             next_id: 0,
             lookups: None,
+            ahead: HashMap::new(),
         })
     }
 
@@ -244,10 +256,47 @@ impl Api {
         params: Value,
         callbacks: &mut dyn Callbacks,
     ) -> Result<Value, String> {
+        let id = self.write_request(method, params)?;
+        self.answer(id, method, callbacks)
+    }
+
+    /// Sends a request without waiting for its answer, so that the server
+    /// works on it while it works on the requests that follow, until it
+    /// is received ([`Api::receive`]). The server's callbacks meanwhile
+    /// are answered as [`Api::request`]'s are.
+    pub fn send(&mut self, method: &str, params: Value) -> Result<Pending, String> {
+        let id = self.write_request(method, params)?;
+        self.ahead.insert(id, (method.to_string(), None));
+        Ok(Pending {
+            id,
+            method: method.to_string(),
+        })
+    }
+
+    /// The answer to a request sent ahead.
+    pub fn receive(&mut self, pending: Pending) -> Result<Value, String> {
+        match self.ahead.remove(&pending.id) {
+            Some((_, Some(answer))) => answer,
+            _ => self.answer(pending.id, &pending.method, &mut UseOs),
+        }
+    }
+
+    fn write_request(&mut self, method: &str, params: Value) -> Result<u64, String> {
         self.next_id += 1;
         let id = self.next_id;
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         rpc::write_message(&mut self.stdin, &message).map_err(|error| self.died(method, error))?;
+        Ok(id)
+    }
+
+    /// Waits for the answer to request `id`, serving the server's callbacks
+    /// and keeping the answers to requests sent ahead that come first.
+    fn answer(
+        &mut self,
+        id: u64,
+        method: &str,
+        callbacks: &mut dyn Callbacks,
+    ) -> Result<Value, String> {
         loop {
             let reply = match rpc::read_message(&mut self.stdout) {
                 Ok(Some(reply)) => reply,
@@ -273,20 +322,33 @@ impl Api {
                 }
                 continue;
             }
-            if reply.get("id").and_then(Value::as_u64) != Some(id) {
+            let Some(answered) = reply.get("id").and_then(Value::as_u64) else {
                 continue;
+            };
+            if answered == id {
+                return Self::result(method, reply);
             }
-            if let Some(error) = reply.get("error") {
-                let text = error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown error");
-                return Err(format!(
-                    "the compiler API failed to answer {method}: {text}"
-                ));
+            if let Some((method, slot)) = self.ahead.get_mut(&answered) {
+                *slot = Some(Self::result(method, reply));
             }
-            return Ok(reply.get("result").cloned().unwrap_or(Value::Null));
         }
+    }
+
+    /// The result of `reply`, the answer to `method`.
+    fn result(method: &str, mut reply: Value) -> Result<Value, String> {
+        if let Some(error) = reply.get("error") {
+            let text = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(format!(
+                "the compiler API failed to answer {method}: {text}"
+            ));
+        }
+        Ok(reply
+            .get_mut("result")
+            .map(Value::take)
+            .unwrap_or(Value::Null))
     }
 
     /// Describes a lost connection, including how the server exited if it did.

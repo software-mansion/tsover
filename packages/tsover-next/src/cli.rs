@@ -616,7 +616,7 @@ fn compile_through_tsover(upstream: &Upstream, line: &CommandLine) -> i32 {
                 return 1;
             }
         };
-        let compilation = compile(&mut session, args, rewrite_operators, Run::Once);
+        let compilation = compile(&mut session, args, rewrite_operators, Run::Once, None);
         if !needed_before
             && matches!(
                 compilation,
@@ -726,6 +726,10 @@ pub struct Session {
     snapshots: Vec<Value>,
     /// Whether to give up, asked while waiting for other writers.
     pub cancelled: api::Cancelled,
+    /// What a watcher's last compilation left for the next.
+    kept: Option<Kept>,
+    /// What a watcher found its outputs to hold.
+    outputs: Outputs,
 }
 
 /// Whether a session's programs may be remembered as plain
@@ -794,6 +798,8 @@ impl Session {
             files: Files::new(upstream.lib_dir.to_string_lossy().replace('\\', "/")),
             snapshots: Vec::new(),
             cancelled,
+            kept: None,
+            outputs: Outputs::default(),
         })
     }
 
@@ -806,12 +812,131 @@ impl Session {
         }
     }
 
-    /// Releases the snapshots of the previous compilation.
-    pub fn release_snapshots(&mut self) {
-        for snapshot in std::mem::take(&mut self.snapshots) {
+    /// Releases `snapshots`.
+    fn release(&mut self, snapshots: Vec<Value>) {
+        for snapshot in snapshots {
             let _ = self.api.request("release", json!({ "snapshot": snapshot }));
         }
     }
+
+    /// `base` brought up to date with the files in `changed`, which changed
+    /// on disk, and with `layer`, text that replaces what it had: the
+    /// compiler parses again only what changed.
+    fn update_program(
+        &mut self,
+        base: &Program,
+        changed: &[String],
+        layer: Option<Map<String, Value>>,
+    ) -> Result<Program, String> {
+        let mut changes = json!({
+            "fileNotifications": { "changed": changed },
+            "ensurePrograms": true,
+        });
+        if let Some(files) = layer {
+            changes["fileSystem"] = json!({ "kind": "layer", "files": files });
+        }
+        let response = self.api.request(
+            "updateSnapshot",
+            json!({ "snapshot": base.snapshot, "changes": changes }),
+        )?;
+        let snapshot = response
+            .get("snapshot")
+            .filter(|snapshot| snapshot.is_u64())
+            .cloned()
+            .ok_or_else(|| api::malformed("updateSnapshot"))?;
+        self.snapshots.push(snapshot.clone());
+        // Only the projects that changed are listed.
+        let project = response
+            .get("projects")
+            .and_then(Value::as_array)
+            .and_then(|projects| projects.first())
+            .and_then(|project| project.get("handle"))
+            .cloned()
+            .unwrap_or_else(|| base.project.clone());
+        Ok(Program { snapshot, project })
+    }
+}
+
+/// What a watcher's compilation leaves for the next: how the command line
+/// read, and the programs made, which the next compilation brings up to
+/// date when only their files changed instead of making them again.
+pub struct Kept {
+    setup: Setup,
+    programs: Programs,
+}
+
+impl Kept {
+    /// Whether the programs can be brought up to date after `changed`
+    /// changed: when each is a file of the program. Any other change, to
+    /// the config or a file the compiler only looked at, can change what
+    /// the program is made of, or how.
+    fn holds(&self, changed: &[String]) -> bool {
+        changed
+            .iter()
+            .all(|file| self.programs.names.contains(file))
+    }
+}
+
+/// The programs of a compilation, each made with a layer kept with the
+/// layer it was given ([`layer_changes`]).
+struct Programs {
+    names: HashSet<String>,
+    plain: Program,
+    /// The program the checker sees.
+    checked: Option<(Program, Map<String, Value>)>,
+    /// The program JavaScript comes from, when not the plain one.
+    javascript: Option<(Program, Map<String, Value>)>,
+}
+
+/// The program of `definition` with `layer`: `kept`, the program made last
+/// time with the layer it was given, brought up to date with the files in
+/// `changed` and the layer's changes, or else a new one. Returns it with
+/// the layer it was given in all.
+fn layered_program(
+    session: &mut Session,
+    definition: &Value,
+    layer: &Map<String, Value>,
+    kept: Option<(Program, Map<String, Value>)>,
+    changed: &[String],
+) -> Result<(Program, Map<String, Value>), String> {
+    if let Some((base, given)) = kept {
+        if let Some((changes, given)) = layer_changes(&given, layer, &mut session.files) {
+            let program = session.update_program(&base, changed, Some(changes))?;
+            return Ok((program, given));
+        }
+    }
+    let program = create_program(session, definition, (!layer.is_empty()).then_some(layer))?;
+    Ok((program, layer.clone()))
+}
+
+/// What brings a program given the layer `given` up to `layer`: the text
+/// of each file `layer` has otherwise, and of each file only `given` has,
+/// the file's own text, as it would be read without the layer, since a
+/// layer given once stays. Returns it with the layer given in all, or
+/// `None` when a file only `given` has cannot be read.
+fn layer_changes(
+    given: &Map<String, Value>,
+    layer: &Map<String, Value>,
+    files: &mut Files,
+) -> Option<(Map<String, Value>, Map<String, Value>)> {
+    let mut changes = Map::new();
+    let mut all = layer.clone();
+    for (name, text) in layer {
+        if given.get(name) != Some(text) {
+            changes.insert(name.clone(), text.clone());
+        }
+    }
+    for (name, then) in given {
+        if layer.contains_key(name) {
+            continue;
+        }
+        let own = Value::String(files.get(name)?.original.clone());
+        if *then != own {
+            changes.insert(name.clone(), own.clone());
+        }
+        all.insert(name.clone(), own);
+    }
+    Some((changes, all))
 }
 
 /// Whether a program needs tsover, given the files it is made of. One that
@@ -840,20 +965,32 @@ pub fn needs_tsover(files: &mut Files, names: &[String]) -> bool {
     })
 }
 
-/// The user sources among `names` whose text mentions a scope, read in
-/// parallel: reading is most of the time a decision takes.
-fn mentioning_scopes<'a>(files: &Files, names: &'a [String]) -> Vec<&'a String> {
-    let sources: Vec<&String> = names
+/// The user sources among `names` whose text mentions a scope. Those not
+/// read before ([`Files::forget`]) are read in parallel: reading is most of
+/// the time a decision takes.
+fn mentioning_scopes<'a>(files: &mut Files, names: &'a [String]) -> Vec<&'a String> {
+    let unknown: Vec<&String> = names
         .iter()
-        .filter(|name| files.is_user_source(name) && !files.without_scopes.contains(*name))
+        .filter(|name| {
+            files.is_user_source(name)
+                && !files.without_scopes.contains(*name)
+                && !files.with_scopes.contains(*name)
+        })
         .collect();
-    let mentions = in_parallel(&sources, |name| {
-        report::read_source(name).is_ok_and(|text| transform::may_contain_scope(&text))
+    let mentions = in_parallel(&unknown, |name| {
+        report::read_source(name).map(|text| transform::may_contain_scope(&text))
     });
-    sources
-        .into_iter()
-        .zip(mentions)
-        .filter_map(|(name, mentions)| mentions.then_some(name))
+    for (name, mentions) in unknown.into_iter().zip(mentions) {
+        match mentions {
+            Ok(true) => files.with_scopes.insert(name.clone()),
+            Ok(false) => files.without_scopes.insert(name.clone()),
+            // Not known: read again next time.
+            Err(_) => false,
+        };
+    }
+    names
+        .iter()
+        .filter(|name| files.with_scopes.contains(*name))
         .collect()
 }
 
@@ -1007,8 +1144,9 @@ fn program_diagnostics(
 /// diagnostics are under the directives of their original text
 /// ([`report::under_directives`]).
 pub struct Directed<'a> {
-    /// The program's definition, for a check with directives neutralized.
-    pub definition: &'a Value,
+    /// The checked program, from which a check with directives neutralized
+    /// is made.
+    pub program: &'a Program,
     /// The text the checker was given, by file.
     pub layer: &'a Map<String, Value>,
     pub rewritten: &'a Rewritten,
@@ -1030,9 +1168,10 @@ impl Directed<'_> {
         if directed.is_empty() {
             return Ok(());
         }
-        let mut layer = self.layer.clone();
+        let mut layer = Map::new();
         for name in &directed {
-            let neutral = layer
+            let neutral = self
+                .layer
                 .get(name)
                 .and_then(Value::as_str)
                 .and_then(|text| directives::neutralized(text, name));
@@ -1040,7 +1179,7 @@ impl Directed<'_> {
                 layer.insert(name.clone(), Value::String(text));
             }
         }
-        let program = create_program(session, self.definition, Some(&layer))?;
+        let program = session.update_program(self.program, &[], Some(layer))?;
         let response = session.api.request(
             "getSemanticDiagnostics",
             json!({ "snapshot": program.snapshot, "project": program.project, "files": directed }),
@@ -1343,25 +1482,22 @@ impl Rewritten {
     }
 
     /// Rewrites `names` for the checker, keeping the rewritten text for a
-    /// layer.
-    pub fn collect(names: &[String], files: &Files) -> (Self, Map<String, Value>) {
+    /// layer. Files are read as [`Files::get`] reads them, once for as long
+    /// as they do not change.
+    pub fn collect(names: &[String], files: &mut Files) -> (Self, Map<String, Value>) {
         let mut rewritten = Self::new();
         let mut layer = Map::new();
         for name in names {
             if !files.is_user_source(name) {
                 continue;
             }
-            let Ok(text) = report::read_source(name) else {
+            let Some(file) = files.get(name) else {
                 continue;
             };
-            rewritten.note_mentions(name, &text);
-            let options = transform::Options {
-                outside: files.outside,
-                ..transform::Options::default()
-            };
-            if let Some(output) = transform::transform_with(&text, name, Mode::Check, &options) {
+            rewritten.note_mentions(name, &file.original);
+            if let Some(output) = &file.transformed {
                 layer.insert(name.clone(), Value::String(output.text.clone()));
-                rewritten.insert(name, text, output);
+                rewritten.insert(name, file.original.clone(), output.clone());
             }
         }
         (rewritten, layer)
@@ -1948,6 +2084,67 @@ fn is_on_disk(output: &Output) -> bool {
     fs::read(&output.file).is_ok_and(|bytes| bytes == output.text.as_bytes())
 }
 
+/// What a watcher found its outputs to hold, with the stamp each had when
+/// it was read, so that an output found there before and unchanged since
+/// is not read again.
+#[derive(Default)]
+pub struct Outputs(HashMap<String, (String, crate::watch::Stamp)>);
+
+impl Outputs {
+    /// Whether the file at the output's path holds exactly its text
+    /// ([`is_on_disk`]). Remembers what it found when `remember` says so.
+    fn hold(&mut self, output: &Output, remember: bool) -> bool {
+        // Stamped before it is read: a change after that shows next time.
+        let stamp = crate::watch::stamp(Path::new(&output.file));
+        let known = self
+            .0
+            .get(&output.file)
+            .is_some_and(|(text, then)| stamp.is_some() && *then == stamp && *text == output.text);
+        if known {
+            return true;
+        }
+        let holds = is_on_disk(output);
+        if holds && remember {
+            self.0
+                .insert(output.file.clone(), (output.text.clone(), stamp));
+        }
+        holds
+    }
+}
+
+/// Writes `outputs`, in the order given, noting first that no build info
+/// describes the outputs replaced ([`build::writers::replaced`]). Outputs
+/// that are there already leave the build info that describes them as true
+/// as it was: with `only_changed` only the others are written, and listed,
+/// and otherwise every output is written again once one has changed.
+/// Returns the outputs written or listed.
+fn write_changed(
+    session: &mut Session,
+    outputs: &[Output],
+    only_changed: bool,
+    remember: bool,
+    replaced: impl Fn() -> Result<(), String>,
+    all: &mut Vec<Diagnostic>,
+) -> Result<Vec<String>, String> {
+    let stale: Vec<bool> = outputs
+        .iter()
+        .map(|output| !session.outputs.hold(output, remember))
+        .collect();
+    if !stale.contains(&true) {
+        return Ok(match only_changed {
+            true => Vec::new(),
+            false => outputs.iter().map(|output| output.file.clone()).collect(),
+        });
+    }
+    replaced()?;
+    let writing = outputs
+        .iter()
+        .zip(&stale)
+        .filter(|(_, stale)| !only_changed || **stale)
+        .map(|(output, _)| output);
+    Ok(write_outputs(writing, all))
+}
+
 /// Writes emitted files, reporting failures like the compiler does.
 pub fn write_outputs<'a>(
     outputs: impl IntoIterator<Item = &'a Output>,
@@ -1965,6 +2162,9 @@ pub fn write_outputs<'a>(
 
 /// The outcome of one compilation, ready to print.
 pub struct Compiled {
+    /// Whether the compilation brought the last one's programs up to date,
+    /// in which case the compiler looked again only at what changed.
+    pub reused: bool,
     pub diagnostics: Vec<Diagnostic>,
     pub exit_code: i32,
     pub pretty: bool,
@@ -2168,17 +2368,27 @@ impl Run {
     }
 }
 
-pub fn compile(
-    session: &mut Session,
-    args: &[String],
-    rewrite_operators: bool,
-    run: Run,
-) -> Result<Compilation, String> {
-    let one_shot = run == Run::Once;
-    let started = Instant::now();
-    session.release_snapshots();
-    session.files.clear();
+/// How a command line reads: its options merged with its config's, its
+/// root files, and the errors that come of reading them. A watcher reads it
+/// again only when the config or the directories it lists may have changed.
+#[derive(Clone)]
+struct Setup {
+    options: Map<String, Value>,
+    command_line_options: Map<String, Value>,
+    root_files: Vec<String>,
+    project_references: Value,
+    config_raw: Value,
+    config_errors: Vec<Value>,
+    config_file: Option<PathBuf>,
+    /// A config `tsc -b` builds the same way, keeping its build info.
+    incremental: Option<PathBuf>,
+    /// Whether errors stop stock `tsc` before it builds a program.
+    stopped: bool,
+}
 
+/// Reads the command line `args` and the config it names or finds. `None`
+/// when there is nothing to compile: no config and no files.
+fn read_setup(session: &mut Session, args: &[String], run: Run) -> Result<Option<Setup>, String> {
     let command_line = Parsed::from_response(
         "parseCommandLine",
         &session
@@ -2245,7 +2455,7 @@ pub fn compile(
                 }
                 Some(config) => Some(config),
                 None if files_given => None,
-                None => return Ok(Compilation::Stock(None)),
+                None => return Ok(None),
             },
         };
         stopped = !config_errors.is_empty();
@@ -2304,6 +2514,63 @@ pub fn compile(
         }
     }
     options.remove("project");
+    Ok(Some(Setup {
+        options,
+        command_line_options,
+        root_files,
+        project_references,
+        config_raw,
+        config_errors,
+        config_file,
+        incremental,
+        stopped,
+    }))
+}
+
+pub fn compile(
+    session: &mut Session,
+    args: &[String],
+    rewrite_operators: bool,
+    run: Run,
+    changed: Option<&[String]>,
+) -> Result<Compilation, String> {
+    let one_shot = run == Run::Once;
+    let started = Instant::now();
+    // A watcher's last programs are brought up to date when only their
+    // files changed, and made anew otherwise.
+    let kept = session
+        .kept
+        .take()
+        .zip(changed)
+        .filter(|(kept, changed)| run == Run::Watching && kept.holds(changed));
+    let mut retiring = std::mem::take(&mut session.snapshots);
+    let (setup, mut kept) = match kept {
+        Some((Kept { setup, programs }, changed)) => {
+            session.files.forget(changed);
+            (setup, Some(programs))
+        }
+        None => {
+            session.release(std::mem::take(&mut retiring));
+            session.files.clear();
+            match read_setup(session, args, run)? {
+                Some(setup) => (setup, None),
+                None => return Ok(Compilation::Stock(None)),
+            }
+        }
+    };
+    let reused = kept.is_some();
+    let changed = changed.unwrap_or_default();
+    let Setup {
+        options,
+        command_line_options,
+        root_files,
+        project_references,
+        config_raw,
+        config_errors,
+        config_file,
+        incremental,
+        stopped,
+    } = setup.clone();
 
     let pretty = options
         .get("pretty")
@@ -2325,6 +2592,7 @@ pub fn compile(
     let mut emitted: Vec<String> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     let mut statistics = Vec::new();
+    let mut kept_javascript = None;
     let mut definition = json!({ "rootFiles": root_files, "compilerOptions": options });
     if project_references
         .as_array()
@@ -2338,7 +2606,10 @@ pub fn compile(
     // The untouched program: it says which files exist, and its JavaScript
     // is exactly what the stock compiler would have produced.
     let plain = if !root_files.is_empty() && !stopped {
-        let plain = create_program(session, &definition, None)?;
+        let plain = match &kept {
+            Some(kept) => session.update_program(&kept.plain, changed, None)?,
+            None => create_program(session, &definition, None)?,
+        };
         names = source_file_names(&mut session.api, &plain.snapshot, &plain.project)?;
         Some(plain)
     } else {
@@ -2385,22 +2656,38 @@ pub fn compile(
             .iter()
             .any(|name| name.contains("tsover-runtime") && name.ends_with("/disable.d.ts"));
 
-        let (checked_files, check_layer) = Rewritten::collect(&names, &session.files);
+        let (checked_files, check_layer) = Rewritten::collect(&names, &mut session.files);
         // tsover decides from the converted diagnostics whether errors stop
         // emit: to the compiler, probes of operators outside scopes are
         // errors, which tsover reports as warnings.
         let mut check_definition = definition.clone();
         check_definition["compilerOptions"]["noEmitOnError"] = json!(false);
-        let checked = if check_layer.is_empty() {
-            None
-        } else {
-            Some(create_program(
+        let checked = match check_layer.is_empty() {
+            true => None,
+            false => Some(layered_program(
                 session,
                 &check_definition,
-                Some(&check_layer),
-            )?)
+                &check_layer,
+                kept.as_mut().and_then(|kept| kept.checked.take()),
+                changed,
+            )?),
         };
+        let (checked, checked_layer) = checked.unzip();
         let program = checked.as_ref().unwrap_or(&plain);
+        // A watcher's later compilations write only what changed, as the
+        // stock compiler's do, without the compiler writing every file to
+        // find out.
+        let plain_to_string = run == Run::Watching && !is_true(&options, "emitBOM");
+        let mut ahead = Ahead::default();
+        if !no_emit && !no_emit_on_error {
+            ahead.send(
+                session,
+                &plain,
+                checked.as_ref(),
+                plain_to_string,
+                !declaration_only && !rewrite_operators,
+            )?;
+        }
 
         // The order of `GetDiagnosticsOfAnyProgram`: each kind only when the
         // ones before it found nothing.
@@ -2431,7 +2718,7 @@ pub fn compile(
                     report::convert(diagnostic, &mut session.files, true, &mut semantic);
                 }
                 let neutral = Directed {
-                    definition: &check_definition,
+                    program,
                     layer: &check_layer,
                     rewritten: &checked_files,
                     checking: checking_of(&options),
@@ -2509,7 +2796,21 @@ pub fn compile(
                 let roots = build::output_roots(&absolute_paths(&options, cwd), &root_files);
                 let replaced = || build::writers::replaced(&roots);
                 let mut responses: Vec<(Value, bool)> = Vec::new();
+                let only_changed = incremental_options || run == Run::Watching;
                 match &checked {
+                    None if plain_to_string => {
+                        let response = emit_text(session, ahead.plain.take(), &plain, None)?;
+                        let outputs = outputs_of("emitToString", &response)?;
+                        emitted.extend(write_changed(
+                            session,
+                            &outputs,
+                            only_changed,
+                            !one_shot,
+                            replaced,
+                            &mut all,
+                        )?);
+                        responses.push((response, true));
+                    }
                     None => {
                         replaced()?;
                         let response = emit(session, &plain, None)?;
@@ -2534,16 +2835,21 @@ pub fn compile(
                             let (runtime_files, runtime_layer) = runtime
                                 .take()
                                 .unwrap_or_else(|| (Rewritten::new(), Map::new()));
-                            let program = if runtime_layer.is_empty() && !no_emit_on_error {
-                                None
-                            } else {
-                                let layer = (!runtime_layer.is_empty()).then_some(&runtime_layer);
-                                Some(create_program(session, &javascript, layer)?)
-                            };
-                            let response = emit_to_string(
+                            if !runtime_layer.is_empty() || no_emit_on_error {
+                                kept_javascript = Some(layered_program(
+                                    session,
+                                    &javascript,
+                                    &runtime_layer,
+                                    kept.as_mut().and_then(|kept| kept.javascript.take()),
+                                    changed,
+                                )?);
+                            }
+                            let program = kept_javascript.as_ref().map(|(program, _)| program);
+                            let response = emit_text(
                                 session,
-                                program.as_ref().unwrap_or(&plain),
-                                EMIT_ONLY_JS,
+                                ahead.javascript.take(),
+                                program.unwrap_or(&plain),
+                                Some(EMIT_ONLY_JS),
                             )?;
                             // A file whose helpers cannot be bound gets no
                             // JavaScript rather than JavaScript that is not
@@ -2567,7 +2873,12 @@ pub fn compile(
                             responses.push((response, false));
                         }
                         // Declarations need the types of overloaded operators.
-                        let response = emit_to_string(session, checked, EMIT_ONLY_DTS)?;
+                        let response = emit_text(
+                            session,
+                            ahead.declarations.take(),
+                            checked,
+                            Some(EMIT_ONLY_DTS),
+                        )?;
                         for mut output in outputs_of("emitToString", &response)? {
                             checked_files.remap(&mut output, &sources);
                             outputs.push(output);
@@ -2589,19 +2900,14 @@ pub fn compile(
                                 .unwrap_or(usize::MAX);
                             (source, output_kind(&output.file))
                         });
-                        // Outputs that are there already leave the build info
-                        // that describes them as true as it was. An
-                        // incremental compilation writes, and lists, only
-                        // what changed; any other writes everything again.
-                        if outputs.iter().any(|output| !is_on_disk(output)) {
-                            replaced()?;
-                            let writing = outputs
-                                .iter()
-                                .filter(|output| !incremental_options || !is_on_disk(output));
-                            emitted.extend(write_outputs(writing, &mut all));
-                        } else if !incremental_options {
-                            emitted.extend(outputs.iter().map(|output| output.file.clone()));
-                        }
+                        emitted.extend(write_changed(
+                            session,
+                            &outputs,
+                            only_changed,
+                            !one_shot,
+                            replaced,
+                            &mut all,
+                        )?);
                     }
                 }
                 for (response, virtual_text) in &responses {
@@ -2626,7 +2932,19 @@ pub fn compile(
         if is_true(&options, "explainFiles") {
             explanation = Some(explain_files(session, args));
         }
+        if run != Run::Once {
+            session.kept = Some(Kept {
+                setup,
+                programs: Programs {
+                    names: names.iter().cloned().collect(),
+                    plain,
+                    checked: checked.zip(checked_layer),
+                    javascript: kept_javascript,
+                },
+            });
+        }
     }
+    session.release(retiring);
 
     let mut profiles = Vec::new();
     if let Some(dir) = &profile_dir {
@@ -2659,6 +2977,7 @@ pub fn compile(
     };
 
     Ok(Compilation::Compiled(Box::new(Compiled {
+        reused,
         diagnostics: all,
         exit_code,
         pretty,
@@ -2807,11 +3126,83 @@ fn emit(session: &mut Session, program: &Program, only: Option<u32>) -> Result<V
     session.api.request("emit", params)
 }
 
-fn emit_to_string(session: &mut Session, program: &Program, only: u32) -> Result<Value, String> {
-    session.api.request(
-        "emitToString",
-        json!({ "snapshot": program.snapshot, "project": program.project, "emitOnly": only }),
-    )
+/// The emits of a compilation asked for ahead of its check
+/// ([`Api::send`]), so that the compiler does both at once. They are text,
+/// written only once the check allows it, and only the emits the
+/// compilation is sure to ask for are asked for ahead: none when errors
+/// could hold the emit back.
+#[derive(Default)]
+struct Ahead {
+    /// Every output of a plain program.
+    plain: Option<api::Pending>,
+    /// The JavaScript of a checked program, from the plain one.
+    javascript: Option<api::Pending>,
+    /// The declarations of a checked program.
+    declarations: Option<api::Pending>,
+}
+
+impl Ahead {
+    /// Asks for the emits of `plain`, the plain program, and `checked`,
+    /// the checked program if there is one: every output of the plain
+    /// program with `to_string`, and with `javascript`, the JavaScript of
+    /// the checked program, which then comes from the plain one.
+    fn send(
+        &mut self,
+        session: &mut Session,
+        plain: &Program,
+        checked: Option<&Program>,
+        to_string: bool,
+        javascript: bool,
+    ) -> Result<(), String> {
+        let mut send = |program: &Program, only: Option<u32>| {
+            session.api.send("emitToString", emit_params(program, only))
+        };
+        match checked {
+            None if to_string => self.plain = Some(send(plain, None)?),
+            None => {}
+            Some(checked) => {
+                if javascript {
+                    self.javascript = Some(send(plain, Some(EMIT_ONLY_JS))?);
+                }
+                self.declarations = Some(send(checked, Some(EMIT_ONLY_DTS))?);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The emit of `program` ([`emit_to_string`]), as asked for `ahead`, or
+/// asked for now.
+fn emit_text(
+    session: &mut Session,
+    ahead: Option<api::Pending>,
+    program: &Program,
+    only: Option<u32>,
+) -> Result<Value, String> {
+    match ahead {
+        Some(pending) => session.api.receive(pending),
+        None => emit_to_string(session, program, only),
+    }
+}
+
+fn emit_params(program: &Program, only: Option<u32>) -> Value {
+    let mut params = json!({ "snapshot": program.snapshot, "project": program.project });
+    if let Some(only) = only {
+        params["emitOnly"] = json!(only);
+    }
+    params
+}
+
+/// The outputs of `program`, as text: only JavaScript or only declarations,
+/// or every output.
+fn emit_to_string(
+    session: &mut Session,
+    program: &Program,
+    only: Option<u32>,
+) -> Result<Value, String> {
+    session
+        .api
+        .request("emitToString", emit_params(program, only))
 }
 
 /// What `--diagnostics` reports, as far as the API can tell.

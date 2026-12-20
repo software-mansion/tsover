@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,10 @@ struct Watcher {
     child: Child,
     lines: Receiver<String>,
     seen: Vec<String>,
+    /// The command line, to say which watcher failed.
+    args: Vec<String>,
+    /// What the watcher wrote to stderr, which is passed on as well.
+    errors: Arc<Mutex<Vec<String>>>,
 }
 
 impl Watcher {
@@ -29,7 +34,7 @@ impl Watcher {
             .current_dir(directory)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("the tsover binary runs");
         let stdout = BufReader::new(child.stdout.take().unwrap());
@@ -42,10 +47,22 @@ impl Watcher {
                 }
             }
         });
+        let stderr = BufReader::new(child.stderr.take().unwrap());
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&errors);
+        thread::spawn(move || {
+            for line in stderr.lines() {
+                let Ok(line) = line else { break };
+                eprintln!("{line}");
+                kept.lock().unwrap().push(line);
+            }
+        });
         Self {
             child,
             lines,
             seen: Vec::new(),
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+            errors,
         }
     }
 
@@ -64,7 +81,12 @@ impl Watcher {
                         return lines;
                     }
                 }
-                Err(_) => panic!("no {text:?} in:\n{}", self.seen.join("\n")),
+                Err(_) => panic!(
+                    "tsc {}: no {text:?} in:\n{}\nand on stderr:\n{}",
+                    self.args.join(" "),
+                    self.seen.join("\n"),
+                    self.errors.lock().unwrap().join("\n")
+                ),
             }
         }
     }
@@ -1012,4 +1034,92 @@ fn a_watcher_sees_a_file_replaced_by_an_older_one() {
                 .any(|line| line.starts_with("a.ts(1,14): error TS2322"))
         });
     }
+}
+
+/// A source whose operator is overloaded, which makes its program need
+/// tsover.
+const OVERLOADED: &str = "'use tsover';\nimport { Operator } from 'tsover-runtime';\ntype N = number & { [Operator.plus](a: N, b: number): N };\ndeclare const n: N;\nexport const b = n + 1;\n";
+
+/// The time a file last changed, as the file system keeps it.
+fn modified(path: &Path) -> std::time::SystemTime {
+    fs::metadata(path).unwrap().modified().unwrap()
+}
+
+/// After its first compilation, a watcher writes and lists only the outputs
+/// that change, as the stock compiler's watcher does, whether its program
+/// needs tsover or not. An output someone else changed is written again.
+#[test]
+fn a_watcher_writes_only_the_outputs_that_change() {
+    let found = |lines: &[String]| lines.iter().any(|line| line.contains("Found 0 errors."));
+    for (name, b) in [
+        ("watch-writes-plain", "export const b = 1;\n"),
+        ("watch-writes-scoped", OVERLOADED),
+    ] {
+        let directory = project(
+            name,
+            &[
+                ("tsconfig.json", &options_with("")),
+                ("a.ts", "export const a = 1;\n"),
+                ("b.ts", b),
+            ],
+        );
+        let out = directory.join("out");
+        let mut watcher = Watcher::start(&["--watch", "--listEmittedFiles"], &directory);
+        watcher.wait_for("Watching for file changes.");
+        let untouched = std::time::SystemTime::now() - Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(out.join("b.js"))
+            .unwrap()
+            .set_modified(untouched)
+            .unwrap();
+        let untouched = modified(&out.join("b.js"));
+        edit(&directory.join("a.ts"), "= 1", "= 2");
+        let lines = watcher.wait_for_compilation(found);
+        let a = fs::read_to_string(out.join("a.js")).unwrap();
+        assert!(a.contains("a = 2"), "{name}: {a}");
+        assert_eq!(modified(&out.join("b.js")), untouched, "{name}");
+        expect_line(&lines, "TSFILE: ");
+        assert!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("TSFILE: "))
+                .all(|line| line.ends_with("/out/a.js")),
+            "{name}: {lines:?}"
+        );
+        fs::write(out.join("b.js"), "overwritten\n").unwrap();
+        edit(&directory.join("a.ts"), "= 2", "= 3");
+        watcher.wait_for_compilation(found);
+        let b = fs::read_to_string(out.join("b.js")).unwrap();
+        assert!(b.contains("export const b"), "{name}: {b}");
+    }
+}
+
+/// A file that loses its operator scope, in a program that still needs
+/// tsover, is checked as it reads from then on, though the checker was
+/// given its rewritten text before.
+#[test]
+fn a_file_that_loses_its_scope_is_checked_as_it_reads() {
+    let directory = project(
+        "watch-loses-scope",
+        &[
+            ("tsconfig.json", &options_with("")),
+            ("a.ts", &OVERLOADED.replace("const b", "const a")),
+            ("b.ts", OVERLOADED),
+        ],
+    );
+    let mut watcher = Watcher::start(&["--watch"], &directory);
+    let first = watcher.wait_for("Watching for file changes.");
+    assert!(
+        first.last().unwrap().contains("Found 0 errors."),
+        "{first:?}"
+    );
+    save(&directory.join("a.ts"), "export const a = 1;\n");
+    watcher.wait_for_compilation(|lines| lines.iter().any(|line| line.contains("Found 0 errors.")));
+    save(&directory.join("a.ts"), "export const a: string = 1;\n");
+    watcher.wait_for_compilation(|lines| {
+        lines
+            .iter()
+            .any(|line| line.starts_with("a.ts(1,14): error TS2322"))
+    });
 }
