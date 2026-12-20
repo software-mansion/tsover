@@ -2145,6 +2145,61 @@ fn write_changed(
     Ok(write_outputs(writing, all))
 }
 
+/// Outputs a watcher's compilation emitted, held back until the watcher has
+/// found that nothing the compilation read changed while it ran
+/// ([`publish`]): a compilation reads its sources more than once, and only
+/// then do its JavaScript, declarations and report all come from one state
+/// of them.
+pub struct Unwritten {
+    outputs: Vec<Output>,
+    only_changed: bool,
+    /// Their output directories, whose build info no longer describes them
+    /// once they are replaced.
+    roots: Vec<PathBuf>,
+    /// The directories locked while writing.
+    locks: Vec<PathBuf>,
+}
+
+impl Unwritten {
+    /// The files it writes.
+    pub fn files(&self) -> impl Iterator<Item = &String> {
+        self.outputs.iter().map(|output| &output.file)
+    }
+
+    /// Writes them ([`write_changed`]). Returns the outputs written or listed.
+    fn write(
+        self,
+        session: &mut Session,
+        remember: bool,
+        all: &mut Vec<Diagnostic>,
+    ) -> Result<Vec<String>, String> {
+        let roots = self.roots;
+        let replaced = || build::writers::replaced(&roots);
+        write_changed(
+            session,
+            &self.outputs,
+            self.only_changed,
+            remember,
+            replaced,
+            all,
+        )
+    }
+}
+
+/// Writes what a watcher's compilation held back ([`Unwritten`]) under the
+/// project's lock, and adds what it wrote and what could not be written to
+/// the compilation.
+pub fn publish(session: &mut Session, compiled: &mut Compiled) -> Result<(), String> {
+    let Some(unwritten) = compiled.unwritten.take() else {
+        return Ok(());
+    };
+    let _locks = lock_projects(&unwritten.locks, session.cancelled)?;
+    let written = unwritten.write(session, true, &mut compiled.diagnostics)?;
+    compiled.emitted.extend(written);
+    report::sort_and_dedup(&mut compiled.diagnostics);
+    Ok(())
+}
+
 /// Writes emitted files, reporting failures like the compiler does.
 pub fn write_outputs<'a>(
     outputs: impl IntoIterator<Item = &'a Output>,
@@ -2171,6 +2226,8 @@ pub struct Compiled {
     /// `--quiet`: no diagnostics, only the summary.
     pub quiet: bool,
     pub emitted: Vec<String>,
+    /// What a watcher's compilation emitted and did not write yet.
+    pub unwritten: Option<Unwritten>,
     pub program_files: Vec<String>,
     pub list_files: bool,
     /// What `--explainFiles` prints.
@@ -2590,6 +2647,7 @@ pub fn compile(
     let mut emit_skipped = no_emit;
     let mut explanation = None;
     let mut emitted: Vec<String> = Vec::new();
+    let mut unwritten = None;
     let mut names: Vec<String> = Vec::new();
     let mut statistics = Vec::new();
     let mut kept_javascript = None;
@@ -2674,10 +2732,11 @@ pub fn compile(
         };
         let (checked, checked_layer) = checked.unzip();
         let program = checked.as_ref().unwrap_or(&plain);
-        // A watcher's later compilations write only what changed, as the
-        // stock compiler's do, without the compiler writing every file to
-        // find out.
-        let plain_to_string = run == Run::Watching && !is_true(&options, "emitBOM");
+        // A watcher writes its outputs itself, once it has judged them
+        // ([`Unwritten`]), and its later compilations write only what
+        // changed, as the stock compiler's do, without the compiler writing
+        // every file to find out.
+        let plain_to_string = run != Run::Once && !is_true(&options, "emitBOM");
         let mut ahead = Ahead::default();
         if !no_emit && !no_emit_on_error {
             ahead.send(
@@ -2780,12 +2839,12 @@ pub fn compile(
             .and_then(Path::parent)
             .map_or_else(|| PathBuf::from(&session.cwd_text), Path::to_path_buf);
         let cwd = Path::new(&session.cwd_text);
-        let _locks = match no_emit {
+        let locks = lock_directories(&project_directory, &options, cwd);
+        // What a watcher holds back it writes under the lock later.
+        let writes_now = one_shot || !plain_to_string;
+        let _locks = match no_emit || !writes_now {
             true => None,
-            false => Some(lock_projects(
-                &lock_directories(&project_directory, &options, cwd),
-                session.cancelled,
-            )?),
+            false => Some(lock_projects(&locks, session.cancelled)?),
         };
         if !no_emit {
             if no_emit_on_error && has_errors {
@@ -2794,25 +2853,17 @@ pub fn compile(
                 // No build info describes the outputs once they are replaced:
                 // neither an incremental compilation's nor `tsc -b`'s.
                 let roots = build::output_roots(&absolute_paths(&options, cwd), &root_files);
-                let replaced = || build::writers::replaced(&roots);
                 let mut responses: Vec<(Value, bool)> = Vec::new();
                 let only_changed = incremental_options || run == Run::Watching;
+                let mut to_write = None;
                 match &checked {
                     None if plain_to_string => {
                         let response = emit_text(session, ahead.plain.take(), &plain, None)?;
-                        let outputs = outputs_of("emitToString", &response)?;
-                        emitted.extend(write_changed(
-                            session,
-                            &outputs,
-                            only_changed,
-                            !one_shot,
-                            replaced,
-                            &mut all,
-                        )?);
+                        to_write = Some(outputs_of("emitToString", &response)?);
                         responses.push((response, true));
                     }
                     None => {
-                        replaced()?;
+                        build::writers::replaced(&roots)?;
                         let response = emit(session, &plain, None)?;
                         let files = api::array_field("emit", &response, "emittedFiles")?;
                         emitted.extend(
@@ -2900,14 +2951,19 @@ pub fn compile(
                                 .unwrap_or(usize::MAX);
                             (source, output_kind(&output.file))
                         });
-                        emitted.extend(write_changed(
-                            session,
-                            &outputs,
-                            only_changed,
-                            !one_shot,
-                            replaced,
-                            &mut all,
-                        )?);
+                        to_write = Some(outputs);
+                    }
+                }
+                if let Some(outputs) = to_write {
+                    let held = Unwritten {
+                        outputs,
+                        only_changed,
+                        roots,
+                        locks,
+                    };
+                    match writes_now {
+                        true => emitted.extend(held.write(session, !one_shot, &mut all)?),
+                        false => unwritten = Some(held),
                     }
                 }
                 for (response, virtual_text) in &responses {
@@ -2983,6 +3039,7 @@ pub fn compile(
         pretty,
         quiet: is_true(&options, "quiet"),
         emitted,
+        unwritten,
         program_files: names,
         list_files: is_true(&options, "listFiles"),
         explanation,
@@ -3206,7 +3263,7 @@ fn emit_to_string(
 }
 
 /// What `--diagnostics` reports, as far as the API can tell.
-fn program_statistics(
+pub fn program_statistics(
     session: &mut Session,
     program: &Program,
     names: &[String],

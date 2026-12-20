@@ -106,6 +106,14 @@ impl Watcher {
         }
     }
 
+    /// Every line the watcher printed so far, without waiting for more.
+    fn drain(&mut self) -> &[String] {
+        while let Ok(line) = self.lines.try_recv() {
+            self.seen.push(line);
+        }
+        &self.seen
+    }
+
     /// The compiler processes this watcher started.
     fn compilers(&self) -> Vec<u32> {
         common::child_processes(self.child.id())
@@ -1122,4 +1130,293 @@ fn a_file_that_loses_its_scope_is_checked_as_it_reads() {
             .iter()
             .any(|line| line.starts_with("a.ts(1,14): error TS2322"))
     });
+}
+
+/// What a one-shot compilation of a project whose `a.ts` holds one text
+/// gives: whether it is accepted, and `a.ts`'s JavaScript and declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Verdict {
+    accepted: bool,
+    outputs: [Option<String>; 2],
+}
+
+/// `a.ts`'s JavaScript and declaration in `directory` now.
+fn outputs_of_a(directory: &Path) -> [Option<String>; 2] {
+    ["out/a.js", "out/a.d.ts"].map(|file| fs::read_to_string(directory.join(file)).ok())
+}
+
+/// The `Found N errors.` counts a watcher reported, in order.
+fn reported_errors(lines: &[String]) -> Vec<usize> {
+    lines
+        .iter()
+        .filter_map(|line| {
+            let found = line.split("Found ").nth(1)?;
+            found.split(' ').next()?.parse().ok()
+        })
+        .collect()
+}
+
+/// Plain files beside `a.ts`, so that compiling takes a while.
+const FILLERS: usize = 150;
+
+/// A project whose `a.ts` holds `text`, beside the fillers.
+fn burst_project(name: &str, incremental: bool, text: &str) -> std::path::PathBuf {
+    let options = options_with(&format!(
+        r#", "declaration": true, "noEmitOnError": true, "incremental": {incremental}"#
+    ));
+    let fillers: Vec<(String, String)> = (0..FILLERS)
+        .map(|index| {
+            (
+                format!("f{index}.ts"),
+                format!("export const f{index} = {index};\n"),
+            )
+        })
+        .collect();
+    let mut files: Vec<(&str, &str)> = vec![("tsconfig.json", &options), ("a.ts", text)];
+    files.extend(
+        fillers
+            .iter()
+            .map(|(name, text)| (name.as_str(), text.as_str())),
+    );
+    project(name, &files)
+}
+
+/// Waits until the watcher's last report, made after it had made
+/// `reports`, and what is on disk agree with `expected`, the verdict of a
+/// fresh compilation of what `a.ts` holds now: the same verdict, and the
+/// fresh outputs, or for a rejected text those of one of the `accepted`
+/// texts, or none before one was accepted. Returns how many reports it
+/// made by then.
+fn settles(
+    watcher: &mut Watcher,
+    directory: &Path,
+    reports: usize,
+    expected: &Verdict,
+    accepted: &[&Verdict],
+) -> usize {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let counts = reported_errors(watcher.drain());
+        let disk = outputs_of_a(directory);
+        let verdict = counts.len() > reports && (counts.last() == Some(&0)) == expected.accepted;
+        let published = match expected.accepted {
+            true => disk == expected.outputs,
+            false => disk == [None, None] || accepted.iter().any(|verdict| verdict.outputs == disk),
+        };
+        if verdict && published {
+            return counts.len();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "tsc {}: expected {expected:?}, have reports {counts:?} and {disk:?}\n{}",
+            watcher.args.join(" "),
+            watcher.seen.join("\n")
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Bursts of saves, some while a compilation runs, others while the first
+/// one does: a watcher publishes JavaScript, declarations, build info and
+/// its report from one state of the sources, and a save it sees after it
+/// read them starts another compilation. Once a burst settles, its last
+/// report and its outputs are those of a fresh compilation of the final
+/// text; for a text it rejects (`noEmitOnError`), those of an accepted one.
+/// A later run in place rejects it too: no build info calls it a success.
+#[test]
+fn a_watcher_publishes_what_one_state_of_its_sources_gives() {
+    let brand = "'use tsover'; import { Operator } from 'tsover-runtime'; type N = number & { [Operator.plus](a: N, b: number): string }; declare const a: N; export const x = a + 1;\n";
+    let rejected_brand = format!("{brand}export const y: number = x;\n");
+    let kinds: [(&str, [&str; 3]); 2] = [
+        (
+            "plain",
+            [
+                "export const x = 42;\n",
+                "export const x = 22;\n",
+                "export const x: number = 'bad';\n",
+            ],
+        ),
+        ("scoped", ["export const x = 42;\n", brand, &rejected_brand]),
+    ];
+    let modes: [(&str, &[&str], bool); 3] = [
+        ("p", &["-p", "."], false),
+        ("i", &["-p", "."], true),
+        ("b", &["-b"], false),
+    ];
+    thread::scope(|scope| {
+        for (kind, texts) in &kinds {
+            // A fresh compilation of each text, which gives the same
+            // verdict and outputs in every mode.
+            let verdicts: Vec<Verdict> = texts
+                .iter()
+                .enumerate()
+                .map(|(index, text)| {
+                    let directory =
+                        burst_project(&format!("burst-fresh-{kind}-{index}"), false, text);
+                    let run = tsover(&["-p", "."], &directory);
+                    Verdict {
+                        accepted: run.code == 0,
+                        outputs: outputs_of_a(&directory),
+                    }
+                })
+                .collect();
+            assert_eq!(
+                verdicts
+                    .iter()
+                    .map(|verdict| verdict.accepted)
+                    .collect::<Vec<_>>(),
+                [true, true, false],
+                "{kind}"
+            );
+            for (mode, args, incremental) in modes {
+                let verdicts = verdicts.clone();
+                scope.spawn(move || {
+                    let name = format!("burst-{kind}-{mode}");
+                    let directory = burst_project(&name, incremental, texts[0]);
+                    let source = directory.join("a.ts");
+                    let accepted = [&verdicts[0], &verdicts[1]];
+                    let watch: Vec<&str> = args.iter().copied().chain(["-w"]).collect();
+                    let mut watcher = Watcher::start(&watch, &directory);
+                    // Saves while the first compilation runs.
+                    for index in [1, 2, 1, 2, 0, 2] {
+                        thread::sleep(Duration::from_millis(30));
+                        save(&source, texts[index]);
+                    }
+                    let mut reports = settles(&mut watcher, &directory, 0, &verdicts[2], &accepted);
+                    // Two saves a few milliseconds apart, the last one in
+                    // turn accepted and rejected.
+                    for (round, delay) in [5, 10, 15, 20, 25, 30].into_iter().enumerate() {
+                        let last = match round % 2 {
+                            0 => [0, 1][round / 2 % 2],
+                            _ => 2,
+                        };
+                        let first = if last == 2 { 1 - round / 2 % 2 } else { 2 };
+                        save(&source, texts[first]);
+                        thread::sleep(Duration::from_millis(delay));
+                        save(&source, texts[last]);
+                        reports = settles(
+                            &mut watcher,
+                            &directory,
+                            reports,
+                            &verdicts[last],
+                            &accepted,
+                        );
+                    }
+                    drop(watcher);
+                    let again = tsover(args, &directory);
+                    assert_ne!(again.code, 0, "{name}: {}", again.stdout);
+                });
+            }
+        }
+    });
+}
+
+/// A file edited in place whose modification time, two hours ahead, is put
+/// back afterwards still changed: its status change time moved. Windows
+/// keeps no such time that the standard library reads, so there such an
+/// edit goes unseen.
+#[cfg(unix)]
+#[test]
+fn a_watcher_sees_an_edit_that_keeps_a_future_time() {
+    let accepted = "export const y: number = 1; \n";
+    let rejected = "export const y: number = '';\n";
+    assert_eq!(accepted.len(), rejected.len());
+    for args in [&["-p", ".", "-w"][..], &["-b", "-w"]] {
+        let name = format!("watch-future{}", args[0]);
+        let directory = project(
+            &name,
+            &[("tsconfig.json", &options_with("")), ("a.ts", accepted)],
+        );
+        let source = directory.join("a.ts");
+        let ahead = std::time::SystemTime::now() + Duration::from_secs(7200);
+        let set_time = |time| {
+            fs::File::options()
+                .write(true)
+                .open(&source)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        set_time(ahead);
+        let ahead = modified(&source);
+        let mut watcher = Watcher::start(args, &directory);
+        // A time ahead can make a watcher compile again at once; the edit
+        // comes once it waits.
+        watcher.wait_for_compilation(|lines| {
+            lines.iter().any(|line| line.contains("Found 0 errors."))
+        });
+        thread::sleep(Duration::from_secs(1));
+        fs::write(&source, rejected).unwrap();
+        set_time(ahead);
+        assert_eq!(modified(&source), ahead, "{name}");
+        watcher.wait_for_compilation(|lines| {
+            lines
+                .iter()
+                .any(|line| line.starts_with("a.ts(1,14): error TS2322"))
+        });
+    }
+}
+
+/// A build watcher sees a change to a file its program imports that is not
+/// among the project's root files, beside it or in a package, though the
+/// orchestrator finds a project up to date by its root files alone: it
+/// builds the project again, as a build run afresh would.
+#[test]
+fn a_build_watcher_sees_imports_outside_the_root_files() {
+    let config = r#"{ "compilerOptions": { "target": "ES2022", "module": "esnext", "moduleResolution": "bundler", "lib": ["ES2022"], "strict": true, "skipLibCheck": true, "types": [], "rootDir": ".", "outDir": "out", "declaration": true }, "files": ["a.ts"] }"#;
+    for incremental in [false, true] {
+        let config = config.replace(
+            r#""declaration": true"#,
+            &format!(r#""declaration": true, "incremental": {incremental}"#),
+        );
+        let name = format!("watch-unlisted-{incremental}");
+        let directory = project(
+            &name,
+            &[
+                ("tsconfig.json", &config),
+                (
+                    "a.ts",
+                    "import { x } from './dep';\nimport { z } from 'lib';\nexport const y: number = x + z;\n",
+                ),
+                ("dep.ts", "export const x = 42;\n"),
+                (
+                    "node_modules/lib/package.json",
+                    r#"{ "name": "lib", "type": "module", "exports": "./index.ts" }"#,
+                ),
+                ("node_modules/lib/index.ts", "export const z = 1;\n"),
+            ],
+        );
+        let mut watcher = Watcher::start(&["-b", "-w"], &directory);
+        watcher.wait_for_compilation(|lines| {
+            lines.iter().any(|line| line.contains("Found 0 errors."))
+        });
+        save(&directory.join("dep.ts"), "export const x = 17;\n");
+        watcher.wait_for_compilation(|lines| {
+            lines.iter().any(|line| line.contains("Found 0 errors."))
+        });
+        let dep = fs::read_to_string(directory.join("out/dep.js")).unwrap();
+        assert!(dep.contains("17"), "{name}: {dep}");
+        save(
+            &directory.join("node_modules/lib/index.ts"),
+            "export const z = '';\n",
+        );
+        watcher.wait_for_compilation(|lines| {
+            lines
+                .iter()
+                .any(|line| line.starts_with("a.ts(3,14): error TS2322"))
+        });
+        save(
+            &directory.join("node_modules/lib/index.ts"),
+            "export const z = 2;\n",
+        );
+        watcher.wait_for_compilation(|lines| {
+            lines.iter().any(|line| line.contains("Found 0 errors."))
+        });
+        fs::remove_file(directory.join("dep.ts")).unwrap();
+        watcher.wait_for_compilation(|lines| {
+            lines
+                .iter()
+                .any(|line| line.starts_with("a.ts(1,19): error TS2307"))
+        });
+    }
 }

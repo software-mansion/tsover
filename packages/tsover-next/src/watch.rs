@@ -47,6 +47,13 @@ const POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// it reports them.
 const SAFETY_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How far behind the clock a file's times can be. Linux stamps a write
+/// with a clock that advances once a tick, and Windows with one about as
+/// coarse, so a file written just after a compilation began can look
+/// written just before. A compilation counts from this long before it
+/// began: a file written in that time costs a compilation again.
+const CLOCK_SLACK: Duration = Duration::from_millis(50);
+
 static STOP: AtomicBool = AtomicBool::new(false);
 
 const STARTING: &str = "Starting compilation in watch mode...";
@@ -232,37 +239,47 @@ impl Events {
     }
 }
 
-/// What a file was like: when it last changed and its size.
-pub type Stamp = Option<(SystemTime, u64)>;
+/// What a file was like: its modification time, on Unix its status change
+/// time, and its size. Both times are kept, not the later of them: a file
+/// whose modification time lies ahead of its status change time, written
+/// and given that time back, still changed.
+pub type Stamp = Option<(SystemTime, Option<SystemTime>, u64)>;
 
 pub fn stamp(path: &Path) -> Stamp {
-    let metadata = fs::metadata(path).ok()?;
-    Some((changed(&metadata)?, metadata.len()))
+    stamp_of(&fs::metadata(path).ok()?)
 }
 
-/// When a file last changed: its modification time, or on Unix its status
-/// change time when later, which a rename sets. A file saved by writing a
-/// copy and renaming it over the original keeps the copy's modification
-/// time, which can be older than the compilation that missed it.
+fn stamp_of(metadata: &fs::Metadata) -> Stamp {
+    Some((
+        metadata.modified().ok()?,
+        status_changed(metadata),
+        metadata.len(),
+    ))
+}
+
+/// When a file's status last changed on Unix, which writing it and
+/// renaming it set. A file saved by writing a copy and renaming it over the
+/// original keeps the copy's modification time, which can be older than
+/// the compilation that missed it.
 #[cfg(unix)]
-fn changed(metadata: &fs::Metadata) -> Option<SystemTime> {
+fn status_changed(metadata: &fs::Metadata) -> Option<SystemTime> {
     use std::os::unix::fs::MetadataExt;
-    let modified = metadata.modified().ok()?;
-    let status = SystemTime::UNIX_EPOCH.checked_add(Duration::new(
+    SystemTime::UNIX_EPOCH.checked_add(Duration::new(
         u64::try_from(metadata.ctime()).ok()?,
         u32::try_from(metadata.ctime_nsec()).ok()?,
-    ));
-    Some(status.map_or(modified, |status| status.max(modified)))
+    ))
 }
 
 #[cfg(not(unix))]
-fn changed(metadata: &fs::Metadata) -> Option<SystemTime> {
-    metadata.modified().ok()
+fn status_changed(_: &fs::Metadata) -> Option<SystemTime> {
+    None
 }
 
-/// Whether `file` changed at `since` or later.
+/// Whether `file` changed at `since` or later, by either of its times.
 fn changed_after(file: &str, since: SystemTime) -> bool {
-    stamp(Path::new(file)).is_some_and(|(changed, _)| changed >= since)
+    stamp(Path::new(file)).is_some_and(|(modified, status, _)| {
+        modified >= since || status.is_some_and(|status| status >= since)
+    })
 }
 
 fn dir_stamp(path: &Path) -> Option<SystemTime> {
@@ -521,8 +538,7 @@ impl Watched {
                 if let Some(metadata) = fs::metadata(&path).ok().filter(fs::Metadata::is_file) {
                     // A file that appeared where the compiler found none.
                     missed |= then == "false";
-                    let stamp = changed(&metadata).map(|changed| (changed, metadata.len()));
-                    self.files.insert(path, stamp);
+                    self.files.insert(path, stamp_of(&metadata));
                     continue;
                 }
             }
@@ -606,6 +622,62 @@ impl Watched {
             }
             None => self.listing.files.iter().any(recent),
         }
+    }
+
+    /// What changed since the compilation it now describes began to read,
+    /// if anything, `added` being the files it depends on that a compilation
+    /// which built on the last one's programs added ([`Watched::refresh`]).
+    /// Such a compilation's files are stamped as they were before it read
+    /// them, so the files that changed are known one by one; files it added,
+    /// and those of any other compilation ([`Watched::changed_since`]), were
+    /// stamped after, so only that something changed is.
+    fn changed_while_compiling(
+        &self,
+        added: Option<&[String]>,
+        since: SystemTime,
+        written: &HashSet<String>,
+        before: Option<&Before>,
+    ) -> Option<Change> {
+        let Some(added) = added else {
+            return self
+                .changed_since(since, written, before)
+                .then_some(Change::Other);
+        };
+        if added
+            .iter()
+            .any(|file| !written.contains(file) && changed_after(file, since))
+        {
+            return Some(Change::Other);
+        }
+        match self.changed_files(&self.stamps()) {
+            Some(files) if files.is_empty() => None,
+            Some(files) => Some(Change::Files(files)),
+            None => Some(Change::Other),
+        }
+    }
+
+    /// Takes the outputs the watcher just wrote for what they are: input-like
+    /// files that appeared in a listed directory because it wrote them, not
+    /// new inputs.
+    fn note_written(&mut self, written: &[String]) {
+        for file in written {
+            let listed = Path::new(file)
+                .parent()
+                .is_some_and(|directory| self.listing.directories.contains(directory));
+            if listed && is_input_like(file) {
+                self.listing.files.insert(file.clone());
+            }
+        }
+    }
+
+    /// The watched files whose stamps in `now` ([`Watched::stamps`])
+    /// differ, those that are gone among them.
+    fn differing(&self, now: &Stamps) -> Vec<String> {
+        self.files
+            .iter()
+            .filter(|(file, old)| now.get(*file) != Some(*old))
+            .map(|(file, _)| file.clone())
+            .collect()
     }
 
     /// The watched files whose stamps in `now` ([`Watched::stamps`])
@@ -731,7 +803,7 @@ pub fn compile(upstream: &Upstream, line: &cli::CommandLine) -> i32 {
     let mut watched: Option<Watched> = None;
     let mut change = Change::Other;
     loop {
-        let started = SystemTime::now();
+        let started = SystemTime::now() - CLOCK_SLACK;
         let timer = Instant::now();
         let run = match first {
             true => cli::Run::WatchStart,
@@ -742,7 +814,7 @@ pub fn compile(upstream: &Upstream, line: &cli::CommandLine) -> i32 {
             Change::Other => None,
         };
         session.api.record_lookups(observe);
-        let compiled =
+        let mut compiled =
             match cli::compile(&mut session, &compile_args, rewrite_operators, run, changed) {
                 Ok(Compilation::Compiled(compiled)) => compiled,
                 // Nothing to compile, no config and no files: the stock
@@ -762,6 +834,50 @@ pub fn compile(upstream: &Upstream, line: &cli::CommandLine) -> i32 {
                 }
                 Err(error) => return failed(&error),
             };
+        // What is watched is stamped before anything of the compilation is
+        // published, so that the watcher sees whatever changes once it has
+        // said it watches, even a file replaced by an older one, which on
+        // Windows has nothing newer than the compilation to show for it.
+        // The compiler looked again only at what changed when it built on
+        // the last programs; what it looked at before is still watched.
+        let written: HashSet<String> = compiled
+            .emitted
+            .iter()
+            .chain(compiled.unwritten.iter().flat_map(cli::Unwritten::files))
+            .cloned()
+            .collect();
+        let lookups = session.api.take_lookups().unwrap_or_default();
+        let (files, roots, skip) = inputs_of(&session, &compiled);
+        let (mut now, added) = match (watched.take(), &before) {
+            (Some(mut watched), Some(before)) if compiled.reused => {
+                let added = watched.refresh(before, files, roots);
+                (watched, Some(added))
+            }
+            _ => (Watched::new(files, roots, skip), None),
+        };
+        let missed = now.watch_looks(lookups, &written);
+        // A compilation reads its files more than once. One that something
+        // it read changed under is not published: nothing of it is written
+        // or reported, and the next compilation starts at once.
+        let stale = match missed {
+            true => Some(Change::Other),
+            false => {
+                now.changed_while_compiling(added.as_deref(), started, &written, before.as_ref())
+            }
+        };
+        if let Some(stale) = stale {
+            if stopped() {
+                return 0;
+            }
+            change = stale;
+            before = Some(now.before());
+            watched = Some(now);
+            continue;
+        }
+        if let Err(error) = cli::publish(&mut session, &mut compiled) {
+            return failed(&error);
+        }
+        now.note_written(&compiled.emitted);
         first = false;
         let mut out = stdout.lock();
         status(
@@ -778,23 +894,6 @@ pub fn compile(upstream: &Upstream, line: &cli::CommandLine) -> i32 {
             .iter()
             .filter(|diagnostic| diagnostic.is_error())
             .count();
-        // What is watched is stamped before the watcher says it watches, so
-        // that it sees whatever changes once it has said so, even a file
-        // replaced by an older one, which on Windows has nothing newer than
-        // the compilation to show for it. The compiler looked again only at
-        // what changed when it built on the last programs; what it looked
-        // at before is still watched.
-        let written: HashSet<String> = compiled.emitted.iter().cloned().collect();
-        let lookups = session.api.take_lookups().unwrap_or_default();
-        let (files, roots, skip) = inputs_of(&session, &compiled);
-        let (mut now, added) = match (watched.take(), &before) {
-            (Some(mut watched), Some(before)) if compiled.reused => {
-                let added = watched.refresh(before, files, roots);
-                (watched, Some(added))
-            }
-            _ => (Watched::new(files, roots, skip), None),
-        };
-        let missed = now.watch_looks(lookups, &written);
         status(&mut out, &found(errors), compiled.pretty, false);
         drop(out);
         if std::env::var_os("TSOVER_WATCH_TIMING").is_some() {
@@ -803,27 +902,11 @@ pub fn compile(upstream: &Upstream, line: &cli::CommandLine) -> i32 {
                 timer.elapsed().as_secs_f64() * 1000.0
             );
         }
-        // A file stamped as the compilation found it ([`Watched::refresh`])
-        // that changes while it runs is a change the next wait finds; only
-        // those stamped later need looking at.
-        let dirty = missed
-            || match &added {
-                Some(added) => added
-                    .iter()
-                    .any(|file| !written.contains(file) && changed_after(file, started)),
-                None => now.changed_since(started, &written, before.as_ref()),
-            };
         events.watch(now.directories());
         message = CHANGE_DETECTED;
-        // A file that appears can be a new root file, or resolve an import
-        // that failed: either way the program may change. What changed
-        // while compiling is not known file by file.
-        let (next, seen) = match dirty {
-            true => (Change::Other, now.before()),
-            false => match wait_for_change(&mut now, &events) {
-                Some(next) => next,
-                None => return 0,
-            },
+        let (next, seen) = match wait_for_change(&mut now, &events) {
+            Some(next) => next,
+            None => return 0,
         };
         change = next;
         before = Some(seen);
@@ -1042,20 +1125,23 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
     let mut message = STARTING;
     let mut before: Option<Before> = None;
     loop {
+        // Reads are judged by their stamps ([`Builder::stale_reads`]); the
+        // clock only judges what the build did not read.
         let started = SystemTime::now();
         let timer = Instant::now();
-        let mut out = stdout.lock();
-        status(&mut out, message, pretty, clear);
+        // What a build reports is held back until it is judged.
+        let mut report = Vec::new();
+        status(&mut report, message, pretty, clear);
         builder.record_lookups(observe);
         if before.is_some() {
             if let Err(error) = builder.renew_orchestrator() {
                 return failed(&error);
             }
         }
-        let outcome = match builder.build(&mut out) {
+        let outcome = match builder.build(&mut report) {
             Ok(outcome) => outcome,
             Err(error) => {
-                let _ = out.flush();
+                let _ = stdout.lock().write_all(&report);
                 return failed(&error);
             }
         };
@@ -1084,6 +1170,22 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
         let outputs = outputs.into_iter().map(PathBuf::from).collect();
         let mut watched = Watched::new(files, roots, outputs);
         let missed = watched.watch_looks(builder.take_lookups(), &written);
+        // A build that a file it read changed under is not reported, and the
+        // next build starts at once. Its outputs all come from the texts it
+        // first read, but its build info does not describe them: a root
+        // file's note says so ([`crate::build::writers::committed`]), and a
+        // project with another changed file is built again from scratch.
+        let stale = builder.stale_reads();
+        if !stale.is_empty() {
+            if stopped() {
+                return 0;
+            }
+            builder.invalidate(&stale);
+            before = Some(watched.before());
+            continue;
+        }
+        let mut out = stdout.lock();
+        let _ = out.write_all(&report);
         status(&mut out, &found(outcome.error_count()), pretty, false);
         drop(out);
         if std::env::var_os("TSOVER_WATCH_TIMING").is_some() {
@@ -1092,7 +1194,13 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
                 timer.elapsed().as_secs_f64() * 1000.0
             );
         }
+        // Anything else that changed while building, a look that sees
+        // something else or a file that appeared, may not have been seen:
+        // the next build starts at once.
         let dirty = missed || watched.changed_since(started, &written, before.as_ref());
+        if let Some(before) = before.as_ref().filter(|_| dirty) {
+            builder.invalidate(&watched.differing(&before.stamps));
+        }
         events.watch(watched.directories());
         message = CHANGE_DETECTED;
         let seen = match dirty {
@@ -1102,6 +1210,7 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
                 None => return 0,
             },
         };
+        builder.invalidate(&watched.differing(&seen.stamps));
         if missed || watched.looks.changed {
             builder.force_next();
         }
