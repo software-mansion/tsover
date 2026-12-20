@@ -168,6 +168,10 @@ const UNAVAILABLE_CONFIG_OPTIONS: &[(&str, &str)] = &[
 /// also asks for the build's timings.
 const CONFIGURED_STATISTICS: (&str, &str) = ("--diagnostics", "diagnostics");
 
+/// How many times a build parses its configs at most while they change
+/// under the parse ([`Builder::settled_build_order`]).
+const PARSE_TRIES: usize = 3;
+
 /// The build command line, as far as tsover needs to understand it.
 #[derive(Clone, Debug, Default)]
 pub struct Flags {
@@ -2443,6 +2447,31 @@ impl Builder {
         Ok((order, cyclic))
     }
 
+    /// The build order ([`Builder::build_order`]) from configs that held
+    /// still before they were read ([`watch::settle`]) and did not change
+    /// while they were: a config saved in place is empty for a moment, and
+    /// a build that read it then would build with no options, into the
+    /// sources' directories. A config that keeps changing is taken as the
+    /// last try read it; the build is judged by it afterwards
+    /// ([`Builder::stale_reads`]).
+    fn settled_build_order(&mut self) -> Result<(Vec<Project>, bool), String> {
+        let mut tries = 0;
+        loop {
+            let configs: Vec<PathBuf> = self
+                .root_projects()
+                .into_iter()
+                .chain(self.config_files.keys().cloned())
+                .map(PathBuf::from)
+                .collect();
+            watch::settle(&configs);
+            let decided = self.build_order()?;
+            tries += 1;
+            if tries == PARSE_TRIES || self.stale_reads().is_empty() {
+                return Ok(decided);
+            }
+        }
+    }
+
     /// Takes in the projects of a build: where their build info and their
     /// source maps' sources are.
     fn prepare(&mut self, order: &[Project]) -> Result<(), String> {
@@ -2727,7 +2756,7 @@ impl Builder {
         // still as that parse read them.
         let (order, cyclic) = match self.decided.take() {
             Some(decided) if self.stale_reads().is_empty() => decided,
-            _ => self.build_order()?,
+            _ => self.settled_build_order()?,
         };
         self.prepare(&order)?;
         let directories: Vec<PathBuf> = order.iter().flat_map(Project::lock_directories).collect();

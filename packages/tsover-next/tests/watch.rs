@@ -1581,6 +1581,14 @@ fn while_compiling(_: &Path, _: &mut Watcher) {
     thread::sleep(Duration::from_millis(40));
 }
 
+/// Saves `text` in place, as some editors do: the file is empty for `gap`
+/// first.
+fn save_in_place(path: &Path, text: &str, gap: Duration) {
+    fs::File::create(path).unwrap();
+    thread::sleep(gap);
+    fs::write(path, text).unwrap();
+}
+
 /// The modes of the config tests: `-p -w`, `-p -w` of an incremental
 /// project, which build mode watches, and `-b -w`.
 const CONFIG_MODES: [(&str, &[&str], bool); 3] = [
@@ -1703,6 +1711,47 @@ fn a_watcher_waits_for_a_deleted_config_to_come_back() {
                     settles_as(&mut watcher, &directory, 1, &fresh);
                     agrees_in_place(watcher, &directory, &["-p", "."], &fresh);
                 });
+            }
+        }
+    });
+}
+
+/// A config saved in place, empty for a moment, while a watcher compiles
+/// or as the change it then compiles: the watcher reads it once it holds
+/// still, and never compiles the empty config, which would write beside
+/// the sources.
+#[test]
+fn a_watcher_reads_a_config_saved_in_place_once_it_holds_still() {
+    thread::scope(|scope| {
+        for scoped in [false, true] {
+            for (mode, args, incremental) in CONFIG_MODES {
+                for during in [true, false] {
+                    scope.spawn(move || {
+                        let source = config_source(scoped);
+                        let after = config_for(true, "ES2017", incremental);
+                        let name = format!("config-in-place-{scoped}-{mode}-{during}");
+                        let fresh = fresh(&format!("{name}-fresh"), &after, &source, args);
+                        let before = config_for(false, "ES2022", incremental);
+                        let fillers = if during { FILLERS } else { 0 };
+                        let directory = config_project(&name, &before, &source, fillers);
+                        let watch: Vec<&str> = args.iter().copied().chain(["-w"]).collect();
+                        let mut watcher = Watcher::start(&watch, &directory);
+                        let reports = match during {
+                            true => {
+                                while_compiling(&directory, &mut watcher);
+                                0
+                            }
+                            false => {
+                                reported_errors(&watcher.wait_for("Watching for file changes."))
+                                    .len()
+                            }
+                        };
+                        let config = directory.join("tsconfig.json");
+                        save_in_place(&config, &after, Duration::from_millis(15));
+                        settles_as(&mut watcher, &directory, reports, &fresh);
+                        agrees_in_place(watcher, &directory, args, &fresh);
+                    });
+                }
             }
         }
     });

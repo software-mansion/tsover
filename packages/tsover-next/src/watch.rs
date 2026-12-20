@@ -54,6 +54,15 @@ const SAFETY_INTERVAL: Duration = Duration::from_secs(1);
 /// began: a file written in that time costs a compilation again.
 const CLOCK_SLACK: Duration = Duration::from_millis(50);
 
+/// How long a config must have held still before a compilation reads it.
+/// An editor that saves a file in place empties it first and writes it
+/// after, and a config read in between has no options at all: a build of
+/// it writes beside its sources.
+const SETTLE: Duration = Duration::from_millis(30);
+
+/// The longest a compilation waits for its configs to hold still.
+const SETTLE_LIMIT: Duration = Duration::from_secs(1);
+
 static STOP: AtomicBool = AtomicBool::new(false);
 
 const STARTING: &str = "Starting compilation in watch mode...";
@@ -280,6 +289,31 @@ fn changed_after(file: &str, since: SystemTime) -> bool {
     stamp(Path::new(file)).is_some_and(|(modified, status, _)| {
         modified >= since || status.is_some_and(|status| status >= since)
     })
+}
+
+/// Waits until none of `paths` changed in the last [`SETTLE`], by either
+/// of its times, or [`SETTLE_LIMIT`] passed. A time ahead of the clock is
+/// no sign of a write in progress.
+pub fn settle(paths: &[PathBuf]) {
+    let deadline = Instant::now() + SETTLE_LIMIT;
+    loop {
+        let now = SystemTime::now();
+        let latest = paths
+            .iter()
+            .filter_map(|path| stamp(path))
+            .flat_map(|(modified, status, _)| [Some(modified), status])
+            .flatten()
+            .filter(|time| *time <= now)
+            .max();
+        let Some(wait) = latest.and_then(|time| (time + SETTLE).duration_since(now).ok()) else {
+            return;
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        thread::sleep(wait.min(left));
+    }
 }
 
 fn dir_stamp(path: &Path) -> Option<SystemTime> {
@@ -797,7 +831,11 @@ pub fn compile(upstream: &Upstream, line: &cli::CommandLine) -> i32 {
     let mut before: Option<Before> = None;
     let mut watched: Option<Watched> = None;
     let mut change = Change::Other;
+    // The configs of the last compilation, which the next one reads once
+    // they hold still.
+    let mut configs = Vec::new();
     loop {
+        settle(&configs);
         let started = SystemTime::now() - CLOCK_SLACK;
         let timer = Instant::now();
         let run = match first {
@@ -842,6 +880,7 @@ pub fn compile(upstream: &Upstream, line: &cli::CommandLine) -> i32 {
             .cloned()
             .collect();
         let lookups = session.api.take_lookups().unwrap_or_default();
+        configs = configs_of(&compiled);
         let (files, roots, skip) = inputs_of(&session, &compiled);
         let (mut now, added) = match (watched.take(), &before) {
             (Some(mut watched), Some(before)) if compiled.reused => {
