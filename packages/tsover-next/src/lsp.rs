@@ -3867,9 +3867,15 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
                     .document(&key)
                     .zip(closed)
                     .is_some_and(|(shadow, closed)| shadow.server_text() != closed.server_text());
-                if reverted {
+                // What the text on disk imports, as when it is opened.
+                let mut imported = Vec::new();
+                if let Some(path) = uri_to_path(&uri) {
+                    shadow_imports(state, vec![PathBuf::from(path)], &mut imported);
+                }
+                if reverted || !imported.is_empty() {
                     routed.client.extend(state.refresh_requests());
                 }
+                routed.server.extend(imported);
             }
             return routed;
         }

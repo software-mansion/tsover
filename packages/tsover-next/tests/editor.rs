@@ -3130,3 +3130,46 @@ fn what_the_user_spells_like_a_disarmed_directive_reaches_the_editor_as_written(
         pair.same("textDocument/signatureHelp", pair.at(7, 5));
     });
 }
+
+#[test]
+fn closing_a_file_the_disk_has_changed_shadows_what_it_now_imports() {
+    let (first, other) = (
+        common::scratch("closing-first"),
+        common::scratch("closing-other"),
+    );
+    std::fs::write(
+        first.join("tsconfig.json"),
+        r#"{ "extends": "../../../tests/fixtures/tsconfig.base.json", "include": ["*.ts"] }"#,
+    )
+    .unwrap();
+    std::fs::write(other.join("lib.ts"), LIBRARY).unwrap();
+    let (barrel, user) = (first.join("index.ts"), first.join("use.ts"));
+    std::fs::write(&user, USE.replace("'./lib'", "'./index'")).unwrap();
+    std::fs::write(
+        &barrel,
+        "export function double(v: unknown) { return 1; }\n",
+    )
+    .unwrap();
+    let mut editor = Editor::start(&first);
+    editor.open(&user);
+    editor.open(&barrel);
+    assert!(editor
+        .hover(&user, 3, 27)
+        .contains("double(v: unknown): number"));
+    // The editor keeps its text until the file is closed.
+    std::fs::write(&barrel, "export { double } from '../closing-other/lib';\n").unwrap();
+    watched(&mut editor, &[(&barrel, CHANGED)]);
+    editor.notify(
+        "textDocument/didClose",
+        json!({ "textDocument": text_document(&barrel) }),
+    );
+    // Live, and afresh.
+    let mut fresh = Editor::start(&first);
+    fresh.open(&user);
+    for editor in [&mut editor, &mut fresh] {
+        assert_eq!(double_returns(editor, &user), "Vec2f");
+        let diagnostics = editor.diagnostics(&user);
+        let codes: Vec<&Value> = diagnostics.iter().map(|item| &item["code"]).collect();
+        assert_eq!(codes, [&json!(2322)], "{diagnostics:?}");
+    }
+}
