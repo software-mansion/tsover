@@ -12,7 +12,7 @@
 //! to trust it, and the project is built again.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io;
@@ -126,14 +126,18 @@ fn newer_than(file: &Path, time: Option<SystemTime>) -> bool {
 }
 
 /// Notes that `build_info` now describes the outputs in `roots`: those it
-/// noted before and those among `written` in them, compiled from `sources`,
-/// each as it is now. Build infos of other configs whose notes name any of
-/// the same outputs or sources no longer do. An error when that cannot be
+/// noted before and those among `written` in them, each as it is now,
+/// compiled from `sources`, each as the build read it (`read`,
+/// [`handover::seen`] just before it was first read) or else as it is now.
+/// A source that changed while it was built is then one the build info does
+/// not describe. Build infos of other configs whose notes name any of the
+/// same outputs or sources no longer do. An error when that cannot be
 /// noted: the build info is then untrusted.
 pub fn committed(
     roots: &[PathBuf],
     build_info: &str,
     sources: &[String],
+    read: &HashMap<String, String>,
     written: &[String],
 ) -> Result<(), String> {
     let Some(stamp) = stamp(build_info) else {
@@ -172,17 +176,16 @@ pub fn committed(
             }
         }
         let mut text = format!("{NOTE_FORM} {stamp}\n{build_info}\n");
-        for (kind, files) in [
-            ("out", &outputs[..]),
-            (
-                "src",
-                &sources.iter().map(String::as_str).collect::<Vec<_>>()[..],
-            ),
-        ] {
-            for file in files {
-                let now = handover::seen("readFile", Path::new(file));
-                text.push_str(&format!("{kind}\t{now}\t{file}\n"));
-            }
+        for file in &outputs {
+            let now = handover::seen("readFile", Path::new(file));
+            text.push_str(&format!("out\t{now}\t{file}\n"));
+        }
+        for file in sources {
+            let then = read
+                .get(file)
+                .cloned()
+                .unwrap_or_else(|| handover::seen("readFile", Path::new(file)));
+            text.push_str(&format!("src\t{then}\t{file}\n"));
         }
         fs::write(&own, text).map_err(|error| cannot_note(&notes, error))?;
     }
@@ -337,8 +340,8 @@ mod tests {
         let sources = ["/a.ts".to_string()];
         let roots = [out];
         assert!(!trusts(&roots, &x), "nothing noted yet");
-        committed(&roots, &y, &sources, &[]).unwrap();
-        committed(&roots, &x, &sources, &[]).unwrap();
+        committed(&roots, &y, &sources, &HashMap::new(), &[]).unwrap();
+        committed(&roots, &x, &sources, &HashMap::new(), &[]).unwrap();
         assert!(trusts(&roots, &x));
         assert!(!trusts(&roots, &y));
         replaced(&roots).unwrap();
@@ -353,7 +356,14 @@ mod tests {
         let [a, b] = ["a", "b"].map(|name| {
             let path = cli::normalize_path(&directory.join(format!("{name}.tsbuildinfo")));
             fs::write(&path, name).unwrap();
-            committed(&roots, &path, &[format!("/{name}.ts")], &[]).unwrap();
+            committed(
+                &roots,
+                &path,
+                &[format!("/{name}.ts")],
+                &HashMap::new(),
+                &[],
+            )
+            .unwrap();
             path
         });
         assert!(trusts(&roots, &a) && trusts(&roots, &b));
@@ -382,6 +392,7 @@ mod tests {
             &roots,
             &y,
             &["/y.ts".to_string()],
+            &HashMap::new(),
             std::slice::from_ref(&output),
         )
         .unwrap();
@@ -390,6 +401,7 @@ mod tests {
             &roots,
             &x,
             &["/x.ts".to_string()],
+            &HashMap::new(),
             std::slice::from_ref(&output),
         )
         .unwrap();
@@ -422,7 +434,14 @@ mod tests {
                 .unwrap();
         };
         set(&source, SystemTime::now() - hour);
-        committed(&roots, &info, std::slice::from_ref(&source), &[]).unwrap();
+        committed(
+            &roots,
+            &info,
+            std::slice::from_ref(&source),
+            &HashMap::new(),
+            &[],
+        )
+        .unwrap();
         assert!(trusts(&roots, &info));
         fs::write(&source, "b").unwrap();
         set(&source, SystemTime::now() + hour);

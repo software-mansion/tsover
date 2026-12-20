@@ -27,7 +27,7 @@
 //! do `--dry` and the status lines of `--verbose`, run in a private view of
 //! the file system where build info reads the way tsover reads it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -1003,6 +1003,8 @@ struct Host<'a> {
     forced: &'a HashSet<String>,
     /// The operators the runtime rewrite leaves to the builtin operator.
     natives: &'a cli::Natives,
+    /// What each file read was like just before the build first read it.
+    first_reads: &'a mut HashMap<String, String>,
 }
 
 /// What a check with directives neutralized reports
@@ -1038,8 +1040,15 @@ impl Host<'_> {
         if path.contains("tsover-runtime") && path.ends_with("/disable.d.ts") {
             self.files.disabled = true;
         }
-        if self.phase == Phase::Build && !path.starts_with(&self.files.lib_dir) {
+        let library = path.starts_with(&self.files.lib_dir);
+        if self.phase == Phase::Build && !library {
             self.reads.push(path.to_string());
+        }
+        if !library && !self.is_build_info(path) {
+            // Before it is read, to tell whether it changed after.
+            self.first_reads
+                .entry(path.to_string())
+                .or_insert_with(|| handover::seen("readFile", Path::new(path)));
         }
         if self.is_build_info(path) {
             // What this build wrote so far, though not on disk yet.
@@ -1061,36 +1070,27 @@ impl Host<'_> {
                 None => use_os(),
             };
         }
-        if self.phase == Phase::Plain || !self.files.is_user_source(path) {
+        if !self.files.is_user_source(path) {
             return use_os();
         }
-        if self.phase == Phase::Runtime {
-            if !self.files.is_emitted_source(path) {
-                return use_os();
-            }
-            let Ok(text) = report::read_source(path) else {
-                return use_os();
-            };
-            return match cli::runtime_rewrite(&text, path, self.options, self.natives.get(path)) {
-                Some(Ok(output)) => {
-                    let rewritten = output.text.clone();
-                    self.runtime.insert(path, text, output);
-                    value(rewritten)
-                }
-                Some(Err(message)) => {
-                    self.binding_errors.push(cli::binding_error(path, message));
-                    use_os()
-                }
-                None => use_os(),
-            };
-        }
+        // Every program of a build reads a source as the build first read
+        // it, so that what it writes, JavaScript and declarations alike,
+        // comes from one text of it.
         let emitted = self.files.is_emitted_source(path);
         let Some(file) = self.files.get(path) else {
             return use_os();
         };
+        match self.phase {
+            Phase::Plain => return value(file.original.clone()),
+            Phase::Runtime => {
+                let text = file.original.clone();
+                return self.runtime_text(path, text, emitted);
+            }
+            Phase::Build | Phase::Unsuppressed => {}
+        }
         self.checked.note_mentions(path, &file.original);
         let Some(output) = &file.transformed else {
-            return use_os();
+            return value(file.original.clone());
         };
         let mut text = output.text.clone();
         if !self.checked.contains(path) {
@@ -1112,6 +1112,27 @@ impl Host<'_> {
             }
         }
         value(text)
+    }
+
+    /// What JavaScript is re-emitted from for a source whose `text` the build
+    /// read: its runtime rewrite where it needs one and its helpers can be
+    /// bound, and otherwise the text as it is.
+    fn runtime_text(&mut self, path: &str, text: String, emitted: bool) -> Value {
+        if !emitted {
+            return value(text);
+        }
+        match cli::runtime_rewrite(&text, path, self.options, self.natives.get(path)) {
+            Some(Ok(output)) => {
+                let rewritten = output.text.clone();
+                self.runtime.insert(path, text, output);
+                value(rewritten)
+            }
+            Some(Err(message)) => {
+                self.binding_errors.push(cli::binding_error(path, message));
+                value(text)
+            }
+            None => value(text),
+        }
     }
 
     fn write_file(&mut self, params: &Value) -> Value {
@@ -1333,6 +1354,25 @@ impl Statistics {
         .map(|(name, count)| (name.to_string(), count.to_string()))
         .collect()
     }
+}
+
+/// The files of the program the build info at `path` describes, as it
+/// lists them, by their full names. `None` when it lists none, as build
+/// info without `incremental` does.
+fn program_files(path: &str) -> Option<HashSet<String>> {
+    let directory = Path::new(path).parent().unwrap_or(Path::new(""));
+    let text = fs::read_to_string(path).ok()?;
+    let info = serde_json::from_str::<Value>(&text).ok()?;
+    let names = cli::as_strings(info.get("fileNames"));
+    if names.is_empty() {
+        return None;
+    }
+    Some(
+        names
+            .iter()
+            .map(|name| cli::normalize_path(&directory.join(name)))
+            .collect(),
+    )
 }
 
 /// Writes build info where the compiler would: through a link to the file
@@ -1945,7 +1985,10 @@ pub struct Builder {
     /// The configs read so far, and the configs they extend.
     config_files: HashSet<String>,
     sources: SourceDirs,
-    reads: Vec<String>,
+    /// The files the builds so far read, outside the compiler's libs. A
+    /// build that finds a project up to date reads nothing of it, yet what
+    /// an earlier build read of it still decides whether it is.
+    reads: BTreeSet<String>,
     writes: Vec<String>,
     statistics: Statistics,
     /// Whether a config of the build has the legacy `"tsover"` lib entry,
@@ -1964,6 +2007,12 @@ pub struct Builder {
     probes: bool,
     /// The compiler options of the project each root file belongs to.
     file_options: HashMap<String, Map<String, Value>>,
+    /// Each file the current build read, with what it was like
+    /// ([`handover::seen`]) just before the build first read it.
+    first_reads: HashMap<String, String>,
+    /// Build info of projects the next build rebuilds from scratch
+    /// ([`Builder::invalidate`]).
+    force_once: HashSet<String>,
 }
 
 impl Builder {
@@ -2026,7 +2075,7 @@ impl Builder {
             build_infos: HashSet::new(),
             config_files: HashSet::new(),
             sources: SourceDirs::default(),
-            reads: Vec::new(),
+            reads: BTreeSet::new(),
             writes: Vec::new(),
             statistics: Statistics::default(),
             legacy_lib: false,
@@ -2035,6 +2084,8 @@ impl Builder {
             file_options: HashMap::new(),
             plain_names: None,
             probes: false,
+            first_reads: HashMap::new(),
+            force_once: HashSet::new(),
         })
     }
 
@@ -2162,6 +2213,7 @@ impl Builder {
             &self.sources,
             &self.file_options,
             &mut scratch,
+            &mut self.first_reads,
             self.rewrite_operators,
         );
         let response = api.request_with(
@@ -2560,14 +2612,65 @@ impl Builder {
         self.session.api.take_lookups().unwrap_or_default()
     }
 
+    /// The files the last build read that are no longer as they were just
+    /// before it first read them, but for those it wrote itself: what it
+    /// wrote and reported may come from more than one state of them.
+    pub fn stale_reads(&self) -> Vec<String> {
+        let written: HashSet<&String> = self.writes.iter().collect();
+        let reads: Vec<(&String, &String)> = self
+            .first_reads
+            .iter()
+            .filter(|(path, _)| !written.contains(path))
+            .collect();
+        let changed = cli::in_parallel(&reads, |(path, then)| {
+            handover::seen("readFile", Path::new(path.as_str())) != **then
+        });
+        reads
+            .into_iter()
+            .zip(changed)
+            .filter(|(_, changed)| *changed)
+            .map(|((path, _), _)| path.clone())
+            .collect()
+    }
+
+    /// Rebuilds from scratch in the next build each project whose program
+    /// has one of `changed` other than its root files: as its build info
+    /// lists it, or, where it lists only the root files (without
+    /// `incremental`), as far as the builds so far read files. The orchestrator
+    /// finds a project up to date by its root files alone, and would miss
+    /// the change.
+    pub fn invalidate(&mut self, changed: &[String]) {
+        if changed.is_empty() {
+            return;
+        }
+        for project in &self.order {
+            let Some(build_info) = &project.build_info else {
+                continue;
+            };
+            let roots = project.root_files();
+            let files = program_files(build_info);
+            let holds = |file: &String| match &files {
+                Some(files) => files.contains(file),
+                None => self.reads.contains(file),
+            };
+            if changed
+                .iter()
+                .any(|file| holds(file) && !roots.contains(file))
+            {
+                self.force_once.insert(build_info.clone());
+            }
+        }
+    }
+
     /// Builds everything once. Diagnostics are printed as they come.
     pub fn build(&mut self, out: &mut impl Write) -> Result<Outcome, String> {
         let force = self.force_each || std::mem::take(&mut self.force_next);
+        let force_once = std::mem::take(&mut self.force_once);
         self.session.files.clear();
+        self.first_reads.clear();
         if self.probes {
             self.session.files.probe_outside();
         }
-        self.reads.clear();
         self.writes.clear();
         self.statistics = Statistics::default();
         let (order, cyclic) = match self.decided.take() {
@@ -2594,8 +2697,8 @@ impl Builder {
         if !self.per_project(&order) || cyclic {
             let mut forced: HashSet<String> = order
                 .iter()
-                .filter(|_| force)
                 .filter_map(|project| project.build_info.clone())
+                .filter(|build_info| force || force_once.contains(build_info))
                 .collect();
             if !cyclic {
                 forced.extend(self.rebuilt_build_info(&order));
@@ -2668,7 +2771,7 @@ impl Builder {
             let mut forced: HashSet<String> = project
                 .build_info
                 .iter()
-                .filter(|_| force)
+                .filter(|build_info| force || force_once.contains(*build_info))
                 .cloned()
                 .collect();
             forced.extend(rebuilt.iter().cloned());
@@ -2776,6 +2879,7 @@ impl Builder {
         sources: &'a SourceDirs,
         file_options: &'a HashMap<String, Map<String, Value>>,
         scratch: &'a mut Scratch,
+        first_reads: &'a mut HashMap<String, String>,
         rewrite_operators: bool,
     ) -> (&'a mut crate::api::Api, Host<'a>) {
         let Session { api, files, .. } = session;
@@ -2800,6 +2904,7 @@ impl Builder {
                 file_options,
                 forced: &scratch.forced,
                 natives: &scratch.natives,
+                first_reads,
             },
         )
     }
@@ -2825,6 +2930,7 @@ impl Builder {
             &self.sources,
             &self.file_options,
             scratch,
+            &mut self.first_reads,
             self.rewrite_operators,
         );
         let response = api.request_with(
@@ -3124,6 +3230,7 @@ impl Builder {
                 &self.sources,
                 &self.file_options,
                 &mut scratch,
+                &mut self.first_reads,
                 self.rewrite_operators,
             );
             api.request_with("build", params, &mut host)
@@ -3258,7 +3365,13 @@ impl Builder {
                 // A note that cannot be written leaves the build info
                 // untrusted, and the project is built again next time.
                 (Ok(()), Some(project)) => {
-                    let _ = writers::committed(&roots, &path, &project.root_files(), &outputs);
+                    let _ = writers::committed(
+                        &roots,
+                        &path,
+                        &project.root_files(),
+                        &self.first_reads,
+                        &outputs,
+                    );
                 }
                 (Err(()), Some(project)) => {
                     if let Err(error) = writers::unfinished(&project.output_roots(), &path) {
@@ -3607,9 +3720,9 @@ impl Builder {
         Ok(inputs)
     }
 
-    /// Files the last build read, outside the compiler's libs.
+    /// Files the builds so far read, outside the compiler's libs.
     pub fn read_files(&self) -> Vec<String> {
-        self.reads.clone()
+        self.reads.iter().cloned().collect()
     }
 
     /// Files the last build wrote.

@@ -671,6 +671,16 @@ impl Watched {
     }
 
     /// The watched files whose stamps in `now` ([`Watched::stamps`])
+    /// differ, those that are gone among them.
+    fn differing(&self, now: &Stamps) -> Vec<String> {
+        self.files
+            .iter()
+            .filter(|(file, old)| now.get(*file) != Some(*old))
+            .map(|(file, _)| file.clone())
+            .collect()
+    }
+
+    /// The watched files whose stamps in `now` ([`Watched::stamps`])
     /// differ, or `None` when one of them is gone.
     fn changed_files(&self, now: &Stamps) -> Option<Vec<String>> {
         let mut changed = Vec::new();
@@ -1115,20 +1125,23 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
     let mut message = STARTING;
     let mut before: Option<Before> = None;
     loop {
+        // Reads are judged by their stamps ([`Builder::stale_reads`]); the
+        // clock only judges what the build did not read.
         let started = SystemTime::now();
         let timer = Instant::now();
-        let mut out = stdout.lock();
-        status(&mut out, message, pretty, clear);
+        // What a build reports is held back until it is judged.
+        let mut report = Vec::new();
+        status(&mut report, message, pretty, clear);
         builder.record_lookups(observe);
         if before.is_some() {
             if let Err(error) = builder.renew_orchestrator() {
                 return failed(&error);
             }
         }
-        let outcome = match builder.build(&mut out) {
+        let outcome = match builder.build(&mut report) {
             Ok(outcome) => outcome,
             Err(error) => {
-                let _ = out.flush();
+                let _ = stdout.lock().write_all(&report);
                 return failed(&error);
             }
         };
@@ -1157,6 +1170,22 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
         let outputs = outputs.into_iter().map(PathBuf::from).collect();
         let mut watched = Watched::new(files, roots, outputs);
         let missed = watched.watch_looks(builder.take_lookups(), &written);
+        // A build that a file it read changed under is not reported, and the
+        // next build starts at once. Its outputs all come from the texts it
+        // first read, but its build info does not describe them: a root
+        // file's note says so ([`crate::build::writers::committed`]), and a
+        // project with another changed file is built again from scratch.
+        let stale = builder.stale_reads();
+        if !stale.is_empty() {
+            if stopped() {
+                return 0;
+            }
+            builder.invalidate(&stale);
+            before = Some(watched.before());
+            continue;
+        }
+        let mut out = stdout.lock();
+        let _ = out.write_all(&report);
         status(&mut out, &found(outcome.error_count()), pretty, false);
         drop(out);
         if std::env::var_os("TSOVER_WATCH_TIMING").is_some() {
@@ -1165,7 +1194,13 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
                 timer.elapsed().as_secs_f64() * 1000.0
             );
         }
+        // Anything else that changed while building, a look that sees
+        // something else or a file that appeared, may not have been seen:
+        // the next build starts at once.
         let dirty = missed || watched.changed_since(started, &written, before.as_ref());
+        if let Some(before) = before.as_ref().filter(|_| dirty) {
+            builder.invalidate(&watched.differing(&before.stamps));
+        }
         events.watch(watched.directories());
         message = CHANGE_DETECTED;
         let seen = match dirty {
@@ -1175,6 +1210,7 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
                 None => return 0,
             },
         };
+        builder.invalidate(&watched.differing(&seen.stamps));
         if missed || watched.looks.changed {
             builder.force_next();
         }
