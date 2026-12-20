@@ -970,9 +970,12 @@ fn inputs_of(session: &Session, compiled: &Compiled) -> (Vec<PathBuf>, Vec<PathB
                 .filter_map(|file| Some(Path::new(file).parent()?.to_path_buf())),
         );
     }
-    if let Some(config) = &compiled.config_file {
-        files.push(config.clone());
-        files.extend(extended_configs(config));
+    files.extend(configs_of(compiled));
+    if let Some(config) = compiled
+        .config_file
+        .as_ref()
+        .or(compiled.sought_config.as_ref())
+    {
         if let Some(root) = config.parent() {
             let root = if root.as_os_str().is_empty() {
                 Path::new(".")
@@ -983,6 +986,17 @@ fn inputs_of(session: &Session, compiled: &Compiled) -> (Vec<PathBuf>, Vec<PathB
         }
     }
     (files, roots, output_directories(&compiled.options))
+}
+
+/// The configs a compilation read, its own and those it extends, or the one
+/// it looked for and did not find, which is watched until it comes back.
+fn configs_of(compiled: &Compiled) -> Vec<PathBuf> {
+    match &compiled.config_file {
+        Some(config) => std::iter::once(config.clone())
+            .chain(extended_configs(config))
+            .collect(),
+        None => compiled.sought_config.iter().cloned().collect(),
+    }
 }
 
 /// Config files named by `extends`, by path or from a package.

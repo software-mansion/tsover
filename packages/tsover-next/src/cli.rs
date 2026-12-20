@@ -2238,6 +2238,9 @@ pub struct Compiled {
     pub profiles: Vec<(&'static str, String)>,
     /// What a watcher needs to look at.
     pub config_file: Option<PathBuf>,
+    /// The config the command line names, when it is not there: a watcher
+    /// waits for it to come back.
+    pub sought_config: Option<PathBuf>,
     pub root_files: Vec<String>,
     /// Where new inputs could appear besides the config's own directory.
     pub watch_directories: Vec<PathBuf>,
@@ -2437,6 +2440,8 @@ struct Setup {
     config_raw: Value,
     config_errors: Vec<Value>,
     config_file: Option<PathBuf>,
+    /// The config the command line names, when it is not there.
+    sought_config: Option<PathBuf>,
     /// A config `tsc -b` builds the same way, keeping its build info.
     incremental: Option<PathBuf>,
     /// Whether errors stop stock `tsc` before it builds a program.
@@ -2459,6 +2464,7 @@ fn read_setup(session: &mut Session, args: &[String], run: Run) -> Result<Option
     let mut config_raw = Value::Null;
     let mut config_errors = command_line.errors;
     let mut config_file = None;
+    let mut sought_config = None;
     // A config `tsc -b` builds the same way, keeping its build info.
     let mut incremental = None;
     // Errors that stop stock `tsc` before it builds a program.
@@ -2482,22 +2488,30 @@ fn read_setup(session: &mut Session, args: &[String], run: Run) -> Result<Option
                     if config.is_file() {
                         Some(config)
                     } else {
-                        config_errors.push(fatal(
-                            5081,
-                            format!(
-                                "Cannot find a tsconfig.json file at the current directory: {}.",
-                                config.to_string_lossy().replace('\\', "/")
+                        config_errors.push(match run {
+                            Run::Watching => cannot_read(&config),
+                            _ => fatal(
+                                5081,
+                                format!(
+                                    "Cannot find a tsconfig.json file at the current directory: {}.",
+                                    config.to_string_lossy().replace('\\', "/")
+                                ),
                             ),
-                        ));
+                        });
+                        sought_config = Some(config);
                         None
                     }
                 } else if path.is_file() {
                     Some(path)
                 } else {
-                    config_errors.push(fatal(
-                        5058,
-                        format!("The specified path does not exist: '{project}'."),
-                    ));
+                    config_errors.push(match run {
+                        Run::Watching => cannot_read(&path),
+                        _ => fatal(
+                            5058,
+                            format!("The specified path does not exist: '{project}'."),
+                        ),
+                    });
+                    sought_config = Some(path);
                     None
                 }
             }
@@ -2579,9 +2593,22 @@ fn read_setup(session: &mut Session, args: &[String], run: Run) -> Result<Option
         config_raw,
         config_errors,
         config_file,
+        sought_config,
         incremental,
         stopped,
     }))
+}
+
+/// What a watcher reports when the config it compiled is gone, as the stock
+/// watcher does.
+fn cannot_read(config: &Path) -> Value {
+    fatal(
+        5083,
+        format!(
+            "Cannot read file '{}'.",
+            config.to_string_lossy().replace('\\', "/")
+        ),
+    )
 }
 
 pub fn compile(
@@ -2625,6 +2652,7 @@ pub fn compile(
         config_raw,
         config_errors,
         config_file,
+        sought_config,
         incremental,
         stopped,
     } = setup.clone();
@@ -3051,6 +3079,7 @@ pub fn compile(
             .map(|config| include_directories(config, &config_raw))
             .unwrap_or_default(),
         config_file,
+        sought_config,
         root_files,
         preserve_watch_output: is_true(&options, "preserveWatchOutput")
             || is_true(&options, "diagnostics")
