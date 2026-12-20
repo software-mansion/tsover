@@ -232,37 +232,47 @@ impl Events {
     }
 }
 
-/// What a file was like: when it last changed and its size.
-pub type Stamp = Option<(SystemTime, u64)>;
+/// What a file was like: its modification time, on Unix its status change
+/// time, and its size. Both times are kept, not the later of them: a file
+/// whose modification time lies ahead of its status change time, written
+/// and given that time back, still changed.
+pub type Stamp = Option<(SystemTime, Option<SystemTime>, u64)>;
 
 pub fn stamp(path: &Path) -> Stamp {
-    let metadata = fs::metadata(path).ok()?;
-    Some((changed(&metadata)?, metadata.len()))
+    stamp_of(&fs::metadata(path).ok()?)
 }
 
-/// When a file last changed: its modification time, or on Unix its status
-/// change time when later, which a rename sets. A file saved by writing a
-/// copy and renaming it over the original keeps the copy's modification
-/// time, which can be older than the compilation that missed it.
+fn stamp_of(metadata: &fs::Metadata) -> Stamp {
+    Some((
+        metadata.modified().ok()?,
+        status_changed(metadata),
+        metadata.len(),
+    ))
+}
+
+/// When a file's status last changed on Unix, which writing it and
+/// renaming it set. A file saved by writing a copy and renaming it over the
+/// original keeps the copy's modification time, which can be older than
+/// the compilation that missed it.
 #[cfg(unix)]
-fn changed(metadata: &fs::Metadata) -> Option<SystemTime> {
+fn status_changed(metadata: &fs::Metadata) -> Option<SystemTime> {
     use std::os::unix::fs::MetadataExt;
-    let modified = metadata.modified().ok()?;
-    let status = SystemTime::UNIX_EPOCH.checked_add(Duration::new(
+    SystemTime::UNIX_EPOCH.checked_add(Duration::new(
         u64::try_from(metadata.ctime()).ok()?,
         u32::try_from(metadata.ctime_nsec()).ok()?,
-    ));
-    Some(status.map_or(modified, |status| status.max(modified)))
+    ))
 }
 
 #[cfg(not(unix))]
-fn changed(metadata: &fs::Metadata) -> Option<SystemTime> {
-    metadata.modified().ok()
+fn status_changed(_: &fs::Metadata) -> Option<SystemTime> {
+    None
 }
 
-/// Whether `file` changed at `since` or later.
+/// Whether `file` changed at `since` or later, by either of its times.
 fn changed_after(file: &str, since: SystemTime) -> bool {
-    stamp(Path::new(file)).is_some_and(|(changed, _)| changed >= since)
+    stamp(Path::new(file)).is_some_and(|(modified, status, _)| {
+        modified >= since || status.is_some_and(|status| status >= since)
+    })
 }
 
 fn dir_stamp(path: &Path) -> Option<SystemTime> {
@@ -521,8 +531,7 @@ impl Watched {
                 if let Some(metadata) = fs::metadata(&path).ok().filter(fs::Metadata::is_file) {
                     // A file that appeared where the compiler found none.
                     missed |= then == "false";
-                    let stamp = changed(&metadata).map(|changed| (changed, metadata.len()));
-                    self.files.insert(path, stamp);
+                    self.files.insert(path, stamp_of(&metadata));
                     continue;
                 }
             }

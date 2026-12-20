@@ -1123,3 +1123,49 @@ fn a_file_that_loses_its_scope_is_checked_as_it_reads() {
             .any(|line| line.starts_with("a.ts(1,14): error TS2322"))
     });
 }
+
+/// A file edited in place whose modification time, two hours ahead, is put
+/// back afterwards still changed: its status change time moved. Windows
+/// keeps no such time that the standard library reads, so there such an
+/// edit goes unseen.
+#[cfg(unix)]
+#[test]
+fn a_watcher_sees_an_edit_that_keeps_a_future_time() {
+    let accepted = "export const y: number = 1; \n";
+    let rejected = "export const y: number = '';\n";
+    assert_eq!(accepted.len(), rejected.len());
+    for args in [&["-p", ".", "-w"][..], &["-b", "-w"]] {
+        let name = format!("watch-future{}", args[0]);
+        let directory = project(
+            &name,
+            &[("tsconfig.json", &options_with("")), ("a.ts", accepted)],
+        );
+        let source = directory.join("a.ts");
+        let ahead = std::time::SystemTime::now() + Duration::from_secs(7200);
+        let set_time = |time| {
+            fs::File::options()
+                .write(true)
+                .open(&source)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        set_time(ahead);
+        let ahead = modified(&source);
+        let mut watcher = Watcher::start(args, &directory);
+        // A time ahead can make a watcher compile again at once; the edit
+        // comes once it waits.
+        watcher.wait_for_compilation(|lines| {
+            lines.iter().any(|line| line.contains("Found 0 errors."))
+        });
+        thread::sleep(Duration::from_secs(1));
+        fs::write(&source, rejected).unwrap();
+        set_time(ahead);
+        assert_eq!(modified(&source), ahead, "{name}");
+        watcher.wait_for_compilation(|lines| {
+            lines
+                .iter()
+                .any(|line| line.starts_with("a.ts(1,14): error TS2322"))
+        });
+    }
+}
