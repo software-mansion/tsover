@@ -1,10 +1,13 @@
 //! `tsc --watch` and `tsc --build --watch`.
 //!
-//! Change detection polls modification times, which needs no dependency and
-//! behaves the same on every platform. One compiler process serves every
-//! rebuild. The watcher stops on SIGINT, SIGTERM, or when stdin is a pipe
-//! that gets closed, and the compiler process goes with it, even in the
-//! middle of a request.
+//! Changes are found by comparing modification times, as soon as the
+//! system reports something changed in a watched directory ([`Events`]),
+//! and by polling, which finds what it does not report. One compiler
+//! process serves every rebuild, and after a change to the text of the
+//! program's files only, it brings its programs up to date instead of
+//! making them again ([`cli::Kept`]). The watcher stops on SIGINT, SIGTERM,
+//! or when stdin is a pipe that gets closed, and the compiler process goes
+//! with it, even in the middle of a request.
 //!
 //! New files are found by listing the directories they could appear in,
 //! whenever one of those directories changes, and by looking again at what
@@ -23,6 +26,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -35,8 +39,13 @@ use crate::cli::{self, Compilation, Compiled, Session};
 use crate::report::{self, Diagnostic, CLEAR_SCREEN};
 use crate::upstream::{self, Upstream};
 
-/// How often files are checked for changes.
+/// How often files are checked for changes when the system does not report
+/// them.
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// How often files are checked for changes the system did not report while
+/// it reports them.
+const SAFETY_INTERVAL: Duration = Duration::from_secs(1);
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -140,21 +149,93 @@ fn failed(error: &str) -> i32 {
     1
 }
 
-/// Sleeps until the next poll, or returns `false` when asked to stop.
-fn wait() -> bool {
-    let deadline = Instant::now() + POLL_INTERVAL;
-    while Instant::now() < deadline {
-        if stopped() {
-            return false;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    !stopped()
+/// Wakes a waiting watcher as soon as the system reports a change in one of
+/// the directories it watches, or when it is time to poll: often where the
+/// system cannot report changes, seldom where it does. What changed is
+/// always found by comparing stamps, so an event only says when to look.
+struct Events {
+    watcher: Option<notify::RecommendedWatcher>,
+    receiver: mpsc::Receiver<()>,
+    directories: BTreeSet<PathBuf>,
+    /// Whether every directory is watched.
+    complete: bool,
 }
 
-type Stamp = Option<(SystemTime, u64)>;
+impl Events {
+    fn new() -> Self {
+        let (sender, receiver) = mpsc::channel();
+        // Reads are no changes, and a watcher reads all the time.
+        let config = notify::Config::default().with_event_kinds(notify::EventKindMask::CORE);
+        let report = move |_: notify::Result<notify::Event>| {
+            let _ = sender.send(());
+        };
+        let watcher = <notify::RecommendedWatcher as notify::Watcher>::new(report, config).ok();
+        Self {
+            complete: watcher.is_some(),
+            watcher,
+            receiver,
+            directories: BTreeSet::new(),
+        }
+    }
 
-fn stamp(path: &Path) -> Stamp {
+    /// Watches `directories`, and no others. A directory that cannot be
+    /// watched leaves finding changes to polling from then on.
+    fn watch(&mut self, directories: BTreeSet<PathBuf>) {
+        let Some(watcher) = &mut self.watcher else {
+            return;
+        };
+        let config = notify::WatchPathConfig::new(notify::RecursiveMode::NonRecursive);
+        let mut operations: Vec<notify::PathOp> = self
+            .directories
+            .difference(&directories)
+            .map(|directory| notify::PathOp::Unwatch(directory.clone()))
+            .chain(
+                directories
+                    .difference(&self.directories)
+                    .map(|directory| notify::PathOp::Watch(directory.clone(), config.clone())),
+            )
+            .collect();
+        while let Err(error) = notify::Watcher::update_paths(watcher, operations) {
+            // A directory that went cannot be unwatched, which is no loss.
+            if !matches!(error.origin, Some(notify::PathOp::Unwatch(_))) {
+                self.complete = false;
+            }
+            operations = error.remaining;
+        }
+        self.directories = directories;
+    }
+
+    /// Waits until the system reports a change or it is time to poll.
+    /// Returns `false` when asked to stop.
+    fn wait(&self) -> bool {
+        let interval = match self.complete {
+            true => SAFETY_INTERVAL,
+            false => POLL_INTERVAL,
+        };
+        let deadline = Instant::now() + interval;
+        while Instant::now() < deadline {
+            if stopped() {
+                return false;
+            }
+            match self.receiver.recv_timeout(Duration::from_millis(20)) {
+                Ok(()) => {
+                    while self.receiver.try_recv().is_ok() {}
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+        !stopped()
+    }
+}
+
+/// What a file was like: when it last changed and its size.
+pub type Stamp = Option<(SystemTime, u64)>;
+
+pub fn stamp(path: &Path) -> Stamp {
     let metadata = fs::metadata(path).ok()?;
     Some((changed(&metadata)?, metadata.len()))
 }
@@ -179,6 +260,11 @@ fn changed(metadata: &fs::Metadata) -> Option<SystemTime> {
     metadata.modified().ok()
 }
 
+/// Whether `file` changed at `since` or later.
+fn changed_after(file: &str, since: SystemTime) -> bool {
+    stamp(Path::new(file)).is_some_and(|(changed, _)| changed >= since)
+}
+
 fn dir_stamp(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).ok()?.modified().ok()
 }
@@ -201,7 +287,7 @@ fn is_input_like(name: &str) -> bool {
 
 /// The directories under some roots where new inputs could appear, and the
 /// input-like files in them.
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct Listing {
     directories: BTreeSet<PathBuf>,
     files: BTreeSet<String>,
@@ -369,17 +455,20 @@ fn seen(method: &str, path: &Path) -> String {
     format!("{}.{:016x}", files.len(), hasher.finish())
 }
 
+/// Files with their stamps, by the names the compiler gives them.
+type Stamps = BTreeMap<String, Stamp>;
+
 /// What the watched files and directories were like just before a
 /// compilation, to tell what changed while it ran.
 struct Before {
     listing: Listing,
-    stamps: BTreeMap<PathBuf, Stamp>,
+    stamps: Stamps,
 }
 
 /// What a compilation depended on, with the state it saw.
 #[derive(Default)]
 struct Watched {
-    files: BTreeMap<PathBuf, Stamp>,
+    files: Stamps,
     roots: Vec<PathBuf>,
     skip: Vec<PathBuf>,
     listing: Listing,
@@ -395,10 +484,7 @@ impl Watched {
     ) -> Self {
         let files = files
             .into_iter()
-            .map(|path| {
-                let stamp = stamp(&path);
-                (path, stamp)
-            })
+            .map(|path| (key(&path), stamp(&path)))
             .collect();
         let mut watched = Self {
             files,
@@ -428,7 +514,6 @@ impl Watched {
             if written.contains(&path) || upstream::is_bundled_library(Path::new(&path)) {
                 continue;
             }
-            let path = PathBuf::from(path);
             if is_file_look(&method) {
                 if self.files.contains_key(&path) {
                     continue;
@@ -441,6 +526,7 @@ impl Watched {
                     continue;
                 }
             }
+            let path = PathBuf::from(path);
             let now = seen(&method, &path);
             let listed_output = method == "getAccessibleEntries"
                 && wrote_in
@@ -461,15 +547,18 @@ impl Watched {
         Listing::scan(&self.roots, &self.skip)
     }
 
+    /// The stamps of the watched files now, taken on several threads.
+    fn stamps(&self) -> Stamps {
+        let files: Vec<&String> = self.files.keys().collect();
+        let stamps = cli::in_parallel(&files, |file| stamp(Path::new(file)));
+        files.into_iter().cloned().zip(stamps).collect()
+    }
+
     /// The state now, taken before the next compilation reads anything.
     fn before(&self) -> Before {
         Before {
             listing: self.rescan(),
-            stamps: self
-                .files
-                .keys()
-                .map(|path| (path.clone(), stamp(path)))
-                .collect(),
+            stamps: self.stamps(),
         }
     }
 
@@ -494,14 +583,14 @@ impl Watched {
         written: &HashSet<String>,
         before: Option<&Before>,
     ) -> bool {
-        let recent = |path: &Path| {
-            !written.contains(&key(path))
-                && match before.and_then(|before| before.stamps.get(path)) {
-                    Some(old) => stamp(path) != *old,
-                    None => stamp(path).is_some_and(|(changed, _)| changed >= since),
+        let recent = |file: &String| {
+            !written.contains(file)
+                && match before.and_then(|before| before.stamps.get(file)) {
+                    Some(old) => stamp(Path::new(file)) != *old,
+                    None => changed_after(file, since),
                 }
         };
-        if self.files.keys().any(|path| recent(path)) {
+        if self.files.keys().any(recent) {
             return true;
         }
         match before.map(|before| &before.listing) {
@@ -515,16 +604,66 @@ impl Watched {
                         .difference(&self.listing.files)
                         .any(|path| !written.contains(path))
             }
-            None => self
-                .listing
-                .files
-                .iter()
-                .any(|path| recent(Path::new(path))),
+            None => self.listing.files.iter().any(recent),
         }
     }
 
-    fn files_changed(&self) -> bool {
-        self.files.iter().any(|(path, old)| stamp(path) != *old)
+    /// The watched files whose stamps in `now` ([`Watched::stamps`])
+    /// differ, or `None` when one of them is gone.
+    fn changed_files(&self, now: &Stamps) -> Option<Vec<String>> {
+        let mut changed = Vec::new();
+        for ((file, old), now) in self.files.iter().zip(now.values()) {
+            if now != old {
+                now.as_ref()?;
+                changed.push(file.clone());
+            }
+        }
+        Some(changed)
+    }
+
+    /// Brings what is watched up to date after a compilation that built on
+    /// the last one's programs ([`cli::Compiled::reused`]), for which the
+    /// compiler looked again only at what changed: the files are stamped
+    /// as `before` found them just before the compilation read them, the
+    /// program's new `files` are watched too, and new inputs are looked
+    /// for under `roots`. Returns the files added, which were stamped only
+    /// now.
+    fn refresh(
+        &mut self,
+        before: &Before,
+        files: Vec<PathBuf>,
+        roots: Vec<PathBuf>,
+    ) -> Vec<String> {
+        self.files.clone_from(&before.stamps);
+        let mut added = Vec::new();
+        for path in files {
+            let file = key(&path);
+            if !self.files.contains_key(&file) {
+                self.files.insert(file.clone(), stamp(&path));
+                added.push(file);
+            }
+        }
+        if roots != self.roots {
+            self.roots = roots;
+            self.adopt(self.rescan());
+        }
+        added
+    }
+
+    /// The directories a change to what is watched shows in.
+    fn directories(&self) -> BTreeSet<PathBuf> {
+        let parents = self
+            .files
+            .keys()
+            .filter_map(|file| Path::new(file).parent());
+        let parents: BTreeSet<&Path> = parents.collect();
+        parents
+            .into_iter()
+            .map(Path::to_path_buf)
+            .chain(self.listing.directories.iter().cloned())
+            .chain(self.looks.directories.keys().cloned())
+            .filter(|directory| directory.is_dir())
+            .collect()
     }
 
     /// Whether an input-like file appeared or disappeared. A directory that
@@ -585,9 +724,12 @@ pub fn compile(upstream: &Upstream, line: &cli::CommandLine) -> i32 {
     // handled here; it only changes how the result is reported.
     let compile_args = cli::without_flag(args, &["--watch", "-w"]);
     let stdout = io::stdout();
+    let mut events = Events::new();
     let mut first = true;
     let mut message = STARTING;
     let mut before: Option<Before> = None;
+    let mut watched: Option<Watched> = None;
+    let mut change = Change::Other;
     loop {
         let started = SystemTime::now();
         let timer = Instant::now();
@@ -595,26 +737,31 @@ pub fn compile(upstream: &Upstream, line: &cli::CommandLine) -> i32 {
             true => cli::Run::WatchStart,
             false => cli::Run::Watching,
         };
-        session.api.record_lookups(observe);
-        let compiled = match cli::compile(&mut session, &compile_args, rewrite_operators, run) {
-            Ok(Compilation::Compiled(compiled)) => compiled,
-            // Nothing to compile, no config and no files: the stock
-            // compiler's answer, its help.
-            Ok(Compilation::Stock(_)) => {
-                drop(session);
-                return cli::passthrough(upstream, &line.stock);
-            }
-            // An incremental project is build mode's, which keeps its build
-            // info.
-            Ok(Compilation::Incremental(config, options)) => {
-                drop(session);
-                let mut build_args =
-                    cli::incremental_build_args(&config, &options, rewrite_operators);
-                build_args.push("--watch".to_string());
-                return crate::build::run(upstream, &build_args);
-            }
-            Err(error) => return failed(&error),
+        let changed = match &change {
+            Change::Files(files) => Some(files.as_slice()),
+            Change::Other => None,
         };
+        session.api.record_lookups(observe);
+        let compiled =
+            match cli::compile(&mut session, &compile_args, rewrite_operators, run, changed) {
+                Ok(Compilation::Compiled(compiled)) => compiled,
+                // Nothing to compile, no config and no files: the stock
+                // compiler's answer, its help.
+                Ok(Compilation::Stock(_)) => {
+                    drop(session);
+                    return cli::passthrough(upstream, &line.stock);
+                }
+                // An incremental project is build mode's, which keeps its build
+                // info.
+                Ok(Compilation::Incremental(config, options)) => {
+                    drop(session);
+                    let mut build_args =
+                        cli::incremental_build_args(&config, &options, rewrite_operators);
+                    build_args.push("--watch".to_string());
+                    return crate::build::run(upstream, &build_args);
+                }
+                Err(error) => return failed(&error),
+            };
         first = false;
         let mut out = stdout.lock();
         status(
@@ -634,11 +781,20 @@ pub fn compile(upstream: &Upstream, line: &cli::CommandLine) -> i32 {
         // What is watched is stamped before the watcher says it watches, so
         // that it sees whatever changes once it has said so, even a file
         // replaced by an older one, which on Windows has nothing newer than
-        // the compilation to show for it.
+        // the compilation to show for it. The compiler looked again only at
+        // what changed when it built on the last programs; what it looked
+        // at before is still watched.
         let written: HashSet<String> = compiled.emitted.iter().cloned().collect();
         let lookups = session.api.take_lookups().unwrap_or_default();
-        let mut watched = watched_for_compile(&session, &compiled);
-        let missed = watched.watch_looks(lookups, &written);
+        let (files, roots, skip) = inputs_of(&session, &compiled);
+        let (mut now, added) = match (watched.take(), &before) {
+            (Some(mut watched), Some(before)) if compiled.reused => {
+                let added = watched.refresh(before, files, roots);
+                (watched, Some(added))
+            }
+            _ => (Watched::new(files, roots, skip), None),
+        };
+        let missed = now.watch_looks(lookups, &written);
         status(&mut out, &found(errors), compiled.pretty, false);
         drop(out);
         if std::env::var_os("TSOVER_WATCH_TIMING").is_some() {
@@ -647,34 +803,74 @@ pub fn compile(upstream: &Upstream, line: &cli::CommandLine) -> i32 {
                 timer.elapsed().as_secs_f64() * 1000.0
             );
         }
-        let dirty = missed || watched.changed_since(started, &written, before.as_ref());
+        // A file stamped as the compilation found it ([`Watched::refresh`])
+        // that changes while it runs is a change the next wait finds; only
+        // those stamped later need looking at.
+        let dirty = missed
+            || match &added {
+                Some(added) => added
+                    .iter()
+                    .any(|file| !written.contains(file) && changed_after(file, started)),
+                None => now.changed_since(started, &written, before.as_ref()),
+            };
+        events.watch(now.directories());
         message = CHANGE_DETECTED;
         // A file that appears can be a new root file, or resolve an import
-        // that failed: either way the program may change.
-        if !dirty && !wait_for_change(&mut watched) {
-            return 0;
-        }
-        // What the next compilation will see, to tell what changes while it runs.
-        before = Some(watched.before());
+        // that failed: either way the program may change. What changed
+        // while compiling is not known file by file.
+        let (next, seen) = match dirty {
+            true => (Change::Other, now.before()),
+            false => match wait_for_change(&mut now, &events) {
+                Some(next) => next,
+                None => return 0,
+            },
+        };
+        change = next;
+        before = Some(seen);
+        watched = Some(now);
     }
+}
+
+/// What changed while a watcher waited.
+enum Change {
+    /// Only the text of these files, which are all still there.
+    Files(Vec<String>),
+    /// Something else, which may change what a program is made of.
+    Other,
 }
 
 /// Waits until a watched file changes or an input-like file appears or
-/// disappears. Returns `false` when asked to stop.
-fn wait_for_change(watched: &mut Watched) -> bool {
+/// disappears, and says what changed, with what the next compilation will
+/// see, to tell what changes while it runs. `None` when asked to stop.
+fn wait_for_change(watched: &mut Watched, events: &Events) -> Option<(Change, Before)> {
     loop {
-        if !wait() {
-            return false;
+        if !events.wait() {
+            return None;
         }
-        // Each is polled, so that whether looks changed is known.
+        // Each is looked at, so that whether looks changed is known.
         let looks = watched.looks.changed();
-        if watched.files_changed() || watched.listing_changed() || looks {
-            return true;
-        }
+        let listing = watched.listing_changed();
+        let stamps = watched.stamps();
+        let change = match watched.changed_files(&stamps) {
+            Some(files) if !looks && !listing => match files.is_empty() {
+                true => continue,
+                false => Change::Files(files),
+            },
+            _ => Change::Other,
+        };
+        // No directory changed when only files did, so the listing is as
+        // it was.
+        let listing = match change {
+            Change::Files(_) => watched.listing.clone(),
+            Change::Other => watched.rescan(),
+        };
+        return Some((change, Before { listing, stamps }));
     }
 }
 
-fn watched_for_compile(session: &Session, compiled: &Compiled) -> Watched {
+/// What a compilation depends on: its files, the directories new inputs
+/// could appear in, and the output directories, which are not among them.
+fn inputs_of(session: &Session, compiled: &Compiled) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
     let lib_dir = session.files.lib_dir.clone();
     let mut files: Vec<PathBuf> = compiled
         .program_files
@@ -708,7 +904,7 @@ fn watched_for_compile(session: &Session, compiled: &Compiled) -> Watched {
             roots.push(root.to_path_buf());
         }
     }
-    Watched::new(files, roots, output_directories(&compiled.options))
+    (files, roots, output_directories(&compiled.options))
 }
 
 /// Config files named by `extends`, by path or from a package.
@@ -842,6 +1038,7 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
         || flags.has("--diagnostics")
         || flags.has("--extendeddiagnostics"));
     let stdout = io::stdout();
+    let mut events = Events::new();
     let mut message = STARTING;
     let mut before: Option<Before> = None;
     loop {
@@ -896,24 +1093,29 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
             );
         }
         let dirty = missed || watched.changed_since(started, &written, before.as_ref());
+        events.watch(watched.directories());
         message = CHANGE_DETECTED;
-        if !dirty && !wait_for_change(&mut watched) {
-            return 0;
-        }
+        let seen = match dirty {
+            true => watched.before(),
+            false => match wait_for_change(&mut watched, &events) {
+                Some((_, seen)) => seen,
+                None => return 0,
+            },
+        };
         if missed || watched.looks.changed {
             builder.force_next();
         }
-        before = Some(watched.before());
+        before = Some(seen);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{extends_of, Watched};
+    use super::{extends_of, Events, Watched};
     use std::collections::HashSet;
     use std::fs;
     use std::path::PathBuf;
-    use std::time::{Duration, SystemTime};
+    use std::time::{Duration, Instant, SystemTime};
 
     #[test]
     fn finds_extended_configs() {
@@ -973,6 +1175,25 @@ mod tests {
             .unwrap();
         let watched = Watched::new([file], Vec::new(), Vec::new());
         assert!(watched.changed_since(since, &HashSet::new(), Some(&before)));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn the_system_reports_a_change_in_a_watched_directory() {
+        let directory = scratch("events");
+        let mut events = Events::new();
+        events.watch([directory.clone()].into());
+        assert!(events.complete);
+        fs::write(directory.join("a.ts"), "export {};\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut reported = false;
+        while !reported && Instant::now() < deadline {
+            reported = events
+                .receiver
+                .recv_timeout(Duration::from_millis(100))
+                .is_ok();
+        }
+        assert!(reported);
         fs::remove_dir_all(directory).unwrap();
     }
 }

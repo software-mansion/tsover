@@ -213,9 +213,12 @@ pub struct Files {
     /// Whether the checker is given probes of the operators outside scopes
     /// ([`Files::probe_outside`]).
     pub outside: bool,
-    cache: HashMap<String, Option<SourceFile>>,
+    /// Each file read, by its name and whether it was read with probes.
+    cache: HashMap<(String, bool), Option<SourceFile>>,
     /// Sources whose text was already found to mention no scope.
     pub without_scopes: HashSet<String>,
+    /// Sources whose text was already found to mention a scope.
+    pub with_scopes: HashSet<String>,
     /// Why the runtime helpers of a source cannot be bound, for sources
     /// whose checked text carries [`BINDING_MARKER`].
     pub binding_errors: HashMap<String, String>,
@@ -235,6 +238,7 @@ impl Files {
             outside: false,
             cache: HashMap::new(),
             without_scopes: HashSet::new(),
+            with_scopes: HashSet::new(),
             binding_errors: HashMap::new(),
         }
     }
@@ -255,18 +259,38 @@ impl Files {
 
     /// Loads a file the way the checked snapshot saw it.
     pub fn get(&mut self, path: &str) -> Option<&SourceFile> {
-        if !self.cache.contains_key(path) {
+        let key = (path.to_string(), self.outside);
+        if !self.cache.contains_key(&key) {
             let mode = self.is_user_source(path).then_some(Mode::Check);
             self.cache
-                .insert(path.to_string(), SourceFile::load(path, mode, self.outside));
+                .insert(key.clone(), SourceFile::load(path, mode, self.outside));
         }
-        self.cache.get(path).and_then(Option::as_ref)
+        self.cache.get(&key).and_then(Option::as_ref)
     }
 
     /// Forgets everything read so far, for the next compilation in watch mode.
     pub fn clear(&mut self) {
         self.cache.clear();
         self.without_scopes.clear();
+        self.with_scopes.clear();
+        self.start_over();
+    }
+
+    /// Forgets what was read of `changed`, for a compilation in watch mode
+    /// after only those files changed: what was read of the others still
+    /// holds.
+    pub fn forget(&mut self, changed: &[String]) {
+        for path in changed {
+            self.cache.remove(&(path.clone(), false));
+            self.cache.remove(&(path.clone(), true));
+            self.without_scopes.remove(path);
+            self.with_scopes.remove(path);
+        }
+        self.start_over();
+    }
+
+    /// Forgets what one compilation found about its program as a whole.
+    fn start_over(&mut self) {
         self.binding_errors.clear();
         self.disabled = false;
         self.outside = false;
@@ -274,13 +298,11 @@ impl Files {
 
     /// Gives the checker probes of the operators outside scopes from now
     /// on, for a program that needs tsover: the patched checker warned
-    /// about an overload of one (TS95198 and TS95199). Files read so far go,
-    /// so that what is reported agrees with what the checker was given.
+    /// about an overload of one (TS95198 and TS95199). Files are read
+    /// with probes from then on, so that what is reported agrees with what
+    /// the checker was given.
     pub fn probe_outside(&mut self) {
-        if !self.outside {
-            self.outside = true;
-            self.cache.clear();
-        }
+        self.outside = true;
     }
 }
 
