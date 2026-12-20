@@ -1341,21 +1341,31 @@ fn the_rewrite_is_invisible_to_every_query() {
             });
             (report, stderr)
         };
-        // The stock server now and then crashes in its own runtime on
-        // Windows, a few requests in ("exception dispatched below goroutine
-        // stack bottom"). A sweep it ends compared nothing and is run again;
-        // tsover dying is a failure the first time.
+        // The stock server crashes in its own runtime on Windows, a few
+        // requests in ("exception dispatched below goroutine stack bottom"):
+        // on some CI machines never, on others every time. A sweep it ends
+        // compared nothing and is run again; where it ends every one of them
+        // on Windows there is nothing of tsover's to judge, and the mode is
+        // left out with a note. tsover dying is a failure the first time.
         let mut tries = 0;
         let report = loop {
             let (report, stderr) = sweep();
             let Some(died) = report.get("died") else {
-                break report;
+                break Some(report);
             };
             tries += 1;
-            if died["server"] != "the stock server" || tries == STOCK_TRIES {
+            let stock_died = died["server"] == "the stock server";
+            if stock_died && tries == STOCK_TRIES && cfg!(windows) {
+                eprintln!("sweep ({mode}) left out: the stock server died {tries} times");
+                break None;
+            }
+            if !stock_died || tries == STOCK_TRIES {
                 panic!("sweep ({mode}): {}", death(died, &stderr));
             }
             eprintln!("sweep ({mode}), try {tries}: {}", death(died, ""));
+        };
+        let Some(report) = report else {
+            continue;
         };
         assert_eq!(report["differences"], json!([]), "{mode}");
         assert_eq!(report["problems"], json!([]), "{mode}");
