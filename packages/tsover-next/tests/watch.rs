@@ -454,16 +454,15 @@ fn watch_resolves_an_import_from_outside_the_project_once_it_appears() {
         let mut watcher = Watcher::start(args, &root.join("app"));
         let first = settle(&mut watcher);
         expect_line(&first, "a.ts(2,19): error TS2307");
+        // The directory can be compiled for on its own, before the file in
+        // it is there.
         fs::create_dir_all(root.join("shared")).unwrap();
         save(&root.join("shared/b.ts"), "export const b = 2;\n");
-        let lines = watcher.wait_for("Watching for file changes.");
-        assert!(
+        watcher.wait_for_compilation(|lines| {
             lines
                 .last()
-                .unwrap()
-                .ends_with("Found 0 errors. Watching for file changes."),
-            "{args:?}: {lines:?}"
-        );
+                .is_some_and(|line| line.ends_with("Found 0 errors. Watching for file changes."))
+        });
     }
 }
 

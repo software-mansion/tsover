@@ -303,10 +303,12 @@ fn is_input_like(name: &str) -> bool {
 }
 
 /// The directories under some roots where new inputs could appear, and the
-/// input-like files in them.
-#[derive(Clone, Default, PartialEq, Eq)]
+/// input-like files in them. Each directory is stamped just before it is
+/// read: a file that appears while it is, as a copy renamed into place
+/// does, changes the directory after its stamp, and is looked for again.
+#[derive(Clone, Default)]
 struct Listing {
-    directories: BTreeSet<PathBuf>,
+    directories: BTreeMap<PathBuf, Option<SystemTime>>,
     files: BTreeSet<String>,
 }
 
@@ -324,10 +326,12 @@ impl Listing {
     fn add(&mut self, directory: &Path, skip: &[PathBuf]) {
         if skip.iter().any(|skipped| directory.starts_with(skipped))
             || self.directories.len() > 10_000
-            || !self.directories.insert(directory.to_path_buf())
+            || self.directories.contains_key(directory)
         {
             return;
         }
+        self.directories
+            .insert(directory.to_path_buf(), dir_stamp(directory));
         let Ok(entries) = fs::read_dir(directory) else {
             return;
         };
@@ -489,7 +493,6 @@ struct Watched {
     roots: Vec<PathBuf>,
     skip: Vec<PathBuf>,
     listing: Listing,
-    directories: BTreeMap<PathBuf, Option<SystemTime>>,
     looks: Looks,
 }
 
@@ -509,7 +512,7 @@ impl Watched {
             skip,
             ..Self::default()
         };
-        watched.adopt(watched.rescan());
+        watched.listing = watched.rescan();
         watched
     }
 
@@ -576,15 +579,6 @@ impl Watched {
             listing: self.rescan(),
             stamps: self.stamps(),
         }
-    }
-
-    fn adopt(&mut self, listing: Listing) {
-        self.directories = listing
-            .directories
-            .iter()
-            .map(|path| (path.clone(), dir_stamp(path)))
-            .collect();
-        self.listing = listing;
     }
 
     /// Whether something changed while compiling, which started at
@@ -663,7 +657,7 @@ impl Watched {
         for file in written {
             let listed = Path::new(file)
                 .parent()
-                .is_some_and(|directory| self.listing.directories.contains(directory));
+                .is_some_and(|directory| self.listing.directories.contains_key(directory));
             if listed && is_input_like(file) {
                 self.listing.files.insert(file.clone());
             }
@@ -717,7 +711,7 @@ impl Watched {
         }
         if roots != self.roots {
             self.roots = roots;
-            self.adopt(self.rescan());
+            self.listing = self.rescan();
         }
         added
     }
@@ -732,7 +726,7 @@ impl Watched {
         parents
             .into_iter()
             .map(Path::to_path_buf)
-            .chain(self.listing.directories.iter().cloned())
+            .chain(self.listing.directories.keys().cloned())
             .chain(self.looks.directories.keys().cloned())
             .filter(|directory| directory.is_dir())
             .collect()
@@ -742,6 +736,7 @@ impl Watched {
     /// only gained directories is watched from now on.
     fn listing_changed(&mut self) -> bool {
         if !self
+            .listing
             .directories
             .iter()
             .any(|(path, old)| dir_stamp(path) != *old)
@@ -752,7 +747,7 @@ impl Watched {
         if listing.files != self.listing.files {
             return true;
         }
-        self.adopt(listing);
+        self.listing = listing;
         false
     }
 }
