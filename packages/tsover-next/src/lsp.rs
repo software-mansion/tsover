@@ -5022,6 +5022,38 @@ fn scan(session: &Arc<Session>, roots: Vec<PathBuf>, stale: bool, watch: bool) {
     lock(&session.state).scan_waiting = false;
 }
 
+/// Tells the server of files changed on disk that it reads from there, as
+/// an editor that watches files would. The server's own watching may not
+/// keep up, and a file it reads stale can import one the proxy has just
+/// shadowed. The files the proxy holds the server learns of from it.
+fn changed_on_disk(
+    state: &State,
+    before: &HashMap<PathBuf, Stamp>,
+    now: &HashMap<PathBuf, Stamp>,
+    changed: &[&PathBuf],
+) -> Option<Value> {
+    let changes: Vec<Value> = changed
+        .iter()
+        .map(|path| (path, path_to_uri(path)))
+        .filter(|(_, uri)| state.document(&document_key(uri)).is_none())
+        .map(|(path, uri)| {
+            // Created, changed or deleted, by LSP's numbers.
+            let kind = match (before.contains_key(*path), now.contains_key(*path)) {
+                (false, _) => 1,
+                (true, true) => 2,
+                (true, false) => 3,
+            };
+            json!({ "uri": uri, "type": kind })
+        })
+        .collect();
+    (!changes.is_empty()).then(|| {
+        notification(
+            "workspace/didChangeWatchedFiles",
+            json!({ "changes": changes }),
+        )
+    })
+}
+
 /// Looks for changes on disk nobody reported: a file that gains or loses an
 /// operator scope, or a shadow that changed. Editors that watch files report
 /// them, but not all do, and not for every file.
@@ -5054,6 +5086,7 @@ fn watch_workspace(session: &Session, mut known: HashMap<PathBuf, Stamp>) {
         }
         let mut state = lock(&session.state);
         let mut messages = Vec::new();
+        messages.extend(changed_on_disk(&state, &known, &now, &changed));
         for path in &changed {
             refresh_shadow(&mut state, &path_to_uri(path), &mut messages);
         }
