@@ -240,6 +240,20 @@ pub fn disarmed(text: &str, at: &[u32]) -> String {
     String::from_utf8(bytes).expect("still UTF-8")
 }
 
+/// Whether the checker reports semantic errors in `text`, a file named
+/// `path`: what decides whether directives apply ([`Directives::apply_in`])
+/// decides this too.
+pub fn is_checked(text: &str, path: &str, checking: Checking) -> bool {
+    let pragma = match text.contains("@ts-") {
+        true => comments_of(text, path).and_then(|comments| check_pragma(text, &comments)),
+        false => None,
+    };
+    if checking.no_check || pragma == Some(false) {
+        return false;
+    }
+    !is_javascript(path) || pragma == Some(true) || checking.check_js == Some(true)
+}
+
 fn mentions_directive(text: &str) -> bool {
     text.contains("@ts-expect-error") || text.contains("@ts-ignore")
 }

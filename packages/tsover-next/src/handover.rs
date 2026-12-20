@@ -203,7 +203,7 @@ pub struct Evidence {
 }
 
 /// The first line of what [`Known`] remembers, which changes with its form.
-const KNOWN_HEADER: &str = "tsover plain program 2";
+const KNOWN_HEADER: &str = "tsover plain program 3";
 
 /// All [`Known`] holds for a command line whose program needed tsover.
 const NEEDED: &str = "tsover needed program 1";
@@ -233,13 +233,33 @@ pub struct Plain {
     pub locks: Vec<PathBuf>,
     /// Where it writes.
     pub written: Vec<PathBuf>,
+    /// The looks the finding rests on, each with what it saw ([`seen`]).
+    rests_on: Vec<(Lookup, String)>,
+}
+
+impl Plain {
+    /// Whether every look the finding rests on still sees what it saw: what
+    /// a run that waited for other writers checks before it writes.
+    pub fn still_holds(&self) -> bool {
+        self.rests_on.iter().all(|((method, path), then)| {
+            without_outputs(method, path, seen(method, Path::new(path)), &self.written) == *then
+        })
+    }
 }
 
 impl From<&Evidence> for Plain {
     fn from(evidence: &Evidence) -> Self {
+        let lookups = evidence.lookups.iter().flatten();
         Self {
             locks: evidence.locks.clone(),
             written: evidence.written.clone(),
+            rests_on: lookups
+                .filter(|((_, path), _)| !is_build_info(path))
+                .map(|((method, path), then)| {
+                    let then = without_outputs(method, path, then.clone(), &evidence.written);
+                    ((method.clone(), path.clone()), then)
+                })
+                .collect(),
         }
     }
 }
@@ -270,14 +290,23 @@ impl Known {
             return None;
         }
         let mut plain = Plain::default();
+        let mut looks = Vec::new();
         for line in lines {
             let mut fields = line.splitn(3, '\t');
             match (fields.next()?, fields.next()?, fields.next()) {
                 ("lock", path, None) => plain.locks.push(PathBuf::from(path)),
                 ("out", path, None) => plain.written.push(PathBuf::from(path)),
-                (method, then, Some(path)) if seen(method, Path::new(path)) == then => {}
+                (method, then, Some(path)) => looks.push((method, then, path)),
                 _ => return None,
             }
+        }
+        for (method, then, path) in looks {
+            let now = without_outputs(method, path, seen(method, Path::new(path)), &plain.written);
+            if now != then {
+                return None;
+            }
+            let lookup = (method.to_string(), path.to_string());
+            plain.rests_on.push((lookup, then.to_string()));
         }
         Some(plain)
     }
@@ -321,8 +350,10 @@ impl Known {
         }
         let lookups = lookups.iter().filter(|((_, path), _)| !is_build_info(path));
         for ((method, path), then) in lookups {
-            let now = seen(method, Path::new(path));
-            if now != *then {
+            let written = &evidence.written;
+            let then = without_outputs(method, path, then.clone(), written);
+            let now = without_outputs(method, path, seen(method, Path::new(path)), written);
+            if now != then {
                 return;
             }
             text.push_str(&format!("{method}\t{now}\t{path}\n"));
@@ -375,7 +406,8 @@ pub fn seen(method: &str, path: &Path) -> String {
             |real| real.to_string_lossy().into_owned(),
         ),
         // A read, or a look at a file's times.
-        _ => fs::metadata(path).map_or_else(|_| "-".to_string(), |metadata| identity(&metadata)),
+        _ => fs::metadata(path)
+            .map_or_else(|_| "-".to_string(), |metadata| identity(path, &metadata)),
     }
 }
 
@@ -385,7 +417,7 @@ fn listing(directory: &Path) -> String {
     let Ok(entries) = fs::read_dir(directory) else {
         return "-".to_string();
     };
-    let mut names: Vec<(String, bool)> = entries
+    let (count, sum) = entries
         .flatten()
         .map(|entry| {
             // The kind the directory read gave, with links followed.
@@ -393,21 +425,79 @@ fn listing(directory: &Path) -> String {
                 Ok(kind) if !kind.is_symlink() => kind.is_dir(),
                 _ => entry.path().is_dir(),
             };
-            (entry.file_name().to_string_lossy().into_owned(), is_dir)
+            entry_hash(&entry.file_name().to_string_lossy(), is_dir)
         })
-        .collect();
-    names.sort();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    names.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+        .fold((0u64, 0u64), |(count, sum), hash| {
+            (count + 1, sum.wrapping_add(hash))
+        });
+    format!("{count}.{sum:016x}")
 }
 
-/// A file as a read sees it: which file it is, its size and its change time.
-fn identity(metadata: &fs::Metadata) -> String {
-    let nanos = changed_time(metadata)
-        .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map_or(0, |duration| duration.as_nanos());
-    format!("{}.{}.{nanos}", inode(metadata), metadata.len())
+/// One name of a listing, with whether it is a directory. A listing sums
+/// them, so that one can be taken out again ([`without_outputs`]).
+fn entry_hash(name: &str, is_dir: bool) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (name, is_dir).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// What a look at `path` saw, `seen`, but for the output directories among
+/// `written` a listing of a directory above them names: a run's outputs
+/// appear there after the compiler looked, and the compiler leaves them out
+/// of the program unless it lists them too, which is a look of its own.
+fn without_outputs(method: &str, path: &str, seen: String, written: &[PathBuf]) -> String {
+    let Some((count, sum)) = (method == "getAccessibleEntries")
+        .then(|| seen.split_once('.'))
+        .flatten()
+        .and_then(|(count, sum)| {
+            Some((
+                count.parse::<u64>().ok()?,
+                u64::from_str_radix(sum, 16).ok()?,
+            ))
+        })
+    else {
+        return seen;
+    };
+    let directory = Path::new(path);
+    let mut names: Vec<String> = written
+        .iter()
+        .filter_map(|root| root.strip_prefix(directory).ok()?.components().next())
+        .map(|name| name.as_os_str().to_string_lossy().into_owned())
+        .filter(|name| directory.join(name).is_dir())
+        .collect();
+    names.sort();
+    names.dedup();
+    let (count, sum) = names.iter().fold((count, sum), |(count, sum), name| {
+        (
+            count.saturating_sub(1),
+            sum.wrapping_sub(entry_hash(name, true)),
+        )
+    });
+    format!("{count}.{sum:016x}")
+}
+
+/// A file as a read sees it: which file it is, its size, its modification
+/// time and, on Unix, its change of status, which no one can set back: a
+/// file renamed over another, or edited in place with its time restored,
+/// is a change. The bundled library files go by their modification time
+/// alone ([`upstream::is_bundled_library`]): every overlay links them anew,
+/// which changes their status and nothing a read sees.
+fn identity(path: &Path, metadata: &fs::Metadata) -> String {
+    identity_of(metadata, upstream::is_bundled_library(path))
+}
+
+/// [`identity`], for a bundled library file when `library` says so.
+fn identity_of(metadata: &fs::Metadata, library: bool) -> String {
+    let nanos = |time: Option<SystemTime>| {
+        time.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map_or(0, |duration| duration.as_nanos())
+    };
+    let modified = nanos(metadata.modified().ok());
+    let file = format!("{}.{}.{modified}", inode(metadata), metadata.len());
+    match status_changed(metadata) {
+        Some(status) if !library => format!("{file}.{}", nanos(Some(status))),
+        _ => file,
+    }
 }
 
 /// Which file `metadata` is of, where the system tells.
@@ -422,26 +512,19 @@ pub fn inode(_metadata: &fs::Metadata) -> u64 {
     0
 }
 
+/// When the file's status last changed, where the system tells.
 #[cfg(unix)]
-fn changed_time(metadata: &fs::Metadata) -> Option<SystemTime> {
+fn status_changed(metadata: &fs::Metadata) -> Option<SystemTime> {
     use std::os::unix::fs::MetadataExt;
-    let modified = metadata.modified().ok()?;
-    // Linking a file anew changes its status and nothing a read sees, and
-    // the libraries of every overlay are links to the stock compiler's: a
-    // file with more than one link goes by its modification time alone.
-    if metadata.nlink() > 1 {
-        return Some(modified);
-    }
-    let status = SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::new(
+    SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::new(
         u64::try_from(metadata.ctime()).ok()?,
         u32::try_from(metadata.ctime_nsec()).ok()?,
-    ));
-    Some(status.map_or(modified, |status| status.max(modified)))
+    ))
 }
 
 #[cfg(not(unix))]
-fn changed_time(metadata: &fs::Metadata) -> Option<SystemTime> {
-    metadata.modified().ok()
+fn status_changed(_metadata: &fs::Metadata) -> Option<SystemTime> {
+    None
 }
 
 // --- Front doors --------------------------------------------------------------
@@ -453,8 +536,9 @@ pub fn answer(stock: &Stock, line: &CommandLine, kind: Kind) -> Handover {
     if line.rewrite_operators {
         return Handover::Takeover;
     }
-    match Known::new(kind, &line.words).recall() {
-        Some(plain) => Handover::Answered(cli::exec_plain(&stock.compiler, &line.stock, &plain)),
+    let plain = Known::new(kind, &line.words).recall();
+    match plain.and_then(|plain| cli::exec_plain(&stock.compiler, &line.stock, &plain)) {
+        Some(code) => Handover::Answered(code),
         None => Handover::Takeover,
     }
 }
@@ -497,14 +581,75 @@ mod tests {
         let file = directory.join("lib.d.ts");
         fs::write(&file, "declare const a: number;\n").unwrap();
         fs::hard_link(&file, directory.join("first")).unwrap();
-        let before = seen("readFile", &file);
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        let read = |library| identity_of(&fs::metadata(&file).unwrap(), library);
+        let (library, source) = (read(true), read(false));
+        until_the_clock_moves(&file);
         fs::hard_link(&file, directory.join("second")).unwrap();
-        assert_eq!(seen("readFile", &file), before);
-        // What a read sees still is one.
+        // A library file linked anew by another overlay is the same.
+        assert_eq!(read(true), library);
+        // Any other file linked anew may have been edited in place.
+        if cfg!(unix) {
+            assert_ne!(read(false), source);
+        }
+        // What a read sees still is a change to either.
         fs::write(&file, "declare const a: string;\n").unwrap();
+        assert_ne!(read(true), library);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// An edit in place that puts back the size and modification time, even
+    /// one in the future, still changes what a read sees, where the system
+    /// keeps a time of the last change of status.
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_with_its_time_put_back_is_a_change() {
+        let directory =
+            std::env::temp_dir().join(format!("tsover-put-back-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("a.ts");
+        fs::write(&file, "export const x = 1;\n").unwrap();
+        let ahead = SystemTime::now() + std::time::Duration::from_secs(7200);
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(ahead)
+            .unwrap();
+        let before = seen("readFile", &file);
+        until_the_clock_moves(&file);
+        fs::write(&file, "export const x = 2;\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(ahead)
+            .unwrap();
         assert_ne!(seen("readFile", &file), before);
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// Waits until a change made now gets a later time than `file` has (of
+    /// status change, where the system keeps one), polling a file beside it.
+    fn until_the_clock_moves(file: &Path) {
+        let time = |path: &Path| {
+            let metadata = fs::metadata(path).unwrap();
+            status_changed(&metadata).or(metadata.modified().ok())
+        };
+        let last = time(file);
+        let probe = file.with_extension("clock");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            fs::write(&probe, "").unwrap();
+            if time(&probe) > last {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the clock never moved"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     #[test]

@@ -2254,3 +2254,244 @@ fn directives_apply_to_the_text_as_written() {
         }
     }
 }
+
+/// A directive in a checked rewrite takes away no diagnostic but the ones it
+/// covers: an error in a declaration elsewhere in the file is still
+/// reported, by builds and incremental compilations, on every run.
+#[test]
+fn directives_leave_declaration_errors_alone() {
+    let source = "'use tsover';\nexport const x=Number(1)+2;\n// @ts-expect-error\nconst z:string=1;\nexport const fail = class {private x = 1};\n";
+    for (args, incremental) in [(&["-b"][..], false), (&["-p", "."], true)] {
+        let name = format!("directives-declaration{}", args[0]);
+        let directory = project(
+            &name,
+            &[
+                (
+                    "tsconfig.json",
+                    &options_with(&format!(
+                        r#", "declaration": true, "noEmitOnError": true, "incremental": {incremental}"#
+                    )),
+                ),
+                ("a.ts", source),
+            ],
+        );
+        for _ in 0..2 {
+            let run = tsover(args, &directory);
+            assert!(
+                run.stdout.contains("a.ts(5,14): error TS4094"),
+                "{name}: {}{}",
+                run.stdout,
+                run.stderr
+            );
+            assert_ne!(run.code, 0, "{name}");
+        }
+    }
+}
+
+/// An error tsover finds under the directives of the text as written, which
+/// a directive hid from the compiler in the checked rewrite, keeps a
+/// project with `noEmitOnError` from emitting, as the fork does.
+#[test]
+fn an_error_a_directive_hid_from_the_compiler_stops_the_emit() {
+    let source = "'use tsover';\nexport const o = { x: 1 };\no.x +=\n// @ts-ignore\n\"bad\";\n";
+    for (args, incremental) in [(&["-b"][..], false), (&["-p", "."], true)] {
+        let name = format!("directives-revealed{}", args[0]);
+        let directory = project(
+            &name,
+            &[
+                (
+                    "tsconfig.json",
+                    &options_with(&format!(
+                        r#", "declaration": true, "noEmitOnError": true, "incremental": {incremental}"#
+                    )),
+                ),
+                ("a.ts", source),
+            ],
+        );
+        for _ in 0..2 {
+            let run = tsover(args, &directory);
+            assert!(
+                run.stdout.contains("a.ts(3,1): error TS2322"),
+                "{name}: {}{}",
+                run.stdout,
+                run.stderr
+            );
+            assert_eq!(run.code, 1, "{name}");
+            assert!(!directory.join("out/a.js").exists(), "{name}");
+            assert!(!directory.join("out/a.d.ts").exists(), "{name}");
+        }
+    }
+}
+
+/// What `-b y --rewriteOperators` writes for `a.ts` in the projects of
+/// [`shared_outputs_rewritten_by_another_writer_are_built_again`].
+fn shared_javascript(directory: &Path) -> String {
+    let text = fs::read_to_string(directory.join("out/src/a.js")).unwrap();
+    text.lines().last().unwrap_or_default().to_string()
+}
+
+/// Two projects that emit the same file into one place: one with runtime
+/// dispatch, one natively. Once the other writes it, by a build of its own
+/// that imports it or names it, with another cache, by the stock compiler
+/// or in a build that fails, the first is built again.
+#[test]
+fn shared_outputs_rewritten_by_another_writer_are_built_again() {
+    for case in ["transitive", "named", "other-cache", "stock", "failed"] {
+        let name = format!("shared-outputs-{case}");
+        let directory = scratch(&name);
+        let cache = scratch(&format!("{name}-cache"));
+        let other_cache = scratch(&format!("{name}-other-cache"));
+        for project in ["x", "y"] {
+            let root = match case {
+                "transitive" => format!("{project}.ts"),
+                _ => "../src/a.ts".to_string(),
+            };
+            write_files(
+                &directory.join(project),
+                &[(
+                    "tsconfig.json",
+                    &format!(
+                        r#"{{ "compilerOptions": {{ "types": [], "skipLibCheck": true, "lib": ["ES2022"], "module": "esnext", "moduleResolution": "bundler", "incremental": true, "rootDir": "..", "outDir": "../out", "tsBuildInfoFile": "../out/{project}.tsbuildinfo" }}, "files": ["{root}"] }}"#
+                    ),
+                )],
+            );
+            if case == "transitive" {
+                write_files(
+                    &directory.join(project),
+                    &[(&format!("{project}.ts"), "export {x} from '../src/a';\n")],
+                );
+            }
+        }
+        write_files(&directory, &[("src/a.ts", OVERLOADED)]);
+        let tsover_in = |cache: &Path, args: &[&str]| {
+            let output = Command::new(BINARY)
+                .arg("tsc")
+                .args(args)
+                .current_dir(&directory)
+                .env("TSOVER_CACHE_DIR", cache)
+                .output()
+                .unwrap();
+            output.status.code()
+        };
+        let y = ["-b", "y", "--rewriteOperators"];
+        assert_eq!(tsover_in(&cache, &y), Some(0), "{name}");
+        assert!(
+            shared_javascript(&directory).contains("__tsover_add"),
+            "{name}"
+        );
+        if case == "failed" {
+            fs::create_dir(directory.join("out/x.tsbuildinfo")).unwrap();
+        }
+        match case {
+            "other-cache" => assert_eq!(tsover_in(&other_cache, &["-b", "x", "--force"]), Some(0)),
+            "stock" => {
+                let status = Command::new(stock_tsc())
+                    .args(["-b", "x", "--force"])
+                    .current_dir(&directory)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "{name}");
+            }
+            _ => {
+                tsover_in(&cache, &["-b", "x", "--force"]);
+            }
+        }
+        assert!(
+            !shared_javascript(&directory).contains("__tsover_add"),
+            "{name}"
+        );
+        assert_eq!(tsover_in(&cache, &y), Some(0), "{name}");
+        assert!(
+            shared_javascript(&directory).contains("__tsover_add"),
+            "{name}: {}",
+            shared_javascript(&directory)
+        );
+    }
+}
+
+/// An incremental compilation of a source replaced by a file with an older
+/// modification time, which the compiler takes for unchanged, checks it
+/// again, as the fork does, and rejects it.
+#[test]
+fn a_source_replaced_by_an_older_file_is_compiled_again() {
+    let directory = project(
+        "replaced-by-older",
+        &[
+            (
+                "tsconfig.json",
+                &options_with(
+                    r#", "incremental": true, "declaration": true, "noEmitOnError": true"#,
+                ),
+            ),
+            ("a.ts", OVERLOADED),
+        ],
+    );
+    expect_success(&tsover(&["-p", "."], &directory));
+    let replacement = directory.join("replacement");
+    let failing = format!("{} export const y:number=x;\n", OVERLOADED.trim_end());
+    fs::write(&replacement, failing).unwrap();
+    let older = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    fs::File::options()
+        .write(true)
+        .open(&replacement)
+        .unwrap()
+        .set_modified(older)
+        .unwrap();
+    fs::rename(&replacement, directory.join("a.ts")).unwrap();
+    for _ in 0..2 {
+        let run = tsover(&["-p", ".", "--pretty", "false"], &directory);
+        assert!(
+            run.stdout.contains("a.ts(1,164): error TS2322"),
+            "{}{}",
+            run.stdout,
+            run.stderr
+        );
+        assert_eq!(run.code, 1);
+    }
+}
+
+/// Names only tsover declares, written in a program tsover compiles, are
+/// errors as the stock compiler finds them, though tsover's checker knows
+/// them: TS2304 on `__tsover_add`, unless a directive hides it. They stop
+/// the emit of a project that emits nothing on errors, every time.
+#[test]
+fn names_only_tsover_declares_are_unknown_to_the_user() {
+    let scoped = "'use tsover';\nexport const a = (x: number) => x + 1;\n";
+    let named = "export const b = __tsover_add(1, 2);\nexport let c: __tsover_add;\n// @ts-expect-error\nexport const d = __tsover.x;\n";
+    for (args, incremental) in [(&["-b"][..], false), (&["-p", "."], true)] {
+        let name = format!("unbound-names{}", args[0]);
+        let directory = project(
+            &name,
+            &[
+                (
+                    "tsconfig.json",
+                    &options_with(&format!(
+                        r#", "noEmitOnError": true, "incremental": {incremental}"#
+                    )),
+                ),
+                ("a.ts", scoped),
+                ("b.ts", named),
+            ],
+        );
+        for _ in 0..2 {
+            let run = tsover(args, &directory);
+            let errors: Vec<&str> = run
+                .stdout
+                .lines()
+                .filter(|line| line.contains("error"))
+                .collect();
+            assert_eq!(
+                errors,
+                [
+                    "b.ts(1,18): error TS2304: Cannot find name '__tsover_add'.",
+                    "b.ts(2,15): error TS2304: Cannot find name '__tsover_add'.",
+                ],
+                "{name}: {}{}",
+                run.stdout,
+                run.stderr
+            );
+            assert_eq!(run.code, 1, "{name}");
+            assert!(!directory.join("out/b.js").exists(), "{name}");
+        }
+    }
+}

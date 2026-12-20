@@ -769,10 +769,201 @@ fn a_program_that_needed_tsover_is_decided_as_it_is_now() {
         fs::write(directory.join("a.ts"), PLAIN_SUM).unwrap();
         assert_eq!(run(), plain, "{args:?}");
         assert_eq!(run(), plain, "{args:?}");
-        assert_eq!(remembered(&cache), ["tsover plain program 2"], "{args:?}");
+        let firsts = remembered(&cache);
+        assert!(
+            firsts.len() == 1 && firsts[0].starts_with("tsover plain program"),
+            "{args:?}: {firsts:?}"
+        );
         assert_eq!(run(), plain, "{args:?}");
         fs::write(directory.join("a.ts"), SCOPED_SUM).unwrap();
         assert_eq!(run(), scoped, "{args:?}");
         assert_eq!(run(), scoped, "{args:?}");
+    }
+}
+
+/// A config that starts to apply, nearer the working directory or as a
+/// project of a build that was missing, is decided again: the program it
+/// makes is checked by tsover, which rejects `B`.
+#[test]
+fn a_config_that_starts_to_apply_is_decided_again() {
+    let config = format!(
+        r#"{{ {}, "files": ["b.ts"] }}"#,
+        decided_options(".", r#", "noEmitOnError": true"#)
+    );
+    let files = [
+        (
+            "tsconfig.json",
+            format!(r#"{{ {}, "files": ["a.ts"] }}"#, decided_options(".", "")),
+        ),
+        ("a.ts", PLAIN_SUM.to_string()),
+        ("app/b.ts", B.to_string()),
+    ];
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    for (case, args, at) in [
+        ("nearest", &["--pretty", "false"][..], "app"),
+        ("project", &["-b", ".", "app", "--pretty", "false"], "."),
+    ] {
+        let root = project(&format!("frontdoor-starts-to-apply-{case}"), &files);
+        let directory = root.join(at);
+        for _ in 0..2 {
+            tsover(args, &directory);
+        }
+        fs::write(root.join("app/tsconfig.json"), &config).unwrap();
+        for _ in 0..2 {
+            let run = tsover(args, &directory);
+            assert!(
+                run.stdout.contains("b.ts(1,164): error TS2322"),
+                "{case}: {}{}",
+                run.stdout,
+                run.stderr
+            );
+            assert_ne!(run.code, 0, "{case}");
+            assert!(!root.join("app/out/b.js").exists(), "{case}");
+        }
+    }
+}
+
+/// A run that finds a program plain, then waits for another writer while
+/// the program changes, decides again instead of running the stock
+/// compiler on what it no longer found: `B` is rejected and not written.
+#[cfg(unix)]
+#[test]
+fn an_edit_while_waiting_for_another_writer_is_decided_again() {
+    let config = format!(
+        r#"{{ {}, "files": ["a.ts"] }}"#,
+        decided_options(".", r#", "noEmitOnError": true"#)
+    );
+    for args in [
+        &["-p", ".", "--pretty", "false"][..],
+        &["-b", "--pretty", "false"],
+    ] {
+        for remembered in [false, true] {
+            let name = format!("frontdoor-waited{}{remembered}", args[0]);
+            let directory = project(&name, &[("tsconfig.json", &config), ("a.ts", PLAIN_SUM)]);
+            fs::create_dir(directory.join("out")).unwrap();
+            if remembered {
+                expect_code(&tsover(args, &directory), 0);
+            }
+            let [first, last] = lock_order(&directory);
+            let held = fs::File::open(&last).unwrap();
+            held.lock().unwrap();
+            let mut child = std::process::Command::new(BINARY)
+                .arg("tsc")
+                .args(args)
+                .current_dir(&directory)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            until_locked_elsewhere(&first, &mut child);
+            fs::write(directory.join("a.ts"), B).unwrap();
+            drop(held);
+            let output = child.wait_with_output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains(B_ERROR), "{name}: {stdout}");
+            assert_ne!(output.status.code(), Some(0), "{name}");
+            let declaration = fs::read_to_string(directory.join("out/a.d.ts")).unwrap_or_default();
+            assert!(!declaration.contains("y"), "{name}: {declaration}");
+        }
+    }
+}
+
+/// A source edited in place with its size and modification time put back
+/// is decided again: one with a second link, and one whose time is in the
+/// future. The edit turns a plain program into `B`, which tsover rejects.
+#[cfg(unix)]
+#[test]
+fn an_edit_with_its_time_put_back_is_decided_again() {
+    let config = format!(
+        r#"{{ {}, "files": ["a.ts"] }}"#,
+        decided_options(".", r#", "noEmitOnError": true"#)
+    );
+    let padded = format!("{PLAIN_SUM:<width$}", width = B.len());
+    for case in ["linked", "future"] {
+        for args in [
+            &["-p", ".", "--pretty", "false"][..],
+            &["-b", "--pretty", "false"],
+        ] {
+            let name = format!("frontdoor-put-back-{case}{}", args[0]);
+            let directory = project(&name, &[("tsconfig.json", &config), ("a.ts", &padded)]);
+            let source = directory.join("a.ts");
+            match case {
+                "linked" => fs::hard_link(&source, directory.join("source")).unwrap(),
+                _ => {
+                    let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(7200);
+                    fs::File::options()
+                        .write(true)
+                        .open(&source)
+                        .unwrap()
+                        .set_modified(ahead)
+                        .unwrap();
+                }
+            }
+            for _ in 0..2 {
+                expect_code(&tsover(args, &directory), 0);
+            }
+            let modified = fs::metadata(&source).unwrap().modified().unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&source)
+                .and_then(|mut file| std::io::Write::write_all(&mut file, B.as_bytes()))
+                .unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&source)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            for _ in 0..2 {
+                let run = tsover(args, &directory);
+                assert!(run.stdout.contains(B_ERROR), "{name}: {}", run.stdout);
+                assert_ne!(run.code, 0, "{name}");
+            }
+        }
+    }
+}
+
+/// The second run of a plain program is answered from what the first
+/// remembered, though the first created the output directory after the
+/// compiler listed the project's.
+#[test]
+fn a_plain_program_is_remembered_from_its_first_run() {
+    for args in [&["-p", "."][..], &["-b"]] {
+        let name = format!("frontdoor-first-run{}", args[0]);
+        let cache = scratch(&format!("{name}-cache"));
+        let directory = project(
+            &name,
+            &[
+                ("tsconfig.json", &options_with(r#", "incremental": true"#)),
+                ("a.ts", PLAIN_SUM),
+            ],
+        );
+        let entry = || {
+            let entries: Vec<PathBuf> = fs::read_dir(cache.join("plain-programs"))
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.path())
+                .collect();
+            assert_eq!(entries.len(), 1, "{name}");
+            (
+                read(&entries[0]),
+                fs::metadata(&entries[0]).unwrap().modified().unwrap(),
+            )
+        };
+        let run = || {
+            let output = std::process::Command::new(BINARY)
+                .arg("tsc")
+                .args(args)
+                .current_dir(&directory)
+                .env("TSOVER_CACHE_DIR", &cache)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{name}: {output:?}");
+        };
+        run();
+        assert!(directory.join("out/a.js").is_file(), "{name}");
+        let first = entry();
+        run();
+        assert_eq!(entry(), first, "{name}: decided again");
     }
 }

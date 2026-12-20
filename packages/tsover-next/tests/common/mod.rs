@@ -854,3 +854,36 @@ pub fn reported(stdout: &str) -> Vec<String> {
         })
         .collect()
 }
+
+/// The writer locks a run in `project` takes, the project and its `out`
+/// directory, in the order every writer takes them (by device and inode).
+#[cfg(unix)]
+pub fn lock_order(project: &Path) -> [PathBuf; 2] {
+    use std::os::unix::fs::MetadataExt;
+    let key = |path: &Path| {
+        let metadata = fs::metadata(path).unwrap();
+        format!("{:x}:{:x}", metadata.dev(), metadata.ino())
+    };
+    let mut both = [project.to_path_buf(), project.join("out")];
+    both.sort_by_key(|path| key(path));
+    both
+}
+
+/// Waits until another process holds the lock on `directory`.
+#[cfg(unix)]
+pub fn until_locked_elsewhere(directory: &Path, child: &mut std::process::Child) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let file = fs::File::open(directory).unwrap();
+        if file.try_lock().is_err() {
+            return;
+        }
+        drop(file);
+        assert!(child.try_wait().unwrap().is_none(), "ended before waiting");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never took the first lock"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}

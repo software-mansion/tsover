@@ -3,7 +3,7 @@
 mod common;
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -743,5 +743,273 @@ fn watchers_get_the_forks_warnings() {
                 .any(|line| line.starts_with(common::PROBED_REPORT[0])),
             "{name}: {lines:?}"
         );
+    }
+}
+
+/// Ctrl-C stops a watcher that waits for another writer's lock, and frees
+/// the locks it already took.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_wait_for_a_lock_frees_the_others() {
+    for (args, incremental) in [
+        (&["-p", ".", "-w"][..], false),
+        (&["-p", ".", "-w"], true),
+        (&["-b", "-w"], false),
+    ] {
+        let name = format!("watch-interrupted-wait{}{incremental}", args[0]);
+        let directory = common::project(
+            &name,
+            &[
+                (
+                    "tsconfig.json",
+                    &common::options_with(&format!(r#", "incremental": {incremental}"#)),
+                ),
+                ("a.ts", "export const x = Number(1) + 2;\n"),
+            ],
+        );
+        fs::create_dir(directory.join("out")).unwrap();
+        let [first, last] = common::lock_order(&directory);
+        let held = fs::File::open(&last).unwrap();
+        held.lock().unwrap();
+        let mut watcher = Watcher::start(args, &directory);
+        common::until_locked_elsewhere(&first, &mut watcher.child);
+        let status = Command::new("kill")
+            .args(["-INT", &watcher.child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let deadline = Instant::now() + WAIT;
+        while watcher.child.try_wait().unwrap().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "{name}: the watcher did not stop"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(fs::File::open(&first).unwrap().try_lock().is_ok(), "{name}");
+        drop(held);
+    }
+}
+
+/// A watcher whose program starts plain decides again on every change: an
+/// operator outside a scope on a type with an overload gets the fork's
+/// warning, which stops the emit, and the build info it leaves makes the
+/// next run report it again.
+#[test]
+fn a_watcher_that_starts_plain_warns_after_an_edit() {
+    const OVERLOADED: &str = "import {Operator} from 'tsover-runtime';\n\
+        export class V {\n  [Operator.plus](x:V,y:V):V {return x}\n}\n\
+        const a = new V();\nexport const s = a + 'x';\n";
+    let runs = [
+        (
+            "watch-plain-start",
+            &["-p", ".", "-w", "--preserveWatchOutput"][..],
+            &["-p", "."][..],
+        ),
+        (
+            "build-watch-plain-start",
+            &["-b", "-w", "--preserveWatchOutput"],
+            &["-b"],
+        ),
+    ]
+    .map(|(name, args, once)| {
+        let directory = common::project(
+            name,
+            &[
+                (
+                    "tsconfig.json",
+                    &common::options_with(r#", "incremental": true, "noEmitOnError": true"#),
+                ),
+                ("a.ts", "export const x = 42;\n"),
+            ],
+        );
+        (name, args, once, directory)
+    });
+    for (name, args, once, directory) in runs {
+        let mut watcher = Watcher::start(args, &directory);
+        settle(&mut watcher);
+        save(&directory.join("a.ts"), OVERLOADED);
+        let lines =
+            watcher.wait_for_compilation(|lines| lines.iter().any(|line| line.contains("TS95198")));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("a.ts(6,20): warning TS95198")),
+            "{name}: {lines:?}"
+        );
+        let written = fs::read_to_string(directory.join("out/a.js")).unwrap();
+        assert!(written.contains("42"), "{name}: {written}");
+        drop(watcher);
+        let run = common::tsover(once, &directory);
+        assert!(run.stdout.contains("TS95198"), "{name}: {}", run.stdout);
+        assert_ne!(run.code, 0, "{name}");
+    }
+}
+
+/// `--watch` with nothing to compile is the stock compiler's: its help,
+/// and exit code 1.
+#[test]
+fn watching_nothing_prints_the_help() {
+    // A directory no config applies to: one at the root of the temporary
+    // directory, not under this package.
+    let directory =
+        std::env::temp_dir().join(format!("tsover-watch-nothing-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir_all(&directory).unwrap();
+    assert!(
+        directory
+            .ancestors()
+            .all(|dir| !dir.join("tsconfig.json").is_file()),
+        "a config applies to {}",
+        directory.display()
+    );
+    // Stdin stays open, as in a terminal: a watcher stops when it closes.
+    let mut child = Command::new(BINARY)
+        .args(["tsc", "--watch", "--pretty", "false"])
+        .current_dir(&directory)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + WAIT;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "it kept running");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(status.code(), Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("COMMON COMMANDS"), "{stdout}");
+    let _ = fs::remove_dir_all(&directory);
+}
+
+/// What an import of a package resolves to changes without any file of the
+/// program changing: a file that takes precedence appears where the
+/// compiler looked for it in `node_modules`, the package's `exports` name
+/// another file, or a link in it points elsewhere. Every watcher sees the
+/// change, at once.
+#[test]
+fn a_watcher_sees_what_an_import_resolves_to_change() {
+    const STRING: &str = "export const x: string = 'x';\n";
+    let mut cases = vec!["higher", "exports"];
+    if cfg!(unix) {
+        cases.push("link");
+    }
+    for case in cases {
+        for args in [&["-p", ".", "-w"][..], &["-b", "-w"]] {
+            let name = format!("watch-resolution-{case}{}", args[0]);
+            let directory = project(
+                &name,
+                &[
+                    (
+                        "tsconfig.json",
+                        &options_with(r#", "noEmitOnError": true"#)
+                            .replace(" } }", r#" }, "files": ["a.ts"] }"#),
+                    ),
+                    (
+                        "a.ts",
+                        "import { x } from 'lib';\nexport const y: number = x;\n",
+                    ),
+                    ("node_modules/lib/number.ts", "export const x = 42;\n"),
+                    ("node_modules/lib/string.ts", STRING),
+                ],
+            );
+            let lib = directory.join("node_modules/lib");
+            let exports = match case {
+                "higher" => "./index.js",
+                "exports" => "./number.ts",
+                _ => "./index.ts",
+            };
+            fs::write(
+                lib.join("package.json"),
+                format!(r#"{{ "name": "lib", "exports": "{exports}" }}"#),
+            )
+            .unwrap();
+            match case {
+                "higher" => {
+                    fs::write(lib.join("index.d.ts"), "export declare const x: number;\n").unwrap()
+                }
+                #[cfg(unix)]
+                "link" => std::os::unix::fs::symlink("number.ts", lib.join("index.ts")).unwrap(),
+                _ => {}
+            }
+            let mut watcher = Watcher::start(args, &directory);
+            let first = watcher.wait_for("Watching for file changes.");
+            assert!(
+                first.last().unwrap().contains("Found 0 errors."),
+                "{name}: {first:?}"
+            );
+            match case {
+                "higher" => save(&lib.join("index.ts"), STRING),
+                "exports" => edit(&lib.join("package.json"), "number", "string"),
+                #[cfg(unix)]
+                _ => {
+                    std::os::unix::fs::symlink("string.ts", lib.join("link.tmp")).unwrap();
+                    fs::rename(lib.join("link.tmp"), lib.join("index.ts")).unwrap();
+                }
+                #[cfg(not(unix))]
+                _ => unreachable!(),
+            }
+            watcher.wait_for_compilation(|lines| {
+                lines
+                    .iter()
+                    .any(|line| line.starts_with("a.ts(2,14): error TS2322"))
+            });
+        }
+    }
+}
+
+/// A source replaced by a file with an older modification time, as a
+/// checkout or a copy that keeps times leaves it, is compiled again by
+/// every watcher, though the compiler behind a build watcher keeps what it
+/// parsed from build to build.
+#[test]
+fn a_watcher_sees_a_file_replaced_by_an_older_one() {
+    for args in [&["-p", ".", "-w"][..], &["-b", "-w"]] {
+        let name = format!("watch-older{}", args[0]);
+        let directory = project(
+            &name,
+            &[
+                ("tsconfig.json", &options_with(r#", "noEmitOnError": true"#)),
+                ("a.ts", "export const y: number = 1;\n"),
+            ],
+        );
+        let mut watcher = Watcher::start(args, &directory);
+        let first = watcher.wait_for("Watching for file changes.");
+        assert!(
+            first.last().unwrap().contains("Found 0 errors."),
+            "{name}: {first:?}"
+        );
+        let copy = directory.join("a.tmp");
+        fs::write(&copy, "export const y: number = 'y';\n").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(7200);
+        fs::File::options()
+            .write(true)
+            .open(&copy)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        fs::rename(&copy, directory.join("a.ts")).unwrap();
+        watcher.wait_for_compilation(|lines| {
+            lines
+                .iter()
+                .any(|line| line.starts_with("a.ts(1,14): error TS2322"))
+        });
     }
 }

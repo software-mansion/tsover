@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
@@ -24,7 +24,7 @@ use crate::report::{self, Diagnostic, Files, Printer};
 use crate::sourcemap::{self, TextMapping};
 use crate::transform::{self, Mode};
 use crate::upstream::{self, Upstream};
-use crate::{build, watch};
+use crate::{build, unbound, watch};
 
 #[path = "handover.rs"]
 pub mod handover;
@@ -83,25 +83,31 @@ pub fn remember_plain(
 /// writers ([`lock_projects`]) for as long as it runs. On Unix the compiler
 /// inherits the locks, which go when it ends. Build info of tsover's no
 /// longer describes the outputs it may replace.
-pub fn exec_plain(compiler: &Path, args: &[String], plain: &handover::Plain) -> i32 {
-    let locks = match lock_projects(&plain.locks) {
+///
+/// `None`, with nothing run, when it waited for another writer and what the
+/// program was found plain by changed meanwhile: it is decided again.
+pub fn exec_plain(compiler: &Path, args: &[String], plain: &handover::Plain) -> Option<i32> {
+    let locks = match lock_projects(&plain.locks, api::never) {
         Ok(locks) => locks,
         Err(error) => {
             eprintln!("tsover: {error}");
-            return 1;
+            return Some(1);
         }
     };
+    if locks.waited && !plain.still_holds() {
+        return None;
+    }
     #[cfg(unix)]
-    for lock in &locks {
+    for lock in &locks.files {
         keep_across_exec(lock);
     }
     if let Err(error) = build::writers::replaced(&plain.written) {
         eprintln!("tsover: {error}");
-        return 1;
+        return Some(1);
     }
     let code = exec_stock(compiler, args);
     drop(locks);
-    code
+    Some(code)
 }
 
 /// Lets `file` stay open in the program this process becomes.
@@ -272,8 +278,10 @@ pub fn guard(args: &[String]) -> i32 {
 /// On Unix the lock is on the directory itself, so it is the same for every
 /// spelling of its path and needs no file anywhere. Elsewhere it is a file
 /// in tsover's cache, named after the directory's full path in lower case.
-/// A lock that cannot be taken fails the build before anything is written.
-pub fn lock_projects(directories: &[PathBuf]) -> Result<Vec<fs::File>, String> {
+/// A lock that cannot be taken fails the build before anything is written,
+/// and so does `cancelled` saying so while a lock is waited for: the locks
+/// already taken go with it.
+pub fn lock_projects(directories: &[PathBuf], cancelled: api::Cancelled) -> Result<Locks, String> {
     let mut locks: Vec<(String, fs::File)> = Vec::new();
     for directory in directories {
         let (key, file) = project_lock(directory).map_err(|error| {
@@ -288,11 +296,44 @@ pub fn lock_projects(directories: &[PathBuf]) -> Result<Vec<fs::File>, String> {
     }
     // One order for everybody, so that two writers never wait for each other.
     locks.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut waited = false;
     for (_, file) in &locks {
-        file.lock()
-            .map_err(|error| format!("cannot lock against other builds: {error}"))?;
+        waited |= wait_for_lock(file, cancelled)?;
     }
-    Ok(locks.into_iter().map(|(_, file)| file).collect())
+    Ok(Locks {
+        files: locks.into_iter().map(|(_, file)| file).collect(),
+        waited,
+    })
+}
+
+/// Writer locks on project directories ([`lock_projects`]), held until
+/// dropped.
+pub struct Locks {
+    pub files: Vec<fs::File>,
+    /// Whether another writer held one of them first, so that the tree may
+    /// have changed since it was looked at.
+    pub waited: bool,
+}
+
+/// Takes the lock on `file`, waiting while another writer holds it unless
+/// `cancelled` says to stop. Whether it waited.
+fn wait_for_lock(file: &fs::File, cancelled: api::Cancelled) -> Result<bool, String> {
+    let mut waited = false;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(waited),
+            Err(fs::TryLockError::WouldBlock) if cancelled() => {
+                return Err("stopped while waiting for another build".to_string());
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                waited = true;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(fs::TryLockError::Error(error)) => {
+                return Err(format!("cannot lock against other builds: {error}"));
+            }
+        }
+    }
 }
 
 /// What locks `directory`, and the key that orders it among the others.
@@ -563,55 +604,87 @@ fn compile_through_tsover(upstream: &Upstream, line: &CommandLine) -> i32 {
     let (args, rewrite_operators) = (&line.words, line.rewrite_operators);
     let known = handover::Known::new(handover::Kind::Compile, args);
     let needed_before = known.needed_before();
-    let remember = match needed_before {
+    let mut remember = match needed_before {
         true => Remember::No,
         false => Remember::Yes,
     };
-    let mut session = match Session::start(upstream, &[], remember, api::never) {
-        Ok(session) => session,
-        Err(error) => {
-            eprintln!("tsover: {error}");
-            return 1;
+    loop {
+        let mut session = match Session::start(upstream, &[], remember, api::never) {
+            Ok(session) => session,
+            Err(error) => {
+                eprintln!("tsover: {error}");
+                return 1;
+            }
+        };
+        let compilation = compile(&mut session, args, rewrite_operators, Run::Once);
+        if !needed_before
+            && matches!(
+                compilation,
+                Ok(Compilation::Compiled(_) | Compilation::Incremental(..))
+            )
+        {
+            known.needed();
         }
-    };
-    let compilation = compile(&mut session, args, rewrite_operators, Run::Once);
-    if !needed_before
-        && matches!(
-            compilation,
-            Ok(Compilation::Compiled(_) | Compilation::Incremental(..))
-        )
-    {
-        known.needed();
-    }
-    match compilation {
-        Ok(Compilation::Compiled(compiled)) => {
-            let stdout = io::stdout();
-            let mut out = stdout.lock();
-            match print(&mut session, &compiled, &mut out) {
-                Ok(()) => compiled.exit_code,
-                Err(error) => {
-                    eprintln!("tsover: {error}");
-                    1
+        let code = match compilation {
+            Ok(Compilation::Stock(evidence)) => {
+                drop(session);
+                match run_plain(upstream, &line.stock, &known, &mut remember, evidence) {
+                    Some(code) => code,
+                    None => continue,
                 }
             }
-        }
-        Ok(Compilation::Stock(evidence)) => {
-            drop(session);
-            let plain = remember_plain(&known, evidence);
-            exec_plain(&stock_compiler(upstream), &line.stock, &plain)
-        }
-        Ok(Compilation::Incremental(config, options)) => {
-            drop(session);
-            build::run(
-                upstream,
-                &incremental_build_args(&config, &options, rewrite_operators),
-            )
-        }
-        Err(error) => {
-            eprintln!("tsover: {error}");
-            1
-        }
+            Ok(Compilation::Compiled(compiled)) => {
+                let stdout = io::stdout();
+                let mut out = stdout.lock();
+                match print(&mut session, &compiled, &mut out) {
+                    Ok(()) => compiled.exit_code,
+                    Err(error) => {
+                        eprintln!("tsover: {error}");
+                        1
+                    }
+                }
+            }
+            Ok(Compilation::Incremental(config, options)) => {
+                drop(session);
+                build::run(
+                    upstream,
+                    &incremental_build_args(&config, &options, rewrite_operators),
+                )
+            }
+            Err(error) => {
+                eprintln!("tsover: {error}");
+                1
+            }
+        };
+        return code;
     }
+}
+
+/// Runs the stock compiler for a program found plain, and remembers it.
+/// `None` when the finding cannot be relied on: it was made without the
+/// compiler's looks ([`Remember::No`]), so nothing can show that it still
+/// holds once other writers are waited for, or what it rests on changed
+/// while they were. The program is then decided again, seeing every look.
+pub fn run_plain(
+    upstream: &Upstream,
+    stock: &[String],
+    known: &handover::Known,
+    remember: &mut Remember,
+    evidence: Option<handover::Evidence>,
+) -> Option<i32> {
+    let unseen = evidence
+        .as_ref()
+        .is_some_and(|evidence| evidence.lookups.is_none());
+    if unseen && *remember == Remember::No {
+        *remember = Remember::Yes;
+        return None;
+    }
+    let plain = remember_plain(known, evidence);
+    let code = exec_plain(&stock_compiler(upstream), stock, &plain);
+    if code.is_none() {
+        *remember = Remember::Yes;
+    }
+    code
 }
 
 /// `tsc -b` arguments that build `config` with `options`, the options of a
@@ -651,6 +724,8 @@ pub struct Session {
     pub cwd_text: String,
     pub files: Files,
     snapshots: Vec<Value>,
+    /// Whether to give up, asked while waiting for other writers.
+    pub cancelled: api::Cancelled,
 }
 
 /// Whether a session's programs may be remembered as plain
@@ -718,6 +793,7 @@ impl Session {
             cwd_text,
             files: Files::new(upstream.lib_dir.to_string_lossy().replace('\\', "/")),
             snapshots: Vec::new(),
+            cancelled,
         })
     }
 
@@ -845,6 +921,19 @@ pub fn find_config(start: &Path) -> Option<PathBuf> {
         .ancestors()
         .map(|dir| dir.join("tsconfig.json"))
         .find(|candidate| candidate.is_file())
+}
+
+/// [`find_config`], with every place it looked noted as a lookup of the
+/// compiler's ([`Api::note_lookup`]): a config that starts to apply nearer
+/// changes the program as much as one the compiler read.
+fn find_config_noted(api: &mut Api, start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .map(|dir| dir.join("tsconfig.json"))
+        .find(|candidate| {
+            api.note_lookup("fileExists", candidate);
+            candidate.is_file()
+        })
 }
 
 pub fn is_true(options: &Map<String, Value>, key: &str) -> bool {
@@ -996,6 +1085,63 @@ pub fn directed_diagnostics(
     directed
 }
 
+/// Puts what the stock compiler reports on the names only tsover declares
+/// that `original`, the text of user source `path`, mentions ([`unbound`])
+/// in place of what the checker, which tsover gives them, reports on them:
+/// TS2304 for `__tsover_add`, where tsover's checker finds nothing wrong.
+/// Directives in the text apply to them as to the stock compiler's.
+/// Returns whether an error was added.
+pub fn unbound_names(
+    path: &str,
+    original: &str,
+    checking: Checking,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    let names = unbound::Names::find(original, path, None, None);
+    if names.unbound.is_empty() || !directives::is_checked(original, path, checking) {
+        return false;
+    }
+    let at = |diagnostic: &Diagnostic| {
+        let location = diagnostic.location.as_ref()?;
+        (location.file == path).then_some(location.start..location.end)
+    };
+    diagnostics.retain(|diagnostic| {
+        at(diagnostic).is_none_or(|range| !names.replace(diagnostic.code, &range))
+    });
+    let mut directives = Directives::of(original, path);
+    let unused: Vec<_> = directives.iter().flat_map(Directives::unused).collect();
+    let mut added = false;
+    for name in names.unbound {
+        if directives
+            .as_mut()
+            .is_some_and(|directives| directives.hides(name.range.start))
+        {
+            continue;
+        }
+        added = true;
+        diagnostics.push(Diagnostic {
+            location: Some(report::Location {
+                file: path.to_string(),
+                start: name.range.start,
+                end: name.range.end,
+            }),
+            severity: crate::diagnostics::Severity::Error,
+            code: name.code,
+            message: name.message,
+            chain: Vec::new(),
+            related: Vec::new(),
+        });
+    }
+    // An `@ts-expect-error` the checker found unused hides one of them.
+    let still_unused: Vec<_> = directives.iter().flat_map(Directives::unused).collect();
+    diagnostics.retain(|diagnostic| {
+        diagnostic.code != directives::UNUSED
+            || at(diagnostic)
+                .is_none_or(|range| !unused.contains(&range) || still_unused.contains(&range))
+    });
+    added
+}
+
 /// Whether `diagnostic` is about one of `files`.
 pub fn is_in<'a>(diagnostic: &Diagnostic, files: impl IntoIterator<Item = &'a String>) -> bool {
     let Some(location) = &diagnostic.location else {
@@ -1138,13 +1284,31 @@ pub type Natives = HashMap<String, HashSet<u32>>;
 /// Rewritten sources, keyed by file name, for remapping source maps.
 pub struct Rewritten {
     files: HashMap<String, (String, transform::Transformed)>,
+    /// The user sources read, rewritten or not, that mention a name only
+    /// tsover declares, with their text ([`unbound_names`]).
+    mentions: HashMap<String, String>,
 }
 
 impl Rewritten {
     pub fn new() -> Self {
         Self {
             files: HashMap::new(),
+            mentions: HashMap::new(),
         }
+    }
+
+    /// Notes the text of a user source, `original`, if it mentions a name
+    /// only tsover declares.
+    pub fn note_mentions(&mut self, file: &str, original: &str) {
+        if original.contains(transform::SCAFFOLDING_PREFIX) {
+            self.mentions.insert(file.to_string(), original.to_string());
+        }
+    }
+
+    /// The user sources read that mention a name only tsover declares,
+    /// with their text.
+    pub fn mentions(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.mentions.iter()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1190,6 +1354,7 @@ impl Rewritten {
             let Ok(text) = report::read_source(name) else {
                 continue;
             };
+            rewritten.note_mentions(name, &text);
             let options = transform::Options {
                 outside: files.outside,
                 ..transform::Options::default()
@@ -2070,7 +2235,7 @@ pub fn compile(
                 }
             }
             None if files_given && is_true(&options, "ignoreConfig") => None,
-            None => match find_config(Path::new(&session.cwd_text)) {
+            None => match find_config_noted(&mut session.api, Path::new(&session.cwd_text)) {
                 Some(_) if files_given => {
                     config_errors.push(fatal(
                         5112,
@@ -2182,7 +2347,11 @@ pub fn compile(
     let needed = has_legacy_lib_entry(&config_errors, &mut session.files)
         || needs_tsover(&mut session.files, &names);
     if needed {
-        session.api.take_lookups();
+        // A watcher watches every look; a single run only needs those of
+        // a plain program.
+        if one_shot {
+            session.api.take_lookups();
+        }
         session.files.probe_outside();
     } else if one_shot {
         let evidence = config_file
@@ -2268,6 +2437,10 @@ pub fn compile(
                     checking: checking_of(&options),
                 };
                 neutral.apply(session, &mut semantic)?;
+                let checking = checking_of(&options);
+                for (name, original) in checked_files.mentions() {
+                    unbound_names(name, original, checking, &mut semantic);
+                }
                 // Otherwise emitting reports them, unless errors stop
                 // emitting.
                 if semantic.is_empty() && (no_emit || no_emit_on_error) && declarations {
@@ -2321,8 +2494,11 @@ pub fn compile(
             .map_or_else(|| PathBuf::from(&session.cwd_text), Path::to_path_buf);
         let cwd = Path::new(&session.cwd_text);
         let _locks = match no_emit {
-            true => Vec::new(),
-            false => lock_projects(&lock_directories(&project_directory, &options, cwd))?,
+            true => None,
+            false => Some(lock_projects(
+                &lock_directories(&project_directory, &options, cwd),
+                session.cancelled,
+            )?),
         };
         if !no_emit {
             if no_emit_on_error && has_errors {
