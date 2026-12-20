@@ -3053,13 +3053,18 @@ fn typed_and_afresh(
     typed: &str,
     mut check: impl FnMut(&mut Pair),
 ) {
+    // A stock server asked nothing is slow to exit: each is asked once.
+    let mut checked = |pair: &mut Pair| {
+        check(pair);
+        pair.stock.diagnostics(&pair.path);
+    };
     let mut live = Pair::open(&fixture("editor"), name, text, json!({}));
     let at = json!({ "line": line, "character": character });
     let change = json!([{ "range": { "start": at, "end": at }, "text": typed }]);
     for editor in [&mut live.tsover, &mut live.stock] {
         editor.change(&live.path, 2, change.clone());
     }
-    check(&mut live);
+    checked(&mut live);
     drop(live);
     let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
     let edited = &mut lines[line as usize];
@@ -3071,7 +3076,7 @@ fn typed_and_afresh(
         .unwrap();
     edited.insert_str(split, typed);
     let mut fresh = Pair::open(&fixture("editor"), name, &lines.join("\n"), json!({}));
-    check(&mut fresh);
+    checked(&mut fresh);
 }
 
 /// Both servers' diagnostics for the pair's file, insisting they agree.
