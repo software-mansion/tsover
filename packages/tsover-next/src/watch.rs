@@ -1160,10 +1160,7 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
             files,
             directories: roots,
             outputs,
-        } = match builder.inputs() {
-            Ok(inputs) => inputs,
-            Err(error) => return failed(&error),
-        };
+        } = builder.inputs();
         let written: HashSet<String> = builder.written_files().into_iter().collect();
         let files: Vec<PathBuf> = files
             .into_iter()
@@ -1179,11 +1176,12 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
         let outputs = outputs.into_iter().map(PathBuf::from).collect();
         let mut watched = Watched::new(files, roots, outputs);
         let missed = watched.watch_looks(builder.take_lookups(), &written);
-        // A build that a file it read changed under is not reported, and the
-        // next build starts at once. Its outputs all come from the texts it
-        // first read, but its build info does not describe them: a root
-        // file's note says so ([`crate::build::writers::committed`]), and a
-        // project with another changed file is built again from scratch.
+        // A build that a file it read changed under, a config among them,
+        // is not reported, and the next build starts at once. Its outputs
+        // all come from the texts it first read, but its build info does
+        // not describe them: the note of a root file or config says so
+        // ([`crate::build::writers::committed`]), and a project with a
+        // changed config or other file is built again from scratch.
         let stale = builder.stale_reads();
         if !stale.is_empty() {
             if stopped() {

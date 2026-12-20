@@ -83,9 +83,9 @@ const NOTE_FORM: &str = "2";
 /// Whether `build_info`, as it is now, is noted to describe the outputs it
 /// calls current in every one of `roots`, and they are as it left them:
 /// every output it noted is the file it wrote, whoever wrote there since,
-/// with whichever cache. A source that changed while keeping a time no
-/// later than the build info's, which the compiler takes for no change,
-/// makes it untrusted too.
+/// with whichever cache. A source or config that changed while keeping a
+/// time no later than the build info's, which the compiler takes for no
+/// change, makes it untrusted too.
 pub fn trusts(roots: &[PathBuf], build_info: &str) -> bool {
     let Some(stamp) = stamp(build_info) else {
         return false;
@@ -108,7 +108,7 @@ pub fn trusts(roots: &[PathBuf], build_info: &str) -> bool {
             .skip(1)
             .all(|line| match line.splitn(3, '\t').collect::<Vec<_>>()[..] {
                 ["out", then, file] => handover::seen("readFile", Path::new(file)) == then,
-                ["src", then, file] => {
+                ["src" | "cfg", then, file] => {
                     handover::seen("readFile", Path::new(file)) == then
                         || newer_than(Path::new(file), built)
                 }
@@ -127,16 +127,18 @@ fn newer_than(file: &Path, time: Option<SystemTime>) -> bool {
 
 /// Notes that `build_info` now describes the outputs in `roots`: those it
 /// noted before and those among `written` in them, each as it is now,
-/// compiled from `sources`, each as the build read it (`read`,
-/// [`handover::seen`] just before it was first read) or else as it is now.
-/// A source that changed while it was built is then one the build info does
-/// not describe. Build infos of other configs whose notes name any of the
-/// same outputs or sources no longer do. An error when that cannot be
-/// noted: the build info is then untrusted.
+/// compiled from `sources` with `configs`, each as the build read it
+/// (`read`, [`handover::seen`] just before it was first read) or else as it
+/// is now. A source or config that changed while it was built is then one
+/// the build info does not describe. Build infos of other configs whose
+/// notes name any of the same outputs or sources no longer do; configs they
+/// share, as those extending one base do, are no such overlap. An error
+/// when that cannot be noted: the build info is then untrusted.
 pub fn committed(
     roots: &[PathBuf],
     build_info: &str,
     sources: &[String],
+    configs: &[String],
     read: &HashMap<String, String>,
     written: &[String],
 ) -> Result<(), String> {
@@ -180,12 +182,16 @@ pub fn committed(
             let now = handover::seen("readFile", Path::new(file));
             text.push_str(&format!("out\t{now}\t{file}\n"));
         }
-        for file in sources {
+        let inputs = sources
+            .iter()
+            .map(|file| ("src", file))
+            .chain(configs.iter().map(|file| ("cfg", file)));
+        for (kind, file) in inputs {
             let then = read
                 .get(file)
                 .cloned()
                 .unwrap_or_else(|| handover::seen("readFile", Path::new(file)));
-            text.push_str(&format!("src\t{then}\t{file}\n"));
+            text.push_str(&format!("{kind}\t{then}\t{file}\n"));
         }
         fs::write(&own, text).map_err(|error| cannot_note(&notes, error))?;
     }
@@ -340,8 +346,8 @@ mod tests {
         let sources = ["/a.ts".to_string()];
         let roots = [out];
         assert!(!trusts(&roots, &x), "nothing noted yet");
-        committed(&roots, &y, &sources, &HashMap::new(), &[]).unwrap();
-        committed(&roots, &x, &sources, &HashMap::new(), &[]).unwrap();
+        committed(&roots, &y, &sources, &[], &HashMap::new(), &[]).unwrap();
+        committed(&roots, &x, &sources, &[], &HashMap::new(), &[]).unwrap();
         assert!(trusts(&roots, &x));
         assert!(!trusts(&roots, &y));
         replaced(&roots).unwrap();
@@ -360,6 +366,7 @@ mod tests {
                 &roots,
                 &path,
                 &[format!("/{name}.ts")],
+                &[],
                 &HashMap::new(),
                 &[],
             )
@@ -369,6 +376,46 @@ mod tests {
         assert!(trusts(&roots, &a) && trusts(&roots, &b));
         unfinished(&roots, &a).unwrap();
         assert!(!trusts(&roots, &a) && trusts(&roots, &b));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Builds of configs that extend one base each note it, without taking
+    /// each other's notes away. The base replaced by a text no newer than
+    /// their build info, as it is after a build that read it before it was
+    /// saved, untrusts both.
+    #[test]
+    fn a_config_a_build_read_is_noted_and_untrusts_it_when_changed() {
+        let directory = scratch("configs");
+        let roots = [directory.join("dist")];
+        let base = cli::normalize_path(&directory.join("base.json"));
+        let earlier = SystemTime::now() - std::time::Duration::from_secs(3600);
+        let save = |text: &str| {
+            fs::write(&base, text).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&base)
+                .unwrap()
+                .set_modified(earlier)
+                .unwrap();
+        };
+        save("{}");
+        let [a, b] = ["a", "b"].map(|name| {
+            let path = cli::normalize_path(&directory.join(format!("{name}.tsbuildinfo")));
+            fs::write(&path, name).unwrap();
+            committed(
+                &roots,
+                &path,
+                &[format!("/{name}.ts")],
+                std::slice::from_ref(&base),
+                &HashMap::new(),
+                &[],
+            )
+            .unwrap();
+            path
+        });
+        assert!(trusts(&roots, &a) && trusts(&roots, &b));
+        save("{\"compilerOptions\":{}}");
+        assert!(!trusts(&roots, &a) && !trusts(&roots, &b));
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -392,6 +439,7 @@ mod tests {
             &roots,
             &y,
             &["/y.ts".to_string()],
+            &[],
             &HashMap::new(),
             std::slice::from_ref(&output),
         )
@@ -401,6 +449,7 @@ mod tests {
             &roots,
             &x,
             &["/x.ts".to_string()],
+            &[],
             &HashMap::new(),
             std::slice::from_ref(&output),
         )
@@ -438,6 +487,7 @@ mod tests {
             &roots,
             &info,
             std::slice::from_ref(&source),
+            &[],
             &HashMap::new(),
             &[],
         )

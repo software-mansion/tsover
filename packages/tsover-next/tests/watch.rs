@@ -1550,6 +1550,122 @@ fn agrees_in_place(watcher: Watcher, directory: &Path, args: &[&str], fresh: &Fr
     );
 }
 
+/// Waits until the watcher is compiling: it holds the lock on the project
+/// directory, which a build holds while it builds and a `-p` watcher while
+/// it writes. Once the watcher reported instead, it compiled too fast to be
+/// caught, and what follows comes after. Elsewhere than on Unix, where a
+/// directory is not opened to be locked, until a moment after it started.
+#[cfg(unix)]
+fn while_compiling(directory: &Path, watcher: &mut Watcher) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let file = fs::File::open(directory).unwrap();
+        if file.try_lock_shared().is_err() {
+            return;
+        }
+        drop(file);
+        if !reported_errors(watcher.drain()).is_empty() {
+            return;
+        }
+        assert!(
+            watcher.child.try_wait().unwrap().is_none(),
+            "the watcher ended"
+        );
+        assert!(Instant::now() < deadline, "the watcher never compiled");
+        thread::sleep(Duration::from_micros(300));
+    }
+}
+
+#[cfg(not(unix))]
+fn while_compiling(_: &Path, _: &mut Watcher) {
+    thread::sleep(Duration::from_millis(40));
+}
+
+/// The modes of the config tests: `-p -w`, `-p -w` of an incremental
+/// project, which build mode watches, and `-b -w`.
+const CONFIG_MODES: [(&str, &[&str], bool); 3] = [
+    ("p", &["-p", "."], false),
+    ("i", &["-p", "."], true),
+    ("b", &["-b"], true),
+];
+
+/// A config saved while a build watcher builds, after the build read it: the
+/// watcher reports, writes and records in its build info what the new
+/// config gives, as a fresh build of it does, and a run in place afterwards
+/// agrees. The config is saved by renaming a copy over it, or in place.
+#[test]
+fn a_build_watcher_follows_a_config_saved_while_it_builds() {
+    thread::scope(|scope| {
+        for scoped in [false, true] {
+            for (mode, args, incremental) in &CONFIG_MODES[1..] {
+                for trial in 0..3 {
+                    scope.spawn(move || {
+                        let source = config_source(scoped);
+                        let after = config_for(true, "ES2017", *incremental);
+                        let name = format!("config-during-{scoped}-{mode}-{trial}");
+                        let fresh = fresh(&format!("{name}-fresh"), &after, &source, args);
+                        assert_eq!(fresh.errors, 1, "{name}");
+                        let before = config_for(false, "ES2022", *incremental);
+                        let directory = config_project(&name, &before, &source, FILLERS);
+                        let watch: Vec<&str> = args.iter().copied().chain(["-w"]).collect();
+                        let mut watcher = Watcher::start(&watch, &directory);
+                        while_compiling(&directory, &mut watcher);
+                        let config = directory.join("tsconfig.json");
+                        match trial % 2 {
+                            0 => save(&config, &after),
+                            _ => fs::write(&config, &after).unwrap(),
+                        }
+                        settles_as(&mut watcher, &directory, 0, &fresh);
+                        agrees_in_place(watcher, &directory, args, &fresh);
+                    });
+                }
+            }
+        }
+    });
+}
+
+/// Saves of a config a few milliseconds apart after a watcher reported:
+/// once they settle, what it reports and leaves, JavaScript, maps and the
+/// options in its build info, are what the last config gives, and not what
+/// one in between did.
+#[test]
+fn a_watcher_settles_on_what_its_last_config_gives() {
+    let sequences: [&[(bool, &str)]; 2] = [
+        &[(false, "ES2017"), (true, "ES2019"), (false, "ES2022")],
+        &[(true, "ES2017"), (false, "ES2019"), (true, "ES2017")],
+    ];
+    thread::scope(|scope| {
+        for scoped in [false, true] {
+            for (mode, args, incremental) in CONFIG_MODES {
+                for (index, sequence) in sequences.into_iter().enumerate() {
+                    scope.spawn(move || {
+                        let source = config_source(scoped);
+                        let (strict, target) = sequence[sequence.len() - 1];
+                        let last = config_for(strict, target, incremental);
+                        let name = format!("config-sequence-{scoped}-{mode}-{index}");
+                        let fresh = fresh(&format!("{name}-fresh"), &last, &source, args);
+                        let first = config_for(!sequence[0].0, "ES2022", incremental);
+                        let directory = config_project(&name, &first, &source, 0);
+                        let watch: Vec<&str> = args.iter().copied().chain(["-w"]).collect();
+                        let mut watcher = Watcher::start(&watch, &directory);
+                        let reports =
+                            reported_errors(&watcher.wait_for("Watching for file changes.")).len();
+                        let config = directory.join("tsconfig.json");
+                        for (step, (strict, target)) in sequence.iter().enumerate() {
+                            if step > 0 {
+                                thread::sleep(Duration::from_millis(12));
+                            }
+                            save(&config, &config_for(*strict, target, incremental));
+                        }
+                        settles_as(&mut watcher, &directory, reports, &fresh);
+                        agrees_in_place(watcher, &directory, args, &fresh);
+                    });
+                }
+            }
+        }
+    });
+}
+
 /// A config deleted while a watcher waits, and written again a moment
 /// later or once the watcher reported it missing, as the stock watcher
 /// reports it: the watcher keeps watching for it, and compiles what the
