@@ -1652,11 +1652,23 @@ fn reports_a_config_asks_for_are_given_or_refused() {
                 .stderr
                 .contains(&format!("--{option} is not available")));
         }
-        // Stock `tsc -b` ignores a configured trace.
+        // Stock `tsc -b` ignores a configured trace. A configured
+        // `diagnostics` gets the statistics `-p` gives, for each project
+        // that is built.
         let output = tsover(&["-b"], &directory);
         if option == "generateTrace" {
             assert_eq!(output.code, 0, "{option}: {}", output.stderr);
             assert!(!directory.join("trace").exists());
+        } else if compiles {
+            assert_eq!(output.code, 0, "{option}: {}", output.stderr);
+            assert!(
+                output.stdout.contains("Files:"),
+                "{option}: {}",
+                output.stdout
+            );
+            assert!(directory.join("out/a.js").is_file(), "{option}");
+            let again = tsover(&["-b"], &directory);
+            assert_eq!((again.code, again.stdout.as_str()), (0, ""), "{option}");
         } else {
             assert_eq!(output.code, 1, "{option}: {}", output.stdout);
             assert!(output

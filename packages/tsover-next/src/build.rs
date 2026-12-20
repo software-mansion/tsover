@@ -32,7 +32,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use serde_json::{json, Map, Value};
 
@@ -156,12 +156,17 @@ const LIST_FLAGS: &[(&str, &str)] = &[
 /// Options a project's config can set whose output only the stock command
 /// line produces. Stock `tsc -b` honours them per project (it ignores a
 /// configured `generateTrace`), so for a build with scopes they fail like
-/// the flags do.
+/// the flags do. A configured `diagnostics` only asks for a report, so it
+/// gets the part of it the API has ([`CONFIGURED_STATISTICS`]) instead.
 const UNAVAILABLE_CONFIG_OPTIONS: &[(&str, &str)] = &[
-    ("--diagnostics", "diagnostics"),
     ("--extendeddiagnostics", "extendedDiagnostics"),
     ("--traceresolution", "traceResolution"),
 ];
+
+/// A config's `diagnostics`, which stock `tsc -b` answers with the
+/// statistics of each project it builds. The flag stays unavailable: it
+/// also asks for the build's timings.
+const CONFIGURED_STATISTICS: (&str, &str) = ("--diagnostics", "diagnostics");
 
 /// The build command line, as far as tsover needs to understand it.
 #[derive(Clone, Debug, Default)]
@@ -2667,6 +2672,7 @@ impl Builder {
                 .cloned()
                 .collect();
             forced.extend(rebuilt.iter().cloned());
+            let started = Instant::now();
             let mut step = self.build_request(Some(&project.config), &reported, forced)?;
             for path in &step.written {
                 rebuilt.remove(path);
@@ -2703,6 +2709,11 @@ impl Builder {
             if built && explain_files {
                 out.write_all(self.explain_files(project).as_bytes())
                     .map_err(|error| error.to_string())?;
+            }
+            let (flag, option) = CONFIGURED_STATISTICS;
+            if built && self.flags.asks(flag, option, &options) {
+                let statistics = self.statistics_of(project, started)?;
+                cli::print_statistics(&statistics, out).map_err(|error| error.to_string())?;
             }
             if step.diagnostics.iter().any(Diagnostic::is_error) {
                 failed.insert(project.config.clone(), true);
@@ -3483,8 +3494,38 @@ impl Builder {
                 let options = project.options();
                 LIST_FLAGS
                     .iter()
+                    .chain([&CONFIGURED_STATISTICS])
                     .any(|(flag, option)| self.flags.asks(flag, option, &options))
             })
+    }
+
+    /// The statistics of the program of `project`, which was just built
+    /// from `started` on, as far as the API has them, as `tsc -p` gives
+    /// them for a config that asks for `diagnostics`
+    /// ([`cli::program_statistics`]).
+    fn statistics_of(
+        &mut self,
+        project: &Project,
+        started: Instant,
+    ) -> Result<Vec<(String, String)>, String> {
+        let Some(definition) = &project.definition else {
+            return Ok(Vec::new());
+        };
+        let (snapshot, handle) =
+            self.snapshot(definition, Phase::Plain, &mut Scratch::default())?;
+        let statistics = match handle {
+            Some(project) => {
+                let program = cli::Program {
+                    snapshot: snapshot.clone(),
+                    project,
+                };
+                let names = source_file_names(&mut self.session.api, &snapshot, &program.project)?;
+                cli::program_statistics(&mut self.session, &program, &names, started)
+            }
+            None => Ok(Vec::new()),
+        };
+        self.release(snapshot);
+        statistics
     }
 
     /// Prints a request's diagnostics, and the files it wrote when the

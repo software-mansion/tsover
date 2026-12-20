@@ -3206,7 +3206,7 @@ fn emit_to_string(
 }
 
 /// What `--diagnostics` reports, as far as the API can tell.
-fn program_statistics(
+pub fn program_statistics(
     session: &mut Session,
     program: &Program,
     names: &[String],
