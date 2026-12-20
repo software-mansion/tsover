@@ -7,9 +7,12 @@
 
 use std::ops::Range;
 
+use std::collections::HashSet;
+
 use oxc_ast::ast::{
-    ComputedMemberExpression, Expression, IdentifierReference, StaticMemberExpression,
-    TSClassImplements, TSQualifiedName, TSTypeName, TSTypeReference,
+    ClassElement, ComputedMemberExpression, Expression, IdentifierReference, ObjectProperty,
+    StaticMemberExpression, TSClassImplements, TSEnumMember, TSMethodSignature,
+    TSPropertySignature, TSQualifiedName, TSTypeName, TSTypeReference,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_semantic::{Scoping, SemanticBuilder};
@@ -251,11 +254,15 @@ impl<'a> Visit<'a> for Finder<'_> {
 
 /// Where `text` spells the names only tsover declares that the compiler
 /// behind the editor would take for its own declarations, in order: names
-/// nothing in the file declares, and the properties of the global object
-/// so named, `globalThis.__tsover_add` or `window['__tsover_add']`, a
-/// string's text without its quotes. Spelled otherwise in what that
-/// compiler is given, they are reported, or not, as the stock compiler
-/// reports them, in whatever the project's options say.
+/// nothing in the file declares, and properties so named, of the global
+/// object or of anything else where the file declares no property or name
+/// of its own so spelled: `globalThis.__tsover_add`, `g.__tsover_add`,
+/// `typeof globalThis.__tsover_add` or `window['__tsover_add']`, a key's
+/// text without its quotes. Spelled otherwise in what that compiler is
+/// given, they are reported, or not, as the stock compiler reports them,
+/// in whatever the project's options say. A shorthand `{ __tsover_add }`
+/// is spelled otherwise as a whole, and so are the accesses to it. A text
+/// that does not parse is read by its tokens ([`spelled_tokens`]).
 pub fn spellings(text: &str, file_name: &str) -> Vec<Range<u32>> {
     if !text.contains(SCAFFOLDING_PREFIX) {
         return Vec::new();
@@ -266,17 +273,28 @@ pub fn spellings(text: &str, file_name: &str) -> Vec<Range<u32>> {
     let allocator = oxc_allocator::Allocator::default();
     let parsed = oxc_parser::Parser::new(&allocator, text, source_type).parse();
     if parsed.fatal_error {
-        return Vec::new();
+        return spelled_tokens(text);
     }
     let scoping = SemanticBuilder::new()
         .build(&parsed.program)
         .semantic
         .into_scoping();
+    let finder = Finder {
+        scoping: &scoping,
+        found: Vec::new(),
+    };
+    let mut declared = Declared {
+        finder: &finder,
+        names: scoping
+            .symbol_names()
+            .filter(|name| is_declared_by_tsover(name))
+            .map(str::to_string)
+            .collect(),
+    };
+    declared.visit_program(&parsed.program);
     let mut spelled = Spelled {
-        finder: Finder {
-            scoping: &scoping,
-            found: Vec::new(),
-        },
+        declared: declared.names,
+        finder,
         found: Vec::new(),
     };
     spelled.visit_program(&parsed.program);
@@ -284,9 +302,64 @@ pub fn spellings(text: &str, file_name: &str) -> Vec<Range<u32>> {
     spelled.found
 }
 
+/// The names only tsover declares that a file declares too, as a name or
+/// as a property: then its properties so named are the file's.
+struct Declared<'f, 's> {
+    finder: &'f Finder<'s>,
+    names: HashSet<String>,
+}
+
+impl Declared<'_, '_> {
+    fn declares(&mut self, name: Option<&str>) {
+        if let Some(name) = name.filter(|name| is_declared_by_tsover(name)) {
+            self.names.insert(name.to_string());
+        }
+    }
+}
+
+impl<'a> Visit<'a> for Declared<'_, '_> {
+    fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
+        // A shorthand for a name nothing declares is spelled otherwise whole.
+        let spelled = match &property.value {
+            Expression::Identifier(value) if property.shorthand => self.finder.unbound(value),
+            _ => false,
+        };
+        if !spelled {
+            let name = property.key.static_name();
+            self.declares(name.as_ref().and_then(|name| name.as_str()));
+        }
+        walk::walk_object_property(self, property);
+    }
+
+    fn visit_class_element(&mut self, element: &ClassElement<'a>) {
+        let name = element.static_name();
+        self.declares(name.as_ref().and_then(|name| name.as_str()));
+        walk::walk_class_element(self, element);
+    }
+
+    fn visit_ts_property_signature(&mut self, signature: &TSPropertySignature<'a>) {
+        let name = signature.key.static_name();
+        self.declares(name.as_ref().and_then(|name| name.as_str()));
+        walk::walk_ts_property_signature(self, signature);
+    }
+
+    fn visit_ts_method_signature(&mut self, signature: &TSMethodSignature<'a>) {
+        let name = signature.key.static_name();
+        self.declares(name.as_ref().and_then(|name| name.as_str()));
+        walk::walk_ts_method_signature(self, signature);
+    }
+
+    fn visit_ts_enum_member(&mut self, member: &TSEnumMember<'a>) {
+        self.declares(member.id.static_name().as_str());
+        walk::walk_ts_enum_member(self, member);
+    }
+}
+
 /// What [`spellings`] finds.
 struct Spelled<'s> {
     finder: Finder<'s>,
+    /// The names the file declares as its own ([`Declared`]).
+    declared: HashSet<String>,
     found: Vec<Range<u32>>,
 }
 
@@ -301,6 +374,14 @@ impl Spelled<'_> {
             _ => false,
         }
     }
+
+    /// Whether a property `name` of `object` is tsover's: of the global
+    /// object, or of anything where the file declares no such name.
+    fn is_tsovers(&self, object: Option<&Expression<'_>>, name: &str) -> bool {
+        is_declared_by_tsover(name)
+            && (object.is_some_and(|object| self.is_global_object(object))
+                || !self.declared.contains(name))
+    }
 }
 
 impl<'a> Visit<'a> for Spelled<'_> {
@@ -311,7 +392,7 @@ impl<'a> Visit<'a> for Spelled<'_> {
     }
 
     fn visit_static_member_expression(&mut self, member: &StaticMemberExpression<'a>) {
-        if self.is_global_object(&member.object) && is_declared_by_tsover(&member.property.name) {
+        if self.is_tsovers(Some(&member.object), &member.property.name) {
             self.found
                 .push(member.property.span.start..member.property.span.end);
         }
@@ -319,15 +400,158 @@ impl<'a> Visit<'a> for Spelled<'_> {
     }
 
     fn visit_computed_member_expression(&mut self, member: &ComputedMemberExpression<'a>) {
-        if let Expression::StringLiteral(key) = &member.expression {
-            if self.is_global_object(&member.object)
-                && key.value.as_str().is_some_and(is_declared_by_tsover)
-            {
-                self.found.push(key.span.start + 1..key.span.end - 1);
+        // A key's text, without its quotes or backticks.
+        let key = match &member.expression {
+            Expression::StringLiteral(key) => key
+                .value
+                .as_str()
+                .map(|value| (value, key.span.start + 1..key.span.end - 1)),
+            Expression::TemplateLiteral(key) if key.expressions.is_empty() => key
+                .quasis
+                .first()
+                .map(|quasi| (quasi.value.raw.as_str(), quasi.span.start..quasi.span.end)),
+            _ => None,
+        };
+        if let Some((name, range)) = key {
+            let whole = range.end - range.start == name.len() as u32;
+            if whole && self.is_tsovers(Some(&member.object), name) {
+                self.found.push(range);
             }
         }
         walk::walk_computed_member_expression(self, member);
     }
+
+    fn visit_ts_qualified_name(&mut self, name: &TSQualifiedName<'a>) {
+        let global = match &name.left {
+            TSTypeName::IdentifierReference(left) => {
+                matches!(left.name.as_str(), "globalThis" | "window" | "self")
+                    && self.finder.is_global(left)
+            }
+            _ => false,
+        };
+        if is_declared_by_tsover(&name.right.name)
+            && (global || !self.declared.contains(name.right.name.as_str()))
+        {
+            self.found.push(name.right.span.start..name.right.span.end);
+        }
+        walk::walk_ts_qualified_name(self, name);
+    }
+}
+
+/// [`spellings`] of a text that does not parse, by its tokens: the names
+/// only tsover declares where they can only be a value or a type, after an
+/// operator, `return` and the like, unless the file may declare them
+/// somewhere: after what declares a name, or where a parameter or a
+/// destructured name could be, as after `(` or `,`, which only parsing
+/// could tell from a value.
+fn spelled_tokens(text: &str) -> Vec<Range<u32>> {
+    const DECLARING: [&str; 15] = [
+        "let",
+        "const",
+        "var",
+        "using",
+        "function",
+        "class",
+        "interface",
+        "type",
+        "enum",
+        "namespace",
+        "module",
+        "import",
+        "as",
+        "infer",
+        "declare",
+    ];
+    const BEFORE_A_VALUE: [&str; 13] = [
+        "=",
+        "return",
+        "typeof",
+        "void",
+        "await",
+        "yield",
+        "new",
+        "throw",
+        "case",
+        "delete",
+        "in",
+        "of",
+        "instanceof",
+    ];
+    let tokens = tokens(text);
+    let mut declared = HashSet::new();
+    let mut found = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        let name = &text[token.clone()];
+        if !is_declared_by_tsover(name) {
+            continue;
+        }
+        let before = index
+            .checked_sub(1)
+            .map_or("", |before| &text[tokens[before].clone()]);
+        let after = tokens
+            .get(index + 1)
+            .map_or("", |after| &text[after.clone()]);
+        let may_declare = matches!(before, "(" | "," | "{" | "[" | "<" | "...");
+        if DECLARING.contains(&before) || may_declare || after == "=>" {
+            declared.insert(name);
+        }
+        let operator = !before.is_empty()
+            && before.chars().all(|ch| "=+-*/%!~&|^?:<>".contains(ch))
+            && before != "?."
+            && !before.ends_with("=>");
+        if operator || BEFORE_A_VALUE.contains(&before) {
+            found.push(token.clone());
+        }
+    }
+    found.retain(|token| !declared.contains(&text[token.clone()]));
+    found
+        .into_iter()
+        .map(|token| token.start as u32..token.end as u32)
+        .collect()
+}
+
+/// The tokens of `text` that matter to [`spelled_tokens`], roughly: names
+/// and runs of punctuation, with comments, strings and templates skipped.
+fn tokens(text: &str) -> Vec<Range<usize>> {
+    let bytes = text.as_bytes();
+    let is_name =
+        |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || byte >= 0x80;
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        let rest = &text[index..];
+        if rest.starts_with("//") {
+            index += rest.find(['\n', '\r']).unwrap_or(rest.len());
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            index += comment.find("*/").map_or(rest.len(), |end| end + 4);
+        } else if matches!(byte, b'\'' | b'"' | b'`') {
+            // To the closing quote, past escapes; a template's substitutions
+            // are skipped with it.
+            let mut end = index + 1;
+            while end < bytes.len() && bytes[end] != byte {
+                end += if bytes[end] == b'\\' { 2 } else { 1 };
+            }
+            index = (end + 1).min(bytes.len());
+        } else if is_name(byte) {
+            let start = index;
+            while index < bytes.len() && is_name(bytes[index]) {
+                index += 1;
+            }
+            tokens.push(start..index);
+        } else if byte.is_ascii_whitespace() {
+            index += 1;
+        } else {
+            let start = index;
+            let single = matches!(byte, b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' | b';');
+            index += 1;
+            while !single && index < bytes.len() && b"=+-*/%!~&|^?:<>.".contains(&bytes[index]) {
+                index += 1;
+            }
+            tokens.push(start..index);
+        }
+    }
+    tokens
 }
 
 #[cfg(test)]
@@ -405,6 +629,62 @@ mod tests {
                 "__tsover_mul"
             ]
         );
+    }
+
+    #[test]
+    fn properties_so_named_are_spelled_where_the_file_declares_none() {
+        let spelled = |text: &str| -> Vec<String> {
+            spellings(text, "test.ts")
+                .into_iter()
+                .map(|range| text[range.start as usize..range.end as usize].to_string())
+                .collect()
+        };
+        let text = "\
+            const g = globalThis;\n\
+            export const q = g?.__tsover_add;\n\
+            export type A = typeof globalThis.__tsover_sub;\n\
+            export const k = globalThis[`__tsover_mul`];\n\
+            const o = { __tsover_div };\n\
+            o.__tsover_div;\n";
+        assert_eq!(
+            spelled(text),
+            [
+                "__tsover_add",
+                "__tsover_sub",
+                "__tsover_mul",
+                "__tsover_div",
+                "__tsover_div"
+            ]
+        );
+        // The file's own, as a property or a name.
+        for text in [
+            "class C { __tsover_add = 1 }\nnew C().__tsover_add;\n",
+            "namespace N { export const __tsover_add = 1; }\nN.__tsover_add;\n",
+            "const __tsover_add = 1;\nconst o = { __tsover_add };\no.__tsover_add;\n",
+        ] {
+            assert_eq!(spelled(text), Vec::<String>::new(), "{text}");
+        }
+    }
+
+    #[test]
+    fn names_in_a_text_that_does_not_parse_are_spelled_by_their_tokens() {
+        let spelled = |text: &str| -> Vec<String> {
+            spellings(text, "test.ts")
+                .into_iter()
+                .map(|range| text[range.start as usize..range.end as usize].to_string())
+                .collect()
+        };
+        assert_eq!(
+            spelled("export const q=__tsover_add;\nlet t: __tsover_sub;\nconst b ="),
+            ["__tsover_add", "__tsover_sub"]
+        );
+        for text in [
+            "function f(__tsover_add) { return __tsover_add; }\nconst b =",
+            "const s = '= __tsover_add'; // = __tsover_add\nconst b =",
+            "let __tsover_add = 1;\nexport const q = __tsover_add;\nconst b =",
+        ] {
+            assert_eq!(spelled(text), Vec::<String>::new(), "{text}");
+        }
     }
 
     #[test]

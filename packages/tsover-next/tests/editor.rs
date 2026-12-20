@@ -3210,3 +3210,110 @@ fn an_access_typed_right_after_a_rewrite_is_read_as_the_text_says() {
         });
     }
 }
+
+/// Where each diagnostic of a report starts and ends, with its code.
+fn placed_codes(report: &Value) -> Vec<(u64, u64, u64, u64, i64)> {
+    report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            let (start, end) = (&item["range"]["start"], &item["range"]["end"]);
+            (
+                start["line"].as_u64().unwrap(),
+                start["character"].as_u64().unwrap(),
+                end["line"].as_u64().unwrap(),
+                end["character"].as_u64().unwrap(),
+                item["code"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn names_only_tsover_declares_reached_indirectly_are_reported_like_the_stock_compiler() {
+    // What the stock compiler gives, without tsover's globals in its lib.
+    let indirect = "\nexport const q=g.__tsover_add;\nexport type A=typeof globalThis.__tsover_add;\nexport const k=globalThis[`__tsover_add`];";
+    typed_and_afresh(
+        "unsaved-indirect.ts",
+        "'use tsover';\nconst g=globalThis;",
+        (1, 19),
+        indirect,
+        |pair| {
+            let report = pair.tsover.request(
+                "textDocument/diagnostic",
+                json!({ "textDocument": text_document(&pair.path) }),
+            );
+            assert_eq!(
+                placed_codes(&report),
+                [
+                    (2, 17, 2, 29, 7017),
+                    (3, 32, 3, 44, 7017),
+                    (4, 15, 4, 41, 7053)
+                ],
+                "{report}"
+            );
+            let hover = pair.tsover.request("textDocument/hover", pair.at(2, 13));
+            assert!(hover.to_string().contains("const q: any"), "{hover}");
+        },
+    );
+    // Before the file parses again.
+    typed_and_afresh(
+        "unsaved-incomplete.ts",
+        "'use tsover';\nexport const q=__tsover_add;",
+        (1, 28),
+        "\nconst b =",
+        |pair| {
+            let report = pair.tsover.request(
+                "textDocument/diagnostic",
+                json!({ "textDocument": text_document(&pair.path) }),
+            );
+            assert_eq!(
+                placed_codes(&report),
+                [(2, 9, 2, 9, 1109), (1, 15, 1, 27, 2304)],
+                "{report}"
+            );
+        },
+    );
+}
+
+#[test]
+fn a_shorthand_property_named_like_a_helper_is_one_property() {
+    typed_and_afresh(
+        "unsaved-shorthand.ts",
+        "'use tsover';\nconst o = {__tsover_add};",
+        (1, 25),
+        "\no.__tsover_add;",
+        |pair| {
+            let report = pair.tsover.request(
+                "textDocument/diagnostic",
+                json!({ "textDocument": text_document(&pair.path) }),
+            );
+            assert_eq!(placed_codes(&report), [(1, 11, 1, 23, 18004)], "{report}");
+            let hover = pair.tsover.request("textDocument/hover", pair.at(2, 2));
+            assert!(
+                hover.to_string().contains("(property) __tsover_add: any"),
+                "{hover}"
+            );
+            let mut references = pair.at(2, 2);
+            references["context"] = json!({ "includeDeclaration": true });
+            let found = pair.tsover.request("textDocument/references", references);
+            assert_eq!(found.as_array().map(Vec::len), Some(2), "{found}");
+            let mut rename = pair.at(2, 2);
+            rename["newName"] = json!("renamed");
+            let edits = pair.tsover.request("textDocument/rename", rename);
+            let texts: Vec<&str> = edits["changes"]
+                .as_object()
+                .and_then(|changes| changes.values().next())
+                .and_then(Value::as_array)
+                .map(|edits| {
+                    edits
+                        .iter()
+                        .filter_map(|edit| edit["newText"].as_str())
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(texts, ["renamed: __tsover_add", "renamed"], "{edits}");
+        },
+    );
+}
