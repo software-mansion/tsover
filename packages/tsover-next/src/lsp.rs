@@ -751,12 +751,22 @@ fn after_an_expression(text: &str) -> Placement {
     };
     let optional_chain =
         text.starts_with("?.") && !text[2..].starts_with(|ch: char| ch.is_ascii_digit());
-    if is_name(first) || matches!(first, '.' | '[' | '(' | '`') || optional_chain {
+    if is_name(first) || first == '.' {
         return Placement::Joins;
+    }
+    // What the rewrite puts after the operand, an argument of its own,
+    // would be taken into what is left open.
+    if matches!(first, '[' | '(' | '`') || optional_chain {
+        return match closes_what_it_opens(text) && text != "?." {
+            true => Placement::Joins,
+            false => Placement::Unknown,
+        };
     }
     let rest = text.trim_start_matches([' ', '\t']);
     match rest.chars().next() {
-        None | Some(';' | ',' | ')' | ']' | '}') => Placement::Apart,
+        // After a comma, the operation is a value left unused, which the
+        // call it is rewritten to is not.
+        None | Some(';' | ')' | ']' | '}') => Placement::Apart,
         Some('\n' | '\r' | '\u{2028}' | '\u{2029}') => {
             // A line break ends a statement unless what follows continues it.
             let next = rest.trim_start();
@@ -776,6 +786,39 @@ fn after_an_expression(text: &str) -> Placement {
         }
         Some(_) => Placement::Unknown,
     }
+}
+
+/// Whether `text` closes every bracket and template it opens, strings and
+/// comments aside.
+fn closes_what_it_opens(text: &str) -> bool {
+    let mut open = Vec::new();
+    let mut quote = None;
+    let mut previous = '\0';
+    for ch in text.chars() {
+        match (quote, ch) {
+            (Some(_), '\\') if previous == '\\' => {
+                previous = '\0';
+                continue;
+            }
+            (Some(q), _) if ch == q && previous != '\\' => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"' | '`') => quote = Some(ch),
+            (None, '(' | '[' | '{') => open.push(ch),
+            (None, ')' | ']' | '}') => {
+                let expected = match ch {
+                    ')' => '(',
+                    ']' => '[',
+                    _ => '{',
+                };
+                if open.pop() != Some(expected) {
+                    return false;
+                }
+            }
+            (None, _) => {}
+        }
+        previous = ch;
+    }
+    open.is_empty() && quote.is_none()
 }
 
 /// [`Placement`] of text inserted where an expression starts.
@@ -6354,7 +6397,13 @@ mod tests {
         for (at, typed, expected) in [
             (end, "\nconst y =", Some("\nconst y =")),
             (end, ";\nlet z: string = 1 +", Some(";\nlet z")),
-            (end, "[", Some("2[")),
+            (end, "[0]", Some("2[0]")),
+            (end, ".", Some("2.")),
+            // Left open, it would take in what the rewrite puts after it.
+            (end, "[", None),
+            (end, "?.", None),
+            (end, "(", None),
+            (end, ", f(", None),
             (end, " *", None),
             (end, "\n.x +", None),
             (start, "(", Some("(__tsover_mul(")),

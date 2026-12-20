@@ -3196,3 +3196,17 @@ fn two_directives_on_a_line_apply_like_the_stock_servers() {
         );
     }
 }
+
+#[test]
+fn an_access_typed_right_after_a_rewrite_is_read_as_the_text_says() {
+    for (text, typed) in [
+        ("'use tsover';\nlet o = { x: 1 };\no.x += 1", "["),
+        ("'use tsover';\nlet o = { x: 1 };\no.x += 1", "?."),
+        ("'use tsover';\nlet a = 1, b = 2;\na + b", ",f("),
+    ] {
+        let end = text.lines().last().unwrap().len() as u32;
+        typed_and_afresh("unsaved-access.ts", text, (2, end), typed, |pair| {
+            same_diagnostics(pair);
+        });
+    }
+}
