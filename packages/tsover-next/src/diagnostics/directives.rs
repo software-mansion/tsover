@@ -44,6 +44,21 @@ struct Directive {
     used: bool,
 }
 
+/// A directive where it is in its text ([`Directives::placed`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placed {
+    /// What TS2578 underlines.
+    pub range: Range<u32>,
+    pub expects_error: bool,
+    /// Where its `@` is.
+    pub at: u32,
+    /// The line it is on.
+    pub line: usize,
+    /// The lines what starts on is hidden by it: those after its own, down
+    /// to the first that holds code or another directive.
+    pub covers: Range<usize>,
+}
+
 /// What decides whether the checker applies directives in a file.
 #[derive(Clone, Copy, Default)]
 pub struct Checking {
@@ -102,18 +117,79 @@ impl Directives {
     /// Whether a diagnostic that starts at `start` is hidden, marking the
     /// directive that hides it used.
     pub fn hides(&mut self, start: u32) -> bool {
+        let Some(line) = self.hiding(start) else {
+            return false;
+        };
+        if let Some(directive) = self.by_line.get_mut(&line) {
+            directive.used = true;
+        }
+        true
+    }
+
+    /// The line of the directive that hides a diagnostic that starts at
+    /// `start`, if one does: the nearest above it, across blank and `//`
+    /// comment lines only.
+    pub fn hiding(&self, start: u32) -> Option<usize> {
         let mut line = line_of(&self.line_starts, start);
         while line > 0 {
             line -= 1;
-            if let Some(directive) = self.by_line.get_mut(&line) {
-                directive.used = true;
-                return true;
+            if self.by_line.contains_key(&line) {
+                return Some(line);
             }
             if !self.is_comment_or_blank(line) {
-                return false;
+                return None;
             }
         }
-        false
+        None
+    }
+
+    /// The text the directives are in.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The line `offset` is on, by the compiler's line breaks.
+    pub fn line_of(&self, offset: u32) -> usize {
+        line_of(&self.line_starts, offset)
+    }
+
+    /// Each directive, in order, with where it is and the lines it covers.
+    pub fn placed(&self) -> Vec<Placed> {
+        let lines = self.line_starts.len();
+        self.by_line
+            .iter()
+            .map(|(&line, directive)| {
+                // Down to the first line of code or with another directive.
+                let mut last = line + 1;
+                while last < lines
+                    && self.is_comment_or_blank(last)
+                    && !self.by_line.contains_key(&last)
+                {
+                    last += 1;
+                }
+                Placed {
+                    range: directive.range.clone(),
+                    expects_error: directive.expects_error,
+                    at: self.at_sign(&directive.range),
+                    line,
+                    covers: line + 1..(last + 1).min(lines),
+                }
+            })
+            .collect()
+    }
+
+    /// Keeps only the directives whose range `keep` holds for: the others
+    /// hide nothing and are not reported.
+    pub fn retain(&mut self, mut keep: impl FnMut(&Range<u32>) -> bool) {
+        self.by_line.retain(|_, directive| keep(&directive.range));
+    }
+
+    /// Where the `@` of the directive on `range` is: past the slashes,
+    /// stars and blanks in front of it.
+    fn at_sign(&self, range: &Range<u32>) -> u32 {
+        let skipped = self.text[range.start as usize..range.end as usize]
+            .trim_start_matches([' ', '\t', '/', '*']);
+        range.end - skipped.len() as u32
     }
 
     /// Where each `@ts-expect-error` that hid nothing is, in order.
@@ -151,6 +227,17 @@ pub fn neutralized(text: &str, path: &str) -> Option<String> {
     }
     // Only an ASCII byte was replaced by another.
     changed.then(|| String::from_utf8(bytes).expect("still UTF-8"))
+}
+
+/// `text` with the directives whose `@` is at one of `at` made plain
+/// comments of the same length, as [`neutralized`] makes them.
+pub fn disarmed(text: &str, at: &[u32]) -> String {
+    let mut bytes = text.as_bytes().to_vec();
+    for &at in at {
+        bytes[at as usize + 3] = b'_';
+    }
+    // Only an ASCII byte was replaced by another.
+    String::from_utf8(bytes).expect("still UTF-8")
 }
 
 fn mentions_directive(text: &str) -> bool {
@@ -377,6 +464,29 @@ mod tests {
         );
         assert!(Directives::of(&neutral, "a.ts").is_none());
         assert!(neutralized("const s = '@ts-ignore';", "a.ts").is_none());
+    }
+
+    #[test]
+    fn directives_are_placed_with_the_lines_they_cover_and_can_be_left_out() {
+        let text = "// @ts-ignore\n// why\n/** @ts-expect-error */\nx;\n\ny;\n";
+        let mut directives = Directives::of(text, "a.ts").unwrap();
+        let placed = directives.placed();
+        let at: Vec<_> = placed.iter().map(|placed| placed.at).collect();
+        assert_eq!(at, [3, 25]);
+        let covers: Vec<_> = placed.iter().map(|placed| placed.covers.clone()).collect();
+        assert_eq!(covers, [1..3, 3..4]);
+        let x = text.find("x;").unwrap() as u32;
+        assert_eq!(directives.hiding(x), Some(2));
+        directives.retain(|range| range.start == 0);
+        // Past the directive taken out, to the one above.
+        assert_eq!(directives.hiding(x), None);
+        assert_eq!(
+            directives.hiding(text.find("// why").unwrap() as u32),
+            Some(0)
+        );
+        let disarmed = disarmed(text, &at);
+        assert!(Directives::of(&disarmed, "a.ts").is_none(), "{disarmed}");
+        assert_eq!(disarmed.len(), text.len());
     }
 
     #[test]

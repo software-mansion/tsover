@@ -1,17 +1,19 @@
-//! `@ts-expect-error` and `@ts-ignore` by the lines the user wrote.
+//! `@ts-expect-error` and `@ts-ignore` by the lines the user wrote, for the
+//! editor.
 //!
 //! The compiler applies a directive to what it reports on the lines after
-//! it, down to the first line of code. A rewrite reports some of what it
-//! checks elsewhere than where the user wrote it: what is about a property
-//! assigned to, for one, on the right operand's line. So near rewrites the
-//! directives are disarmed in the text the compiler is given, and applied
-//! here to what it reports, once that is back where the user wrote it.
+//! it, down to the first line of code. A rewrite that spans lines reports
+//! some of what it checks elsewhere than where the user wrote it: what is
+//! about a property assigned to, for one, on the right operand's line. So
+//! near such rewrites the directives are disarmed in the text the compiler
+//! is given, and applied here to what it reports, once that is back where
+//! the user wrote it. What a directive is, and what it covers, is the
+//! command line's ([`crate::diagnostics::directives`]), which applies all
+//! of a file's directives after a check of its own.
 
-use std::collections::BTreeMap;
 use std::ops::Range;
 
-use oxc_span::SourceType;
-
+use crate::diagnostics::directives::{self as shared, Placed};
 use crate::transform::{Rewrite, Transformed};
 
 /// A directive as the compiler finds it in a comment.
@@ -22,155 +24,218 @@ pub struct Directive {
     pub range: Range<u32>,
     /// `@ts-expect-error`, rather than `@ts-ignore`.
     pub expects_error: bool,
-    /// Where its `@` is.
-    at: u32,
-    /// The lines it covers what starts on: those after its own, down to the
-    /// first that holds code or another directive.
-    covers: Range<u32>,
+    line: usize,
 }
 
 /// The directives of a text, the last on a line standing for it.
-#[derive(Clone, Debug)]
 pub struct Directives {
-    /// Where the lines of the text start.
-    lines: Vec<u32>,
+    all: shared::Directives,
+    placed: Vec<Placed>,
+    #[allow(
+        dead_code,
+        reason = "for `unbound::Names`, which the command line calls"
+    )]
     list: Vec<Directive>,
 }
 
 impl Directives {
-    /// The directives of `text`, if it mentions any.
+    /// The directives of `text`, if it has any.
     pub fn of(text: &str, file_name: &str) -> Option<Self> {
-        if !text.contains("@ts-expect-error") && !text.contains("@ts-ignore") {
-            return None;
-        }
-        let source_type = SourceType::from_path(file_name).ok()?;
-        let lines = line_starts(text);
-        let list = directives_in(text, &lines, source_type);
-        Some(Self { lines, list })
+        let all = shared::Directives::of(text, file_name)?;
+        let placed = all.placed();
+        let list = placed
+            .iter()
+            .map(|directive| Directive {
+                range: directive.range.clone(),
+                expects_error: directive.expects_error,
+                line: directive.line,
+            })
+            .collect();
+        Some(Self { all, placed, list })
     }
 
     /// The directive that covers what starts at `offset`, if any.
+    #[allow(
+        dead_code,
+        reason = "for `unbound::Names`, which the command line calls"
+    )]
     pub fn covering(&self, offset: u32) -> Option<&Directive> {
-        let line = line_of(&self.lines, offset);
-        self.list
-            .iter()
-            .find(|directive| directive.covers.contains(&line))
+        let line = self.all.hiding(offset)?;
+        self.list.iter().find(|directive| directive.line == line)
     }
 }
 
 /// The directives of one document that are applied here rather than by the
 /// compiler.
-#[derive(Clone, Debug)]
 pub struct Moved {
-    /// The text the compiler is given, with its copies of them disarmed.
-    pub server_text: String,
-    directives: Directives,
+    /// Those of the original text that are, the others taken out.
+    applied: shared::Directives,
+    /// Their ranges in the original text.
+    #[allow(
+        dead_code,
+        reason = "for `unbound::Names`, which the command line calls"
+    )]
+    ranges: Vec<Range<u32>>,
+    /// Where the `@` of each of their copies in the virtual text is.
+    disarmed: Vec<u32>,
 }
 
 impl Moved {
     /// Those of the directives of `original` whose lines a rewrite in
-    /// `output` takes part in, if there are any.
-    pub fn find(original: &Directives, output: &Transformed, file_name: &str) -> Option<Self> {
-        let source_type = SourceType::from_path(file_name).ok()?;
-        let virtual_lines = line_starts(&output.text);
-        let copies = directives_in(&output.text, &virtual_lines, source_type);
+    /// `output` moves what is reported on, if there are any.
+    pub fn find(original: Directives, output: &Transformed, file_name: &str) -> Option<Self> {
+        let copies = shared::Directives::of(&output.text, file_name);
+        let copied = copies
+            .as_ref()
+            .map_or_else(Vec::new, shared::Directives::placed);
+        // What the rewrites that put text on another line than where it was
+        // written span. On one line on both sides, a rewrite is reported on
+        // the line the user wrote it on, which the compiler gets right.
+        let breaks = |text: &str, range: &Range<u32>| {
+            text[range.start as usize..range.end as usize]
+                .contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+        };
         let extents: Vec<[Range<u32>; 2]> = output
             .rewrites
             .iter()
             .map(|rewrite| extents(output, rewrite))
+            .filter(|[written, rewritten]| {
+                breaks(original.all.text(), written) || breaks(&output.text, rewritten)
+            })
             .collect();
-        let near = |directive: &Directive, extent: &Range<u32>, lines: &[u32]| {
-            let spanned = line_of(lines, extent.start)..line_of(lines, extent.end) + 1;
+        let near = |directive: &Placed, extent: &Range<u32>, lines: &shared::Directives| {
+            let spanned = lines.line_of(extent.start)..lines.line_of(extent.end) + 1;
             directive.range.start < extent.end && extent.start < directive.range.end
                 || directive.covers.start < spanned.end && spanned.start < directive.covers.end
         };
         let mut moved: Vec<bool> = original
-            .list
+            .placed
             .iter()
             .map(|directive| {
                 extents
                     .iter()
-                    .any(|[extent, _]| near(directive, extent, &original.lines))
+                    .any(|[extent, _]| near(directive, extent, &original.all))
             })
             .collect();
-        let mut disarmed: Vec<bool> = copies
-            .iter()
-            .map(|copy| {
-                extents
-                    .iter()
-                    .any(|[_, extent]| near(copy, extent, &virtual_lines))
-            })
-            .collect();
-        // A directive moved on either side is moved on both.
-        let original_of = |copy: &Directive| {
+        let mut disarmed: Vec<bool> = match &copies {
+            Some(lines) => copied
+                .iter()
+                .map(|copy| extents.iter().any(|[_, extent]| near(copy, extent, lines)))
+                .collect(),
+            None => Vec::new(),
+        };
+        let original_of = |copy: &Placed| {
             let start = output.map.to_original(copy.range.start);
             original
-                .list
+                .placed
                 .iter()
                 .position(|directive| directive.range.contains(&start))
         };
-        for (copy, _) in copies.iter().zip(&disarmed).filter(|(_, it)| **it) {
-            if let Some(index) = original_of(copy) {
-                moved[index] = true;
+        // A directive moved on either side is moved on both, and so is every
+        // other the compiler would reach past it once it is taken away.
+        loop {
+            let before = (moved.clone(), disarmed.clone());
+            for (copy, disarmed) in copied.iter().zip(disarmed.iter_mut()) {
+                if let Some(index) = original_of(copy) {
+                    moved[index] |= *disarmed;
+                    *disarmed |= moved[index];
+                }
+            }
+            stack(&original.placed, &mut moved);
+            stack(&copied, &mut disarmed);
+            if (moved.clone(), disarmed.clone()) == before {
+                break;
             }
         }
-        for (copy, disarmed) in copies.iter().zip(disarmed.iter_mut()) {
-            *disarmed |= original_of(copy).is_some_and(|index| moved[index]);
-        }
-        if !disarmed.contains(&true) && !moved.contains(&true) {
+        if !moved.contains(&true) && !disarmed.contains(&true) {
             return None;
         }
-
-        let mut server_text = output.text.clone();
-        for (copy, _) in copies.iter().zip(&disarmed).filter(|(_, it)| **it) {
-            // `@ts_ignore` is no directive, and keeps every offset.
-            let hyphen = copy.at as usize + "@ts".len();
-            server_text.replace_range(hyphen..hyphen + 1, "_");
-        }
-        let mut moved = moved.into_iter();
-        let mut directives = original.clone();
-        directives.list.retain(|_| moved.next().unwrap_or(false));
+        let ranges: Vec<Range<u32>> = original
+            .placed
+            .iter()
+            .zip(&moved)
+            .filter(|(_, moved)| **moved)
+            .map(|(directive, _)| directive.range.clone())
+            .collect();
+        let mut applied = original.all;
+        applied.retain(|range| ranges.contains(range));
         Some(Self {
-            server_text,
-            directives,
+            applied,
+            ranges,
+            disarmed: copied
+                .iter()
+                .zip(&disarmed)
+                .filter(|(_, disarmed)| **disarmed)
+                .map(|(copy, _)| copy.at)
+                .collect(),
         })
     }
 
     /// Whether `directive` is one of these.
+    #[allow(
+        dead_code,
+        reason = "for `unbound::Names`, which the command line calls"
+    )]
     pub fn moves(&self, directive: &Directive) -> bool {
-        self.directives.list.contains(directive)
+        self.ranges.contains(&directive.range)
+    }
+
+    /// Whether one of these is a `@ts-expect-error`, which is reported when
+    /// it hides nothing.
+    pub fn expects_errors(&self) -> bool {
+        self.applied
+            .placed()
+            .iter()
+            .any(|directive| directive.expects_error)
+    }
+
+    /// `virtual_text`, the rewrite's, with the copies of these made plain
+    /// comments of the same length.
+    pub fn disarm(&self, virtual_text: &str) -> String {
+        shared::disarmed(virtual_text, &self.disarmed)
     }
 
     /// Applies the directives to diagnostics, given where each starts in the
     /// original text, or `None` for one no directive hides. Says which stay,
     /// and where the `@ts-expect-error` directives that hid nothing are.
     pub fn apply(&self, starts: &[Option<u32>]) -> (Vec<bool>, Vec<Range<u32>>) {
-        let list = &self.directives.list;
-        let mut used = vec![false; list.len()];
+        let mut used = Vec::new();
         let keep = starts
             .iter()
-            .map(|start| {
-                let Some(start) = start else { return true };
-                let line = line_of(&self.directives.lines, *start);
-                match list
-                    .iter()
-                    .position(|directive| directive.covers.contains(&line))
-                {
-                    Some(index) => {
-                        used[index] = true;
+            .map(
+                |start| match start.and_then(|start| self.applied.hiding(start)) {
+                    Some(line) => {
+                        used.push(line);
                         false
                     }
                     None => true,
-                }
-            })
+                },
+            )
             .collect();
-        let unused = list
-            .iter()
-            .zip(used)
-            .filter(|(directive, used)| directive.expects_error && !used)
-            .map(|(directive, _)| directive.range.clone())
+        let unused = self
+            .applied
+            .placed()
+            .into_iter()
+            .filter(|directive| directive.expects_error && !used.contains(&directive.line))
+            .map(|directive| directive.range)
             .collect();
         (keep, unused)
+    }
+}
+
+/// Marks moved every directive that covers the line of one marked moved,
+/// or whose line that one covers: the compiler goes past a directive taken
+/// away to the next one up, so they go together.
+fn stack(directives: &[Placed], moved: &mut [bool]) {
+    for (index, directive) in directives.iter().enumerate() {
+        for (other, next) in directives.iter().enumerate() {
+            let together =
+                directive.covers.contains(&next.line) || next.covers.contains(&directive.line);
+            if together && (moved[index] || moved[other]) {
+                moved[index] = true;
+                moved[other] = true;
+            }
+        }
     }
 }
 
@@ -198,112 +263,6 @@ fn extents(output: &Transformed, rewrite: &Rewrite) -> [Range<u32>; 2] {
     [original, copy]
 }
 
-/// The directives in the comments of `text`, the last on a line standing
-/// for it, as the compiler's scanner finds them.
-fn directives_in(text: &str, lines: &[u32], source_type: SourceType) -> Vec<Directive> {
-    let allocator = oxc_allocator::Allocator::default();
-    let parsed = oxc_parser::Parser::new(&allocator, text, source_type).parse();
-    let mut by_line = BTreeMap::new();
-    for comment in &parsed.program.comments {
-        let span = comment.span;
-        // A block comment counts from the start of its last line.
-        let start = if comment.is_block() {
-            let inside = &text[span.start as usize..span.end as usize];
-            inside
-                .rfind(['\n', '\r', '\u{2028}', '\u{2029}'])
-                .map_or(span.start, |at| {
-                    span.start
-                        + at as u32
-                        + inside[at..].chars().next().map_or(1, char::len_utf8) as u32
-                })
-        } else {
-            span.start
-        };
-        let Some((at, expects_error)) = keyword(text, start, span.end, comment.is_block()) else {
-            continue;
-        };
-        by_line.insert(
-            line_of(lines, start),
-            Directive {
-                range: start..span.end,
-                at,
-                expects_error,
-                covers: 0..0,
-            },
-        );
-    }
-    let directive_lines: Vec<u32> = by_line.keys().copied().collect();
-    by_line
-        .into_iter()
-        .map(|(line, mut directive)| {
-            let mut last = line + 1;
-            while (last as usize) < lines.len()
-                && is_comment_or_blank(text, lines[last as usize])
-                && directive_lines.binary_search(&last).is_err()
-            {
-                last += 1;
-            }
-            directive.covers = line + 1..(last + 1).min(lines.len() as u32);
-            directive
-        })
-        .collect()
-}
-
-/// Where the `@` of a directive is in the comment `start..end`, and whether
-/// it is `@ts-expect-error`: past the comment's opening, or for a block
-/// comment any slashes and stars, and spaces.
-fn keyword(text: &str, start: u32, end: u32, block: bool) -> Option<(u32, bool)> {
-    let bytes = &text.as_bytes()[..end as usize];
-    let mut at = start as usize;
-    let skip = |at: &mut usize, matches: &dyn Fn(u8) -> bool| {
-        while *at < bytes.len() && matches(bytes[*at]) {
-            *at += 1;
-        }
-    };
-    let space = |byte: u8| byte == b' ' || byte == b'\t';
-    if block {
-        skip(&mut at, &space);
-        skip(&mut at, &|byte| byte == b'/' || byte == b'*');
-    } else {
-        at += 2;
-        skip(&mut at, &|byte| byte == b'/');
-    }
-    skip(&mut at, &space);
-    let rest = text.get(at..)?.strip_prefix('@')?;
-    if rest.starts_with("ts-expect-error") {
-        Some((at as u32, true))
-    } else if rest.starts_with("ts-ignore") {
-        Some((at as u32, false))
-    } else {
-        None
-    }
-}
-
-/// Whether a line holds nothing but spaces and perhaps a `//` comment.
-fn is_comment_or_blank(text: &str, line_start: u32) -> bool {
-    let rest = text[line_start as usize..].trim_start_matches([' ', '\t']);
-    rest.is_empty() || rest.starts_with(['\r', '\n']) || rest.starts_with("//")
-}
-
-/// Where each line starts, by the line breaks of the language.
-fn line_starts(text: &str) -> Vec<u32> {
-    let mut starts = vec![0];
-    let mut chars = text.char_indices().peekable();
-    while let Some((at, ch)) = chars.next() {
-        let next = match ch {
-            '\r' if chars.peek().is_some_and(|(_, next)| *next == '\n') => continue,
-            '\n' | '\r' | '\u{2028}' | '\u{2029}' => at + ch.len_utf8(),
-            _ => continue,
-        };
-        starts.push(next as u32);
-    }
-    starts
-}
-
-fn line_of(lines: &[u32], offset: u32) -> u32 {
-    (lines.partition_point(|start| *start <= offset) - 1) as u32
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,89 +272,53 @@ mod tests {
         &text[range.start as usize..range.end as usize]
     }
 
-    fn moved(text: &str) -> Option<Moved> {
+    fn moved(text: &str) -> Option<(Moved, String)> {
         let output = transform::transform(text, "test.ts", Mode::Check).unwrap();
-        Moved::find(&Directives::of(text, "test.ts")?, &output, "test.ts")
+        let moved = Moved::find(Directives::of(text, "test.ts")?, &output, "test.ts")?;
+        let server_text = moved.disarm(&output.text);
+        Some((moved, server_text))
     }
 
     #[test]
-    fn directives_are_found_as_the_compiler_finds_them() {
-        let text = "// @ts-ignore\n/// @ts-expect-error why\n/* x\n * @ts-ignore */\nconst s = '// @ts-ignore';\n//@ts-ignored\n// x @ts-ignore\n";
-        let lines = line_starts(text);
-        let found: Vec<_> = directives_in(text, &lines, SourceType::ts())
-            .into_iter()
-            .map(|directive| {
-                (
-                    slice(text, &directive.range),
-                    directive.expects_error,
-                    directive.covers,
-                )
-            })
-            .collect();
-        assert_eq!(
-            found,
-            [
-                ("// @ts-ignore", false, 1..2),
-                ("/// @ts-expect-error why", true, 2..3),
-                (" * @ts-ignore */", false, 4..5),
-                // Only the prefix is looked at.
-                ("//@ts-ignored", false, 6..8),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_directive_covers_the_comments_and_blank_lines_down_to_code() {
-        let text = "// @ts-ignore\n\n  // why\n\t\nx;\ny;\n";
-        let lines = line_starts(text);
-        let directives = directives_in(text, &lines, SourceType::ts());
-        assert_eq!(directives[0].covers, 1..5);
-    }
-
-    #[test]
-    fn only_directives_next_to_rewrites_are_moved() {
-        let text = "'use tsover';\nlet a = 1;\n// @ts-ignore\nlet s: string = 1;\n// @ts-expect-error\na +=\n  // @ts-ignore\n  2;\n";
-        let moved = moved(text).unwrap();
-        let disarmed: Vec<_> = moved.server_text.match_indices("@ts_").collect();
-        assert_eq!(disarmed.len(), 2, "{}", moved.server_text);
-        assert!(moved.server_text.contains("// @ts-ignore\nlet s"));
-        assert_eq!(
-            moved.server_text.len(),
-            transform::transform(text, "test.ts", Mode::Check)
-                .unwrap()
-                .text
-                .len()
-        );
+    fn only_directives_by_rewrites_across_lines_are_moved_and_those_stacked_with_them() {
+        let text = "'use tsover';\nlet a = 1;\n// @ts-ignore\nlet s: string = a + a;\n// @ts-ignore\n// @ts-expect-error\na +=\n  // @ts-ignore\n  2;\n";
+        let (moved, server_text) = moved(text).unwrap();
+        assert_eq!(server_text.matches("@ts_").count(), 3, "{server_text}");
+        assert!(server_text.contains("// @ts-ignore\nlet s"));
         let ranges: Vec<_> = moved
-            .directives
-            .list
+            .ranges
             .iter()
-            .map(|directive| slice(text, &directive.range))
+            .map(|range| slice(text, range))
             .collect();
-        assert_eq!(ranges, ["// @ts-expect-error", "// @ts-ignore"]);
+        assert_eq!(
+            ranges,
+            ["// @ts-ignore", "// @ts-expect-error", "// @ts-ignore"]
+        );
+        assert!(moved.expects_errors());
     }
 
     #[test]
     fn what_a_moved_directive_covers_is_hidden_and_an_unused_one_reported() {
         let text =
             "'use tsover';\nlet a = 1;\n// @ts-expect-error\na +=\n  // @ts-expect-error\n  2;\n";
-        let moved = moved(text).unwrap();
+        let (moved, _) = moved(text).unwrap();
         let target = text.find("a +=").unwrap() as u32;
         let (keep, unused) = moved.apply(&[Some(target), None, Some(0)]);
         assert_eq!(keep, [false, true, true]);
+        let unused: Vec<_> = unused.iter().map(|range| slice(text, range)).collect();
+        assert_eq!(unused, ["// @ts-expect-error"]);
         assert_eq!(
-            unused
-                .iter()
-                .map(|range| slice(text, range))
-                .collect::<Vec<_>>(),
-            ["// @ts-expect-error"]
+            &text[..moved.ranges[1].start as usize],
+            "'use tsover';\nlet a = 1;\n// @ts-expect-error\na +=\n  "
         );
     }
 
     #[test]
-    fn files_without_directives_by_rewrites_are_left_alone() {
+    fn files_without_directives_by_rewrites_across_lines_are_left_alone() {
         assert!(moved("'use tsover';\nlet a = 1;\na += 2;\n").is_none());
-        let far = "'use tsover';\n// @ts-ignore\nlet s: string = 1;\nlet a = s + s;\n";
+        let far = "'use tsover';\n// @ts-ignore\nlet s: string = 1;\nlet a = s +\n  s;\n";
         assert!(moved(far).is_none());
+        let one_line = "'use tsover';\nlet a = 1;\n// @ts-expect-error\na += missing;\n";
+        assert!(moved(one_line).is_none());
     }
 }

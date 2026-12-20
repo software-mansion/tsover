@@ -157,6 +157,20 @@ impl SpanMap {
         self.to_virtual_passing(original, |segment| segment.kind == EditKind::Suffix)
     }
 
+    /// What was inserted at an original offset that stands for no original
+    /// text, in order: what closes the expressions that end there, then
+    /// what opens those that start there.
+    pub fn inserted_at(&self, original: u32) -> impl Iterator<Item = EditKind> + '_ {
+        let first = self
+            .segments
+            .partition_point(|segment| segment.original_start < original);
+        self.segments[first..]
+            .iter()
+            .take_while(move |segment| segment.original_start == original)
+            .filter(|segment| segment.original_len == 0)
+            .map(|segment| segment.kind)
+    }
+
     /// Maps a virtual offset back to the original text. Offsets that fall
     /// inside inserted text collapse onto the original offset it was inserted
     /// at.
@@ -927,6 +941,11 @@ impl LineIndex {
             len: text.len() as u32,
             encoding,
         }
+    }
+
+    /// How many lines the text has: one more than its line breaks.
+    pub fn line_count(&self) -> u32 {
+        self.line_starts.len() as u32
     }
 
     pub fn line_start(&self, line: u32) -> u32 {

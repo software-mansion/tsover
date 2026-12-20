@@ -23,7 +23,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -33,10 +33,12 @@ use serde_json::{json, Map, Value};
 
 use crate::diagnostics::{self, FileContext, Severity};
 use crate::directives::{Directives, Moved};
-use crate::mapping::{self, Encoding, Inverse, Inverter, LineIndex, Position, SpanMap, TextEdit};
+use crate::mapping::{
+    self, EditKind, Encoding, Inverse, Inverter, LineIndex, Position, SpanMap, TextEdit,
+};
 use crate::rpc;
-use crate::transform::{self, Mode, Outcome, Rewrite, Transformed};
-use crate::unbound::{self, Names};
+use crate::transform::{self, Mode, Outcome, Rewrite, Transformed, SCAFFOLDING_PREFIX};
+use crate::unbound;
 use crate::upstream::{self, Upstream};
 
 /// Directories that never hold a project's own sources.
@@ -86,6 +88,96 @@ const SCRATCH_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "m
 /// can tell whether the mapping they were reported under still holds.
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 
+/// What the server is given after a document's text when one of its
+/// directives is applied here and could be reported unused: a directive
+/// that covers nothing, which the server reports unused just when it
+/// checks the file and applies directives in it.
+const CHECKED: &str = "\n// @ts-expect-error";
+
+/// What the names only tsover declares start with in the server's text
+/// where the user wrote them ([`respelled`]): as long as `__tsover`, and far
+/// enough from it that the server suggests nothing of tsover's instead.
+const RESPELLED: &str = "__zqjxkw";
+
+/// How many document states have a server text of their own, whose
+/// spellings are restored on the way to the editor while there are any.
+static ALTERED: AtomicUsize = AtomicUsize::new(0);
+
+/// One of [`ALTERED`], for as long as it lives.
+struct Altered;
+
+impl Altered {
+    fn new() -> Self {
+        ALTERED.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Clone for Altered {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for Altered {
+    fn drop(&mut self) {
+        ALTERED.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Where the names only tsover declares that the server would take for its
+/// own start in the text it is given for `text`, rewritten as
+/// `transformed`: the user's, and the rewrite's copies of them. Spelled
+/// otherwise there, the server reports on them what the stock compiler
+/// does, which has no such names, under the project's options.
+fn respelled(text: &str, file_name: &str, transformed: Option<&Transformed>) -> Vec<u32> {
+    let written = unbound::spellings(text, file_name);
+    let Some(output) = transformed else {
+        return written.into_iter().map(|range| range.start).collect();
+    };
+    let mut found = Vec::new();
+    for range in written {
+        let name = &text[range.start as usize..range.end as usize];
+        for (at, _) in output.text.match_indices(name) {
+            let (start, end) = (at as u32, (at + name.len()) as u32);
+            if !output.map.is_synthesized(start, end)
+                && output.map.to_original_range(start, end) == (range.start, range.end)
+            {
+                found.push(start);
+            }
+        }
+    }
+    found
+}
+
+/// Gives back what the server's text spells otherwise than the user's
+/// ([`Document::server_text`]) in what is on its way to the editor: a
+/// directive's documentation, a name in a message.
+fn restore_spellings(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            if text.contains(RESPELLED) {
+                *text = text.replace(RESPELLED, SCAFFOLDING_PREFIX);
+            }
+            if text.contains("@ts_") {
+                *text = text
+                    .replace("@ts_expect-error", "@ts-expect-error")
+                    .replace("@ts_ignore", "@ts-ignore");
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(restore_spellings),
+        Value::Object(members) => {
+            for (key, member) in members.iter_mut() {
+                // What the server is handed back as it gave it.
+                if key != "data" {
+                    restore_spellings(member);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 #[derive(Clone)]
 struct Document {
     /// The spelling of the URI the server knows this document by.
@@ -100,10 +192,17 @@ struct Document {
     virtual_lines: Option<LineIndex>,
     /// The directives next to rewrites, which are applied to what the
     /// server reports by the lines the user wrote rather than by the server.
-    directives: Option<Moved>,
-    /// What the stock compiler reports on the names only tsover declares
-    /// that the user wrote, which the server knows.
-    names: Names,
+    directives: Option<Arc<Moved>>,
+    /// The text the server is given, where it is not the rewrite's or the
+    /// user's: with the directives applied here disarmed, the names only
+    /// tsover declares spelled otherwise ([`respelled`]), and the sentinel
+    /// that says whether the server checks the file ([`CHECKED`]).
+    server_text: Option<String>,
+    /// The line of that sentinel in the server's text.
+    sentinel: Option<u32>,
+    /// Counts the server text among those whose spellings are restored
+    /// on the way to the editor ([`restore_spellings`]).
+    altered: Option<Altered>,
     /// Open in the editor, as opposed to opened by the proxy alone.
     client_open: bool,
     /// For documents only the proxy opened: the file's modification time when
@@ -176,7 +275,9 @@ impl Document {
             transformed: None,
             virtual_lines: None,
             directives: None,
-            names: Names::default(),
+            server_text: None,
+            sentinel: None,
+            altered: None,
             client_open: true,
             disk_modified: None,
             encoding,
@@ -228,17 +329,12 @@ impl Document {
             .as_ref()
             .map(|output| LineIndex::with_encoding(&output.text, self.encoding));
         let file_name = self.file_name();
-        let directives = Directives::of(&text, &file_name);
         self.directives = transformed
             .as_ref()
-            .zip(directives.as_ref())
-            .and_then(|(output, all)| Moved::find(all, output, &file_name));
-        self.names = Names::find(
-            &text,
-            &file_name,
-            directives.as_ref(),
-            self.directives.as_ref(),
-        );
+            .zip(Directives::of(&text, &file_name))
+            .and_then(|(output, all)| Moved::find(all, output, &file_name))
+            .map(Arc::new);
+        self.install_server_text(&text, &file_name, transformed.as_ref());
         self.transformed = transformed;
         self.lines = LineIndex::with_encoding(&text, self.encoding);
         self.text = text;
@@ -316,17 +412,59 @@ impl Document {
         edits
             .iter()
             .try_fold(self.transformed.clone()?, |output, (range, text)| {
-                if edits_a_copy(&output, range.clone()) {
-                    return None;
+                match placement(&output.map, range.clone(), text) {
+                    Placement::Joins if !edits_a_copy(&output, range.clone()) => {
+                        output.edited(range.clone(), text)
+                    }
+                    // Text apart from the expressions around it is in no copy.
+                    Placement::Apart => output.edited_apart(range.start, text),
+                    // The text the file has is all that is known.
+                    Placement::Joins | Placement::Unknown => None,
                 }
-                output.edited(range.clone(), text)
             })
+    }
+
+    /// Works out what the server is given for `text`, rewritten as
+    /// `transformed`, where it is not that: see [`Document::server_text`].
+    fn install_server_text(
+        &mut self,
+        text: &str,
+        file_name: &str,
+        transformed: Option<&Transformed>,
+    ) {
+        let written = transformed.map_or(text, |output| output.text.as_str());
+        let mut server_text = self.directives.as_ref().map(|moved| moved.disarm(written));
+        let respelled = respelled(text, file_name, transformed);
+        if !respelled.is_empty() {
+            let server_text = server_text.get_or_insert_with(|| written.to_string());
+            for at in respelled {
+                let at = at as usize;
+                server_text.replace_range(at..at + RESPELLED.len(), RESPELLED);
+            }
+        }
+        self.sentinel = None;
+        if self
+            .directives
+            .as_ref()
+            .is_some_and(|moved| moved.expects_errors())
+        {
+            let server_text = server_text.get_or_insert_with(|| written.to_string());
+            self.sentinel = Some(LineIndex::new(server_text).line_count());
+            server_text.push_str(CHECKED);
+        }
+        self.altered = server_text.as_ref().map(|_| Altered::new());
+        self.server_text = server_text;
+    }
+
+    /// Whether the server is given other text than the user's.
+    fn is_rewritten(&self) -> bool {
+        self.transformed.is_some() || self.server_text.is_some()
     }
 
     /// The text the server is given for this document.
     fn server_text(&self) -> &str {
-        if let Some(moved) = &self.directives {
-            return &moved.server_text;
+        if let Some(text) = &self.server_text {
+            return text;
         }
         match &self.transformed {
             Some(output) => &output.text,
@@ -514,6 +652,103 @@ fn edits_a_copy(output: &Transformed, edit: std::ops::Range<u32>) -> bool {
     })
 }
 
+/// Where an edit carried through a rewrite goes, against the text the
+/// rewrite inserted where it starts or ends.
+#[derive(Debug, PartialEq, Eq)]
+enum Placement {
+    /// Into the expression that ends or starts there: `.x` after an operand.
+    Joins,
+    /// Outside of it: a statement after `a += b`, a declaration in front.
+    Apart,
+    /// Either, which only parsing could tell.
+    Unknown,
+}
+
+/// Where `text`, replacing `edit` of the original, goes in a carried
+/// rewrite. Without parsing, a guess is made only where the text says by
+/// how it starts or ends, the way a line break before a declaration does.
+fn placement(map: &SpanMap, edit: std::ops::Range<u32>, text: &str) -> Placement {
+    let (closes, opens) = (
+        map.inserted_at(edit.end)
+            .any(|kind| kind == EditKind::Suffix),
+        map.inserted_at(edit.start)
+            .any(|kind| kind == EditKind::Prefix),
+    );
+    if edit.start != edit.end {
+        let ends_something = text.contains(['\n', '\r', ';', '{', '}', ',', ')', ']']);
+        return if (closes || opens) && ends_something {
+            Placement::Unknown
+        } else {
+            Placement::Joins
+        };
+    }
+    match (closes, opens) {
+        (false, false) => Placement::Joins,
+        (true, false) => after_an_expression(text),
+        (false, true) => before_an_expression(text),
+        (true, true) => Placement::Unknown,
+    }
+}
+
+/// [`Placement`] of text inserted where an expression ends.
+fn after_an_expression(text: &str) -> Placement {
+    let is_name = |ch: char| ch.is_alphanumeric() || ch == '_' || ch == '$';
+    let Some(first) = text.chars().next() else {
+        return Placement::Joins;
+    };
+    let optional_chain =
+        text.starts_with("?.") && !text[2..].starts_with(|ch: char| ch.is_ascii_digit());
+    if is_name(first) || matches!(first, '.' | '[' | '(' | '`') || optional_chain {
+        return Placement::Joins;
+    }
+    let rest = text.trim_start_matches([' ', '\t']);
+    match rest.chars().next() {
+        None | Some(';' | ',' | ')' | ']' | '}') => Placement::Apart,
+        Some('\n' | '\r' | '\u{2028}' | '\u{2029}') => {
+            // A line break ends a statement unless what follows continues it.
+            let next = rest.trim_start();
+            let word: String = next.chars().take_while(|ch| is_name(*ch)).collect();
+            let starts_statement = next.is_empty()
+                || next.starts_with("//")
+                || next.starts_with("/*")
+                || next.starts_with(|ch: char| {
+                    matches!(ch, '{' | '}' | ';' | ')' | ']' | '\'' | '"' | '@' | '#')
+                })
+                || (!word.is_empty() && word != "in" && word != "instanceof");
+            if starts_statement {
+                Placement::Apart
+            } else {
+                Placement::Unknown
+            }
+        }
+        Some(_) => Placement::Unknown,
+    }
+}
+
+/// [`Placement`] of text inserted where an expression starts.
+fn before_an_expression(text: &str) -> Placement {
+    let is_name = |ch: char| ch.is_alphanumeric() || ch == '_' || ch == '$';
+    let Some(last) = text.chars().next_back() else {
+        return Placement::Joins;
+    };
+    // A name or a member access the operand continues, or a unary operator.
+    if is_name(last) || matches!(last, '.' | '!' | '~') {
+        return Placement::Joins;
+    }
+    let rest = text.trim_end_matches([' ', '\t']);
+    // Operators that bind looser than any tsover rewrites, and what opens
+    // or ends a statement.
+    match rest.chars().next_back() {
+        None => Placement::Apart,
+        Some(
+            '\n' | '\r' | '\u{2028}' | '\u{2029}' | ';' | '{' | '}' | '(' | '[' | ',' | '=' | ':'
+            | '?' | '&' | '|' | '^' | ')',
+        ) => Placement::Apart,
+        Some('>') if rest.ends_with("=>") => Placement::Apart,
+        Some(_) => Placement::Unknown,
+    }
+}
+
 /// Whether any of `edits`, applied to `text` in order, changes or writes
 /// what may be a scope directive, quotes included.
 fn touches_a_directive(text: &str, edits: &[(std::ops::Range<u32>, String)]) -> bool {
@@ -659,6 +894,9 @@ enum Scratch {
 #[derive(Default)]
 struct State {
     documents: Arc<Documents>,
+    /// The numbers of the semantic tokens answer being routed, read apart
+    /// from it ([`token_answer`]).
+    token_data: Option<Vec<u32>>,
     /// Requests sent to the server, by the id the proxy gave them.
     pending: HashMap<String, Pending>,
     /// The id the server knows each outstanding editor request by, by the
@@ -714,6 +952,9 @@ struct View<'a> {
     /// The new name of a rename: the user's own text wherever the server
     /// writes it, even when it is spelled like one of the helpers.
     new_name: Option<&'a str>,
+    /// The numbers of semantic tokens read apart from the answer they are
+    /// in ([`token_answer`]), whose `data` is then empty.
+    token_data: Option<Vec<u32>>,
 }
 
 impl State {
@@ -731,6 +972,7 @@ impl State {
             },
             encoding: self.encoding,
             new_name: None,
+            token_data: None,
         }
     }
 
@@ -1544,12 +1786,18 @@ fn rewrite_diagnostics(items: &mut Vec<Value>, key: &str, view: &View) {
     let mut result = Vec::with_capacity(items.len());
     // Where each starts in the user's text, if a directive could hide it.
     let mut starts = Vec::with_capacity(items.len());
+    // Whether the server reported the sentinel: it checks the file.
+    let mut checked = false;
     for mut diagnostic in std::mem::take(items) {
         let Some((start, end)) = diagnostic.get("range").and_then(as_range) else {
             result.push(diagnostic);
             starts.push(None);
             continue;
         };
+        if document.sentinel.is_some_and(|line| start.line >= line) {
+            checked = true;
+            continue;
+        }
         let range = document.server_offset(start)..document.server_offset(end);
         let message = diagnostic
             .get("message")
@@ -1559,11 +1807,7 @@ fn rewrite_diagnostics(items: &mut Vec<Value>, key: &str, view: &View) {
         let outcome = diagnostics::rewrite(&context, range, diagnostic_code(&diagnostic), &message);
         let source = diagnostic.get("source").cloned();
 
-        let code = diagnostic_code(&diagnostic);
-        if let Some(kept) = outcome
-            .keep
-            .filter(|kept| !document.names.replace(code, kept))
-        {
+        if let Some(kept) = outcome.keep {
             unbind_suggestion(&mut diagnostic);
             diagnostic["range"] =
                 range_json(document.position(kept.start), document.position(kept.end));
@@ -1588,18 +1832,8 @@ fn rewrite_diagnostics(items: &mut Vec<Value>, key: &str, view: &View) {
             result.push(added);
         }
     }
-    for unbound in &document.names.unbound {
-        let added = json!({
-            "range": range_json(document.position(unbound.range.start), document.position(unbound.range.end)),
-            "severity": 1,
-            "code": unbound.code,
-            "source": "ts",
-            "message": unbound.message,
-        });
-        insert_checked(&mut result, &mut starts, added, unbound.range.start);
-    }
     if let Some(moved) = &document.directives {
-        apply_directives(&mut result, &starts, moved, document);
+        apply_directives(&mut result, &starts, moved, checked, document);
     }
     *items = result;
 }
@@ -1672,6 +1906,7 @@ fn apply_directives(
     items: &mut Vec<Value>,
     starts: &[Option<u32>],
     moved: &Moved,
+    checked: bool,
     document: &Document,
 ) {
     let (keep, unused) = moved.apply(starts);
@@ -1682,7 +1917,8 @@ fn apply_directives(
         .filter_map(|(item, keep)| keep.then_some(item))
         .unzip();
     *items = kept;
-    for range in unused {
+    // Where the server applies no directives, it reports none unused.
+    for range in unused.into_iter().filter(|_| checked) {
         let unused = json!({
             "range": range_json(document.position(range.start), document.position(range.end)),
             "severity": 1,
@@ -1752,7 +1988,7 @@ fn stamp_result_id(report: &mut Value, key: &str, view: &View, previous: Option<
 
 /// Semantic tokens are a delta-encoded stream of positions. They come in
 /// order, so they are mapped in one pass over the text and the edits.
-fn remap_semantic_tokens(result: &mut Value, document: &Document) {
+fn remap_semantic_tokens(result: &mut Value, document: &Document, read_apart: Option<&[u32]>) {
     let (Some(output), Some(virtual_lines)) = (&document.transformed, &document.virtual_lines)
     else {
         return;
@@ -1760,10 +1996,17 @@ fn remap_semantic_tokens(result: &mut Value, document: &Document) {
     let Some(Value::Array(data)) = result.get_mut("data") else {
         return;
     };
-    let numbers: Vec<u32> = data
-        .iter()
-        .filter_map(|item| item.as_u64().map(|n| n as u32))
-        .collect();
+    let parsed: Vec<u32>;
+    let numbers = match read_apart {
+        Some(numbers) => numbers,
+        None => {
+            parsed = data
+                .iter()
+                .filter_map(|item| item.as_u64().map(|n| n as u32))
+                .collect();
+            &parsed
+        }
+    };
     let mut offsets = virtual_lines.offsets(&output.text);
     let mut ranges = output.map.original_cursor();
     let mut positions = document.lines.positions(&document.text);
@@ -2849,16 +3092,20 @@ fn refresh_path(state: &mut State, uri: &str, messages: &mut Vec<Value>) {
         refresh_shadow(state, &uri, messages);
     }
     let Some(path) = uri_to_path(uri) else { return };
-    let path = Path::new(&path);
-    if path.is_dir() {
+    let path = PathBuf::from(path);
+    let files = if path.is_dir() {
         let (mut found, mut budget) = (Vec::new(), MAX_SCANNED_FILES);
-        collect_sources(path, &mut Vec::new(), &mut budget, &mut found);
-        for file in found {
-            refresh_shadow(state, &path_to_uri(&file), messages);
-        }
+        collect_sources(&path, &mut Vec::new(), &mut budget, &mut found);
+        found
     } else {
-        refresh_shadow(state, uri, messages);
+        vec![path]
+    };
+    for file in &files {
+        refresh_shadow(state, &path_to_uri(file), messages);
     }
+    // What they import now may be outside the workspace, through a file
+    // without a scope of its own as well.
+    shadow_imports(state, files, messages);
 }
 
 /// Re-reads shadows whose file changed on disk. Editors that watch files say
@@ -3176,6 +3423,73 @@ fn string_operand(text: &str, operand: &std::ops::Range<u32>) -> Option<std::ops
     (closed && plain).then(|| start as u32..(start + literal.len()) as u32)
 }
 
+/// The string literal an operand of a rewritten operator is, quotes
+/// included, that `offset` is in or next to.
+fn string_operand_at(document: &Document, offset: u32) -> Option<std::ops::Range<u32>> {
+    let output = document.transformed.as_ref()?;
+    output.rewrites.iter().find_map(|rewrite| {
+        [&rewrite.site.left, &rewrite.site.right]
+            .into_iter()
+            .filter_map(|operand| string_operand(&document.text, operand))
+            .find(|literal| literal.start <= offset && offset <= literal.end)
+    })
+}
+
+/// Where to ask the server for what refers to the string operand at
+/// `position`: at a string of the same text that nothing gives a type
+/// either, an unannotated variable's value, outside the rewrites. The
+/// stock server finds every string of that text for one, the server too;
+/// for the operand, which is an argument of a helper call, the server only
+/// finds the strings its parameter gives the same type.
+fn untyped_twin(document: &Document, position: Position) -> Option<Position> {
+    use oxc_ast::ast::{BindingPattern, Expression, VariableDeclarator};
+    use oxc_ast_visit::{walk, Visit};
+
+    struct Twins<'t> {
+        value: &'t str,
+        found: Vec<u32>,
+    }
+    impl<'a> Visit<'a> for Twins<'_> {
+        fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
+            let annotated = match &declarator.id {
+                BindingPattern::BindingIdentifier(_) => declarator.type_annotation.is_some(),
+                _ => true,
+            };
+            if let Some(Expression::StringLiteral(literal)) = declarator
+                .init
+                .as_ref()
+                .map(Expression::without_parentheses)
+            {
+                if !annotated && literal.value.as_str() == Some(self.value) {
+                    self.found.push(literal.span.start);
+                }
+            }
+            walk::walk_variable_declarator(self, declarator);
+        }
+    }
+
+    let output = document.transformed.as_ref()?;
+    let operand = string_operand_at(document, document.offset(position))?;
+    let quoted = &document.text[operand.start as usize..operand.end as usize];
+    let value = &quoted[1..quoted.len() - 1];
+    let source_type = oxc_span::SourceType::from_path(document.file_name()).ok()?;
+    let allocator = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&allocator, &document.text, source_type).parse();
+    let mut twins = Twins {
+        value,
+        found: Vec::new(),
+    };
+    twins.visit_program(&parsed.program);
+    let rewritten = |offset: u32| {
+        output.rewrites.iter().any(|rewrite| {
+            let expression = &rewrite.site.expression;
+            expression.start <= offset && offset < expression.end
+        })
+    };
+    let twin = twins.found.into_iter().find(|start| !rewritten(*start))?;
+    Some(document.position(twin + 1))
+}
+
 /// What the stock server answers about a string literal the user wrote as
 /// an operand, which nothing gives a type: it cannot be renamed, and inside
 /// it nothing is completed. Rewritten, it is an argument of a helper call,
@@ -3186,14 +3500,8 @@ fn about_a_string_operand(
     position: Position,
     id: &Value,
 ) -> Option<Value> {
-    let output = document.transformed.as_ref()?;
     let offset = document.offset(position);
-    let literal = output.rewrites.iter().find_map(|rewrite| {
-        [&rewrite.site.left, &rewrite.site.right]
-            .into_iter()
-            .filter_map(|operand| string_operand(&document.text, operand))
-            .find(|literal| literal.start <= offset && offset <= literal.end)
-    })?;
+    let literal = string_operand_at(document, offset)?;
     let nothing = json!({ "jsonrpc": "2.0", "id": id, "result": null });
     match method {
         "textDocument/prepareRename" => Some(error_with(
@@ -3361,7 +3669,7 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
                 probes,
             );
             spell(state, &mut message);
-            if document.transformed.is_some() {
+            if document.is_rewritten() {
                 if let Some(text_document) = message.pointer_mut("/params/textDocument") {
                     set_member(text_document, "text", json!(document.server_text()));
                 }
@@ -3380,7 +3688,7 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
                 routed.server.push(message);
                 return routed;
             };
-            let was_rewritten = document.transformed.is_some();
+            let was_rewritten = document.is_rewritten();
             let imported: Vec<String> = import_specifiers(&document.text)
                 .into_iter()
                 .map(str::to_string)
@@ -3404,7 +3712,7 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
             {
                 document.version = version;
             }
-            if was_rewritten || document.transformed.is_some() || applied < changes.len() {
+            if was_rewritten || document.is_rewritten() || applied < changes.len() {
                 // Incremental edits are relative to text the server never saw.
                 let text = json!([{ "text": document.server_text() }]);
                 if let Some(params) = message.get_mut("params") {
@@ -3444,7 +3752,7 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
         "textDocument/didSave" => {
             spell(state, &mut message);
             if let Some(document) = key.as_ref().and_then(|key| state.document(key)) {
-                if document.transformed.is_some() && message.pointer("/params/text").is_some() {
+                if document.is_rewritten() && message.pointer("/params/text").is_some() {
                     let text = json!(document.server_text());
                     if let Some(params) = message.get_mut("params") {
                         set_member(params, "text", text);
@@ -3514,6 +3822,17 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
         if let Some(reply) = about_a_string_operand(document, &method, position, id) {
             routed.client.push(reply);
             return routed;
+        }
+    }
+    let references = matches!(
+        method.as_str(),
+        "textDocument/references" | "textDocument/documentHighlight"
+    );
+    if let (Some(document), Some(position), true) = (rewritten, position, references) {
+        if let Some(twin) = untyped_twin(document, position) {
+            if let Some(params) = message.get_mut("params") {
+                set_member(params, "position", position_json(twin));
+            }
         }
     }
 
@@ -3824,8 +4143,19 @@ fn map_result(
             return None;
         }
         "textDocument/semanticTokens/full" | "textDocument/semanticTokens/range" => {
-            if let Some(document) = document {
-                remap_semantic_tokens(result, document);
+            match document {
+                Some(document) if document.transformed.is_some() => {
+                    remap_semantic_tokens(result, document, view.token_data.as_deref());
+                }
+                // Read apart, they go back as they were.
+                _ => {
+                    if let (Some(data), Some(result)) = (&view.token_data, result.as_object_mut()) {
+                        result.insert(
+                            "data".to_string(),
+                            data.iter().copied().map(Value::from).collect(),
+                        );
+                    }
+                }
             }
             return None;
         }
@@ -4082,7 +4412,16 @@ fn null_result(id: &Value) -> Value {
 }
 
 /// Handles one message from the server.
-fn from_server(state: &mut State, mut message: Value) -> Routed {
+fn from_server(state: &mut State, message: Value) -> Routed {
+    let mut routed = route_server_message(state, message);
+    if ALTERED.load(Ordering::Relaxed) > 0 {
+        routed.client.iter_mut().for_each(restore_spellings);
+    }
+    routed
+}
+
+/// Where a message of the server's goes, and as what: see [`from_server`].
+fn route_server_message(state: &mut State, mut message: Value) -> Routed {
     let mut routed = Routed::default();
     if let Some(method) = message
         .get("method")
@@ -4302,7 +4641,9 @@ fn from_server(state: &mut State, mut message: Value) -> Routed {
 
     // Mapped with the documents the request was about, which is what the
     // server answered about.
+    let token_data = state.token_data.take();
     let mut view = state.view_of(&pending.documents);
+    view.token_data = token_data;
     if pending.method == "textDocument/rename" {
         view.new_name = pending
             .params
@@ -4475,15 +4816,33 @@ fn spawn_handler(name: &str, body: impl FnOnce() + Send + 'static) -> thread::Jo
 fn forward_server(session: &Session, output: Box<dyn Read + Send>) {
     let mut reader = BufReader::new(output);
     loop {
-        let routed = match rpc::read_frame(&mut reader) {
+        // Read and parsed before the state is locked, which the editor's
+        // messages wait for.
+        let read = rpc::read_body(&mut reader).map(|body| {
+            body.map(|body| match token_answer(&body) {
+                Some(tokens) => Parsed::Tokens(tokens, body),
+                None => Parsed::Message(rpc::parse_body(&body)),
+            })
+        });
+        let mut state = lock(&session.state);
+        let read = read.and_then(|parsed| match parsed {
+            Some(Parsed::Tokens(tokens, body)) => {
+                server_message(&mut state, tokens, &body).map(Some)
+            }
+            Some(Parsed::Message(message)) => message.map(Some),
+            None => Ok(None),
+        });
+        let routed = match read {
             Ok(Some(message)) => {
                 let answer_id = message
                     .get("method")
                     .is_none()
                     .then(|| message.get("id").cloned())
                     .flatten();
-                let mut state = lock(&session.state);
-                match contained(|| from_server(&mut state, message)) {
+                let routed = contained(|| from_server(&mut state, message));
+                // Numbers read apart are for the message they came with only.
+                state.token_data = None;
+                match routed {
                     Some(routed) => {
                         session.to_server(routed.server);
                         routed.client
@@ -4497,7 +4856,6 @@ fn forward_server(session: &Session, output: Box<dyn Read + Send>) {
             Ok(None) | Err(rpc::ReadError::Io(_)) => return,
             Err(rpc::ReadError::Malformed { reason, id }) => {
                 eprintln!("tsover: skipped a message from the server: {reason}");
-                let mut state = lock(&session.state);
                 id.and_then(|id| unreadable_answer(&mut state, &id, &reason))
                     .into_iter()
                     .collect()
@@ -4505,6 +4863,69 @@ fn forward_server(session: &Session, output: Box<dyn Read + Send>) {
         };
         session.to_client(&routed);
     }
+}
+
+/// The message of the server's whose body is `body`, which has the shape
+/// of semantic tokens, `tokens` ([`token_answer`]): with its numbers read
+/// apart if it answers a request for them.
+fn server_message(state: &mut State, tokens: Tokens, body: &[u8]) -> Result<Value, rpc::ReadError> {
+    let (id, result_id, data) = tokens;
+    let awaited = state
+        .pending
+        .get(&id.to_string())
+        .is_some_and(|pending| pending.method.starts_with("textDocument/semanticTokens/"));
+    if !awaited {
+        return rpc::parse_body(body);
+    }
+    state.token_data = Some(data);
+    let mut result = json!({ "data": [] });
+    if let Some(result_id) = result_id {
+        result["resultId"] = result_id;
+    }
+    Ok(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+/// An answer's id, result id and the numbers of its semantic tokens.
+type Tokens = (Value, Option<Value>, Vec<u32>);
+
+/// A message of the server's as read before routing it.
+enum Parsed {
+    Message(Result<Value, rpc::ReadError>),
+    /// What looks like a semantic tokens answer, and its body.
+    Tokens(Tokens, Vec<u8>),
+}
+
+/// The id, result id and numbers of a large answer that has the shape of
+/// semantic tokens, read without a value for each number: as a JSON value,
+/// each takes the room of many, and a large file's tokens many megabytes,
+/// which the allocator keeps once freed.
+fn token_answer(body: &[u8]) -> Option<Tokens> {
+    use serde_json::value::RawValue;
+    use std::collections::BTreeMap;
+
+    const LARGE: usize = 64 * 1024;
+    if body.len() < LARGE {
+        return None;
+    }
+    let only = |members: &BTreeMap<&str, &RawValue>, names: &[&str]| {
+        members.keys().all(|name| names.contains(name))
+    };
+    let envelope: BTreeMap<&str, &RawValue> = serde_json::from_slice(body).ok()?;
+    if !only(&envelope, &["jsonrpc", "id", "result"]) {
+        return None;
+    }
+    let result: BTreeMap<&str, &RawValue> =
+        serde_json::from_str(envelope.get("result")?.get()).ok()?;
+    if !only(&result, &["data", "resultId"]) {
+        return None;
+    }
+    let data: Vec<u32> = serde_json::from_str(result.get("data")?.get()).ok()?;
+    let id = serde_json::from_str(envelope.get("id")?.get()).ok()?;
+    let result_id = match result.get("resultId") {
+        Some(raw) => Some(serde_json::from_str(raw.get()).ok()?),
+        None => None,
+    };
+    Some((id, result_id, data))
 }
 
 /// Reads the editor's messages until it closes its output.
@@ -4601,6 +5022,38 @@ fn scan(session: &Arc<Session>, roots: Vec<PathBuf>, stale: bool, watch: bool) {
     lock(&session.state).scan_waiting = false;
 }
 
+/// Tells the server of files changed on disk that it reads from there, as
+/// an editor that watches files would. The server's own watching may not
+/// keep up, and a file it reads stale can import one the proxy has just
+/// shadowed. The files the proxy holds the server learns of from it.
+fn changed_on_disk(
+    state: &State,
+    before: &HashMap<PathBuf, Stamp>,
+    now: &HashMap<PathBuf, Stamp>,
+    changed: &[&PathBuf],
+) -> Option<Value> {
+    let changes: Vec<Value> = changed
+        .iter()
+        .map(|path| (path, path_to_uri(path)))
+        .filter(|(_, uri)| state.document(&document_key(uri)).is_none())
+        .map(|(path, uri)| {
+            // Created, changed or deleted, by LSP's numbers.
+            let kind = match (before.contains_key(*path), now.contains_key(*path)) {
+                (false, _) => 1,
+                (true, true) => 2,
+                (true, false) => 3,
+            };
+            json!({ "uri": uri, "type": kind })
+        })
+        .collect();
+    (!changes.is_empty()).then(|| {
+        notification(
+            "workspace/didChangeWatchedFiles",
+            json!({ "changes": changes }),
+        )
+    })
+}
+
 /// Looks for changes on disk nobody reported: a file that gains or loses an
 /// operator scope, or a shadow that changed. Editors that watch files report
 /// them, but not all do, and not for every file.
@@ -4633,9 +5086,15 @@ fn watch_workspace(session: &Session, mut known: HashMap<PathBuf, Stamp>) {
         }
         let mut state = lock(&session.state);
         let mut messages = Vec::new();
-        for path in changed {
+        messages.extend(changed_on_disk(&state, &known, &now, &changed));
+        for path in &changed {
             refresh_shadow(&mut state, &path_to_uri(path), &mut messages);
         }
+        shadow_imports(
+            &mut state,
+            changed.into_iter().cloned().collect(),
+            &mut messages,
+        );
         refresh_stale_shadows(&mut state, &mut messages);
         let mut refresh = Vec::new();
         if !messages.is_empty() {
@@ -5036,7 +5495,7 @@ mod tests {
             0, b_view.character - a_view.character, 1, 2, 0,    // b, read again
             1, 0, 1, 0, 0,                                      // c on the next line
         ] });
-        remap_semantic_tokens(&mut result, document);
+        remap_semantic_tokens(&mut result, document, None);
         assert_eq!(
             result["data"],
             json!([1, 6, 1, 0, 0, 0, 4, 1, 2, 0, 0, 4, 1, 2, 0, 1, 0, 1, 0, 0])
@@ -5182,7 +5641,7 @@ mod tests {
         }
         let mut result = json!({ "data": data });
         let started = Instant::now();
-        remap_semantic_tokens(&mut result, document);
+        remap_semantic_tokens(&mut result, document, None);
         let elapsed = started.elapsed();
         assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
         let mapped = result["data"].as_array().unwrap();
@@ -5202,6 +5661,41 @@ mod tests {
                 json!(0)
             ]
         );
+    }
+
+    #[test]
+    fn semantic_tokens_are_read_without_a_value_for_each_number() {
+        let uri = "file:///p/a.ts";
+        let source = format!(
+            "'use tsover';\nlet a = 1, b = 2;\n{}",
+            "a + b;\n".repeat(8_000)
+        );
+        let mut state = state_with(uri, &source);
+        let request = json!({ "jsonrpc": "2.0", "id": 1, "method": "textDocument/semanticTokens/full", "params": { "textDocument": { "uri": uri } } });
+        let server_id = from_client(&mut state, request).server[0]["id"].clone();
+        // A token at the start of every line, and one four columns on.
+        let mut data = vec![2, 0, 1, 8, 0, 0, 4, 1, 8, 0];
+        for _ in 1..8_000 {
+            data.extend([1, 0, 1, 8, 0, 0, 4, 1, 8, 0]);
+        }
+        let result = json!({ "resultId": "7", "data": data });
+        let body = json!({ "jsonrpc": "2.0", "id": server_id, "result": result }).to_string();
+        let mut expected = result.clone();
+        let document = state.documents[&document_key(uri)].clone();
+        remap_semantic_tokens(&mut expected, &document, None);
+
+        let tokens = token_answer(body.as_bytes()).unwrap();
+        let message = server_message(&mut state, tokens, body.as_bytes()).unwrap();
+        assert_eq!(message["result"]["data"], json!([]));
+        let answer = &from_server(&mut state, message).client[0];
+        assert_eq!(answer["id"], json!(1));
+        assert_eq!(answer["result"], expected);
+        assert!(state.token_data.is_none());
+
+        // Not awaited as tokens, the same body is read whole.
+        let tokens = token_answer(body.as_bytes()).unwrap();
+        let whole = server_message(&mut state, tokens, body.as_bytes()).unwrap();
+        assert_eq!(whole["result"], result);
     }
 
     #[test]
@@ -5718,6 +6212,57 @@ mod tests {
             assert!(rewritten(&state));
             edit(&mut state, 3, start, end, text);
             assert!(!rewritten(&state), "{text}");
+        }
+    }
+
+    #[test]
+    fn text_typed_where_a_rewrite_starts_or_ends_goes_where_it_says() {
+        let source = "'use tsover';\nlet o = { x: 1 };\nlet c = o.x * 2";
+        let uri = "file:///p/boundary.ts";
+        let (start, end) = (at(2, 8), at(2, 15));
+        // `None` where it cannot be told, and the file is given as written.
+        for (at, typed, expected) in [
+            (end, "\nconst y =", Some("\nconst y =")),
+            (end, ";\nlet z: string = 1 +", Some(";\nlet z")),
+            (end, "[", Some("2[")),
+            (end, " *", None),
+            (end, "\n.x +", None),
+            (start, "(", Some("(__tsover_mul(")),
+            (start, "} -", None),
+        ] {
+            let mut state = state_with(uri, source);
+            from_client(
+                &mut state,
+                change(
+                    uri,
+                    2,
+                    json!([{ "range": range_json(at, at), "text": typed }]),
+                ),
+            );
+            let document = state.document(&document_key(uri)).unwrap();
+            match (expected, &document.transformed) {
+                (Some(found), Some(output)) => {
+                    assert!(output.text.contains(found), "{typed:?}: {}", output.text);
+                    assert!(
+                        output.map.describes(&document.text, &output.text),
+                        "{typed:?}"
+                    );
+                    // The call is whole, with no user text inside but the operand's.
+                    let call = output.text.find("__tsover_mul(").unwrap();
+                    let rest = &output.text[call..];
+                    assert!(
+                        !rest.contains("const y")
+                            || rest.find(")").unwrap() < rest.find("const y").unwrap(),
+                        "{typed:?}: {}",
+                        output.text
+                    );
+                }
+                (None, None) => assert_eq!(document.server_text(), document.text),
+                (expected, output) => panic!(
+                    "{typed:?}: {expected:?} {:?}",
+                    output.as_ref().map(|output| &output.text)
+                ),
+            }
         }
     }
 

@@ -6,7 +6,7 @@
 mod common;
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -1832,6 +1832,41 @@ fn names_inside_nested_operators_are_renamed() {
 }
 
 #[test]
+fn a_statement_typed_after_an_assignment_stays_out_of_its_rewrite() {
+    // At the end of the file, the unfinished line right after the rewrite.
+    for target in ["o.x", "b"] {
+        let text = format!("'use tsover';\nlet o = {{ x: 1 }}, b = 2;\n{target} += 1");
+        let end = text.lines().last().unwrap().len() as u32;
+        let mut pair = Pair::open(&fixture("editor"), "unsaved-boundary.ts", &text, json!({}));
+        let typed = json!([{ "range": { "start": { "line": 2, "character": end }, "end": { "line": 2, "character": end } }, "text": "\nconst y =" }]);
+        for editor in [&mut pair.tsover, &mut pair.stock] {
+            editor.change(&pair.path, 2, typed.clone());
+        }
+        let report = pair.same(
+            "textDocument/diagnostic",
+            json!({ "textDocument": text_document(&pair.path) }),
+        );
+        assert!(report.to_string().contains("1109"), "{report}");
+        let mut rename = pair.at(1, 4);
+        rename["newName"] = json!("renamed");
+        pair.same("textDocument/rename", rename);
+    }
+}
+
+#[test]
+fn strings_of_an_operands_text_are_found_like_the_stock_server() {
+    let text = "'use tsover';\nlet a = 1;\na + \"foo\";\nlet x = \"foo\";\na + 'foo';\n";
+    let mut pair = Pair::open(&fixture("editor"), "unsaved-strings.ts", text, json!({}));
+    for (line, character) in [(2, 5), (4, 5)] {
+        let mut references = pair.at(line, character);
+        references["context"] = json!({ "includeDeclaration": true });
+        let found = pair.same("textDocument/references", references);
+        assert_eq!(found.as_array().map(Vec::len), Some(3), "{found}");
+        pair.same("textDocument/documentHighlight", pair.at(line, character));
+    }
+}
+
+#[test]
 fn a_target_in_parentheses_is_reported_whole() {
     for target in ["(arr[i++] as number)", "(o.x)", "((o).x)", "( o.x )", "o.x"] {
         let text =
@@ -2011,6 +2046,149 @@ fn names_only_tsover_declares_are_reported_like_the_stock_compiler() {
         })
         .collect();
     assert_eq!(found, expected, "{report}");
+}
+
+/// A pair with `text` open as `name`, written to a project of its own with
+/// `options`, so that they apply to it.
+fn project_pair(project: &str, name: &str, text: &str, options: Value) -> Pair {
+    let workspace = common::scratch(project);
+    let mut config = json!({
+        "extends": "../../../tests/fixtures/tsconfig.base.json",
+        "compilerOptions": { "allowJs": true },
+        "include": ["*.ts", "*.js"],
+    });
+    if let (Value::Object(all), Value::Object(more)) = (&mut config["compilerOptions"], options) {
+        all.extend(more);
+    }
+    std::fs::write(workspace.join("tsconfig.json"), config.to_string()).unwrap();
+    std::fs::write(workspace.join(name), text).unwrap();
+    Pair::open(&workspace, name, text, json!({}))
+}
+
+#[test]
+fn directives_by_rewrites_apply_only_where_the_file_is_checked() {
+    let expect = "'use tsover';\nlet a = 1;\n// @ts-expect-error\na +\n  missing;\n";
+    for (name, text, options) in [
+        ("nocheck.ts", format!("// @ts-nocheck\n{expect}"), json!({})),
+        ("plain.js", expect.to_string(), json!({})),
+        (
+            "unchecked.ts",
+            expect.to_string(),
+            json!({ "noCheck": true }),
+        ),
+        ("checked.js", expect.to_string(), json!({ "checkJs": true })),
+        ("pragma.js", format!("// @ts-check\n{expect}"), json!({})),
+        ("used.ts", expect.to_string(), json!({})),
+        ("unused.ts", expect.replace("missing", "a"), json!({})),
+    ] {
+        let mut pair = project_pair("directives-checked", name, &text, options);
+        pair.same(
+            "textDocument/diagnostic",
+            json!({ "textDocument": text_document(&pair.path) }),
+        );
+    }
+}
+
+#[test]
+fn directives_stacked_by_a_rewrite_apply_like_the_stock_servers() {
+    let (expect, ignore) = ("// @ts-expect-error\n", "// @ts-ignore\n");
+    for stack in [
+        format!("{expect}{ignore}"),
+        format!("{ignore}{expect}"),
+        format!("{expect}{expect}"),
+        format!("{expect}\n// why\n{ignore}"),
+    ] {
+        for operation in ["a + missing;", "a +\n  missing;", "a +=\n  missing;"] {
+            let text = format!("'use tsover';\nlet a = 1;\n{stack}{operation}\n");
+            let mut pair = project_pair("directives-stacked", "stacked.ts", &text, json!({}));
+            pair.same(
+                "textDocument/diagnostic",
+                json!({ "textDocument": text_document(&pair.path) }),
+            );
+        }
+    }
+}
+
+#[test]
+fn directives_reach_the_editor_as_written() {
+    for directive in [
+        "/** @ts-expect-error */",
+        "/**\n * Doubles.\n * @ts-ignore */",
+    ] {
+        let text = format!(
+            "'use tsover';\nlet a = 1;\n{directive}\nexport function f(n: number) {{ return a +\n  missing; }}\nf(1);\n"
+        );
+        let mut pair = project_pair("directives-written", "written.ts", &text, json!({}));
+        pair.same(
+            "textDocument/diagnostic",
+            json!({ "textDocument": text_document(&pair.path) }),
+        );
+        let call = text.lines().count() as u32 - 1;
+        let hover = pair.same("textDocument/hover", pair.at(call, 0));
+        assert!(hover.to_string().contains("@ts-"), "{hover}");
+        pair.same("textDocument/signatureHelp", pair.at(call, 2));
+    }
+}
+
+#[test]
+fn names_only_tsover_declares_are_reported_by_the_projects_options() {
+    // What the stock compiler reports, without tsover's globals in its lib.
+    let text = "\
+        export const a = window.__tsover_add;\n\
+        export const b = self['__tsover_sub'];\n\
+        export const c = globalThis.__tsover_mul;\n\
+        export const d = globalThis['__tsover'];\n\
+        export class T implements __tsover.Skip {}\n\
+        export const e = __tsover_div;\n";
+    let window = "Property '__tsover_add' does not exist on type 'Window & typeof globalThis'.";
+    let namespace = "Cannot find namespace '__tsover'.";
+    let name = "Cannot find name '__tsover_div'.";
+    let cases = [
+        (
+            json!({ "lib": ["ES2022", "DOM"] }),
+            vec![
+                (0, 24, 2339, window),
+                (1, 22, 7015, "Element implicitly has an 'any' type because index expression is not of type 'number'."),
+                (2, 28, 7017, "Element implicitly has an 'any' type because type 'typeof globalThis' has no index signature."),
+                (3, 17, 7053, "Element implicitly has an 'any' type because expression of type '\"__tsover\"' can't be used to index type 'typeof globalThis'.\n  Property '__tsover' does not exist on type 'typeof globalThis'."),
+                (4, 26, 2503, namespace),
+                (5, 17, 2304, name),
+            ],
+        ),
+        (
+            json!({ "lib": ["ES2022", "DOM"], "noImplicitAny": false }),
+            vec![(0, 24, 2339, window), (4, 26, 2503, namespace), (5, 17, 2304, name)],
+        ),
+    ];
+    for (options, expected) in cases {
+        let mut pair = project_pair("names-options", "names.ts", text, options.clone());
+        let report = pair.tsover.request(
+            "textDocument/diagnostic",
+            json!({ "textDocument": text_document(&pair.path) }),
+        );
+        let found: Vec<_> = report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                let start = &item["range"]["start"];
+                (
+                    start["line"].as_u64().unwrap(),
+                    start["character"].as_u64().unwrap(),
+                    item["code"].as_i64().unwrap(),
+                    item["message"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(found, expected, "{options}: {report}");
+        // Nothing of tsover's own is found for them.
+        let hover = pair.tsover.request("textDocument/hover", pair.at(5, 20));
+        assert!(!hover.to_string().contains("zqjxkw"), "{hover}");
+        let definition = pair
+            .tsover
+            .request("textDocument/definition", pair.at(5, 20));
+        assert_eq!(definition, json!([]), "{definition}");
+    }
 }
 
 #[test]
@@ -2772,6 +2950,56 @@ fn files_outside_the_workspace_imported_late_or_indirectly_are_shadowed() {
         let diagnostics = editor.diagnostics(&user);
         let codes: Vec<&Value> = diagnostics.iter().map(|item| &item["code"]).collect();
         assert_eq!(codes, [&json!(2322)], "{case}: {diagnostics:?}");
+    }
+}
+
+#[test]
+fn a_barrel_changed_on_disk_shadows_what_it_now_imports() {
+    let (first, other) = (
+        common::scratch("barrel-first"),
+        common::scratch("barrel-other"),
+    );
+    std::fs::write(
+        first.join("tsconfig.json"),
+        r#"{ "extends": "../../../tests/fixtures/tsconfig.base.json", "include": ["*.ts"] }"#,
+    )
+    .unwrap();
+    std::fs::write(other.join("lib.ts"), LIBRARY).unwrap();
+    let (barrel, user) = (first.join("index.ts"), first.join("use.ts"));
+    std::fs::write(&user, USE.replace("'./lib'", "'./index'")).unwrap();
+    // Told of the change, or left to notice it.
+    for notified in [true, false] {
+        std::fs::write(
+            &barrel,
+            "export function double(v: unknown) { return 1; }\n",
+        )
+        .unwrap();
+        let mut editor = Editor::start(&first);
+        editor.open(&user);
+        assert!(editor
+            .hover(&user, 3, 27)
+            .contains("double(v: unknown): number"));
+        std::fs::write(&barrel, "export { double } from '../barrel-other/lib';\n").unwrap();
+        if notified {
+            editor.notify(
+                "workspace/didChangeWatchedFiles",
+                json!({ "changes": [{ "uri": uri(&barrel), "type": 2 }] }),
+            );
+            assert_eq!(double_returns(&mut editor, &user), "Vec2f");
+        } else {
+            // Only the proxy's watcher can notice, whenever it next looks.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !editor
+                .hover(&user, 3, 27)
+                .contains("double(v: Vec2f): Vec2f")
+            {
+                assert!(Instant::now() < deadline, "lib.ts never got a shadow");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        let diagnostics = editor.diagnostics(&user);
+        let codes: Vec<&Value> = diagnostics.iter().map(|item| &item["code"]).collect();
+        assert_eq!(codes, [&json!(2322)], "{notified}: {diagnostics:?}");
     }
 }
 
