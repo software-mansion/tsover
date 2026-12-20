@@ -53,7 +53,7 @@ pub fn tsc(project: &str, extra: &[&str]) -> Output {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
     Output {
-        code: output.status.code().unwrap_or(-1),
+        code: exit_code(output.status),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
     }
 }
@@ -501,10 +501,22 @@ pub fn run(program: &Path, args: &[&str], directory: &Path) -> Run {
         .output()
         .unwrap_or_else(|error| panic!("cannot run {}: {error}", program.display()));
     Run {
-        code: output.status.code().unwrap_or(-1),
+        code: exit_code(output.status),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
+}
+
+/// A process's exit code, or for one a signal ended, which has none, the
+/// signal's number negated, so that a failed comparison says which it was.
+pub fn exit_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+    #[cfg(not(unix))]
+    let signal = None::<i32>;
+    status
+        .code()
+        .unwrap_or_else(|| signal.map_or(-1, |signal| -signal))
 }
 
 /// `tsover tsc <args>` in `directory`.
@@ -709,7 +721,7 @@ pub fn run_closing_stdin(program: &Path, args: &[&str], directory: &Path) -> Run
         .unwrap_or_else(|error| panic!("cannot run {}: {error}", program.display()));
     let output = child.wait_with_output().unwrap();
     Run {
-        code: output.status.code().unwrap_or(-1),
+        code: exit_code(output.status),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
