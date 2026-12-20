@@ -3042,3 +3042,283 @@ fn files_outside_the_workspace_that_it_imports_are_shadowed() {
         assert_eq!(codes, [&json!(2322)], "{removed}: {diagnostics:?}");
     }
 }
+
+/// Types `typed` at `line` and `character` of `text`, a file named `name`
+/// in the editor fixture's project, in both servers, then opens what that
+/// gives afresh in both: `check` sees each pair, the one typed in first.
+fn typed_and_afresh(
+    name: &str,
+    text: &str,
+    (line, character): (u32, u32),
+    typed: &str,
+    mut check: impl FnMut(&mut Pair),
+) {
+    // A stock server asked nothing is slow to exit: each is asked once.
+    let mut checked = |pair: &mut Pair| {
+        check(pair);
+        pair.stock.diagnostics(&pair.path);
+    };
+    let mut live = Pair::open(&fixture("editor"), name, text, json!({}));
+    let at = json!({ "line": line, "character": character });
+    let change = json!([{ "range": { "start": at, "end": at }, "text": typed }]);
+    for editor in [&mut live.tsover, &mut live.stock] {
+        editor.change(&live.path, 2, change.clone());
+    }
+    checked(&mut live);
+    drop(live);
+    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+    let edited = &mut lines[line as usize];
+    let split = edited
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain([edited.len()])
+        .nth(character as usize)
+        .unwrap();
+    edited.insert_str(split, typed);
+    let mut fresh = Pair::open(&fixture("editor"), name, &lines.join("\n"), json!({}));
+    checked(&mut fresh);
+}
+
+/// Both servers' diagnostics for the pair's file, insisting they agree.
+fn same_diagnostics(pair: &mut Pair) -> Value {
+    pair.same(
+        "textDocument/diagnostic",
+        json!({ "textDocument": text_document(&pair.path) }),
+    )
+}
+
+#[test]
+fn errors_at_the_end_of_a_file_with_a_moved_directive_are_reported() {
+    for operand in ["missing", "a"] {
+        let text = format!("'use tsover';\nlet a = 1;\n// @ts-expect-error\n{operand} +\n a;");
+        for typed in [
+            "\nMath.abs(",
+            "\nfunction f() {",
+            "\nlet y = [",
+            "\n/*",
+            "\nlet t = `",
+            "\nlet s = 'x\\",
+        ] {
+            typed_and_afresh("unsaved-end.ts", &text, (4, 3), typed, |pair| {
+                let report = same_diagnostics(pair);
+                assert!(report["items"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty()));
+            });
+        }
+    }
+}
+
+#[test]
+fn what_the_user_spells_like_a_disarmed_directive_reaches_the_editor_as_written() {
+    let text = "'use tsover';\nlet a = 1;\n// @ts-expect-error\nmissing +\n a;";
+    let typed = "\n/** Keep @ts_ignore */\nexport function demo(text: '@ts_ignore') { return text; }\ndemo('@ts_ignore');\nexport const text = '@ts_ignore';";
+    typed_and_afresh("unsaved-spelled.ts", text, (4, 3), typed, |pair| {
+        same_diagnostics(pair);
+        let (list, stock_list) = pair.ask("textDocument/completion", pair.at(7, 6));
+        let find = |list: &Value| {
+            list["items"]
+                .as_array()
+                .and_then(|items| items.iter().find(|item| item["label"] == "@ts_ignore"))
+                .cloned()
+                .unwrap_or_else(|| panic!("{list}"))
+        };
+        let (item, stock_item) = (find(&list), find(&stock_list));
+        assert_eq!(item["textEdit"], stock_item["textEdit"]);
+        let resolved = pair.tsover.request("completionItem/resolve", item);
+        let stock_resolved = pair.stock.request("completionItem/resolve", stock_item);
+        assert_eq!(resolved["detail"], stock_resolved["detail"]);
+        for (line, character) in [(7, 0), (8, 13)] {
+            let hover = pair.same("textDocument/hover", pair.at(line, character));
+            assert!(hover.to_string().contains("@ts_ignore"), "{hover}");
+        }
+        pair.same("textDocument/signatureHelp", pair.at(7, 5));
+    });
+}
+
+#[test]
+fn closing_a_file_the_disk_has_changed_shadows_what_it_now_imports() {
+    let (first, other) = (
+        common::scratch("closing-first"),
+        common::scratch("closing-other"),
+    );
+    std::fs::write(
+        first.join("tsconfig.json"),
+        r#"{ "extends": "../../../tests/fixtures/tsconfig.base.json", "include": ["*.ts"] }"#,
+    )
+    .unwrap();
+    std::fs::write(other.join("lib.ts"), LIBRARY).unwrap();
+    let (barrel, user) = (first.join("index.ts"), first.join("use.ts"));
+    std::fs::write(&user, USE.replace("'./lib'", "'./index'")).unwrap();
+    std::fs::write(
+        &barrel,
+        "export function double(v: unknown) { return 1; }\n",
+    )
+    .unwrap();
+    let mut editor = Editor::start(&first);
+    editor.open(&user);
+    editor.open(&barrel);
+    assert!(editor
+        .hover(&user, 3, 27)
+        .contains("double(v: unknown): number"));
+    // The editor keeps its text until the file is closed.
+    std::fs::write(&barrel, "export { double } from '../closing-other/lib';\n").unwrap();
+    watched(&mut editor, &[(&barrel, CHANGED)]);
+    editor.notify(
+        "textDocument/didClose",
+        json!({ "textDocument": text_document(&barrel) }),
+    );
+    // Live, and afresh.
+    let mut fresh = Editor::start(&first);
+    fresh.open(&user);
+    for editor in [&mut editor, &mut fresh] {
+        assert_eq!(double_returns(editor, &user), "Vec2f");
+        let diagnostics = editor.diagnostics(&user);
+        let codes: Vec<&Value> = diagnostics.iter().map(|item| &item["code"]).collect();
+        assert_eq!(codes, [&json!(2322)], "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn two_directives_on_a_line_apply_like_the_stock_servers() {
+    let (expect, ignore) = ("/* @ts-expect-error */", "/* @ts-ignore */");
+    for (directives, operator, operand) in [
+        (format!("{expect} {ignore}"), "a +", " a;"),
+        (format!("{ignore} {expect}"), "a +", " a;"),
+        (format!("{expect} {ignore}"), "a +=", " \"x\";"),
+        (format!("{ignore} {expect}"), "a +=", " \"x\";"),
+    ] {
+        let text = format!("'use tsover';\nlet a = 1;\n{directives}\n{operator}");
+        let end = operator.len() as u32;
+        typed_and_afresh(
+            "unsaved-two.ts",
+            &text,
+            (3, end),
+            &format!("\n{operand}"),
+            |pair| {
+                same_diagnostics(pair);
+            },
+        );
+    }
+}
+
+#[test]
+fn an_access_typed_right_after_a_rewrite_is_read_as_the_text_says() {
+    for (text, typed) in [
+        ("'use tsover';\nlet o = { x: 1 };\no.x += 1", "["),
+        ("'use tsover';\nlet o = { x: 1 };\no.x += 1", "?."),
+        ("'use tsover';\nlet a = 1, b = 2;\na + b", ",f("),
+    ] {
+        let end = text.lines().last().unwrap().len() as u32;
+        typed_and_afresh("unsaved-access.ts", text, (2, end), typed, |pair| {
+            same_diagnostics(pair);
+        });
+    }
+}
+
+/// Where each diagnostic of a report starts and ends, with its code.
+fn placed_codes(report: &Value) -> Vec<(u64, u64, u64, u64, i64)> {
+    report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            let (start, end) = (&item["range"]["start"], &item["range"]["end"]);
+            (
+                start["line"].as_u64().unwrap(),
+                start["character"].as_u64().unwrap(),
+                end["line"].as_u64().unwrap(),
+                end["character"].as_u64().unwrap(),
+                item["code"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn names_only_tsover_declares_reached_indirectly_are_reported_like_the_stock_compiler() {
+    // What the stock compiler gives, without tsover's globals in its lib.
+    let indirect = "\nexport const q=g.__tsover_add;\nexport type A=typeof globalThis.__tsover_add;\nexport const k=globalThis[`__tsover_add`];";
+    typed_and_afresh(
+        "unsaved-indirect.ts",
+        "'use tsover';\nconst g=globalThis;",
+        (1, 19),
+        indirect,
+        |pair| {
+            let report = pair.tsover.request(
+                "textDocument/diagnostic",
+                json!({ "textDocument": text_document(&pair.path) }),
+            );
+            assert_eq!(
+                placed_codes(&report),
+                [
+                    (2, 17, 2, 29, 7017),
+                    (3, 32, 3, 44, 7017),
+                    (4, 15, 4, 41, 7053)
+                ],
+                "{report}"
+            );
+            let hover = pair.tsover.request("textDocument/hover", pair.at(2, 13));
+            assert!(hover.to_string().contains("const q: any"), "{hover}");
+        },
+    );
+    // Before the file parses again.
+    typed_and_afresh(
+        "unsaved-incomplete.ts",
+        "'use tsover';\nexport const q=__tsover_add;",
+        (1, 28),
+        "\nconst b =",
+        |pair| {
+            let report = pair.tsover.request(
+                "textDocument/diagnostic",
+                json!({ "textDocument": text_document(&pair.path) }),
+            );
+            assert_eq!(
+                placed_codes(&report),
+                [(2, 9, 2, 9, 1109), (1, 15, 1, 27, 2304)],
+                "{report}"
+            );
+        },
+    );
+}
+
+#[test]
+fn a_shorthand_property_named_like_a_helper_is_one_property() {
+    typed_and_afresh(
+        "unsaved-shorthand.ts",
+        "'use tsover';\nconst o = {__tsover_add};",
+        (1, 25),
+        "\no.__tsover_add;",
+        |pair| {
+            let report = pair.tsover.request(
+                "textDocument/diagnostic",
+                json!({ "textDocument": text_document(&pair.path) }),
+            );
+            assert_eq!(placed_codes(&report), [(1, 11, 1, 23, 18004)], "{report}");
+            let hover = pair.tsover.request("textDocument/hover", pair.at(2, 2));
+            assert!(
+                hover.to_string().contains("(property) __tsover_add: any"),
+                "{hover}"
+            );
+            let mut references = pair.at(2, 2);
+            references["context"] = json!({ "includeDeclaration": true });
+            let found = pair.tsover.request("textDocument/references", references);
+            assert_eq!(found.as_array().map(Vec::len), Some(2), "{found}");
+            let mut rename = pair.at(2, 2);
+            rename["newName"] = json!("renamed");
+            let edits = pair.tsover.request("textDocument/rename", rename);
+            let texts: Vec<&str> = edits["changes"]
+                .as_object()
+                .and_then(|changes| changes.values().next())
+                .and_then(Value::as_array)
+                .map(|edits| {
+                    edits
+                        .iter()
+                        .filter_map(|edit| edit["newText"].as_str())
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(texts, ["renamed: __tsover_add", "renamed"], "{edits}");
+        },
+    );
+}

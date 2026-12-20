@@ -65,6 +65,28 @@ impl Directives {
     }
 }
 
+/// Where the `@` of each directive of `text` is that is at one of `at`
+/// or on a line with one: the compiler keeps the last of a line's, and
+/// with that disarmed, takes the one before it for the line's.
+fn with_those_beside(mut at: Vec<u32>, text: &str, file_name: &str) -> Vec<u32> {
+    loop {
+        let Some(left) = shared::Directives::of(&shared::disarmed(text, &at), file_name) else {
+            return at;
+        };
+        let lines: Vec<usize> = at.iter().map(|at| left.line_of(*at)).collect();
+        let beside: Vec<u32> = left
+            .placed()
+            .into_iter()
+            .filter(|directive| lines.contains(&directive.line))
+            .map(|directive| directive.at)
+            .collect();
+        if beside.is_empty() {
+            return at;
+        }
+        at.extend(beside);
+    }
+}
+
 /// The directives of one document that are applied here rather than by the
 /// compiler.
 pub struct Moved {
@@ -159,15 +181,16 @@ impl Moved {
             .collect();
         let mut applied = original.all;
         applied.retain(|range| ranges.contains(range));
+        let disarmed = copied
+            .iter()
+            .zip(&disarmed)
+            .filter(|(_, disarmed)| **disarmed)
+            .map(|(copy, _)| copy.at)
+            .collect();
         Some(Self {
             applied,
             ranges,
-            disarmed: copied
-                .iter()
-                .zip(&disarmed)
-                .filter(|(_, disarmed)| **disarmed)
-                .map(|(copy, _)| copy.at)
-                .collect(),
+            disarmed: with_those_beside(disarmed, &output.text, file_name),
         })
     }
 
@@ -283,7 +306,11 @@ mod tests {
     fn only_directives_by_rewrites_across_lines_are_moved_and_those_stacked_with_them() {
         let text = "'use tsover';\nlet a = 1;\n// @ts-ignore\nlet s: string = a + a;\n// @ts-ignore\n// @ts-expect-error\na +=\n  // @ts-ignore\n  2;\n";
         let (moved, server_text) = moved(text).unwrap();
-        assert_eq!(server_text.matches("@ts_").count(), 3, "{server_text}");
+        assert_eq!(
+            server_text.matches(shared::DISARMED).count(),
+            3,
+            "{server_text}"
+        );
         assert!(server_text.contains("// @ts-ignore\nlet s"));
         let ranges: Vec<_> = moved
             .ranges

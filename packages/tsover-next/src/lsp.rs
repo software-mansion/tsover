@@ -23,7 +23,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -31,6 +31,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
+use crate::diagnostics::directives::{self as shared_directives, Checking};
 use crate::diagnostics::{self, FileContext, Severity};
 use crate::directives::{Directives, Moved};
 use crate::mapping::{
@@ -93,6 +94,24 @@ static GENERATION: AtomicU64 = AtomicU64::new(1);
 /// that covers nothing, which the server reports unused just when it
 /// checks the file and applies directives in it.
 const CHECKED: &str = "\n// @ts-expect-error";
+
+/// What [`Document::heard`] holds once the server has said it checks the
+/// file, or that it does not.
+const CHECKS: u8 = 1;
+const SKIPS: u8 = 2;
+
+/// Whether a directive starts at `offset` of `text`, a file named
+/// `file_name`: not where what comes before leaves a template, a string or
+/// JSX text open, which the sentinel then joins, or a block comment, whose
+/// last line the compiler would still take for one.
+fn is_a_directive_at(text: &str, file_name: &str, offset: usize) -> bool {
+    shared_directives::Directives::of(text, file_name).is_some_and(|directives| {
+        directives
+            .placed()
+            .iter()
+            .any(|placed| placed.range.start as usize == offset)
+    })
+}
 
 /// What the names only tsover declares start with in the server's text
 /// where the user wrote them ([`respelled`]): as long as `__tsover`, and far
@@ -159,10 +178,8 @@ fn restore_spellings(value: &mut Value) {
             if text.contains(RESPELLED) {
                 *text = text.replace(RESPELLED, SCAFFOLDING_PREFIX);
             }
-            if text.contains("@ts_") {
-                *text = text
-                    .replace("@ts_expect-error", "@ts-expect-error")
-                    .replace("@ts_ignore", "@ts-ignore");
+            if let Some(rearmed) = shared_directives::rearmed(text) {
+                *text = rearmed;
             }
         }
         Value::Array(items) => items.iter_mut().for_each(restore_spellings),
@@ -200,6 +217,15 @@ struct Document {
     server_text: Option<String>,
     /// The line of that sentinel in the server's text.
     sentinel: Option<u32>,
+    /// Whether the end of the text may make the sentinel no comment: a
+    /// template, a string or JSX text left open, which it then joins. A
+    /// report on it still says the server checks the file; none says
+    /// nothing.
+    sentinel_joined: bool,
+    /// Whether the server was last heard to check the file, by the
+    /// sentinel, shared by the states of the document: for when it cannot
+    /// say ([`Document::is_checked`]).
+    heard: Arc<AtomicU8>,
     /// Counts the server text among those whose spellings are restored
     /// on the way to the editor ([`restore_spellings`]).
     altered: Option<Altered>,
@@ -277,6 +303,8 @@ impl Document {
             directives: None,
             server_text: None,
             sentinel: None,
+            sentinel_joined: false,
+            heard: Arc::default(),
             altered: None,
             client_open: true,
             disk_modified: None,
@@ -443,17 +471,42 @@ impl Document {
             }
         }
         self.sentinel = None;
+        self.sentinel_joined = false;
+        // A line break after a backslash would carry on what it ends, as
+        // a string, and change what is wrong with it.
         if self
             .directives
             .as_ref()
             .is_some_and(|moved| moved.expects_errors())
+            && !written.ends_with('\\')
         {
             let server_text = server_text.get_or_insert_with(|| written.to_string());
+            let end = server_text.len();
             self.sentinel = Some(LineIndex::new(server_text).line_count());
             server_text.push_str(CHECKED);
+            self.sentinel_joined = !is_a_directive_at(server_text, file_name, end + 1);
         }
         self.altered = server_text.as_ref().map(|_| Altered::new());
         self.server_text = server_text;
+    }
+
+    /// Notes whether the server checks the file, as its report on the
+    /// sentinel says; gives it back.
+    fn hear(&self, checked: bool) -> bool {
+        self.heard
+            .store(if checked { CHECKS } else { SKIPS }, Ordering::Relaxed);
+        checked
+    }
+
+    /// Whether the server checks the file, where the sentinel cannot say:
+    /// as it last said, or else as the file's pragmas say with the options
+    /// a project has unless it sets them.
+    fn is_checked(&self) -> bool {
+        match self.heard.load(Ordering::Relaxed) {
+            CHECKS => true,
+            SKIPS => false,
+            _ => shared_directives::is_checked(&self.text, &self.file_name(), Checking::default()),
+        }
     }
 
     /// Whether the server is given other text than the user's.
@@ -698,12 +751,22 @@ fn after_an_expression(text: &str) -> Placement {
     };
     let optional_chain =
         text.starts_with("?.") && !text[2..].starts_with(|ch: char| ch.is_ascii_digit());
-    if is_name(first) || matches!(first, '.' | '[' | '(' | '`') || optional_chain {
+    if is_name(first) || first == '.' {
         return Placement::Joins;
+    }
+    // What the rewrite puts after the operand, an argument of its own,
+    // would be taken into what is left open.
+    if matches!(first, '[' | '(' | '`') || optional_chain {
+        return match closes_what_it_opens(text) && text != "?." {
+            true => Placement::Joins,
+            false => Placement::Unknown,
+        };
     }
     let rest = text.trim_start_matches([' ', '\t']);
     match rest.chars().next() {
-        None | Some(';' | ',' | ')' | ']' | '}') => Placement::Apart,
+        // After a comma, the operation is a value left unused, which the
+        // call it is rewritten to is not.
+        None | Some(';' | ')' | ']' | '}') => Placement::Apart,
         Some('\n' | '\r' | '\u{2028}' | '\u{2029}') => {
             // A line break ends a statement unless what follows continues it.
             let next = rest.trim_start();
@@ -723,6 +786,39 @@ fn after_an_expression(text: &str) -> Placement {
         }
         Some(_) => Placement::Unknown,
     }
+}
+
+/// Whether `text` closes every bracket and template it opens, strings and
+/// comments aside.
+fn closes_what_it_opens(text: &str) -> bool {
+    let mut open = Vec::new();
+    let mut quote = None;
+    let mut previous = '\0';
+    for ch in text.chars() {
+        match (quote, ch) {
+            (Some(_), '\\') if previous == '\\' => {
+                previous = '\0';
+                continue;
+            }
+            (Some(q), _) if ch == q && previous != '\\' => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"' | '`') => quote = Some(ch),
+            (None, '(' | '[' | '{') => open.push(ch),
+            (None, ')' | ']' | '}') => {
+                let expected = match ch {
+                    ')' => '(',
+                    ']' => '[',
+                    _ => '{',
+                };
+                if open.pop() != Some(expected) {
+                    return false;
+                }
+            }
+            (None, _) => {}
+        }
+        previous = ch;
+    }
+    open.is_empty() && quote.is_none()
 }
 
 /// [`Placement`] of text inserted where an expression starts.
@@ -1788,13 +1884,33 @@ fn rewrite_diagnostics(items: &mut Vec<Value>, key: &str, view: &View) {
     let mut starts = Vec::with_capacity(items.len());
     // Whether the server reported the sentinel: it checks the file.
     let mut checked = false;
-    for mut diagnostic in std::mem::take(items) {
+    let sentinel = document
+        .sentinel
+        .map(|line| Position { line, character: 0 });
+    let reported = std::mem::take(items);
+    let checker_from = match (&document.directives, &document.transformed) {
+        (Some(_), Some(output)) => checker_reports_from(
+            &reported,
+            document.server_position(output.text.len() as u32),
+            sentinel,
+        ),
+        _ => None,
+    };
+    // Where in `result` what the checker reports starts.
+    let mut checker_at = 0;
+    let count = reported.len();
+    for (index, mut diagnostic) in reported.into_iter().enumerate() {
+        if Some(index) == checker_from {
+            checker_at = result.len();
+        }
         let Some((start, end)) = diagnostic.get("range").and_then(as_range) else {
             result.push(diagnostic);
             starts.push(None);
             continue;
         };
-        if document.sentinel.is_some_and(|line| start.line >= line) {
+        // The sentinel's own report alone: what else is reported past the
+        // end of the user's text, as an unclosed call, is about its end.
+        if Some(start) == sentinel && diagnostic_code(&diagnostic) == shared_directives::UNUSED {
             checked = true;
             continue;
         }
@@ -1832,8 +1948,15 @@ fn rewrite_diagnostics(items: &mut Vec<Value>, key: &str, view: &View) {
             result.push(added);
         }
     }
+    if checker_from == Some(count) {
+        checker_at = result.len();
+    }
     if let Some(moved) = &document.directives {
-        apply_directives(&mut result, &starts, moved, checked, document);
+        let checked = match (sentinel, checked, document.sentinel_joined) {
+            (None, ..) | (Some(_), false, true) => document.is_checked(),
+            (Some(_), checked, _) => document.hear(checked),
+        };
+        apply_directives(&mut result, &starts, checker_at, moved, checked, document);
     }
     *items = result;
 }
@@ -1862,18 +1985,27 @@ fn unbind_suggestion(diagnostic: &mut Value) {
 }
 
 /// Inserts a diagnostic the compiler checks where it sorts them: by where
-/// they start, ahead of suggestions and what declaration emit reports.
+/// they start, among those from `checker_at` on, after what the parser
+/// reports, and ahead of suggestions and what declaration emit reports.
 /// `starts` says where each of `items` starts, for those a directive could
 /// hide, and has the new one inserted as well.
-fn insert_checked(items: &mut Vec<Value>, starts: &mut Vec<Option<u32>>, item: Value, start: u32) {
+fn insert_checked(
+    items: &mut Vec<Value>,
+    starts: &mut Vec<Option<u32>>,
+    checker_at: usize,
+    item: Value,
+    start: u32,
+) {
     let at = starts
         .iter()
+        .skip(checker_at)
         .position(|other| other.is_some_and(|other| other > start))
+        .map(|at| checker_at + at)
         .or_else(|| {
             starts
                 .iter()
                 .rposition(Option::is_some)
-                .map(|last| last + 1)
+                .map(|last| (last + 1).max(checker_at))
         })
         .or_else(|| {
             items.iter().position(|item| {
@@ -1883,6 +2015,39 @@ fn insert_checked(items: &mut Vec<Value>, starts: &mut Vec<Option<u32>>, item: V
         .unwrap_or(items.len());
     items.insert(at, item);
     starts.insert(at, Some(start));
+}
+
+/// Where what the checker reports starts among `reported`, the server's
+/// report on a document whose text ends at `end`, which it reports after
+/// what the parser does. With a report on the `sentinel`, the last thing
+/// the checker reports, it is the run sorted by where each starts that
+/// ends there: what the parser reports last can be taken for the
+/// checker's where it starts no later than what the checker reports
+/// first. Without one, it is past what is reported at the end of the text
+/// or beyond, which only the parser reports.
+fn checker_reports_from(
+    reported: &[Value],
+    end: Position,
+    sentinel: Option<Position>,
+) -> Option<usize> {
+    let starts: Vec<Option<Position>> = reported
+        .iter()
+        .map(|item| item.get("range").and_then(as_range).map(|(start, _)| start))
+        .collect();
+    let found =
+        sentinel.and_then(|sentinel| starts.iter().position(|start| *start == Some(sentinel)));
+    let Some(mut from) = found else {
+        return starts
+            .iter()
+            .rposition(|start| start.is_some_and(|start| start >= end))
+            .map(|last| last + 1);
+    };
+    while from > 0
+        && matches!((starts[from - 1], starts[from]), (Some(before), Some(after)) if before <= after)
+    {
+        from -= 1;
+    }
+    Some(from)
 }
 
 /// Whether the compiler would let a directive hide a diagnostic: what it
@@ -1901,15 +2066,17 @@ fn directives_hide(diagnostic: &Value) -> bool {
 
 /// Hides what the directives next to rewrites cover in the user's text, and
 /// reports those `@ts-expect-error` that hide nothing, among what the
-/// compiler checks, where it sorts them.
+/// compiler checks, from `checker_at` of `items` on, where it sorts them.
 fn apply_directives(
     items: &mut Vec<Value>,
     starts: &[Option<u32>],
+    checker_at: usize,
     moved: &Moved,
     checked: bool,
     document: &Document,
 ) {
     let (keep, unused) = moved.apply(starts);
+    let checker_at = keep[..checker_at].iter().filter(|keep| **keep).count();
     let (kept, mut starts): (Vec<Value>, Vec<Option<u32>>) = std::mem::take(items)
         .into_iter()
         .zip(starts.iter().copied())
@@ -1926,7 +2093,7 @@ fn apply_directives(
             "source": "ts",
             "message": "Unused '@ts-expect-error' directive.",
         });
-        insert_checked(items, &mut starts, unused, range.start);
+        insert_checked(items, &mut starts, checker_at, unused, range.start);
     }
 }
 
@@ -3743,9 +3910,15 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
                     .document(&key)
                     .zip(closed)
                     .is_some_and(|(shadow, closed)| shadow.server_text() != closed.server_text());
-                if reverted {
+                // What the text on disk imports, as when it is opened.
+                let mut imported = Vec::new();
+                if let Some(path) = uri_to_path(&uri) {
+                    shadow_imports(state, vec![PathBuf::from(path)], &mut imported);
+                }
+                if reverted || !imported.is_empty() {
                     routed.client.extend(state.refresh_requests());
                 }
+                routed.server.extend(imported);
             }
             return routed;
         }
@@ -6224,7 +6397,13 @@ mod tests {
         for (at, typed, expected) in [
             (end, "\nconst y =", Some("\nconst y =")),
             (end, ";\nlet z: string = 1 +", Some(";\nlet z")),
-            (end, "[", Some("2[")),
+            (end, "[0]", Some("2[0]")),
+            (end, ".", Some("2.")),
+            // Left open, it would take in what the rewrite puts after it.
+            (end, "[", None),
+            (end, "?.", None),
+            (end, "(", None),
+            (end, ", f(", None),
             (end, " *", None),
             (end, "\n.x +", None),
             (start, "(", Some("(__tsover_mul(")),
