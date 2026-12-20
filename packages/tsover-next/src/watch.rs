@@ -54,6 +54,15 @@ const SAFETY_INTERVAL: Duration = Duration::from_secs(1);
 /// began: a file written in that time costs a compilation again.
 const CLOCK_SLACK: Duration = Duration::from_millis(50);
 
+/// How long a config must have held still before a compilation reads it.
+/// An editor that saves a file in place empties it first and writes it
+/// after, and a config read in between has no options at all: a build of
+/// it writes beside its sources.
+const SETTLE: Duration = Duration::from_millis(30);
+
+/// The longest a compilation waits for its configs to hold still.
+const SETTLE_LIMIT: Duration = Duration::from_secs(1);
+
 static STOP: AtomicBool = AtomicBool::new(false);
 
 const STARTING: &str = "Starting compilation in watch mode...";
@@ -282,6 +291,31 @@ fn changed_after(file: &str, since: SystemTime) -> bool {
     })
 }
 
+/// Waits until none of `paths` changed in the last [`SETTLE`], by either
+/// of its times, or [`SETTLE_LIMIT`] passed. A time ahead of the clock is
+/// no sign of a write in progress.
+pub fn settle(paths: &[PathBuf]) {
+    let deadline = Instant::now() + SETTLE_LIMIT;
+    loop {
+        let now = SystemTime::now();
+        let latest = paths
+            .iter()
+            .filter_map(|path| stamp(path))
+            .flat_map(|(modified, status, _)| [Some(modified), status])
+            .flatten()
+            .filter(|time| *time <= now)
+            .max();
+        let Some(wait) = latest.and_then(|time| (time + SETTLE).duration_since(now).ok()) else {
+            return;
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        thread::sleep(wait.min(left));
+    }
+}
+
 fn dir_stamp(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).ok()?.modified().ok()
 }
@@ -303,10 +337,12 @@ fn is_input_like(name: &str) -> bool {
 }
 
 /// The directories under some roots where new inputs could appear, and the
-/// input-like files in them.
-#[derive(Clone, Default, PartialEq, Eq)]
+/// input-like files in them. Each directory is stamped just before it is
+/// read: a file that appears while it is, as a copy renamed into place
+/// does, changes the directory after its stamp, and is looked for again.
+#[derive(Clone, Default)]
 struct Listing {
-    directories: BTreeSet<PathBuf>,
+    directories: BTreeMap<PathBuf, Option<SystemTime>>,
     files: BTreeSet<String>,
 }
 
@@ -324,10 +360,12 @@ impl Listing {
     fn add(&mut self, directory: &Path, skip: &[PathBuf]) {
         if skip.iter().any(|skipped| directory.starts_with(skipped))
             || self.directories.len() > 10_000
-            || !self.directories.insert(directory.to_path_buf())
+            || self.directories.contains_key(directory)
         {
             return;
         }
+        self.directories
+            .insert(directory.to_path_buf(), dir_stamp(directory));
         let Ok(entries) = fs::read_dir(directory) else {
             return;
         };
@@ -489,7 +527,6 @@ struct Watched {
     roots: Vec<PathBuf>,
     skip: Vec<PathBuf>,
     listing: Listing,
-    directories: BTreeMap<PathBuf, Option<SystemTime>>,
     looks: Looks,
 }
 
@@ -509,7 +546,7 @@ impl Watched {
             skip,
             ..Self::default()
         };
-        watched.adopt(watched.rescan());
+        watched.listing = watched.rescan();
         watched
     }
 
@@ -576,15 +613,6 @@ impl Watched {
             listing: self.rescan(),
             stamps: self.stamps(),
         }
-    }
-
-    fn adopt(&mut self, listing: Listing) {
-        self.directories = listing
-            .directories
-            .iter()
-            .map(|path| (path.clone(), dir_stamp(path)))
-            .collect();
-        self.listing = listing;
     }
 
     /// Whether something changed while compiling, which started at
@@ -663,7 +691,7 @@ impl Watched {
         for file in written {
             let listed = Path::new(file)
                 .parent()
-                .is_some_and(|directory| self.listing.directories.contains(directory));
+                .is_some_and(|directory| self.listing.directories.contains_key(directory));
             if listed && is_input_like(file) {
                 self.listing.files.insert(file.clone());
             }
@@ -717,7 +745,7 @@ impl Watched {
         }
         if roots != self.roots {
             self.roots = roots;
-            self.adopt(self.rescan());
+            self.listing = self.rescan();
         }
         added
     }
@@ -732,7 +760,7 @@ impl Watched {
         parents
             .into_iter()
             .map(Path::to_path_buf)
-            .chain(self.listing.directories.iter().cloned())
+            .chain(self.listing.directories.keys().cloned())
             .chain(self.looks.directories.keys().cloned())
             .filter(|directory| directory.is_dir())
             .collect()
@@ -742,6 +770,7 @@ impl Watched {
     /// only gained directories is watched from now on.
     fn listing_changed(&mut self) -> bool {
         if !self
+            .listing
             .directories
             .iter()
             .any(|(path, old)| dir_stamp(path) != *old)
@@ -752,7 +781,7 @@ impl Watched {
         if listing.files != self.listing.files {
             return true;
         }
-        self.adopt(listing);
+        self.listing = listing;
         false
     }
 }
@@ -802,7 +831,11 @@ pub fn compile(upstream: &Upstream, line: &cli::CommandLine) -> i32 {
     let mut before: Option<Before> = None;
     let mut watched: Option<Watched> = None;
     let mut change = Change::Other;
+    // The configs of the last compilation, which the next one reads once
+    // they hold still.
+    let mut configs = Vec::new();
     loop {
+        settle(&configs);
         let started = SystemTime::now() - CLOCK_SLACK;
         let timer = Instant::now();
         let run = match first {
@@ -847,6 +880,7 @@ pub fn compile(upstream: &Upstream, line: &cli::CommandLine) -> i32 {
             .cloned()
             .collect();
         let lookups = session.api.take_lookups().unwrap_or_default();
+        configs = configs_of(&compiled);
         let (files, roots, skip) = inputs_of(&session, &compiled);
         let (mut now, added) = match (watched.take(), &before) {
             (Some(mut watched), Some(before)) if compiled.reused => {
@@ -975,9 +1009,12 @@ fn inputs_of(session: &Session, compiled: &Compiled) -> (Vec<PathBuf>, Vec<PathB
                 .filter_map(|file| Some(Path::new(file).parent()?.to_path_buf())),
         );
     }
-    if let Some(config) = &compiled.config_file {
-        files.push(config.clone());
-        files.extend(extended_configs(config));
+    files.extend(configs_of(compiled));
+    if let Some(config) = compiled
+        .config_file
+        .as_ref()
+        .or(compiled.sought_config.as_ref())
+    {
         if let Some(root) = config.parent() {
             let root = if root.as_os_str().is_empty() {
                 Path::new(".")
@@ -988,6 +1025,17 @@ fn inputs_of(session: &Session, compiled: &Compiled) -> (Vec<PathBuf>, Vec<PathB
         }
     }
     (files, roots, output_directories(&compiled.options))
+}
+
+/// The configs a compilation read, its own and those it extends, or the one
+/// it looked for and did not find, which is watched until it comes back.
+fn configs_of(compiled: &Compiled) -> Vec<PathBuf> {
+    match &compiled.config_file {
+        Some(config) => std::iter::once(config.clone())
+            .chain(extended_configs(config))
+            .collect(),
+        None => compiled.sought_config.iter().cloned().collect(),
+    }
 }
 
 /// Config files named by `extends`, by path or from a package.
@@ -1151,10 +1199,7 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
             files,
             directories: roots,
             outputs,
-        } = match builder.inputs() {
-            Ok(inputs) => inputs,
-            Err(error) => return failed(&error),
-        };
+        } = builder.inputs();
         let written: HashSet<String> = builder.written_files().into_iter().collect();
         let files: Vec<PathBuf> = files
             .into_iter()
@@ -1170,11 +1215,12 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
         let outputs = outputs.into_iter().map(PathBuf::from).collect();
         let mut watched = Watched::new(files, roots, outputs);
         let missed = watched.watch_looks(builder.take_lookups(), &written);
-        // A build that a file it read changed under is not reported, and the
-        // next build starts at once. Its outputs all come from the texts it
-        // first read, but its build info does not describe them: a root
-        // file's note says so ([`crate::build::writers::committed`]), and a
-        // project with another changed file is built again from scratch.
+        // A build that a file it read changed under, a config among them,
+        // is not reported, and the next build starts at once. Its outputs
+        // all come from the texts it first read, but its build info does
+        // not describe them: the note of a root file or config says so
+        // ([`crate::build::writers::committed`]), and a project with a
+        // changed config or other file is built again from scratch.
         let stale = builder.stale_reads();
         if !stale.is_empty() {
             if stopped() {

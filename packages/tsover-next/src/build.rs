@@ -168,6 +168,10 @@ const UNAVAILABLE_CONFIG_OPTIONS: &[(&str, &str)] = &[
 /// also asks for the build's timings.
 const CONFIGURED_STATISTICS: (&str, &str) = ("--diagnostics", "diagnostics");
 
+/// How many times a build parses its configs at most while they change
+/// under the parse ([`Builder::settled_build_order`]).
+const PARSE_TRIES: usize = 3;
+
 /// The build command line, as far as tsover needs to understand it.
 #[derive(Clone, Debug, Default)]
 pub struct Flags {
@@ -967,8 +971,9 @@ struct Host<'a> {
     /// Build info paths of the projects in the build, beside any file named
     /// `*.tsbuildinfo`.
     build_infos: &'a HashSet<String>,
-    /// The configs of the build and the configs they extend.
-    config_files: &'a HashSet<String>,
+    /// The configs of the build and the configs they extend, with the text
+    /// the build's parse read.
+    config_files: &'a ConfigTexts,
     sources: &'a SourceDirs,
     /// Files read with their checked rewrite, for `.d.ts.map` files.
     checked: &'a mut Rewritten,
@@ -1064,8 +1069,9 @@ impl Host<'_> {
                 None => use_os(),
             };
         }
-        if self.config_files.contains(path) {
-            return match served_config(path) {
+        // A config as the build's parse read it, and not as it may be now.
+        if let Some(text) = self.config_files.get(path) {
+            return match text.clone().or_else(|| served_config(path)) {
                 Some(text) => value(text),
                 None => use_os(),
             };
@@ -1211,6 +1217,8 @@ struct Project {
     build_info: Option<String>,
     /// The directories its `include` patterns start from.
     include_directories: Vec<String>,
+    /// The configs its parse read: its own and those it extends.
+    configs: Vec<String>,
 }
 
 impl Project {
@@ -1285,10 +1293,20 @@ fn is_config_read(path: &str) -> bool {
     lower.ends_with(".json") && !lower.ends_with("package.json")
 }
 
-/// Answers the reads of config parsing, noting which configs were read and
-/// hiding their legacy lib entry.
+/// The configs read so far, each with its text as the build's parse read
+/// it, which the rest of the build is given in its place, so that the
+/// whole build follows one text of it. `None` for a config this build has
+/// not read, or could not.
+type ConfigTexts = HashMap<String, Option<String>>;
+
+/// Answers the reads of config parsing: reads each config once per build,
+/// noting what it was like just before, and hides its legacy lib entry.
 struct ConfigReads<'a> {
-    configs: &'a mut HashSet<String>,
+    configs: &'a mut ConfigTexts,
+    /// The configs this parse read, in order.
+    read: &'a mut Vec<String>,
+    /// What each file read was like just before the build first read it.
+    first_reads: &'a mut HashMap<String, String>,
     /// Set once a config with the legacy entry was read.
     legacy_lib: &'a mut bool,
 }
@@ -1297,14 +1315,26 @@ impl Callbacks for ConfigReads<'_> {
     fn call(&mut self, method: &str, params: &Value) -> Value {
         match (method, params.as_str()) {
             ("readFile", Some(path)) if is_config_read(path) => {
-                self.configs.insert(path.to_string());
-                match served_config(path) {
+                self.read.push(path.to_string());
+                if let Some(Some(text)) = self.configs.get(path) {
+                    return value(text.clone());
+                }
+                self.first_reads
+                    .entry(path.to_string())
+                    .or_insert_with(|| handover::seen("readFile", Path::new(path)));
+                let Ok(text) = report::read_source(path) else {
+                    self.configs.insert(path.to_string(), None);
+                    return use_os();
+                };
+                let text = match without_tsover_lib(&text) {
                     Some(text) => {
                         *self.legacy_lib = true;
-                        value(text)
+                        text
                     }
-                    None => use_os(),
-                }
+                    None => text,
+                };
+                self.configs.insert(path.to_string(), Some(text.clone()));
+                value(text)
             }
             _ => use_os(),
         }
@@ -1982,8 +2012,9 @@ pub struct Builder {
     /// The projects of the current build, upstream first.
     order: Vec<Project>,
     build_infos: HashSet<String>,
-    /// The configs read so far, and the configs they extend.
-    config_files: HashSet<String>,
+    /// The configs read so far, and the configs they extend, with the text
+    /// the current build's parse read ([`ConfigTexts`]).
+    config_files: ConfigTexts,
     sources: SourceDirs,
     /// The files the builds so far read, outside the compiler's libs. A
     /// build that finds a project up to date reads nothing of it, yet what
@@ -2073,7 +2104,7 @@ impl Builder {
             force_next: false,
             order: Vec::new(),
             build_infos: HashSet::new(),
-            config_files: HashSet::new(),
+            config_files: ConfigTexts::new(),
             sources: SourceDirs::default(),
             reads: BTreeSet::new(),
             writes: Vec::new(),
@@ -2287,6 +2318,9 @@ impl Builder {
         self.session
             .api
             .note_lookup("fileExists", Path::new(config));
+        self.first_reads
+            .entry(config.to_string())
+            .or_insert_with(|| handover::seen("readFile", Path::new(config)));
         if !Path::new(config).is_file() {
             return Ok(Project {
                 config: config.to_string(),
@@ -2296,16 +2330,23 @@ impl Builder {
                 config_errors: false,
                 build_info: None,
                 include_directories: Vec::new(),
+                configs: vec![config.to_string()],
             });
         }
+        let mut configs = Vec::new();
         let response = self.session.api.request_with(
             "parseConfigFile",
             json!({ "file": config }),
             &mut ConfigReads {
                 configs: &mut self.config_files,
+                read: &mut configs,
+                first_reads: &mut self.first_reads,
                 legacy_lib: &mut self.legacy_lib,
             },
         )?;
+        if !configs.iter().any(|read| read == config) {
+            configs.push(config.to_string());
+        }
         let parsed = Parsed::from_response("parseConfigFile", &response)?;
         let directory = Path::new(config)
             .parent()
@@ -2363,11 +2404,14 @@ impl Builder {
                 .iter()
                 .map(|directory| directory.to_string_lossy().into_owned())
                 .collect(),
+            configs,
         })
     }
 
     /// The build order, upstream first, like the orchestrator computes it,
-    /// and whether references form a cycle.
+    /// and whether references form a cycle. The parse begins the build's
+    /// one read of its files: each config is read anew ([`ConfigReads`]),
+    /// as each file is stamped again just before it is read.
     fn build_order(&mut self) -> Result<(Vec<Project>, bool), String> {
         fn visit(
             builder: &mut Builder,
@@ -2389,6 +2433,10 @@ impl Builder {
             order.push(project);
             Ok(cyclic)
         }
+        self.first_reads.clear();
+        for text in self.config_files.values_mut() {
+            *text = None;
+        }
         let mut seen = HashSet::new();
         let mut visiting = HashSet::new();
         let mut order = Vec::new();
@@ -2397,6 +2445,31 @@ impl Builder {
             cyclic |= visit(self, config, &mut seen, &mut visiting, &mut order)?;
         }
         Ok((order, cyclic))
+    }
+
+    /// The build order ([`Builder::build_order`]) from configs that held
+    /// still before they were read ([`watch::settle`]) and did not change
+    /// while they were: a config saved in place is empty for a moment, and
+    /// a build that read it then would build with no options, into the
+    /// sources' directories. A config that keeps changing is taken as the
+    /// last try read it; the build is judged by it afterwards
+    /// ([`Builder::stale_reads`]).
+    fn settled_build_order(&mut self) -> Result<(Vec<Project>, bool), String> {
+        let mut tries = 0;
+        loop {
+            let configs: Vec<PathBuf> = self
+                .root_projects()
+                .into_iter()
+                .chain(self.config_files.keys().cloned())
+                .map(PathBuf::from)
+                .collect();
+            watch::settle(&configs);
+            let decided = self.build_order()?;
+            tries += 1;
+            if tries == PARSE_TRIES || self.stale_reads().is_empty() {
+                return Ok(decided);
+            }
+        }
     }
 
     /// Takes in the projects of a build: where their build info and their
@@ -2471,7 +2544,7 @@ impl Builder {
             .order
             .iter()
             .map(|project| project.config.as_str())
-            .chain(self.config_files.iter().map(String::as_str))
+            .chain(self.config_files.keys().map(String::as_str))
             .collect();
         configs
             .into_iter()
@@ -2638,7 +2711,9 @@ impl Builder {
     /// lists it, or, where it lists only the root files (without
     /// `incremental`), as far as the builds so far read files. The orchestrator
     /// finds a project up to date by its root files alone, and would miss
-    /// the change.
+    /// the change. So is each project whose config, or a config it
+    /// extends, is among them: build info written after the config changed
+    /// looks newer than it, and up to date.
     pub fn invalidate(&mut self, changed: &[String]) {
         if changed.is_empty() {
             return;
@@ -2653,9 +2728,14 @@ impl Builder {
                 Some(files) => files.contains(file),
                 None => self.reads.contains(file),
             };
-            if changed
+            let reconfigured = project
+                .configs
                 .iter()
-                .any(|file| holds(file) && !roots.contains(file))
+                .any(|config| changed.contains(config));
+            if reconfigured
+                || changed
+                    .iter()
+                    .any(|file| holds(file) && !roots.contains(file))
             {
                 self.force_once.insert(build_info.clone());
             }
@@ -2667,15 +2747,16 @@ impl Builder {
         let force = self.force_each || std::mem::take(&mut self.force_next);
         let force_once = std::mem::take(&mut self.force_once);
         self.session.files.clear();
-        self.first_reads.clear();
         if self.probes {
             self.session.files.probe_outside();
         }
         self.writes.clear();
         self.statistics = Statistics::default();
+        // The order decided before is this build's while its configs are
+        // still as that parse read them.
         let (order, cyclic) = match self.decided.take() {
-            Some(decided) => decided,
-            None => self.build_order()?,
+            Some(decided) if self.stale_reads().is_empty() => decided,
+            _ => self.settled_build_order()?,
         };
         self.prepare(&order)?;
         let directories: Vec<PathBuf> = order.iter().flat_map(Project::lock_directories).collect();
@@ -2875,7 +2956,7 @@ impl Builder {
         session: &'a mut Session,
         phase: Phase,
         build_infos: &'a HashSet<String>,
-        config_files: &'a HashSet<String>,
+        config_files: &'a ConfigTexts,
         sources: &'a SourceDirs,
         file_options: &'a HashMap<String, Map<String, Value>>,
         scratch: &'a mut Scratch,
@@ -3369,6 +3450,7 @@ impl Builder {
                         &roots,
                         &path,
                         &project.root_files(),
+                        &project.configs,
                         &self.first_reads,
                         &outputs,
                     );
@@ -3695,11 +3777,12 @@ impl Builder {
     }
 
     /// What a rebuild could depend on.
-    pub fn inputs(&mut self) -> Result<Inputs, String> {
-        let (order, _) = self.build_order()?;
+    pub fn inputs(&self) -> Inputs {
         let mut inputs = Inputs::default();
-        for project in order {
-            inputs.files.push(project.config.clone());
+        // The projects as the build read their configs: a config that
+        // changed since is a change to watch for, not a new set of inputs.
+        for project in &self.order {
+            inputs.files.extend(project.configs.iter().cloned());
             if let Some(directory) = Path::new(&project.config).parent() {
                 inputs
                     .directories
@@ -3716,8 +3799,8 @@ impl Builder {
                     .filter_map(|key| options.get(*key)?.as_str().map(str::to_string)),
             );
         }
-        inputs.files.extend(self.config_files.iter().cloned());
-        Ok(inputs)
+        inputs.files.extend(self.config_files.keys().cloned());
+        inputs
     }
 
     /// Files the builds so far read, outside the compiler's libs.
