@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,10 @@ struct Watcher {
     child: Child,
     lines: Receiver<String>,
     seen: Vec<String>,
+    /// The command line, to say which watcher failed.
+    args: Vec<String>,
+    /// What the watcher wrote to stderr, which is passed on as well.
+    errors: Arc<Mutex<Vec<String>>>,
 }
 
 impl Watcher {
@@ -29,7 +34,7 @@ impl Watcher {
             .current_dir(directory)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("the tsover binary runs");
         let stdout = BufReader::new(child.stdout.take().unwrap());
@@ -42,10 +47,22 @@ impl Watcher {
                 }
             }
         });
+        let stderr = BufReader::new(child.stderr.take().unwrap());
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&errors);
+        thread::spawn(move || {
+            for line in stderr.lines() {
+                let Ok(line) = line else { break };
+                eprintln!("{line}");
+                kept.lock().unwrap().push(line);
+            }
+        });
         Self {
             child,
             lines,
             seen: Vec::new(),
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+            errors,
         }
     }
 
@@ -64,7 +81,12 @@ impl Watcher {
                         return lines;
                     }
                 }
-                Err(_) => panic!("no {text:?} in:\n{}", self.seen.join("\n")),
+                Err(_) => panic!(
+                    "tsc {}: no {text:?} in:\n{}\nand on stderr:\n{}",
+                    self.args.join(" "),
+                    self.seen.join("\n"),
+                    self.errors.lock().unwrap().join("\n")
+                ),
             }
         }
     }

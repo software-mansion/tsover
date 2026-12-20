@@ -631,6 +631,14 @@ pub fn compile(upstream: &Upstream, line: &cli::CommandLine) -> i32 {
             .iter()
             .filter(|diagnostic| diagnostic.is_error())
             .count();
+        // What is watched is stamped before the watcher says it watches, so
+        // that it sees whatever changes once it has said so, even a file
+        // replaced by an older one, which on Windows has nothing newer than
+        // the compilation to show for it.
+        let written: HashSet<String> = compiled.emitted.iter().cloned().collect();
+        let lookups = session.api.take_lookups().unwrap_or_default();
+        let mut watched = watched_for_compile(&session, &compiled);
+        let missed = watched.watch_looks(lookups, &written);
         status(&mut out, &found(errors), compiled.pretty, false);
         drop(out);
         if std::env::var_os("TSOVER_WATCH_TIMING").is_some() {
@@ -639,11 +647,6 @@ pub fn compile(upstream: &Upstream, line: &cli::CommandLine) -> i32 {
                 timer.elapsed().as_secs_f64() * 1000.0
             );
         }
-
-        let written: HashSet<String> = compiled.emitted.iter().cloned().collect();
-        let lookups = session.api.take_lookups().unwrap_or_default();
-        let mut watched = watched_for_compile(&session, &compiled);
-        let missed = watched.watch_looks(lookups, &written);
         let dirty = missed || watched.changed_since(started, &written, before.as_ref());
         message = CHANGE_DETECTED;
         // A file that appears can be a new root file, or resolve an import
@@ -859,15 +862,8 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
                 return failed(&error);
             }
         };
-        status(&mut out, &found(outcome.error_count()), pretty, false);
-        drop(out);
-        if std::env::var_os("TSOVER_WATCH_TIMING").is_some() {
-            eprintln!(
-                "tsover: built in {:.1}ms",
-                timer.elapsed().as_secs_f64() * 1000.0
-            );
-        }
-
+        // What is watched is stamped before the watcher says it watches
+        // (see [`compile`]).
         let Inputs {
             files,
             directories: roots,
@@ -891,6 +887,14 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
         let outputs = outputs.into_iter().map(PathBuf::from).collect();
         let mut watched = Watched::new(files, roots, outputs);
         let missed = watched.watch_looks(builder.take_lookups(), &written);
+        status(&mut out, &found(outcome.error_count()), pretty, false);
+        drop(out);
+        if std::env::var_os("TSOVER_WATCH_TIMING").is_some() {
+            eprintln!(
+                "tsover: built in {:.1}ms",
+                timer.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         let dirty = missed || watched.changed_since(started, &written, before.as_ref());
         message = CHANGE_DETECTED;
         if !dirty && !wait_for_change(&mut watched) {
