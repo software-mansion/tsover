@@ -898,3 +898,118 @@ fn watching_nothing_prints_the_help() {
     assert!(stdout.contains("COMMON COMMANDS"), "{stdout}");
     let _ = fs::remove_dir_all(&directory);
 }
+
+/// What an import of a package resolves to changes without any file of the
+/// program changing: a file that takes precedence appears where the
+/// compiler looked for it in `node_modules`, the package's `exports` name
+/// another file, or a link in it points elsewhere. Every watcher sees the
+/// change, at once.
+#[test]
+fn a_watcher_sees_what_an_import_resolves_to_change() {
+    const STRING: &str = "export const x: string = 'x';\n";
+    let mut cases = vec!["higher", "exports"];
+    if cfg!(unix) {
+        cases.push("link");
+    }
+    for case in cases {
+        for args in [&["-p", ".", "-w"][..], &["-b", "-w"]] {
+            let name = format!("watch-resolution-{case}{}", args[0]);
+            let directory = project(
+                &name,
+                &[
+                    (
+                        "tsconfig.json",
+                        &options_with(r#", "noEmitOnError": true"#)
+                            .replace(" } }", r#" }, "files": ["a.ts"] }"#),
+                    ),
+                    (
+                        "a.ts",
+                        "import { x } from 'lib';\nexport const y: number = x;\n",
+                    ),
+                    ("node_modules/lib/number.ts", "export const x = 42;\n"),
+                    ("node_modules/lib/string.ts", STRING),
+                ],
+            );
+            let lib = directory.join("node_modules/lib");
+            let exports = match case {
+                "higher" => "./index.js",
+                "exports" => "./number.ts",
+                _ => "./index.ts",
+            };
+            fs::write(
+                lib.join("package.json"),
+                format!(r#"{{ "name": "lib", "exports": "{exports}" }}"#),
+            )
+            .unwrap();
+            match case {
+                "higher" => {
+                    fs::write(lib.join("index.d.ts"), "export declare const x: number;\n").unwrap()
+                }
+                #[cfg(unix)]
+                "link" => std::os::unix::fs::symlink("number.ts", lib.join("index.ts")).unwrap(),
+                _ => {}
+            }
+            let mut watcher = Watcher::start(args, &directory);
+            let first = watcher.wait_for("Watching for file changes.");
+            assert!(
+                first.last().unwrap().contains("Found 0 errors."),
+                "{name}: {first:?}"
+            );
+            match case {
+                "higher" => save(&lib.join("index.ts"), STRING),
+                "exports" => edit(&lib.join("package.json"), "number", "string"),
+                #[cfg(unix)]
+                _ => {
+                    std::os::unix::fs::symlink("string.ts", lib.join("link.tmp")).unwrap();
+                    fs::rename(lib.join("link.tmp"), lib.join("index.ts")).unwrap();
+                }
+                #[cfg(not(unix))]
+                _ => unreachable!(),
+            }
+            watcher.wait_for_compilation(|lines| {
+                lines
+                    .iter()
+                    .any(|line| line.starts_with("a.ts(2,14): error TS2322"))
+            });
+        }
+    }
+}
+
+/// A source replaced by a file with an older modification time, as a
+/// checkout or a copy that keeps times leaves it, is compiled again by
+/// every watcher, though the compiler behind a build watcher keeps what it
+/// parsed from build to build.
+#[test]
+fn a_watcher_sees_a_file_replaced_by_an_older_one() {
+    for args in [&["-p", ".", "-w"][..], &["-b", "-w"]] {
+        let name = format!("watch-older{}", args[0]);
+        let directory = project(
+            &name,
+            &[
+                ("tsconfig.json", &options_with(r#", "noEmitOnError": true"#)),
+                ("a.ts", "export const y: number = 1;\n"),
+            ],
+        );
+        let mut watcher = Watcher::start(args, &directory);
+        let first = watcher.wait_for("Watching for file changes.");
+        assert!(
+            first.last().unwrap().contains("Found 0 errors."),
+            "{name}: {first:?}"
+        );
+        let copy = directory.join("a.tmp");
+        fs::write(&copy, "export const y: number = 'y';\n").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(7200);
+        fs::File::options()
+            .write(true)
+            .open(&copy)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        fs::rename(&copy, directory.join("a.ts")).unwrap();
+        watcher.wait_for_compilation(|lines| {
+            lines
+                .iter()
+                .any(|line| line.starts_with("a.ts(1,14): error TS2322"))
+        });
+    }
+}

@@ -27,7 +27,7 @@
 //! do `--dry` and the status lines of `--verbose`, run in a private view of
 //! the file system where build info reads the way tsover reads it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -1910,13 +1910,30 @@ mod status_view {
     }
 }
 
+/// A build orchestrator for the command line `root_names`.
+fn create_orchestrator(session: &mut Session, root_names: &[String]) -> Result<Value, String> {
+    let created = session.api.request(
+        "createBuildOrchestrator",
+        json!({ "rootNames": root_names }),
+    )?;
+    created
+        .get("buildOrchestratorID")
+        .filter(|id| id.is_u64())
+        .cloned()
+        .ok_or_else(|| api::malformed("createBuildOrchestrator"))
+}
+
 pub struct Builder {
     session: Session,
     orchestrator: Value,
+    /// The orchestrator's command line.
+    root_names: Vec<String>,
     pub flags: Flags,
     rewrite_operators: bool,
     /// Rebuild each project from scratch: `--force` with per-project requests.
     force_each: bool,
+    /// Rebuild each project from scratch in the next build only.
+    force_next: bool,
     /// The projects of the current build, upstream first.
     order: Vec<Project>,
     build_infos: HashSet<String>,
@@ -1991,21 +2008,15 @@ impl Builder {
         // incremental get build info.
         let mut root_names = vec!["--build".to_string()];
         root_names.extend(args);
-        let created = session.api.request(
-            "createBuildOrchestrator",
-            json!({ "rootNames": root_names }),
-        )?;
-        let orchestrator = created
-            .get("buildOrchestratorID")
-            .filter(|id| id.is_u64())
-            .cloned()
-            .ok_or_else(|| api::malformed("createBuildOrchestrator"))?;
+        let orchestrator = create_orchestrator(&mut session, &root_names)?;
         Ok(Self {
             session,
             orchestrator,
+            root_names,
             flags,
             rewrite_operators,
             force_each,
+            force_next: false,
             order: Vec::new(),
             build_infos: HashSet::new(),
             config_files: HashSet::new(),
@@ -2510,8 +2521,43 @@ impl Builder {
         self.probes = true;
     }
 
+    /// Rebuilds each project from scratch in the next build, as `--force`
+    /// does: a watcher's, once the compiler's looks at the disk see
+    /// something else, which can change how imports resolve. A build
+    /// finds a project up to date by the times of its files alone.
+    pub fn force_next(&mut self) {
+        self.force_next = true;
+    }
+
+    /// Starts over with a new orchestrator. One keeps what it parsed from
+    /// build to build, and misses a file replaced by one with an older
+    /// time.
+    pub fn renew_orchestrator(&mut self) -> Result<(), String> {
+        let renewed = create_orchestrator(&mut self.session, &self.root_names)?;
+        let old = std::mem::replace(&mut self.orchestrator, renewed);
+        self.session.api.request(
+            "disposeBuildOrchestrator",
+            json!({ "buildOrchestratorID": old }),
+        )?;
+        Ok(())
+    }
+
+    /// Records the compiler's looks at the disk from now on, with what
+    /// `observe` sees of each, for a builder started with
+    /// [`Remember::Yes`].
+    pub fn record_lookups(&mut self, observe: api::Observe) {
+        self.session.api.record_lookups(observe);
+    }
+
+    /// The compiler's looks at the disk since [`Builder::record_lookups`],
+    /// with what each saw.
+    pub fn take_lookups(&mut self) -> BTreeMap<api::Lookup, String> {
+        self.session.api.take_lookups().unwrap_or_default()
+    }
+
     /// Builds everything once. Diagnostics are printed as they come.
     pub fn build(&mut self, out: &mut impl Write) -> Result<Outcome, String> {
+        let force = self.force_each || std::mem::take(&mut self.force_next);
         self.session.files.clear();
         if self.probes {
             self.session.files.probe_outside();
@@ -2543,7 +2589,7 @@ impl Builder {
         if !self.per_project(&order) || cyclic {
             let mut forced: HashSet<String> = order
                 .iter()
-                .filter(|_| self.force_each)
+                .filter(|_| force)
                 .filter_map(|project| project.build_info.clone())
                 .collect();
             if !cyclic {
@@ -2617,7 +2663,7 @@ impl Builder {
             let mut forced: HashSet<String> = project
                 .build_info
                 .iter()
-                .filter(|_| self.force_each)
+                .filter(|_| force)
                 .cloned()
                 .collect();
             forced.extend(rebuilt.iter().cloned());

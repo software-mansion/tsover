@@ -7,15 +7,19 @@
 //! middle of a request.
 //!
 //! New files are found by listing the directories they could appear in,
-//! whenever one of those directories changes.
+//! whenever one of those directories changes, and by looking again at what
+//! the compiler looked for, wherever it looked, whenever the directory a
+//! change to it would show in changes ([`Looks`]).
 //!
 //! Every program is watched here, with or without operator scopes: the
 //! stock compiler's watcher would write each change's outputs before tsover
 //! could tell whether the change made the program need tsover, and what it
 //! wrote could not be told apart from what others wrote in the meantime.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,11 +28,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
-use crate::api::Stopper;
+use crate::api::{Lookup, Stopper};
 use crate::build::{Builder, Flags, Inputs};
+use crate::cli::handover;
 use crate::cli::{self, Compilation, Compiled, Session};
 use crate::report::{self, Diagnostic, CLEAR_SCREEN};
-use crate::upstream::Upstream;
+use crate::upstream::{self, Upstream};
 
 /// How often files are checked for changes.
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -241,6 +246,129 @@ impl Listing {
     }
 }
 
+/// The compiler's looks at the disk in a compilation ([`crate::api::LOOKUPS`]),
+/// each with what it sees now ([`seen`]), by the directory a change to what
+/// it sees shows in: a file appearing where the compiler
+/// looked for one, one going, a link pointing elsewhere. Unlike the listing
+/// of the program's directories, they reach wherever the compiler looked,
+/// `node_modules` and lookups that found nothing included. Only those
+/// directories are polled, which costs one look at each.
+#[derive(Default)]
+struct Looks {
+    looks: Vec<(String, PathBuf, String)>,
+    /// Each directory with its modification time and the looks under it.
+    directories: BTreeMap<PathBuf, (Option<SystemTime>, Vec<usize>)>,
+    /// Whether a look was found to see something else.
+    changed: bool,
+}
+
+impl Looks {
+    /// Watches `path`, which `method` looked at and found `seen`.
+    fn add(&mut self, method: String, path: PathBuf, seen: String) {
+        self.looks.push((method, path, seen));
+        self.anchor(self.looks.len() - 1);
+    }
+
+    /// Files a look under the directory a change to what it sees shows in:
+    /// the listed directory, or the one holding the path, or the nearest
+    /// one above that is there.
+    fn anchor(&mut self, index: usize) {
+        let (method, path, _) = &self.looks[index];
+        let start = match method.as_str() {
+            "getAccessibleEntries" => path.as_path(),
+            _ => path.parent().unwrap_or(path),
+        };
+        let Some(directory) = start.ancestors().find(|directory| directory.is_dir()) else {
+            return;
+        };
+        self.directories
+            .entry(directory.to_path_buf())
+            .or_insert_with(|| (dir_stamp(directory), Vec::new()))
+            .1
+            .push(index);
+    }
+
+    /// Whether a look sees something else now, found by looking again at
+    /// the looks under the directories that changed. The looks of those
+    /// that changed otherwise are anchored again, since a directory nearer
+    /// to what they look at may have appeared.
+    fn changed(&mut self) -> bool {
+        let moved: Vec<PathBuf> = self
+            .directories
+            .iter()
+            .filter(|(directory, (stamp, _))| dir_stamp(directory) != *stamp)
+            .map(|(directory, _)| directory.clone())
+            .collect();
+        let mut again = Vec::new();
+        for directory in moved {
+            if let Some((_, indices)) = self.directories.remove(&directory) {
+                again.extend(indices);
+            }
+        }
+        let sees_otherwise = |index: &usize| {
+            let (method, path, then) = &self.looks[*index];
+            seen(method, path) != *then
+        };
+        if again.iter().any(sees_otherwise) {
+            self.changed = true;
+            return true;
+        }
+        for index in again {
+            self.anchor(index);
+        }
+        false
+    }
+}
+
+/// The compiler's looks at the disk a compile watcher is told of: all but
+/// reads, which are as many as the program's files and would cost a round
+/// trip each. Whether a file is there comes before reading it, and a file
+/// found is watched like the program's.
+const COMPILE_LOOKUPS: &[&str] = &[
+    "fileExists",
+    "directoryExists",
+    "getAccessibleEntries",
+    "realpath",
+    "stat",
+];
+
+/// Whether a look at the disk is at a file, which once there is watched
+/// like the program's files.
+fn is_file_look(method: &str) -> bool {
+    matches!(method, "readFile" | "stat" | "fileExists")
+}
+
+/// What a look at the disk sees, as a watcher records it while the compiler
+/// looks ([`seen`]): nothing for a read, whose file is stamped after the
+/// compilation.
+fn observe(method: &str, path: &Path) -> String {
+    match method {
+        "readFile" | "stat" => String::new(),
+        _ => seen(method, path),
+    }
+}
+
+/// What a look at the disk sees ([`handover::seen`]), but of a listing only
+/// the files in it: a directory that appears changes nothing until a file
+/// does, which the look that finds it sees.
+fn seen(method: &str, path: &Path) -> String {
+    if method != "getAccessibleEntries" {
+        return handover::seen(method, path);
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return "-".to_string();
+    };
+    let mut files: Vec<_> = entries
+        .flatten()
+        .filter(|entry| !entry.path().is_dir())
+        .map(|entry| entry.file_name())
+        .collect();
+    files.sort_unstable();
+    let mut hasher = DefaultHasher::new();
+    files.hash(&mut hasher);
+    format!("{}.{:016x}", files.len(), hasher.finish())
+}
+
 /// What the watched files and directories were like just before a
 /// compilation, to tell what changed while it ran.
 struct Before {
@@ -256,6 +384,7 @@ struct Watched {
     skip: Vec<PathBuf>,
     listing: Listing,
     directories: BTreeMap<PathBuf, Option<SystemTime>>,
+    looks: Looks,
 }
 
 impl Watched {
@@ -279,6 +408,53 @@ impl Watched {
         };
         watched.adopt(watched.rescan());
         watched
+    }
+
+    /// Watches the compiler's looks at the disk in the compilation,
+    /// `lookups`, but those at its libs and at the files the compilation
+    /// wrote: a file it read is watched like the program's, and any other
+    /// look by its directory ([`Looks`]). Returns whether a look sees
+    /// something else now than when the compiler looked, which the
+    /// compilation then missed; a listing of a directory the compilation
+    /// wrote in counts as it is now.
+    fn watch_looks(
+        &mut self,
+        lookups: BTreeMap<Lookup, String>,
+        written: &HashSet<String>,
+    ) -> bool {
+        let mut wrote_in: Option<HashSet<&Path>> = None;
+        let mut missed = false;
+        for ((method, path), then) in lookups {
+            if written.contains(&path) || upstream::is_bundled_library(Path::new(&path)) {
+                continue;
+            }
+            let path = PathBuf::from(path);
+            if is_file_look(&method) {
+                if self.files.contains_key(&path) {
+                    continue;
+                }
+                if let Some(metadata) = fs::metadata(&path).ok().filter(fs::Metadata::is_file) {
+                    // A file that appeared where the compiler found none.
+                    missed |= then == "false";
+                    let stamp = changed(&metadata).map(|changed| (changed, metadata.len()));
+                    self.files.insert(path, stamp);
+                    continue;
+                }
+            }
+            let now = seen(&method, &path);
+            let listed_output = method == "getAccessibleEntries"
+                && wrote_in
+                    .get_or_insert_with(|| {
+                        written
+                            .iter()
+                            .flat_map(|file| Path::new(file).ancestors().skip(1))
+                            .collect()
+                    })
+                    .contains(path.as_path());
+            missed |= !is_file_look(&method) && now != then && !listed_output;
+            self.looks.add(method, path, now);
+        }
+        missed
     }
 
     fn rescan(&self) -> Listing {
@@ -393,9 +569,11 @@ pub fn compile(upstream: &Upstream, line: &cli::CommandLine) -> i32 {
     let (args, rewrite_operators) = (&line.words, line.rewrite_operators);
     install_signal_handlers();
     watch_stdin();
+    // Through tsover, the compiler's looks at the disk are known, and
+    // watched ([`Watched::watch_looks`]).
     let mut session = match Session::start_with(
         upstream,
-        &[],
+        COMPILE_LOOKUPS,
         cli::Remember::No,
         stop_compiler_on_stop,
         stopped,
@@ -417,6 +595,7 @@ pub fn compile(upstream: &Upstream, line: &cli::CommandLine) -> i32 {
             true => cli::Run::WatchStart,
             false => cli::Run::Watching,
         };
+        session.api.record_lookups(observe);
         let compiled = match cli::compile(&mut session, &compile_args, rewrite_operators, run) {
             Ok(Compilation::Compiled(compiled)) => compiled,
             // Nothing to compile, no config and no files: the stock
@@ -461,9 +640,11 @@ pub fn compile(upstream: &Upstream, line: &cli::CommandLine) -> i32 {
             );
         }
 
-        let mut watched = watched_for_compile(&session, &compiled);
         let written: HashSet<String> = compiled.emitted.iter().cloned().collect();
-        let dirty = watched.changed_since(started, &written, before.as_ref());
+        let lookups = session.api.take_lookups().unwrap_or_default();
+        let mut watched = watched_for_compile(&session, &compiled);
+        let missed = watched.watch_looks(lookups, &written);
+        let dirty = missed || watched.changed_since(started, &written, before.as_ref());
         message = CHANGE_DETECTED;
         // A file that appears can be a new root file, or resolve an import
         // that failed: either way the program may change.
@@ -482,7 +663,9 @@ fn wait_for_change(watched: &mut Watched) -> bool {
         if !wait() {
             return false;
         }
-        if watched.files_changed() || watched.listing_changed() {
+        // Each is polled, so that whether looks changed is known.
+        let looks = watched.looks.changed();
+        if watched.files_changed() || watched.listing_changed() || looks {
             return true;
         }
     }
@@ -637,7 +820,7 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
         args,
         flags.clone(),
         rewrite_operators,
-        cli::Remember::No,
+        cli::Remember::Yes,
         stop_compiler_on_stop,
         stopped,
     );
@@ -663,6 +846,12 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
         let timer = Instant::now();
         let mut out = stdout.lock();
         status(&mut out, message, pretty, clear);
+        builder.record_lookups(observe);
+        if before.is_some() {
+            if let Err(error) = builder.renew_orchestrator() {
+                return failed(&error);
+            }
+        }
         let outcome = match builder.build(&mut out) {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -701,10 +890,14 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
             .collect();
         let outputs = outputs.into_iter().map(PathBuf::from).collect();
         let mut watched = Watched::new(files, roots, outputs);
-        let dirty = watched.changed_since(started, &written, before.as_ref());
+        let missed = watched.watch_looks(builder.take_lookups(), &written);
+        let dirty = missed || watched.changed_since(started, &written, before.as_ref());
         message = CHANGE_DETECTED;
         if !dirty && !wait_for_change(&mut watched) {
             return 0;
+        }
+        if missed || watched.looks.changed {
+            builder.force_next();
         }
         before = Some(watched.before());
     }

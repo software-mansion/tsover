@@ -2347,7 +2347,11 @@ pub fn compile(
     let needed = has_legacy_lib_entry(&config_errors, &mut session.files)
         || needs_tsover(&mut session.files, &names);
     if needed {
-        session.api.take_lookups();
+        // A watcher watches every look; a single run only needs those of
+        // a plain program.
+        if one_shot {
+            session.api.take_lookups();
+        }
         session.files.probe_outside();
     } else if one_shot {
         let evidence = config_file
