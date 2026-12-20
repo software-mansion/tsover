@@ -1747,7 +1747,7 @@ fn a_watcher_reads_a_config_saved_in_place_once_it_holds_still() {
                             }
                         };
                         let config = directory.join("tsconfig.json");
-                        save_in_place(&config, &after, Duration::from_millis(15));
+                        save_in_place(&config, &after, Duration::from_millis(60));
                         settles_as(&mut watcher, &directory, reports, &fresh);
                         agrees_in_place(watcher, &directory, args, &fresh);
                     });

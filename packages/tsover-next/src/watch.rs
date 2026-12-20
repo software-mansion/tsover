@@ -60,6 +60,11 @@ const CLOCK_SLACK: Duration = Duration::from_millis(50);
 /// it writes beside its sources.
 const SETTLE: Duration = Duration::from_millis(30);
 
+/// How long an empty config must have held still. A config with nothing in
+/// it is most likely one being saved, and how long the editor leaves it
+/// empty is up to the editor and to how busy the machine is.
+const SETTLE_EMPTY: Duration = Duration::from_millis(250);
+
 /// The longest a compilation waits for its configs to hold still.
 const SETTLE_LIMIT: Duration = Duration::from_secs(1);
 
@@ -292,20 +297,29 @@ fn changed_after(file: &str, since: SystemTime) -> bool {
 }
 
 /// Waits until none of `paths` changed in the last [`SETTLE`], by either
-/// of its times, or [`SETTLE_LIMIT`] passed. A time ahead of the clock is
-/// no sign of a write in progress.
+/// of its times, and none that is empty in the last [`SETTLE_EMPTY`], or
+/// [`SETTLE_LIMIT`] passed. A time ahead of the clock is no sign of a write
+/// in progress.
 pub fn settle(paths: &[PathBuf]) {
     let deadline = Instant::now() + SETTLE_LIMIT;
     loop {
         let now = SystemTime::now();
-        let latest = paths
+        let wait = paths
             .iter()
             .filter_map(|path| stamp(path))
-            .flat_map(|(modified, status, _)| [Some(modified), status])
-            .flatten()
-            .filter(|time| *time <= now)
+            .flat_map(|(modified, status, length)| {
+                let still = match length {
+                    0 => SETTLE_EMPTY,
+                    _ => SETTLE,
+                };
+                [Some(modified), status]
+                    .into_iter()
+                    .flatten()
+                    .filter(|time| *time <= now)
+                    .filter_map(move |time| (time + still).duration_since(now).ok())
+            })
             .max();
-        let Some(wait) = latest.and_then(|time| (time + SETTLE).duration_since(now).ok()) else {
+        let Some(wait) = wait else {
             return;
         };
         let left = deadline.saturating_duration_since(Instant::now());
@@ -1266,7 +1280,7 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
 
 #[cfg(test)]
 mod tests {
-    use super::{extends_of, Events, Watched};
+    use super::{extends_of, settle, Events, Watched, SETTLE_EMPTY};
     use std::collections::HashSet;
     use std::fs;
     use std::path::PathBuf;
@@ -1330,6 +1344,27 @@ mod tests {
             .unwrap();
         let watched = Watched::new([file], Vec::new(), Vec::new());
         assert!(watched.changed_since(since, &HashSet::new(), Some(&before)));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// An editor that saves in place leaves the config empty for as long
+    /// as it takes it, which on a busy machine is longer than the moment a
+    /// config with text in it is given.
+    #[test]
+    fn an_empty_config_is_given_longer_to_be_written() {
+        let directory = scratch("settle");
+        let config = directory.join("tsconfig.json");
+        fs::write(&config, "").unwrap();
+        let emptied = Instant::now();
+        settle(std::slice::from_ref(&config));
+        // The file's time comes from a clock up to a tick behind.
+        let slack = Duration::from_millis(50);
+        assert!(emptied.elapsed() + slack >= SETTLE_EMPTY);
+        fs::write(&config, "{}").unwrap();
+        std::thread::sleep(SETTLE_EMPTY);
+        let held = Instant::now();
+        settle(std::slice::from_ref(&config));
+        assert!(held.elapsed() < SETTLE_EMPTY);
         fs::remove_dir_all(directory).unwrap();
     }
 
