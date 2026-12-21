@@ -16,9 +16,37 @@ export interface TransformOptions {
   sourceFile: ts.SourceFile;
 }
 
-/**
- * Transform a source file to replace + operators with __tsover_add() calls
- */
+// Evaluate the reference before reading its value or evaluating the RHS.
+// Keep the RHS in place so await, yield, and short-circuiting retain their scope.
+function compoundTarget(left: ts.Expression, context: ts.TransformationContext) {
+  const { factory } = context;
+  const setup: ts.Expression[] = [];
+  function capture(expr: ts.Expression) {
+    const temp = factory.createTempVariable(context.hoistVariableDeclaration);
+    setup.push(factory.createAssignment(temp, expr));
+    return temp;
+  }
+  while (
+    ts.isParenthesizedExpression(left) ||
+    ts.isNonNullExpression(left) ||
+    ts.isAsExpression(left) ||
+    ts.isTypeAssertionExpression(left) ||
+    ts.isSatisfiesExpression(left)
+  ) {
+    left = left.expression;
+  }
+  if (ts.isPropertyAccessExpression(left) || ts.isElementAccessExpression(left)) {
+    const receiver =
+      left.expression.kind === ts.SyntaxKind.SuperKeyword
+        ? left.expression
+        : capture(left.expression);
+    left = ts.isPropertyAccessExpression(left)
+      ? factory.updatePropertyAccessExpression(left, receiver, left.name)
+      : factory.updateElementAccessExpression(left, receiver, capture(left.argumentExpression));
+  }
+  return { target: left, setup };
+}
+
 export function transformSourceFile(options: TransformOptions): TransformResult {
   const { checker, sourceFile } = options;
 
@@ -31,21 +59,24 @@ export function transformSourceFile(options: TransformOptions): TransformResult 
           const runtimeFn = opToRuntimeFn[node.operatorToken.kind as keyof typeof opToRuntimeFn];
 
           // Check if either operand has operator overloading
-          if (shouldTransformBinaryExpression(node, checker) && runtimeFn) {
+          if (runtimeFn && shouldTransformBinaryExpression(node, checker)) {
             const left = ts.visitNode(node.left, visit) as ts.Expression;
             const right = ts.visitNode(node.right, visit) as ts.Expression;
+            const compound = assignmentOps.includes(node.operatorToken.kind)
+              ? compoundTarget(left, context)
+              : undefined;
             const callExpression = ts.factory.createCallExpression(
               ts.factory.createIdentifier(`__tsover_${runtimeFn}`),
               undefined, // type arguments
-              [left, right],
+              [compound?.target ?? left, right],
             );
-            if (assignmentOps.includes(node.operatorToken.kind)) {
-              // Replace a += b with a = __tsover_add(a, b), and so on
-              return ts.factory.createAssignment(left, callExpression);
-            } else {
-              // Replace a + b with __tsover_add(a, b), and so on
-              return callExpression;
-            }
+            if (!compound) return callExpression;
+            const assignment = ts.factory.createAssignment(compound.target, callExpression);
+            return compound.setup.length
+              ? ts.factory.createParenthesizedExpression(
+                  ts.factory.createCommaListExpression([...compound.setup, assignment]),
+                )
+              : assignment;
           }
         }
 

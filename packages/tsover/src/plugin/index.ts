@@ -2,6 +2,8 @@
  * Unplugin for TypeScript operator overloading
  */
 
+import path from 'node:path';
+import { minimatch } from 'minimatch';
 import { createUnplugin, type UnpluginFactory } from 'unplugin';
 import { ProgramManager } from './type-checker.js';
 import { transformSourceFile } from './transform.js';
@@ -155,21 +157,12 @@ export const rspackPlugin = unplugin.rspack;
  * Check if a file should be transformed based on include/exclude patterns
  */
 function shouldTransform(id: string, include: string[], exclude: string[]): boolean {
-  const { minimatch } = require('minimatch');
+  // Absolute bundler IDs may include hidden directories above the project.
+  // Match project globs relative to the project as well as absolute globs.
+  const relative = path.relative(process.cwd(), id).split(path.sep).join('/');
+  const matches = (pattern: string) =>
+    minimatch(id, pattern, { matchBase: true }) ||
+    minimatch(relative, pattern, { matchBase: true });
 
-  // Check exclude patterns first
-  for (const pattern of exclude) {
-    if (minimatch(id, pattern) || minimatch(id, pattern, { matchBase: true })) {
-      return false;
-    }
-  }
-
-  // Check include patterns
-  for (const pattern of include) {
-    if (minimatch(id, pattern) || minimatch(id, pattern, { matchBase: true })) {
-      return true;
-    }
-  }
-
-  return false;
+  return !exclude.some(matches) && include.some(matches);
 }
