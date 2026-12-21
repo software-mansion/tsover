@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Declarations appended to `lib.es5.d.ts`.
-pub const GLOBALS: &str = include_str!("globals.d.ts");
+pub const GLOBALS: &str = include_str!(concat!(env!("OUT_DIR"), "/globals.d.ts"));
 
 const EXE_NAME: &str = if cfg!(windows) { "tsc.exe" } else { "tsc" };
 
