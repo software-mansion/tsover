@@ -124,10 +124,10 @@ For `tsc` and the language server the declarations are appended to `lib.es5.d.ts
 
 **The API** (`src/api_server/`) is a middleware in front of `tsc --api` for programmatic clients, on both transports. A client gets the tree, text, positions, symbols and types of the file as written; nodes and names of the rewrite never show. The stock compiler behind it runs with its libs untouched; the helper declarations are a virtual file that the middleware adds to each program with a scope, answers the compiler's questions about itself, and leaves out of every list and error a client sees. `createBuildOrchestrator` refuses a build in which a project has a scope or the `tsover-runtime` declarations and points at `tsover tsc --build`, because the orchestrator writes outputs without asking anyone.
 
-**Diagnostics** (`src/diagnostics.rs`) are the last step. A bad operand pair comes back from the compiler as a complaint about a `Report<…>` type; the middleware reports what the fork would have:
+**Diagnostics** (`src/diagnostics.rs`) map the checker's `Report<…>` back to the original source. When overload resolution distributes a union, one diagnostic covers the whole expression even if multiple pairs fail.
 
 ```
-errors.ts(5,10): error TS2365: Operator '+' cannot be applied to types 'Vec2f' and 'Vec3f'.
+errors.ts(5,10): error TS2365: Cannot apply '+' to 'Vec2f | Vec3f' and 'Vec3f'.
 ```
 
 ### 4. Bundlers
@@ -150,7 +150,7 @@ The tests run against the real compiler, language server and API on Linux, macOS
 | Union operands, narrowing, type parameters with union and non-union constraints                                     | ✅                                                                     |
 | Branded numerics (`F32Class & number`)                                                                              | ✅                                                                     |
 | Builtin semantics for operands without overloads, with stock's own diagnostics                                      | ✅                                                                     |
-| Operator errors at the operator (`TS2365`), every failing pair of a union reported                                  | ✅                                                                     |
+| One operator error per invalid overloaded union expression (`TS2365`) | ✅ |
 | `tsover-runtime/disable`, with its warning                                                                          | ✅                                                                     |
 | Warning for explicitly disabled overloads inside a scope (`TS95199`) | ✅ |
 | Declarations (`.d.ts`) typed through overloads                                                                      | ✅                                                                     |

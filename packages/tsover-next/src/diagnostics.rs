@@ -351,6 +351,7 @@ enum Entry<'m> {
         types: Option<(&'m str, &'m str)>,
         widen: bool,
     },
+    Overload(Option<(&'m str, &'m str)>),
     /// A compound assignment's value does not fit its target: the two types.
     Assign(Option<(&'m str, &'m str)>),
     /// Overloading turned off by `tsover-runtime/disable`.
@@ -369,34 +370,6 @@ fn parse_side(text: &str) -> Option<Side> {
         "right" => Some(Side::Right),
         _ => None,
     }
-}
-
-/// The entries `text` stands for: one, or one for each pair of a `pairs`
-/// entry.
-fn parse_entries(text: &str) -> Vec<Entry<'_>> {
-    let text = text.trim();
-    let items = text
-        .strip_prefix('[')
-        .and_then(|_| bracketed(text))
-        .map(|list| split_top_level(list, b','));
-    if let Some(items) = items.filter(|items| items.len() == 4 && unquote(items[0]) == "pairs") {
-        let widen = unquote(items[3]) == "base";
-        let (lefts, rights) = (items[1].trim(), items[2].trim());
-        if is_truncated(lefts) || is_truncated(rights) {
-            return vec![Entry::Operands { types: None, widen }];
-        }
-        let rights = split_top_level(rights, b'|');
-        return split_top_level(lefts, b'|')
-            .into_iter()
-            .flat_map(|left| {
-                rights.iter().map(move |right| Entry::Operands {
-                    types: Some((left.trim(), right.trim())),
-                    widen,
-                })
-            })
-            .collect();
-    }
-    parse_entry(text).into_iter().collect()
 }
 
 fn parse_entry(text: &str) -> Option<Entry<'_>> {
@@ -418,11 +391,15 @@ fn parse_entry(text: &str) -> Option<Entry<'_>> {
         "unknown" => Entry::Unknown(side()?),
         "arithmetic" => Entry::Arithmetic(side()?),
         "symbol" => Entry::Symbol(side()?),
-        "operands" => {
+        "operands" | "overload" => {
             let (left, right) = (items.get(1)?.trim(), items.get(2)?.trim());
             let complete = !is_truncated(left) && !is_truncated(right);
+            let types = complete.then_some((left, right));
+            if unquote(items[0]) == "overload" {
+                return Some(Entry::Overload(types));
+            }
             Entry::Operands {
-                types: complete.then_some((left, right)),
+                types,
                 widen: unquote(items.get(3)?) == "base",
             }
         }
@@ -451,7 +428,7 @@ fn find_report(message: &str) -> Option<Vec<Entry<'_>>> {
         }
         let entries: Vec<Entry<'_>> = split_top_level(list, b'|')
             .into_iter()
-            .flat_map(parse_entries)
+            .filter_map(parse_entry)
             .collect();
         let complete = !is_truncated(list);
         if complete {
@@ -475,6 +452,7 @@ pub fn reports_inapplicable_operator(text: &str) -> bool {
                     | Entry::Arithmetic(_)
                     | Entry::Symbol(_)
                     | Entry::Operands { .. }
+                    | Entry::Overload(_)
             )
         })
     })
@@ -612,6 +590,14 @@ fn report_entry(original: &str, rewrite: &Rewrite, entry: &Entry<'_>) -> Option<
                 token_text(site)
             ),
         ),
+        Entry::Overload(types) => {
+            let op = token_text(site);
+            let message = match types {
+                Some((left, right)) => format!("Cannot apply '{op}' to '{left}' and '{right}'."),
+                None => format!("Cannot apply '{op}' to these operands."),
+            };
+            error(site.expression.clone(), OPERATOR_NOT_APPLICABLE, message)
+        }
         Entry::Operands { types, widen } => {
             // The target of a compound assignment is read as the base type
             // of its literal type: `a += b` for `a: 1` is about `number`.
@@ -1156,27 +1142,10 @@ mod tests {
             }]
         );
 
-        // A `pairs` entry stands for each pair of its two unions.
-        let entries = find_report(
-            "'Report<[\"pairs\", number | (() => 1 | 2), V | W, \"base\"] | [\"pairs\", ... 2 more ..., V, \"base\"]>'",
-        )
-        .unwrap();
-        let pair = |left, right| Entry::Operands {
-            types: Some((left, right)),
-            widen: true,
-        };
+        let entries = find_report(r#"Report<["overload", V | (() => 1 | 2), V | W]>"#).unwrap();
         assert_eq!(
             entries,
-            vec![
-                pair("number", "V"),
-                pair("number", "W"),
-                pair("(() => 1 | 2)", "V"),
-                pair("(() => 1 | 2)", "W"),
-                Entry::Operands {
-                    types: None,
-                    widen: true
-                },
-            ]
+            vec![Entry::Overload(Some(("V | (() => 1 | 2)", "V | W")))]
         );
 
         assert!(find_report("Type 'string' is not assignable to type 'number'.").is_none());

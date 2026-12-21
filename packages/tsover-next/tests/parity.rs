@@ -507,7 +507,30 @@ fn forked(project_name: &str, options: &str, recorded: &[Recorded], sources: &[S
             (file, lines)
         })
         .collect();
-    assert_eq!(actual, expected, "{}", output.stdout);
+    // Resolution and declaration emit still follow the fork. Failed union
+    // pairs are now one diagnostic on the whole expression.
+    let mut middleware = expected.clone();
+    if project_name == "parity-overloads" {
+        for (file, position, left, right) in [
+            ("same.ts", "5,43", "number | V", "number | V"),
+            ("failed.ts", "4,55", "V", "number | boolean"),
+            ("optional.ts", "4,46", "V", "number | undefined"),
+            (
+                "pairs.ts",
+                "4,92",
+                "number | bigint | symbol | boolean | null | undefined",
+                "V",
+            ),
+        ] {
+            middleware.insert(
+                file.to_string(),
+                vec![format!(
+                    "{file}({position}): error TS2365: Cannot apply '+' to '{left}' and '{right}'."
+                )],
+            );
+        }
+    }
+    assert_eq!(actual, middleware, "{}", output.stdout);
     for recorded in recorded {
         let declarations = fs::read_to_string(
             ours.join("out")
@@ -539,7 +562,7 @@ fn forked(project_name: &str, options: &str, recorded: &[Recorded], sources: &[S
             .filter(|line| !line.starts_with("[tsover-debug]"))
             .map(|line| format!("{line}\n"))
             .collect();
-        assert_eq!(by_file(&stdout), actual, "the fork says:\n{stdout}");
+        assert_eq!(by_file(&stdout), expected, "the fork says:\n{stdout}");
     }
 }
 
@@ -1020,7 +1043,9 @@ fn javascript_checks_like_the_fork() {
     ];
     let ours = project("ours/parity-javascript", &files);
     let output = tsover(&["-p", ".", "--pretty", "false"], &ours);
-    assert_eq!(output.stdout.lines().collect::<Vec<_>>(), expected);
+    let mut middleware = expected;
+    middleware[0] = "x.js(8,31): error TS2365: Cannot apply '+' to 'V' and 'number | undefined'.";
+    assert_eq!(output.stdout.lines().collect::<Vec<_>>(), middleware);
     let declarations = fs::read_to_string(ours.join("out/x.d.ts")).unwrap();
     for line in [
         "export declare const a: import(\"./v\").V;",

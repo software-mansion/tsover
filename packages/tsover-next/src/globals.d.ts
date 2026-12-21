@@ -11,14 +11,9 @@
 // arguments telling the method what kind of expression it types and
 // checking the value against the target (see `Check`).
 //
-// The resolution mirrors the checker patch it replaces:
-//   1. Expand unions into the operand pairs that can actually occur.
-//   2. Try the left operand's overload signatures, then, if it has none or
-//      the match returns `Symbol.deferOperation`, the right operand's.
-//   3. If no pair resolves through an overload and no operand has one, the
-//      operator is the builtin one, and it is typed exactly as the stock
-//      checker types it, on the operand types as a whole (`Stock` below).
-//      Otherwise each pair no overload resolves gets the builtin operator.
+// Check the whole operands with Stock unless either declares the operator.
+// For overloaded unions, resolve each possible pair (left, deferred right,
+// then builtin) and report any failure once on the original expression.
 //
 // Why two calls: the first one captures the operand types and returns an
 // object type whose single method the rewritten code then calls. That method
@@ -167,8 +162,7 @@ declare namespace __tsover {
    * - `['symbol', side]`: `+` on a symbol (TS2469).
    * - `['operands', left, right, 'as-is' | 'base']`: the operator does not
    *   apply to the two types, printed as they are or widened (TS2365).
-   * - `['pairs', lefts, rights, 'as-is' | 'base']`: nor to any pair of a
-   *   member of the one union and a member of the other (see `Compact`).
+   * - ['overload', left, right]: one or more operand pairs failed (TS2365).
    * - `['assign', value, target]`: a compound assignment's value does not fit
    *   the type its target is read as (TS2322).
    * - `['disabled']`: overloading is turned off by `tsover-runtime/disable`
@@ -506,20 +500,14 @@ declare namespace __tsover {
       : never
     : never;
 
-  /**
-   * One pair of a partly overloaded expression, as `[result, entries]`: its
-   * overload, else the builtin operator on the pair, which reports what it
-   * finds wrong with it (the patched checker's `checkDeeper`).
-   */
+  /** Keep each result, but only a failure bit for diagnostics. */
   type PairOutcome<O extends Op, P> = P extends [infer A, infer B, infer M]
     ? M extends [infer T]
-      ? [T, never]
+      ? [T, false]
       : Stock<O, A, B, A, B, false, false> extends [infer T, infer D extends unknown[]]
-        ? [T, D[number]]
+        ? [T, D extends [] ? false : true]
         : never
     : never;
-  type ResultOf<X> = X extends [infer T, unknown] ? T : never;
-  type EntriesOf<X> = X extends [unknown, infer E] ? E : never;
 
   // ---- Putting it together ----------------------------------------------------
 
@@ -554,37 +542,9 @@ declare namespace __tsover {
       ? Done<O, L, R, T, D[number] | Extra[number], 'builtin', Assignee<O, L, R, LS, RS>, LG>
       : never;
 
-  /** Each pair resolved through its overload or, failing that, the builtin operator. */
-  type Mixed<O extends Op, L, R, P, LG, Via> =
-    PairOutcome<O, P> extends infer X
-      ? Done<O, L, R, ResultOf<X>, Compact<EntriesOf<X>>, Via, Base<L>, LG>
-      : never;
-
-  /**
-   * The entries about pairs the operator does not apply to, as few as they
-   * can be: the compiler leaves out members of a long union it prints.
-   * Pairs with the same right operand become one entry with a union of left
-   * operands, and entries with the same left operands one with a union of
-   * right operands. `['pairs', lefts, rights, how]` stands for every pair of
-   * a left and a right operand.
-   */
-  type Compact<E> = ByLeft<ByRight<E>>;
-  type ByRight<E, All = E> = E extends ['operands', unknown, infer RD, infer F]
-    ? ['pairs', LeftsOf<All, RD, F>, RD, F]
-    : E;
-  type LeftsOf<All, RD, F> = All extends ['operands', infer LD, infer R, F]
-    ? Equals<R, RD> extends true
-      ? LD
-      : never
-    : never;
-  type ByLeft<E, All = E> = E extends ['pairs', infer LD, unknown, infer F]
-    ? ['pairs', LD, RightsOf<All, LD, F>, F]
-    : E;
-  type RightsOf<All, LD, F> = All extends ['pairs', infer L, infer RD, F]
-    ? Equals<L, LD> extends true
-      ? RD
-      : never
-    : never;
+  /** A union of results and one diagnostic for the original operands. */
+  type Mixed<O extends Op, L, R, P, LG, Via, X extends [unknown, boolean] = PairOutcome<O, P>> =
+    Done<O, L, R, X[0], true extends X[1] ? ['overload', L, R] : never, Via, Base<L>, LG>;
 
   type DisabledWarning<O extends Op, L, R> =
     HasOverload<L, R, Operators[O]> extends true
@@ -709,9 +669,9 @@ declare namespace __tsover {
    * value with its target: `+` that does not apply, an arithmetic operand
    * that is no number.
    */
-  type Blocking<O extends Op> = O extends '+'
-    ? ['operands' | 'symbol', ...unknown[]]
-    : ['arithmetic', ...unknown[]];
+  type Blocking<O extends Op> =
+    | ['overload', unknown, unknown]
+    | (O extends '+' ? ['operands' | 'symbol', ...unknown[]] : ['arithmetic', ...unknown[]]);
   type Blocked<O extends Op, E> = [Extract<E, Blocking<O>>] extends [never] ? false : true;
   type Compound<Mode> = Mode extends
     | 1

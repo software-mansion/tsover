@@ -672,11 +672,8 @@ fn generic_signatures_apply_like_the_fork() {
             format!("resolve.ts(25,15): error TS2363: {right}"),
             format!("resolve.ts(25,18): error TS2362: {left}"),
             format!("resolve.ts(25,22): error TS2363: {right}"),
-            // Each pair of members of a union, the same member twice too.
-            format!("resolve.ts(31,10): {}", operands("V2", "V2")),
-            format!("resolve.ts(31,10): {}", operands("V2", "V3")),
-            format!("resolve.ts(31,10): {}", operands("V3", "V2")),
-            format!("resolve.ts(31,10): {}", operands("V3", "V3")),
+            "resolve.ts(31,10): error TS2365: Cannot apply '+' to 'V2 | V3' and 'V2 | V3'."
+                .to_string(),
             format!("resolve.ts(36,10): {}", operands("T", "T")),
         ]
     );
