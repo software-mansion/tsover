@@ -17,11 +17,11 @@
 //
 // Why two calls: the first one captures the operand types and returns an
 // object type whose single method the rewritten code then calls. That method
-// returns the result, and its `this` parameter carries a `Report` of what the
-// stock checker would have said about the operator. When there is something
+// returns the result, and its `this` parameter carries a `Report` of the
+// operator's diagnostics. When there is something
 // to say, the call's receiver does not match its `this` parameter; the
 // compiler complains (while still typing the call by its return type), and
-// the middleware turns the complaint into the stock diagnostics.
+// the middleware maps the complaint to the original expression.
 //
 // Operands typed by a type parameter take the other overloads of the helpers:
 // they return a conditional type distributing over the operand. It stays
@@ -42,7 +42,9 @@ declare namespace __tsover {
    * Looks up a well-known symbol without declaring it, so that this file never
    * conflicts with the `SymbolConstructor` augmentation in `tsover-runtime`.
    */
-  type Sym<K extends string> = typeof globalThis extends { Symbol: { readonly [P in K]: infer S } } ? S : never;
+  type Sym<K extends string> = typeof globalThis extends { Symbol: { readonly [P in K]: infer S } }
+    ? S
+    : never;
   type Defer = Sym<'deferOperation'>;
 
   interface Operators {
@@ -162,7 +164,7 @@ declare namespace __tsover {
    * - `['symbol', side]`: `+` on a symbol (TS2469).
    * - `['operands', left, right, 'as-is' | 'base']`: the operator does not
    *   apply to the two types, printed as they are or widened (TS2365).
-   * - ['overload', left, right]: one or more operand pairs failed (TS2365).
+   * - `['overload', left, right]`: one or more operand pairs failed (TS2365).
    * - `['assign', value, target]`: a compound assignment's value does not fit
    *   the type its target is read as (TS2322).
    * - `['disabled']`: overloading is turned off by `tsover-runtime/disable`
@@ -346,7 +348,12 @@ declare namespace __tsover {
       : never;
 
   /** The last signature found was exposed again: it is generic, or the search is over. */
-  type Stalled<F, Seen, Acc extends unknown[], G extends unknown[]> = G['length'] extends GenericLimit
+  type Stalled<
+    F,
+    Seen,
+    Acc extends unknown[],
+    G extends unknown[],
+  > = G['length'] extends GenericLimit
     ? Generic<Acc>
     : FromEnd<Seen & F, [...G, 0, 0]['length']> extends infer E
       ? [E] extends [never]
@@ -543,8 +550,15 @@ declare namespace __tsover {
       : never;
 
   /** A union of results and one diagnostic for the original operands. */
-  type Mixed<O extends Op, L, R, P, LG, Via, X extends [unknown, boolean] = PairOutcome<O, P>> =
-    Done<O, L, R, X[0], true extends X[1] ? ['overload', L, R] : never, Via, Base<L>, LG>;
+  type Mixed<
+    O extends Op,
+    L,
+    R,
+    P,
+    LG,
+    Via,
+    X extends [unknown, boolean] = PairOutcome<O, P>,
+  > = Done<O, L, R, X[0], true extends X[1] ? ['overload', L, R] : never, Via, Base<L>, LG>;
 
   type DisabledWarning<O extends Op, L, R> =
     HasOverload<L, R, Operators[O]> extends true
