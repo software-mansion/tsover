@@ -1,45 +1,95 @@
-# tsover (TypeScript 7+)
+# Native tsover for TypeScript 7
 
-This directory builds the native Go implementation of `tsover`. Its generated
-main package is named `tsover` and starts at version 7, while this private
-workspace package is named `tsover-go` so it can coexist with the TypeScript
-5/6 implementation in the monorepo.
+This private workspace builds `tsover` and the matching
+`@tsover/tsover-<platform>-<arch>` package. Both 7.0.2 and 7.1.2 use the same
+[Go checker](patch/checker/tsover.go). The compiler checks overloaded operators
+and infers their declaration types. JavaScript emit keeps the operators as
+written. Applications that need runtime dispatch still need a separate transform.
 
-The patcher clones the matching `microsoft/typescript-go` tag, ports tsover's
-type-checker changes to Go, adds `lib.tsover.d.ts`, and uses the upstream native
-release machinery to produce the npm packages in
-`typescript-go/built/npm/`. The output consists of:
+## Build and test
 
-- `tsover`: the JavaScript launcher and native compiler API;
-- `@tsover/tsover-<platform>-<arch>`: the platform-specific patched compiler.
-
-Run:
+Run from `packages/tsover-go` with Git, Bun, Node, npm, tar and Go installed.
+The upstream modules require Go 1.26 and 1.27 respectively. Go can fetch the
+appropriate toolchain when automatic toolchain selection is enabled.
 
 ```sh
-pnpm --dir packages/tsover-go build
+bun run build                       # 7.1.2 by default
+bun scripts/patch.ts 7.0.2           # also accepts typescript/v7.0.2
+bun scripts/patch.ts v7.1.2 --patch-only
+bun run test                        # build, pack, install and test both releases
 ```
 
-Pass `--patch-only` while developing the patch itself. This applies the source
-changes without installing dependencies or compiling the toolchain.
+The first build fetches the pinned checkout, Go dependencies and matching
+published TypeScript JS package. Each checkout lives under
+`typescript-go/<version>/`. Rebuilding reads the original files from Git and
+overwrites the patch targets. To patch a disposable clean source tree in place,
+set `TSOVER_GO_SOURCE_DIR` to its repository root for a single-version invocation.
 
-The native compiler provides the same type-checking behavior as tsover 5/6.
-The existing bundler plugins remain tied to the JavaScript compiler API; native
-emission, like upstream `tsc`/`tsgo`, does not rewrite operators by itself.
+The two tarballs in `typescript-go/<version>/built/npm/` contain the JS launcher
+and API, and the host platform's Go binary and libraries. The build verifies the
+upstream npm revision against the source pin. The native version includes
+`+tsover` so switching between stock and patched compilers invalidates incremental
+builds. Before publishing, build and test each advertised platform package and
+publish them before the launcher. These scripts never publish.
 
-## Patch map
+The integration tests use the runtime declarations from this workspace. They
+cover the six binary operators, compound assignments, union and generic operands,
+right-hand and deferred dispatch, directives, disabling, declaration and JS emit,
+incremental builds, CLI flags, API diagnostics and language-server hover.
 
-The TypeScript implementation and its Go equivalent are:
+## Updating TypeScript
 
-| TypeScript 5/6 patch | TypeScript 7+ Go patch |
-| --- | --- |
-| `src/compiler/types.ts` `NodeLinks` flags | `internal/checker/types.go` `core.Tristate` fields |
-| `createTypeChecker` helpers and `checkBinaryLikeExpressionWorker` | `internal/checker/checker.go` methods plus a worker split that accepts explicit operand types |
-| `diagnosticMessages.json` | generated native `internal/diagnostics/diagnostics_generated.go` messages |
-| `commandLineParser.ts` library map | `internal/tsoptions/enummaps.go` `LibMap` |
-| `program.ts` default-lib loading | `internal/compiler/fileloader.go` root library tasks |
-| `src/lib/libs.json` and `tsover.d.ts` | `internal/bundled/libs`, `libs_generated.go`, and `embed_generated.go` |
+1. Add the source tag, npm `gitHead`, module directory, command and library layout
+   in [releases.ts](scripts/releases.ts). Set the workspace version to the desired
+   default. The matrix picks up every pinned release.
+2. Run `bun run test`. Inspect the checkout diff and new files. The patcher checks
+   anchor counts, and Go compilation catches changed checker signatures. Review
+   the binary expression path even when those checks pass. An upstream change in
+   evaluation order or narrowing can compile cleanly.
+3. Run the affected upstream tests from the Go module directory. On 7.0.2, run
+   `git submodule update --init --depth 1 _submodules/TypeScript` in the checkout
+   first so the parser baseline tests run.
 
-The overload search order, control-flow narrowing, union Cartesian product,
-left/right dispatch, `Symbol.deferOperation`, compound assignment validation,
-`use tsover`/`use gpu` scoping, and `tsover-runtime/disable` behavior match the
-existing implementation.
+```sh
+# typescript-go/7.0.2 or typescript-go/7.1.2/tsc
+GOWORK=off go test -count=1 ./internal/bundled ./internal/checker ./internal/compiler ./internal/tsoptions
+```
+
+### What changed from 7.0.2 to 7.1.2
+
+The source moved from `microsoft/typescript-go` to `microsoft/TypeScript` under
+`tsc/`. The Go import prefix, binary name, library map, embedded file table,
+default-library metadata and npm launcher changed. The build uses the released
+launcher and API to avoid patching either repository's release tasks.
+
+One checker access broke. The old patch indexed `globalThisSymbol.Exports`
+directly. Both versions support `getGlobalSymbol`, so the checker now uses that
+method. The patch inserts two cached flags and a worker call after TypeScript
+checks both operands. Six existing production files change, plus two upstream
+test expectations. The checker, diagnostic messages and marker library are
+separate added files. No CLI, watch, build, API or language-server code is patched.
+
+### Comparison with the Rust middleware
+
+On macOS arm64, the Go builds matched their respective stock compilers byte for
+byte on CLI diagnostics and declarations for 55,608 builtin expressions per
+version. To repeat the comparison, generate the two projects with
+`cargo test --release --test builtins builtin_operators_match_the_stock_compiler`
+in `packages/tsover-next` on `rust-ts-middleware-poc` at `ab9b1e9`. In each
+`target/e2e/builtins-{strict,loose}/tsover` project, run each compiler with
+`--pretty false` and distinct `--outDir` values. Compare stdout and
+`corpus.d.ts`. Many expressions intentionally produce diagnostics.
+
+On 7.1.2, Rust matched the declarations and differed from stock on 378 expressions
+after sorting diagnostics within each case. The Go patch originally distributed
+ordinary unions over operand pairs. It now leaves unions without an overloaded
+property to the native checker. This preserves stock errors for expressions like
+`1 + (value as string | number)` inside an enabled scope.
+
+The Go approach inherits TypeScript's execution modes. Both implementations
+accepted 7.1's `--disableDynamicImportExtensionRewriting`. Go also handled
+`--extendedDiagnostics` on a scoped project where Rust rejected it. The tradeoff
+is maintaining the source patch and distributing a compiler per platform.
+Rust can use a stock binary and also implements runtime rewriting. Its diagnostic
+policy differs too. For example, Go retains the original out-of-scope warning
+and can report failed overloads per union pair.
