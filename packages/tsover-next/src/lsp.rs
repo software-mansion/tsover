@@ -52,8 +52,6 @@ const MAX_SCANNED_FILE_SIZE: u64 = 4 << 20;
 /// Parameter names of the helper declarations (`globals.d.ts`). Inlay hints
 /// naming them are noise.
 const HELPER_PARAMETERS: &[&str] = &["lhs", "rhs"];
-/// The parameter of the method a probe passes an operator expression to.
-const PROBE_PARAMETER: &str = "value";
 /// Asked for on the editor's behalf when it did not ask itself, so resolved
 /// code lenses carry the locations they count.
 const LOCATIONS_COMMAND: &str = "tsover.showLocations";
@@ -237,9 +235,6 @@ struct Document {
     encoding: Encoding,
     /// Whether turning the virtual text back gives exactly `text`.
     round_trips: OnceLock<bool>,
-    /// The operators outside scopes are probed for overloads, which the
-    /// editor is then warned about (see [`State::probes`]).
-    probes: bool,
 }
 
 /// Documents by key. Requests keep the state they were sent against, so a
@@ -255,35 +250,12 @@ impl Document {
         client_open: bool,
         encoding: Encoding,
     ) -> Self {
-        Self::probed(
-            uri,
-            language_id,
-            version,
-            text,
-            client_open,
-            encoding,
-            false,
-        )
-    }
-
-    /// A document as [`Document::new`] makes it, with the operators outside
-    /// scopes probed or not.
-    fn probed(
-        uri: &str,
-        language_id: &str,
-        version: i64,
-        text: String,
-        client_open: bool,
-        encoding: Encoding,
-        probes: bool,
-    ) -> Self {
         let mut document = Self::plain(uri, language_id, text, encoding);
         document.version = version;
         document.client_open = client_open;
         if !client_open {
             document.disk_modified = modified(&document.file_name());
         }
-        document.probes = probes;
         let text = std::mem::take(&mut document.text);
         document.set_text(text);
         document
@@ -310,7 +282,6 @@ impl Document {
             disk_modified: None,
             encoding,
             round_trips: OnceLock::new(),
-            probes: false,
         }
     }
 
@@ -334,22 +305,8 @@ impl Document {
         self.install(text, transformed);
     }
 
-    /// What check mode makes of `text`: its scopes rewritten, and where the
-    /// document probes, the operators outside them probed.
     fn rewrite(&self, text: &str) -> Outcome {
-        let file_name = self.file_name();
-        if !self.probes {
-            return transform::try_transform(text, &file_name, Mode::Check);
-        }
-        let options = transform::Options {
-            outside: true,
-            ..transform::Options::default()
-        };
-        match transform::transform_with(text, &file_name, Mode::Check, &options) {
-            Some(output) => Outcome::Rewritten(output),
-            None if parses(text, &file_name) => Outcome::Unchanged,
-            None => Outcome::Unparseable,
-        }
+        transform::try_transform(text, &self.file_name(), Mode::Check)
     }
 
     fn install(&mut self, text: String, transformed: Option<Transformed>) {
@@ -1032,12 +989,6 @@ struct State {
     /// For each document, the state it was in when the editor was last told
     /// its diagnostics, and how many of each code there were.
     reported: HashMap<String, (u64, HashMap<String, usize>)>,
-    /// Documents the editor opens have the operators outside scopes probed
-    /// for overloads, where one can exist (see [`runtime_resolves`]). That
-    /// makes checking them several times the work for the server, so it is
-    /// asked for with `TSOVER_PROBE_OUTSIDE=1`. Shadows are never probed:
-    /// nothing reports on them.
-    probes: bool,
 }
 
 /// What a mapping function needs to know about the session.
@@ -1872,13 +1823,7 @@ fn rewrite_diagnostics(items: &mut Vec<Value>, key: &str, view: &View) {
         }
         return;
     };
-    let file_name = document.file_name();
-    let context = FileContext::new(
-        &file_name,
-        &document.text,
-        document.transformed.as_ref(),
-        false,
-    );
+    let context = FileContext::new(&document.text, document.transformed.as_ref());
     let mut result = Vec::with_capacity(items.len());
     // Where each starts in the user's text, if a directive could hide it.
     let mut starts = Vec::with_capacity(items.len());
@@ -2446,15 +2391,6 @@ fn filter_inlay_hints(result: &mut Value, document: &Document) {
         }
         let label = hint.get("label").map(label_text).unwrap_or_default();
         let parameter = label.trim().trim_end_matches(':').trim();
-        if parameter == PROBE_PARAMETER {
-            // The probe's argument starts after the parenthesis that
-            // follows the method's name.
-            let offset = document.server_offset(position);
-            return !output
-                .rewrites
-                .iter()
-                .any(|rewrite| rewrite.outside && rewrite.helper.end + 1 == offset);
-        }
         if HELPER_PARAMETERS.contains(&parameter) {
             let offset = output.map.to_original(document.server_offset(position));
             return !output.rewrites.iter().any(|rewrite| {
@@ -2750,40 +2686,6 @@ fn read_rewritable(path: &str) -> Option<String> {
     }
     let text = strip_bom(fs::read_to_string(path).ok()?);
     transform::transform(&text, path, Mode::Check).map(|_| text)
-}
-
-/// The package that declares overloads, and the probes look for.
-const RUNTIME_PACKAGE: &str = "tsover-runtime";
-
-/// Whether an overload can exist in the program `file_name` is part of:
-/// `tsover-runtime` resolves from the file's directory as an import of it
-/// would, through a `node_modules` directory, or the file is part of that
-/// package. The server does not say which files a program has, so this
-/// stands in for [`crate::cli::needs_tsover`]. `paths` mappings to a copy
-/// of the package elsewhere are not followed.
-fn runtime_resolves(file_name: &str) -> bool {
-    Path::new(file_name).ancestors().skip(1).any(|directory| {
-        directory
-            .join("node_modules")
-            .join(RUNTIME_PACKAGE)
-            .join("package.json")
-            .is_file()
-            || fs::read_to_string(directory.join("package.json"))
-                .ok()
-                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                .is_some_and(|package| package["name"] == RUNTIME_PACKAGE)
-    })
-}
-
-/// Whether `text` parses, as far as the rewrite is concerned.
-fn parses(text: &str, file_name: &str) -> bool {
-    let Ok(source_type) = oxc_span::SourceType::from_path(file_name) else {
-        return true;
-    };
-    let allocator = oxc_allocator::Allocator::default();
-    !oxc_parser::Parser::new(&allocator, text, source_type)
-        .parse()
-        .fatal_error
 }
 
 fn modified(path: &str) -> Option<SystemTime> {
@@ -3544,10 +3446,10 @@ fn generations(documents: &Documents) -> HashSet<u64> {
 fn operator_inside(document: &Document, position: Position) -> Option<&transform::Rewrite> {
     let output = document.transformed.as_ref()?;
     let offset = document.offset(position);
-    // A probed operator is where it was, and so is what the server finds.
-    output.rewrites.iter().find(|rewrite| {
-        !rewrite.outside && rewrite.site.token.start < offset && offset < rewrite.site.token.end
-    })
+    output
+        .rewrites
+        .iter()
+        .find(|rewrite| rewrite.site.token.start < offset && offset < rewrite.site.token.end)
 }
 
 /// The rewritten operator whose token starts at or contains `position`:
@@ -3815,11 +3717,7 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
                 routed.server.push(did_close(&shadow.uri));
             }
             let params = &message["params"]["textDocument"];
-            let probes = state.probes
-                && uri_to_path(&uri).is_some_and(|path| {
-                    transform::is_supported_file(&path) && runtime_resolves(&path)
-                });
-            let document = Document::probed(
+            let document = Document::new(
                 &server_uri,
                 params
                     .get("languageId")
@@ -3833,7 +3731,6 @@ fn from_client(state: &mut State, mut message: Value) -> Routed {
                     .to_string(),
                 true,
                 state.encoding,
-                probes,
             );
             spell(state, &mut message);
             if document.is_rewritten() {
@@ -5297,10 +5194,7 @@ fn serve(
 ) -> i32 {
     let (to_server, server_queue) = mpsc::channel::<Option<Value>>();
     let session = Arc::new(Session {
-        state: Mutex::new(State {
-            probes: std::env::var_os("TSOVER_PROBE_OUTSIDE").is_some_and(|value| value == "1"),
-            ..State::default()
-        }),
+        state: Mutex::new(State { ..State::default() }),
         to_server,
         client: Mutex::new(client_output),
         stopping: AtomicBool::new(false),
@@ -7884,50 +7778,5 @@ mod tests {
         drop(client_input);
         server.join().unwrap();
         reader.join().unwrap();
-    }
-
-    #[test]
-    fn documents_the_editor_opens_are_probed_when_asked_and_shadows_never() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/lsp-unit/probes");
-        fs::create_dir_all(&root).unwrap();
-        // The package's own `node_modules` has `tsover-runtime`.
-        assert!(runtime_resolves(&root.join("x.ts").to_string_lossy()));
-        assert!(!runtime_resolves("/tsover-nowhere/x.ts"));
-
-        let text = "declare const v: unknown;\nexport const c = v + 1;\n";
-        let uri = path_to_uri(&root.join("open.ts"));
-        let key = document_key(&uri);
-        let probed = |state: &State| {
-            state.document(&key).is_some_and(|document| {
-                document
-                    .transformed
-                    .as_ref()
-                    .is_some_and(|output| output.rewrites.iter().any(|rewrite| rewrite.outside))
-            })
-        };
-        let mut state = State {
-            scratch: Scratch::Failed,
-            probes: true,
-            ..State::default()
-        };
-        from_client(&mut state, open(&uri, text));
-        assert!(probed(&state));
-        assert!(!probed(&state_with(&uri, text)));
-        // While the text does not parse, the probes are carried along.
-        let unfinished = json!([{ "range": range_json(Position { line: 2, character: 0 }, Position { line: 2, character: 0 }), "text": "const d = (" }]);
-        from_client(&mut state, change(&uri, 2, unfinished));
-        assert!(probed(&state));
-
-        // A file only the proxy opens is checked as it is everywhere else.
-        let shadow = root.join("shadow.ts");
-        fs::write(&shadow, "export function f(a: number) { 'use tsover'; return a * 2; }\nexport const c = f(1) + 1;\n").unwrap();
-        let mut messages = Vec::new();
-        refresh_shadow(&mut state, &path_to_uri(&shadow), &mut messages);
-        let document = state
-            .document(&document_key(&path_to_uri(&shadow)))
-            .unwrap();
-        let rewrites = &document.transformed.as_ref().unwrap().rewrites;
-        assert_eq!(rewrites.len(), 1);
-        assert!(!rewrites[0].outside);
     }
 }

@@ -180,8 +180,6 @@ declare namespace __tsover {
    *   the type its target is read as (TS2322).
    * - `['disabled']`: overloading is turned off by `tsover-runtime/disable`
    *   although an operand has an overload (warning TS95199).
-   * - `['outside']`: an operand of an operator outside scopes has an
-   *   overload of it (warning TS95198, see `OutsideOf`).
    * - `['forced']`: nothing in itself; asked for by the rewrite when the
    *   stock checker reports something about the operator's syntax.
    */
@@ -618,73 +616,6 @@ declare namespace __tsover {
       Or<IsAny<L>, IsAny<R>>
     >
   >;
-
-  // ---- Operators outside scopes ----------------------------------------------
-  //
-  // With the `outside` option of the rewrite, check mode leaves an operator
-  // outside scopes as it is and passes it through a probe of its operands:
-  // `a + b` becomes `__tsover.outside('+', <view of a>, <view of b>)
-  // .__tsover_outside(a + b)`. A view is the second view of a reference (see
-  // `Helper`), a copy of another operand, or `skip` for the result of an
-  // operator: a builtin operator gives a primitive, which has no overloads.
-  // The method gives back the expression as it is, and its `this` type
-  // reports what the patched checker warned about: an operand has an
-  // overload of the operator, which applies only inside a scope (or not at
-  // all once `tsover-runtime/disable` is imported). Mode 4 asks for what the
-  // stock checker reports on the syntax of the operator expression, which
-  // the call around it does not have (see `ForcedOf`).
-
-  /** `['outside']` or `['disabled']`, if the patched checker warned. */
-  type OutsideOf<O extends Op, L, R> = Warning<
-    O,
-    Seen<L>,
-    Seen<R>,
-    Disabled extends true ? ['disabled'] : ['outside']
-  >;
-  /** A view: `skip` stands for a primitive. */
-  type Seen<T> = Is<T, Skip> extends true ? never : T;
-  /** `W`, where an operand has an overload of the operator the builtin one does not stand in for. */
-  type Warning<O extends Op, L, R, W> =
-    HasOverload<L, R, Operators[O]> extends true
-      ? And<PrimitiveLike<L>, And<PrimitiveLike<R>, BuiltinApplies<O, L, R>>> extends true
-        ? never
-        : W
-      : never;
-  interface Probe<E> {
-    __tsover_outside<T, Mode extends number = 0>(
-      this: ReportOf<E | ForcedOf<Mode>>,
-      value: T,
-      mode?: Mode,
-    ): T;
-  }
-  /**
-   * Distributes over operands typed by a type parameter, like `GenericLeft`.
-   * An operand typed `never` has no overload, and distributing over it would
-   * leave no probe.
-   */
-  type ProbeOf<O extends Op, L, R, LX = L, RX = R> = [LX] extends [never]
-    ? Probe<never> & Untail
-    : [RX] extends [never]
-      ? Probe<never> & Untail
-      : LX extends infer A
-        ? RX extends infer B
-          ? Probe<OutsideOf<O, A, B>> & Untail
-          : never
-        : never;
-  /** No overload of any operator, on a primitive, which may be branded. */
-  type NoOverloads = { readonly [K in Operators[Op] & symbol]?: never };
-  /** An operand no probe warns about, told apart without inferring anything. */
-  type Plain =
-    | ((number | string | bigint | boolean | symbol) & NoOverloads)
-    | null
-    | undefined
-    | Skip;
-  /**
-   * Probes an operator outside scopes. Most operands are primitives, which
-   * the first signature takes without the inference the second needs.
-   */
-  function outside(operator: Op, lhs: Plain, rhs: Plain): Probe<never> & Untail;
-  function outside<O extends Op, L, R>(operator: O, lhs: L, rhs: R): ProbeOf<O, L, R>;
 
   // ---- The method the rewritten code calls ----------------------------------
   //

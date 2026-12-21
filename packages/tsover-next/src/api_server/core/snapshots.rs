@@ -22,8 +22,6 @@ pub(super) struct NewSnap {
 pub(super) struct Found {
     /// Rewritten files, by project handle key.
     pub files: HashMap<String, ProjectFiles>,
-    /// Projects whose program imports `tsover-runtime/disable`.
-    pub disabled: HashSet<String>,
 }
 
 /// The snapshot a new one is derived from.
@@ -228,7 +226,6 @@ impl Core {
             fs: new.fs,
             host: new.host,
             files: HashMap::new(),
-            disabled: HashSet::new(),
             pins: HashMap::new(),
             used: Mutex::new(Vec::new()),
             stand_ins: Mutex::new(HashMap::new()),
@@ -241,7 +238,6 @@ impl Core {
             .find_rewrites(up, &snap, previous)
             .map_err(release_plain)?;
         snap.files = found.files;
-        snap.disabled = found.disabled;
         let derive_from = base
             .as_ref()
             .and_then(|base| Some((base.snap, base.changes.clone()?)));
@@ -251,9 +247,6 @@ impl Core {
                 let key = handle_key(&project.handle);
                 if let Some(files) = base.files.get(&key) {
                     snap.files.insert(key.clone(), files.clone());
-                }
-                if base.disabled.contains(&key) {
-                    snap.disabled.insert(key);
                 }
             }
         }
@@ -333,12 +326,6 @@ impl Core {
                 .flatten()
                 .filter_map(Value::as_str)
                 .collect();
-            if names
-                .iter()
-                .any(|name| name.contains("tsover-runtime") && name.ends_with("/disable.d.ts"))
-            {
-                found.disabled.insert(handle_key(&project.handle));
-            }
             let mut own = ProjectFiles::new();
             for &name in &names {
                 let key = Self::key_in(&lock(&self.state), name);

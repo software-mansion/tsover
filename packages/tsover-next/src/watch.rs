@@ -1177,7 +1177,6 @@ pub fn build(upstream: &Upstream, args: &[String], flags: &Flags, rewrite_operat
     if let Err(error) = builder.stock_answers() {
         return failed(&error);
     }
-    builder.probe_always();
     let pretty = flags.pretty();
     let clear = !(flags.has("--preservewatchoutput")
         || flags.has("--diagnostics")

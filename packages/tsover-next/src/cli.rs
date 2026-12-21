@@ -946,10 +946,7 @@ fn layer_changes(
 ///
 /// A program needs tsover when one of its sources has an operator scope
 /// (`'use tsover'` or `'use gpu'`) with an operator to rewrite, or when it
-/// includes the `tsover-runtime` declarations: its operators outside scopes
-/// are explained, and `tsover-runtime/disable` is honoured. This is the one
-/// place that decides it, and the rule may change, so nothing else may
-/// depend on what it is.
+/// includes the runtime declarations, which can read TsoverEnabled.
 pub fn needs_tsover(files: &mut Files, names: &[String]) -> bool {
     let mut packages = HashMap::new();
     if names
@@ -2709,7 +2706,6 @@ pub fn compile(
         if one_shot {
             session.api.take_lookups();
         }
-        session.files.probe_outside();
     } else if one_shot {
         let evidence = config_file
             .as_deref()
@@ -2738,14 +2734,8 @@ pub fn compile(
             .request("startCPUProfile", json!({ "dir": dir }))?;
     }
     if let Some(plain) = plain {
-        session.files.disabled = names
-            .iter()
-            .any(|name| name.contains("tsover-runtime") && name.ends_with("/disable.d.ts"));
-
         let (checked_files, check_layer) = Rewritten::collect(&names, &mut session.files);
-        // tsover decides from the converted diagnostics whether errors stop
-        // emit: to the compiler, probes of operators outside scopes are
-        // errors, which tsover reports as warnings.
+        // Decide whether to emit after mapping diagnostics.
         let mut check_definition = definition.clone();
         check_definition["compilerOptions"]["noEmitOnError"] = json!(false);
         let checked = match check_layer.is_empty() {

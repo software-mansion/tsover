@@ -810,10 +810,8 @@ pub fn same_as_stock_with_build_info(fixture_name: &str, args: &[&str]) -> Run {
     run
 }
 
-/// A project with one scope and operators outside it on a type with an
-/// overload: one beside an error, others that only get a warning, and
-/// some suppressed (see [`PROBED_REPORT`]).
-pub fn probed_project(name: &str, extra_options: &str) -> PathBuf {
+/// Mixed scoped and ordinary operators, including an unused suppression.
+pub fn mixed_project(name: &str, extra_options: &str) -> PathBuf {
     project(
         name,
         &[
@@ -848,13 +846,7 @@ pub fn probed_project(name: &str, extra_options: &str) -> PathBuf {
     )
 }
 
-/// What the fork reports for [`probed_project`], by location, category and
-/// code, in its order.
-pub const PROBED_REPORT: [&str; 3] = [
-    "main.ts(7,20): warning TS95198",
-    "main.ts(13,1): error TS2365",
-    "main.ts(13,3): warning TS95198",
-];
+pub const MIXED_REPORT: [&str; 2] = ["main.ts(10,1): error TS2578", "main.ts(13,1): error TS2365"];
 
 /// The location, category and code of each diagnostic line.
 pub fn reported(stdout: &str) -> Vec<String> {

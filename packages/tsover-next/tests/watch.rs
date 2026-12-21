@@ -715,16 +715,16 @@ fn a_new_file_that_fails_under_tsover_writes_nothing() {
 fn warnings_stop_a_watchers_emit() {
     let runs = [
         (
-            "watch-probed-stop",
+            "watch-mixed-stop",
             &["-p", ".", "-w", "--preserveWatchOutput"][..],
         ),
         (
-            "build-watch-probed-stop",
+            "build-watch-mixed-stop",
             &["-b", "-w", "--preserveWatchOutput"],
         ),
     ]
     .map(|(name, args)| {
-        let directory = common::probed_project(name, r#", "noEmitOnError": true"#);
+        let directory = common::mixed_project(name, r#", "noEmitOnError": true"#);
         (name, args, directory)
     });
     for (name, args, directory) in runs {
@@ -741,36 +741,33 @@ fn warnings_stop_a_watchers_emit() {
     }
 }
 
-/// Both watchers report the warnings about operators outside scopes, after
-/// an edit too.
 #[test]
-fn watchers_get_the_forks_warnings() {
+fn watchers_keep_stock_errors_outside_scopes() {
     // Both projects are made first: a watcher compiles again when another
     // project appears beside it.
     let runs = [
         (
-            "watch-probed",
+            "watch-mixed",
             &["-p", ".", "-w", "--preserveWatchOutput"][..],
         ),
-        ("build-watch-probed", &["-b", "-w", "--preserveWatchOutput"]),
+        ("build-watch-mixed", &["-b", "-w", "--preserveWatchOutput"]),
     ]
-    .map(|(name, args)| (name, args, common::probed_project(name, "")));
+    .map(|(name, args)| (name, args, common::mixed_project(name, "")));
     for (name, args, directory) in runs {
         let mut watcher = Watcher::start(args, &directory);
         let lines = watcher.wait_for("Watching for file changes.");
         assert_eq!(
             common::reported(&lines.join("\n")),
-            common::PROBED_REPORT,
+            common::MIXED_REPORT,
             "{name}"
         );
         edit(&directory.join("main.ts"), "c += a;\n", "");
         let lines =
             watcher.wait_for_compilation(|lines| !lines.iter().any(|line| line.contains("TS2365")));
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.starts_with(common::PROBED_REPORT[0])),
-            "{name}: {lines:?}"
+        assert_eq!(
+            common::reported(&lines.join("\n")),
+            common::MIXED_REPORT[..1],
+            "{name}"
         );
     }
 }
@@ -820,12 +817,8 @@ fn an_interrupted_wait_for_a_lock_frees_the_others() {
     }
 }
 
-/// A watcher whose program starts plain decides again on every change: an
-/// operator outside a scope on a type with an overload gets the fork's
-/// warning, which stops the emit, and the build info it leaves makes the
-/// next run report it again.
 #[test]
-fn a_watcher_that_starts_plain_warns_after_an_edit() {
+fn a_watcher_that_starts_plain_emits_unscoped_concatenation_after_an_edit() {
     const OVERLOADED: &str = "import {Operator} from 'tsover-runtime';\n\
         export class V {\n  [Operator.plus](x:V,y:V):V {return x}\n}\n\
         const a = new V();\nexport const s = a + 'x';\n";
@@ -858,20 +851,13 @@ fn a_watcher_that_starts_plain_warns_after_an_edit() {
         let mut watcher = Watcher::start(args, &directory);
         settle(&mut watcher);
         save(&directory.join("a.ts"), OVERLOADED);
-        let lines =
-            watcher.wait_for_compilation(|lines| lines.iter().any(|line| line.contains("TS95198")));
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("a.ts(6,20): warning TS95198")),
-            "{name}: {lines:?}"
-        );
+        watcher
+            .wait_for_compilation(|lines| lines.iter().any(|line| line.contains("Found 0 errors")));
         let written = fs::read_to_string(directory.join("out/a.js")).unwrap();
-        assert!(written.contains("42"), "{name}: {written}");
+        assert!(written.contains("a +"), "{name}: {written}");
         drop(watcher);
         let run = common::tsover(once, &directory);
-        assert!(run.stdout.contains("TS95198"), "{name}: {}", run.stdout);
-        assert_ne!(run.code, 0, "{name}");
+        assert_eq!(run.code, 0, "{name}: {}", run.stdout);
     }
 }
 

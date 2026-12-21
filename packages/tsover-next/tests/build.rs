@@ -1868,52 +1868,47 @@ fn status_queries_hold_wherever_the_temporary_directory_is() {
     set_mode(&read_only, 0o755);
 }
 
-/// A build reports the warnings about operators outside scopes where the
-/// fork does, and in its order: by position within each file, though the
-/// compiler meets a probe before the operator it probes. A warm build
-/// reports them again.
 #[test]
-fn builds_get_the_forks_warnings_in_order() {
-    let directory = probed_project("build-probed", r#", "incremental": true"#);
+fn mixed_scopes_get_stock_errors_on_cold_and_warm_builds() {
+    let directory = mixed_project("build-mixed", r#", "incremental": true"#);
     for run in ["cold", "warm"] {
         let output = tsover(&["-b", "--pretty", "false"], &directory);
-        assert_eq!(reported(&output.stdout), PROBED_REPORT, "{run}");
+        assert_eq!(reported(&output.stdout), MIXED_REPORT, "{run}");
         assert_eq!(output.code, 2, "{run}");
     }
 }
 
-/// A build whose only findings are warnings fails like one with errors, as
-/// the fork's does: with `noEmitOnError` only build info is written, and the
-/// exit status is 1; otherwise everything is, and it is 2. A retry fails
-/// the same way.
 #[test]
-fn a_build_with_only_warnings_fails() {
-    for (no_emit_on_error, code, emitted) in [(true, 1, false), (false, 2, true)] {
-        let directory = probed_project(
-            &format!("build-probed-warnings-{no_emit_on_error}"),
+fn unscoped_concatenation_allows_incremental_emit() {
+    for no_emit_on_error in [true, false] {
+        let directory = mixed_project(
+            &format!("build-mixed-warnings-{no_emit_on_error}"),
             &format!(
                 r#", "declaration": true, "incremental": true, "noEmitOnError": {no_emit_on_error}"#
             ),
         );
         let main = directory.join("main.ts");
         let text = fs::read_to_string(&main).unwrap();
-        fs::write(&main, text.replace("c += a;\n", "")).unwrap();
+        fs::write(
+            &main,
+            text.replace("c += a;\n", "")
+                .replace("// @ts-expect-error", ""),
+        )
+        .unwrap();
         for _ in 0..2 {
             let output = tsover(&["-b", "--pretty", "false"], &directory);
-            assert_eq!(reported(&output.stdout), PROBED_REPORT[..1]);
-            assert_eq!(output.code, code, "{}", output.stdout);
+            assert!(output.stdout.is_empty(), "{}", output.stdout);
+            assert_eq!(output.code, 0, "{}", output.stdout);
             for file in ["out/main.js", "out/main.d.ts"] {
-                assert_eq!(directory.join(file).is_file(), emitted, "{file}");
+                assert!(directory.join(file).is_file(), "{file}");
             }
             assert!(directory.join("out/tsconfig.tsbuildinfo").is_file());
         }
     }
 }
 
-/// A warning stops the projects that depend on its own, with
-/// `--stopBuildOnErrors`, and the build fails, every time.
 #[test]
-fn a_warning_that_stops_a_build_fails_it() {
+fn unscoped_concatenation_allows_downstream_builds() {
     let options = |extra: &str| options_with(&format!(r#", "composite": true{extra}"#));
     let directory = project(
         "build-warning-stops",
@@ -1946,9 +1941,8 @@ fn a_warning_that_stops_a_build_fails_it() {
             &["-b", "--stopBuildOnErrors", "--pretty", "false"],
             &directory,
         );
-        assert_eq!(reported(&output.stdout), ["x/a.ts(6,20): warning TS95198"]);
-        assert_ne!(output.code, 0, "{}", output.stdout);
-        assert!(!directory.join("y/out").exists());
+        assert_eq!(output.code, 0, "{}", output.stdout);
+        assert!(directory.join("y/out").exists());
     }
 }
 

@@ -128,20 +128,12 @@ pub struct SourceFile {
 }
 
 impl SourceFile {
-    /// `text` of the file at `path`, with what the compiler is given in
-    /// `mode`, which probes operators outside scopes when `outside` says so
-    /// ([`transform::Options::outside`]).
-    pub fn from_text(text: String, path: &str, mode: Option<Mode>, outside: bool) -> Self {
+    pub fn from_text(text: String, path: &str, mode: Option<Mode>) -> Self {
         let original = text
             .strip_prefix('\u{feff}')
             .map(str::to_string)
             .unwrap_or(text);
-        let options = transform::Options {
-            outside,
-            ..transform::Options::default()
-        };
-        let transformed =
-            mode.and_then(|mode| transform::transform_with(&original, path, mode, &options));
+        let transformed = mode.and_then(|mode| transform::transform(&original, path, mode));
         let virtual_lines = transformed
             .as_ref()
             .map(|output| TsLines::new(&output.text));
@@ -153,9 +145,9 @@ impl SourceFile {
         }
     }
 
-    fn load(path: &str, mode: Option<Mode>, outside: bool) -> Option<Self> {
+    fn load(path: &str, mode: Option<Mode>) -> Option<Self> {
         let text = read_source(path).ok()?;
-        Some(Self::from_text(text, path, mode, outside))
+        Some(Self::from_text(text, path, mode))
     }
 
     /// Offset in the text the compiler saw.
@@ -191,17 +183,9 @@ impl Diagnostic {
         self.severity == Severity::Error
     }
 
-    /// Whether it fails a compilation: an error, or one of the fork's
-    /// warnings about operators outside scopes, which fail it like errors
-    /// do (`noEmitOnError` and the exit status) though they are not counted
-    /// with them.
+    /// Disabling overloads explicitly keeps the in-scope warning fatal.
     pub fn fails(&self) -> bool {
-        self.is_error()
-            || [
-                diagnostics::WARNING_OUT_OF_SCOPE,
-                diagnostics::WARNING_EXPLICITLY_DISABLED,
-            ]
-            .contains(&self.code)
+        self.is_error() || self.code == diagnostics::WARNING_EXPLICITLY_DISABLED
     }
 }
 
@@ -209,12 +193,7 @@ impl Diagnostic {
 /// checked program saw them.
 pub struct Files {
     pub lib_dir: String,
-    pub disabled: bool,
-    /// Whether the checker is given probes of the operators outside scopes
-    /// ([`Files::probe_outside`]).
-    pub outside: bool,
-    /// Each file read, by its name and whether it was read with probes.
-    cache: HashMap<(String, bool), Option<SourceFile>>,
+    cache: HashMap<String, Option<SourceFile>>,
     /// Sources whose text was already found to mention no scope.
     pub without_scopes: HashSet<String>,
     /// Sources whose text was already found to mention a scope.
@@ -234,8 +213,6 @@ impl Files {
     pub fn new(lib_dir: String) -> Self {
         Self {
             lib_dir,
-            disabled: false,
-            outside: false,
             cache: HashMap::new(),
             without_scopes: HashSet::new(),
             with_scopes: HashSet::new(),
@@ -259,13 +236,11 @@ impl Files {
 
     /// Loads a file the way the checked snapshot saw it.
     pub fn get(&mut self, path: &str) -> Option<&SourceFile> {
-        let key = (path.to_string(), self.outside);
-        if !self.cache.contains_key(&key) {
-            let mode = self.is_user_source(path).then_some(Mode::Check);
-            self.cache
-                .insert(key.clone(), SourceFile::load(path, mode, self.outside));
-        }
-        self.cache.get(&key).and_then(Option::as_ref)
+        let mode = self.is_user_source(path).then_some(Mode::Check);
+        self.cache
+            .entry(path.to_owned())
+            .or_insert_with(|| SourceFile::load(path, mode))
+            .as_ref()
     }
 
     /// Forgets everything read so far, for the next compilation in watch mode.
@@ -281,8 +256,7 @@ impl Files {
     /// holds.
     pub fn forget(&mut self, changed: &[String]) {
         for path in changed {
-            self.cache.remove(&(path.clone(), false));
-            self.cache.remove(&(path.clone(), true));
+            self.cache.remove(path);
             self.without_scopes.remove(path);
             self.with_scopes.remove(path);
         }
@@ -292,17 +266,6 @@ impl Files {
     /// Forgets what one compilation found about its program as a whole.
     fn start_over(&mut self) {
         self.binding_errors.clear();
-        self.disabled = false;
-        self.outside = false;
-    }
-
-    /// Gives the checker probes of the operators outside scopes from now
-    /// on, for a program that needs tsover: the patched checker warned
-    /// about an overload of one (TS95198 and TS95199). Files are read
-    /// with probes from then on, so that what is reported agrees with what
-    /// the checker was given.
-    pub fn probe_outside(&mut self) {
-        self.outside = true;
     }
 }
 
@@ -375,7 +338,6 @@ pub fn convert(raw: &Value, files: &mut Files, virtual_text: bool, out: &mut Vec
             return;
         }
     }
-    let (disabled, probed) = (files.disabled, files.outside);
     let Some(file) = files.get(file_name) else {
         out.push(Diagnostic {
             location: None,
@@ -417,7 +379,7 @@ pub fn convert(raw: &Value, files: &mut Files, virtual_text: bool, out: &mut Vec
         full_message.push('\n');
         full_message.push_str(line);
     }
-    let context = FileContext::new(file_name, &file.original, transformed, disabled).probed(probed);
+    let context = FileContext::new(&file.original, transformed);
     let outcome = diagnostics::rewrite(&context, range, code, &full_message);
 
     if let Some(range) = outcome.keep {
@@ -514,9 +476,7 @@ pub fn sort_and_dedup(all: &mut Vec<Diagnostic>) {
 }
 
 /// Puts each file's diagnostics in order of position, keeping the order of
-/// the files and of diagnostics at one position. A build reports them in
-/// the order of the checked text, where a probe of an operator outside
-/// scopes comes before the operator; mapped back, they are out of order.
+/// the files and of diagnostics at one position.
 pub fn sort_within_files(all: &mut [Diagnostic]) {
     let file = |diagnostic: &Diagnostic| {
         diagnostic

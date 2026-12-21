@@ -1725,7 +1725,6 @@ fn moved_code_keeps_what_the_user_wrote() {
 #[test]
 fn locals_only_written_are_reported_unread_like_the_stock_server() {
     // The rewrite writes an assigned variable once more; it must not read it.
-    let probing = [("TSOVER_PROBE_OUTSIDE", std::ffi::OsStr::new("1"))];
     for (text, environment, unread) in [
         (
             "'use tsover';\nexport function f(a: number, b: number) { let x = 0;\nx = a + b; }\n",
@@ -1739,7 +1738,7 @@ fn locals_only_written_are_reported_unread_like_the_stock_server() {
         ),
         (
             "export function f(a: any, b: any) { let x = 0;\nx = a + b; }\n",
-            &probing[..],
+            &[][..],
             true,
         ),
     ] {
@@ -1763,13 +1762,12 @@ fn members_of_a_compound_target_are_completed() {
     let capabilities = json!({ "textDocument": { "completion": { "completionItem": {
         "insertReplaceSupport": true, "snippetSupport": true,
     } } } });
-    let probing = [("TSOVER_PROBE_OUTSIDE", std::ffi::OsStr::new("1"))];
     for (text, environment) in [
         (
             "'use tsover';\nlet o = { size: 1, side: 2 };\no.si += 1;\n",
             &[][..],
         ),
-        ("let o = { size: 1, side: 2 };\no.si += 1;\n", &probing[..]),
+        ("let o = { size: 1, side: 2 };\no.si += 1;\n", &[][..]),
         (
             "'use tsover';\nlet o = { size: 1, side: 2 }, n = 0;\nn = o.si + 1;\n",
             &[][..],
@@ -1800,7 +1798,6 @@ fn members_of_a_compound_target_are_completed() {
 
 #[test]
 fn names_inside_nested_operators_are_renamed() {
-    let probing = [("TSOVER_PROBE_OUTSIDE", std::ffi::OsStr::new("1"))];
     for (text, environment) in [
         (
             "'use tsover';\nlet a = 1, b = 2, arr = [1];\narr[a + b] += b;\n",
@@ -1812,7 +1809,7 @@ fn names_inside_nested_operators_are_renamed() {
         ),
         (
             "function f(n: number) { return n; }\nlet a = 1, b = 2;\na + f(a + b);\n",
-            &probing[..],
+            &[][..],
         ),
     ] {
         let mut pair = Pair::open_in(
@@ -2402,8 +2399,6 @@ fn every_rewritten_shape_answers_like_the_stock_server() {
     }
 }
 
-/// Operators outside scopes, some with operands that have overloads: the
-/// source `tests/parity.rs` compares with the fork.
 const OUTSIDE: &str = "import 'tsover-runtime';
 interface V { x: number; [Symbol.operatorPlus](a: V, b: V): V; [Symbol.operatorStar](a: V | number, b: V | number): V }
 declare const v: V;
@@ -2433,14 +2428,13 @@ export const z = [v].map((x) => x * x);
 ";
 
 #[test]
-fn probed_operators_outside_scopes_warn_and_answer_like_the_stock_server() {
-    let probing = [("TSOVER_PROBE_OUTSIDE", std::ffi::OsStr::new("1"))];
+fn ordinary_operators_match_the_stock_server_even_with_a_scoped_function() {
     let mut pair = Pair::open_in(
         &fixture("editor"),
         "unsaved-outside.ts",
         OUTSIDE,
         semantic_token_capabilities(),
-        &probing,
+        &[],
     );
     for editor in [&mut pair.tsover, &mut pair.stock] {
         editor.configure(json!({ "inlayHints": {
@@ -2450,32 +2444,15 @@ fn probed_operators_outside_scopes_warn_and_answer_like_the_stock_server() {
         } }));
     }
     let document = json!({ "textDocument": text_document(&pair.path) });
-    // What the stock server reports, and a warning where the fork warned:
-    // an operand has an overload that only applies inside a scope.
     let (ours, stock) = pair.ask("textDocument/diagnostic", document.clone());
-    let mut warned: Vec<u64> = ours["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|item| item["code"] == 95198)
-        .map(|item| item["range"]["start"]["line"].as_u64().unwrap() + 1)
-        .collect();
-    warned.sort_unstable();
-    assert_eq!(
-        warned,
-        [8, 9, 10, 11, 14, 15, 16, 17, 18, 19, 20, 24, 26],
-        "{ours}"
-    );
     // Inside the scope, `v * 2` has its overload: the line is tsover's own.
     const SCOPE: u32 = 22;
-    // Where one diagnostic
-    // stands for what the probe hid, it comes after those on the same range.
     let sorted = |items: &Value| {
         let mut items: Vec<String> = items
             .as_array()
             .unwrap()
             .iter()
-            .filter(|item| item["code"] != 95198 && item["range"]["start"]["line"] != SCOPE)
+            .filter(|item| item["range"]["start"]["line"] != SCOPE)
             .map(|item| {
                 let fields: std::collections::BTreeMap<String, Value> =
                     serde_json::from_value(item.clone()).unwrap();
@@ -2487,8 +2464,6 @@ fn probed_operators_outside_scopes_warn_and_answer_like_the_stock_server() {
     };
     assert_eq!(sorted(&ours["items"]), sorted(&stock["items"]));
 
-    // Typed a character at a time, through text that does not parse, then
-    // renamed: the probes come along and are found where they were.
     let lines = OUTSIDE.lines().count() as u32;
     let typed = "export const x = (v + mk()) * w;";
     for (index, _) in typed.char_indices() {
@@ -2505,14 +2480,6 @@ fn probed_operators_outside_scopes_warn_and_answer_like_the_stock_server() {
             &typed[..=index]
         );
     }
-    let (ours, _) = pair.ask("textDocument/diagnostic", document.clone());
-    let typed_warnings = ours["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|item| item["code"] == 95198 && item["range"]["start"]["line"] == lines)
-        .count();
-    assert_eq!(typed_warnings, 2, "{ours}");
     let mut rename = pair.at(lines, typed.find("mk").unwrap() as u32);
     rename["newName"] = json!("make");
     pair.same("textDocument/rename", rename);
@@ -2727,15 +2694,13 @@ fn positions_next_to_an_operator_answer_like_the_stock_server() {
     let text = "'use tsover';\nlet a=1,b=2;\na+=b;\n";
     let mut pair = Pair::open(&fixture("editor"), "unsaved-compact.ts", text, json!({}));
     every_character_answers_alike(&mut pair, 2, "a+=b;");
-    // A probed operator stays where it is: inside it there is nothing to
-    // find, not the expression the probe passes on.
     let text = "let o={x:1},b=2;\no.x += b;\n";
     let mut pair = Pair::open_in(
         &fixture("editor"),
-        "unsaved-probed.ts",
+        "unsaved-unscoped.ts",
         text,
         json!({}),
-        &[("TSOVER_PROBE_OUTSIDE", std::ffi::OsStr::new("1"))],
+        &[],
     );
     every_character_answers_alike(&mut pair, 1, "o.x += b;");
 }

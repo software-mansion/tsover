@@ -54,7 +54,7 @@ pub fn native_sites(
     let rewrites: Vec<_> = transformed
         .rewrites
         .iter()
-        .filter(|rewrite| !rewrite.outside && rewrite.helper != rewrite.callee)
+        .filter(|rewrite| rewrite.helper != rewrite.callee)
         .collect();
     if rewrites.is_empty() {
         return Ok(HashSet::new());

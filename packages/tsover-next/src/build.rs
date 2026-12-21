@@ -1042,9 +1042,6 @@ impl Host<'_> {
     }
 
     fn read_file(&mut self, path: &str) -> Value {
-        if path.contains("tsover-runtime") && path.ends_with("/disable.d.ts") {
-            self.files.disabled = true;
-        }
         let library = path.starts_with(&self.files.lib_dir);
         if self.phase == Phase::Build && !library {
             self.reads.push(path.to_string());
@@ -2033,9 +2030,6 @@ pub struct Builder {
     /// The files of the build's programs, once they were found not to need
     /// tsover.
     plain_names: Option<Vec<String>>,
-    /// Whether a program of the build was found to need tsover, so that
-    /// the checker gets probes of operators outside scopes.
-    probes: bool,
     /// The compiler options of the project each root file belongs to.
     file_options: HashMap<String, Map<String, Value>>,
     /// Each file the current build read, with what it was like
@@ -2114,7 +2108,6 @@ impl Builder {
             other_mode: HashSet::new(),
             file_options: HashMap::new(),
             plain_names: None,
-            probes: false,
             first_reads: HashMap::new(),
             force_once: HashSet::new(),
         })
@@ -2225,7 +2218,6 @@ impl Builder {
         let roots: Vec<String> = order.iter().flat_map(Project::root_files).collect();
         if self.legacy_lib || cli::needs_tsover(&mut self.session.files, &roots) {
             self.session.api.take_lookups();
-            self.probes = true;
             return Ok(true);
         }
         let definitions: Vec<Value> = order
@@ -2272,7 +2264,6 @@ impl Builder {
         match needs_tsover {
             true => {
                 self.session.api.take_lookups();
-                self.probes = true;
             }
             false => self.plain_names = Some(names),
         }
@@ -2643,14 +2634,6 @@ impl Builder {
             .map_err(|error| error.to_string())
     }
 
-    /// Gives the checker probes of operators outside scopes in every build
-    /// from now on, whether or not the build needs tsover now: a watcher's
-    /// may come to at any change, and the probes find nothing in a program
-    /// without the runtime's declarations.
-    pub fn probe_always(&mut self) {
-        self.probes = true;
-    }
-
     /// Rebuilds each project from scratch in the next build, as `--force`
     /// does: a watcher's, once the compiler's looks at the disk see
     /// something else, which can change how imports resolve. A build
@@ -2747,9 +2730,6 @@ impl Builder {
         let force = self.force_each || std::mem::take(&mut self.force_next);
         let force_once = std::mem::take(&mut self.force_once);
         self.session.files.clear();
-        if self.probes {
-            self.session.files.probe_outside();
-        }
         self.writes.clear();
         self.statistics = Statistics::default();
         // The order decided before is this build's while its configs are

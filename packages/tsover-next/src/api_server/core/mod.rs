@@ -488,8 +488,6 @@ struct Snap {
     /// did not rebuild ("dirty") are those of the snapshot this one updates,
     /// even when a rebuilt project sees a newer version of the same file.
     files: HashMap<String, ProjectFiles>,
-    /// Projects whose program imports `tsover-runtime/disable`.
-    disabled: HashSet<String>,
     /// Every file the checked snapshot's file system overrides, by path key:
     /// its name and the text it holds there (`None`: removed).
     pins: HashMap<String, (String, Option<Arc<str>>)>,

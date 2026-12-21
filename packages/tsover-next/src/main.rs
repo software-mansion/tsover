@@ -42,8 +42,6 @@ Usage:
                                     `typescript` package's API clients)
   tsover transform [--check] FILE   Print FILE with operators rewritten into
                                     tsover-runtime calls (`-` reads stdin)
-      --outside                     With --check: probe operators outside
-                                    scopes for overloads too
   tsover transform --stdio          Serve rewrites to a bundler plugin
   tsover where                      Print the compiler and lib overlay in use
 
@@ -57,9 +55,6 @@ Environment:
   TSOVER_TSC                        Path to the native TypeScript `tsc` executable
   TSOVER_CACHE_DIR                  Where the lib overlay is kept
   TSOVER_SKIP_VERSION_CHECK=1       Use a compiler other than TypeScript 7.1
-  TSOVER_PROBE_OUTSIDE=1            Language server: warn about overloads used
-                                    outside scopes in open files (slow on
-                                    large files)
 ";
 
 fn exit(code: i32) -> ExitCode {
@@ -92,14 +87,12 @@ fn tsc(args: &[String]) -> ExitCode {
 
 fn transform_command(args: &[String]) -> ExitCode {
     let mut mode = transform::Mode::Runtime;
-    let mut options = transform::Options::default();
     let mut input = None;
     let mut file_name = None;
     let mut arguments = args.iter();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--check" => mode = transform::Mode::Check,
-            "--outside" => options.outside = true,
             "--filename" => file_name = arguments.next().cloned(),
             other => input = Some(other.to_string()),
         }
@@ -128,7 +121,7 @@ fn transform_command(args: &[String]) -> ExitCode {
             input
         }
     });
-    let output = match transform::transform_with(&source, &file_name, mode, &options) {
+    let output = match transform::transform(&source, &file_name, mode) {
         Some(output) if mode == transform::Mode::Runtime => {
             // Printed for reading: binding the helpers is a bundler's job.
             eprintln!(

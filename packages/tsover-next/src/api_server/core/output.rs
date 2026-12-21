@@ -632,7 +632,6 @@ impl Core {
         project: Option<&Value>,
         items: Vec<Value>,
     ) -> Vec<Value> {
-        let disabled = project.is_some_and(|project| snap.disabled.contains(&handle_key(project)));
         let mut texts: HashMap<String, Option<Arc<(String, Offsets)>>> = HashMap::new();
         let mut out: Vec<Value> = Vec::with_capacity(items.len());
         for mut item in items {
@@ -658,12 +657,7 @@ impl Core {
 
             if let Some(file) = snap.file(project, &key) {
                 let (start, stop) = file.virtual_bytes(pos, end);
-                let context = FileContext::new(
-                    &file.file_name,
-                    &file.original,
-                    Some(&file.transformed),
-                    disabled,
-                );
+                let context = FileContext::new(&file.original, Some(&file.transformed));
                 let outcome = diagnostics::rewrite(&context, start..stop, code, &message);
                 if let Some(range) = outcome.keep {
                     let mut kept = item.clone();
@@ -699,6 +693,10 @@ impl Core {
                 continue;
             }
 
+            if code != diagnostics::INVALID_LIB {
+                out.push(item);
+                continue;
+            }
             let entry = texts.entry(key.clone()).or_insert_with(|| {
                 self.text_of(&snap.fs, &snap.host, &key, &file_name)
                     .map(|text| Arc::new((text.to_string(), Offsets::new(&text))))
@@ -715,33 +713,7 @@ impl Core {
             ) {
                 continue;
             }
-            if !self.is_user_source(&file_name) {
-                out.push(item);
-                continue;
-            }
-            let context = FileContext::new(&file_name, text, None, disabled);
-            let outcome = diagnostics::rewrite(&context, start..stop, code, &message);
-            if outcome.keep.is_some() {
-                out.push(item);
-            }
-            for synthetic in outcome.added {
-                let mut object = Map::new();
-                object.insert("fileName".into(), json!(file_name));
-                place_diagnostic(
-                    &mut object,
-                    text,
-                    offsets,
-                    synthetic.range.start,
-                    synthetic.range.end,
-                );
-                object.insert("code".into(), json!(synthetic.code));
-                object.insert(
-                    "category".into(),
-                    json!(severity_category(synthetic.severity)),
-                );
-                object.insert("text".into(), json!(synthetic.message));
-                out.push(Value::Object(object));
-            }
+            out.push(item);
         }
         let mut seen = HashSet::new();
         out.retain(|diagnostic| {

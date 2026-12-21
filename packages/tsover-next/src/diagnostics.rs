@@ -11,12 +11,9 @@
 
 pub mod directives;
 
-use std::cell::OnceCell;
 use std::ops::Range;
 
-use crate::transform::{
-    overloadable_operators_outside_scopes, Operator, OperatorSite, Rewrite, Transformed,
-};
+use crate::transform::{Operator, OperatorSite, Rewrite, Transformed};
 
 /// What the checker reports on a value that does not fit an assignment's
 /// target: TS2322 and its variants for missing properties (TS2739-TS2741),
@@ -36,12 +33,10 @@ const RIGHT_SIDE_NOT_ARITHMETIC: i64 = 2363;
 const SYMBOL_OPERAND: i64 = 2469;
 /// `Type '{0}' is not assignable to type '{1}'.`
 const NOT_ASSIGNABLE: i64 = 2322;
-/// Codes the checker patch assigned to its two warnings.
-pub const WARNING_OUT_OF_SCOPE: i64 = 95198;
 pub const WARNING_EXPLICITLY_DISABLED: i64 = 95199;
 
 /// `Argument for '--lib' option must be: ...`
-const INVALID_LIB: i64 = 6046;
+pub const INVALID_LIB: i64 = 6046;
 
 /// The fork shipped its declarations as an extra `"tsover"` entry for the
 /// `lib` compiler option. The stock compiler does not know that name and
@@ -86,50 +81,16 @@ pub struct Outcome {
 
 /// One source file, as the user wrote it and as the compiler saw it.
 pub struct FileContext<'a> {
-    pub file_name: &'a str,
     pub original: &'a str,
     pub transformed: Option<&'a Transformed>,
-    /// `tsover-runtime/disable` is known to be part of the program.
-    pub disabled: bool,
-    /// Whether the checker was given probes of the operators outside scopes,
-    /// which report exactly where the fork warns.
-    probed: bool,
-    outside: OnceCell<Vec<OperatorSite>>,
 }
-
 impl<'a> FileContext<'a> {
-    pub fn new(
-        file_name: &'a str,
-        original: &'a str,
-        transformed: Option<&'a Transformed>,
-        disabled: bool,
-    ) -> Self {
+    pub fn new(original: &'a str, transformed: Option<&'a Transformed>) -> Self {
         Self {
-            file_name,
             original,
             transformed,
-            disabled,
-            probed: false,
-            outside: OnceCell::new(),
         }
     }
-
-    /// The context of a file of a program whose checker was given probes
-    /// of the operators outside scopes when `probed` says so: then no
-    /// warning about them is guessed from the compiler's operator errors.
-    pub fn probed(mut self, probed: bool) -> Self {
-        self.probed = probed;
-        self
-    }
-
-    fn outside(&self) -> &[OperatorSite] {
-        self.outside
-            .get_or_init(|| overloadable_operators_outside_scopes(self.original, self.file_name))
-    }
-}
-
-fn out_of_scope_message(operator: &str) -> String {
-    format!("Operator overloading for '{operator}' is disabled outside of a 'use tsover' or 'use gpu' scope.")
 }
 
 fn disabled_message(operator: &str) -> String {
@@ -394,9 +355,6 @@ enum Entry<'m> {
     Assign(Option<(&'m str, &'m str)>),
     /// Overloading turned off by `tsover-runtime/disable`.
     Disabled,
-    /// An operand outside scopes has an overload (see
-    /// [`crate::transform::Options::outside`]).
-    Outside,
     /// Asked for by the rewrite, see [`Rewrite::syntactic`].
     Forced,
 }
@@ -474,7 +432,6 @@ fn parse_entry(text: &str) -> Option<Entry<'_>> {
             Entry::Assign(complete.then_some((value, target)))
         }
         "disabled" => Entry::Disabled,
-        "outside" => Entry::Outside,
         "forced" => Entry::Forced,
         _ => return None,
     })
@@ -698,13 +655,6 @@ fn report_entry(original: &str, rewrite: &Rewrite, entry: &Entry<'_>) -> Option<
             message: disabled_message(&token_text(site)),
             chain: Vec::new(),
         },
-        Entry::Outside => Synthetic {
-            range: site.token.clone(),
-            severity: Severity::Warning,
-            code: WARNING_OUT_OF_SCOPE,
-            message: out_of_scope_message(&token_text(site)),
-            chain: Vec::new(),
-        },
         Entry::Forced => return None,
     })
 }
@@ -806,8 +756,7 @@ fn rewrite_for_marker(
                 .rewrites
                 .iter()
                 .filter(|rewrite| {
-                    !rewrite.outside
-                        && rewrite.site.operator == operator
+                    rewrite.site.operator == operator
                         && rewrite.site.expression.start <= original_start
                         && original_start < rewrite.site.expression.end
                 })
@@ -865,12 +814,10 @@ fn rewritten(
     message: &str,
 ) -> Outcome {
     let Some(transformed) = context.transformed else {
-        let mut outcome = Outcome {
-            keep: Some(virtual_range.clone()),
+        return Outcome {
+            keep: Some(virtual_range),
             added: Vec::new(),
         };
-        add_out_of_scope_hint(context, &virtual_range, code, &mut outcome);
-        return outcome;
     };
 
     let map = &transformed.map;
@@ -908,8 +855,7 @@ fn rewritten(
         // the result from, it means the operator does not apply. Better
         // vague than silent.
         None => transformed.rewrites.iter().find(|rewrite| {
-            !rewrite.outside
-                && rewrite.helper.start <= virtual_range.start
+            rewrite.helper.start <= virtual_range.start
                 && virtual_range.start < rewrite.helper.end
                 && rewrite.helper != rewrite.callee
         }),
@@ -954,12 +900,10 @@ fn rewritten(
         return compared_with_base_type(start..end, message);
     }
 
-    let mut outcome = Outcome {
+    Outcome {
         keep: Some(start..end),
         added: Vec::new(),
-    };
-    add_out_of_scope_hint(context, &(start..end), code, &mut outcome);
-    outcome
+    }
 }
 
 /// What becomes of a diagnostic about a compound assignment's target, which
@@ -1161,60 +1105,6 @@ fn fits(source: &str, target: &str) -> bool {
         .all(|member| targets.contains(member) || targets.contains(&widen_literal_member(member)))
 }
 
-/// The patched checker explained operator errors on overloadable operands
-/// outside a scope. Without checker access the middleware cannot tell whether
-/// the operands carry an overload, so it explains every operator error the
-/// compiler reports on an operator that a directive would have changed.
-fn add_out_of_scope_hint(
-    context: &FileContext<'_>,
-    original_range: &Range<u32>,
-    code: i64,
-    outcome: &mut Outcome,
-) {
-    if !matches!(
-        code,
-        OPERATOR_NOT_APPLICABLE | LEFT_SIDE_NOT_ARITHMETIC | RIGHT_SIDE_NOT_ARITHMETIC
-    ) {
-        return;
-    }
-    let site = context.outside().iter().find(|site| match code {
-        OPERATOR_NOT_APPLICABLE => site.expression == *original_range,
-        LEFT_SIDE_NOT_ARITHMETIC => site.left == *original_range,
-        _ => site.right == *original_range,
-    });
-    let Some(site) = site else { return };
-    // A probed operator reports what the patched checker said about it, and
-    // a program with probes has every operator that can overload probed.
-    let probed = context.probed
-        || context.transformed.is_some_and(|transformed| {
-            transformed
-                .rewrites
-                .iter()
-                .any(|rewrite| rewrite.outside && rewrite.site == *site)
-        });
-    if probed {
-        return;
-    }
-    let operator = token_text(site);
-    outcome.added.push(if context.disabled {
-        Synthetic {
-            range: site.token.clone(),
-            severity: Severity::Warning,
-            code: WARNING_EXPLICITLY_DISABLED,
-            message: disabled_message(&operator),
-            chain: Vec::new(),
-        }
-    } else {
-        Synthetic {
-            range: site.token.clone(),
-            severity: Severity::Warning,
-            code: WARNING_OUT_OF_SCOPE,
-            message: out_of_scope_message(&operator),
-            chain: Vec::new(),
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1318,7 +1208,7 @@ mod tests {
     /// the helper `source`'s only operator was rewritten into.
     fn complain_about_call(source: &str, code: i64, message: &str) -> Vec<(String, i64, String)> {
         let transformed = transform(source, "file.ts", Mode::Check).unwrap();
-        let context = FileContext::new("file.ts", source, Some(&transformed), false);
+        let context = FileContext::new(source, Some(&transformed));
         let callee = transformed.rewrites[0].callee.clone();
         let outcome = rewrite(&context, callee, code, message);
         assert_eq!(outcome.keep, None);
@@ -1484,7 +1374,7 @@ mod tests {
     fn compares_compound_assignments_with_the_base_type_of_the_target() {
         let source = "'use tsover';\ni += 1;\nj = j * 2;\nk = 1;";
         let transformed = transform(source, "file.ts", Mode::Check).unwrap();
-        let context = FileContext::new("file.ts", source, Some(&transformed), false);
+        let context = FileContext::new(source, Some(&transformed));
         // The assignment target on line `line`.
         let at = |line: usize| {
             let start = source.match_indices('\n').nth(line - 1).unwrap().0 as u32 + 1;
@@ -1553,7 +1443,7 @@ mod tests {
     /// rewrite fails with `message`.
     fn complain_about_member(source: &str, message: &str) -> Outcome {
         let transformed = transform(source, "file.ts", Mode::Check).unwrap();
-        let context = FileContext::new("file.ts", source, Some(&transformed), false);
+        let context = FileContext::new(source, Some(&transformed));
         let member = transformed.rewrites[0].helper.clone();
         assert_ne!(member, transformed.rewrites[0].callee);
         rewrite(&context, member, 2339, message)
@@ -1622,7 +1512,7 @@ mod tests {
     fn maps_ordinary_diagnostics_back() {
         let source = "'use tsover';\nconst c: string = a + missing;";
         let transformed = transform(source, "file.ts", Mode::Check).unwrap();
-        let context = FileContext::new("file.ts", source, Some(&transformed), false);
+        let context = FileContext::new(source, Some(&transformed));
         let start = transformed.text.find("missing").unwrap() as u32;
         let outcome = rewrite(
             &context,
@@ -1639,7 +1529,7 @@ mod tests {
     fn points_helper_problems_at_the_operator() {
         let source = "'use tsover';\nconst c = a + b;";
         let transformed = transform(source, "file.ts", Mode::Check).unwrap();
-        let context = FileContext::new("file.ts", source, Some(&transformed), false);
+        let context = FileContext::new(source, Some(&transformed));
         let callee = transformed.rewrites[0].callee.clone();
         let outcome = rewrite(&context, callee, 2304, "Cannot find name '__tsover_add'.");
         let kept = outcome.keep.unwrap();
@@ -1647,46 +1537,10 @@ mod tests {
     }
 
     #[test]
-    fn explains_operator_errors_outside_a_scope() {
-        let source = "const c = a + b;\nconst d = a - 1;\nn *= b;";
-        let context = FileContext::new("file.ts", source, None, false);
-
-        let outcome = rewrite(
-            &context,
-            10..15,
-            2365,
-            "Operator '+' cannot be applied to types 'V' and 'V'.",
-        );
-        assert_eq!(outcome.keep, Some(10..15));
-        assert_eq!(outcome.added.len(), 1);
-        assert_eq!(outcome.added[0].code, WARNING_OUT_OF_SCOPE);
-        assert_eq!(outcome.added[0].range, 12..13);
-
-        let a = source.find("a - 1").unwrap() as u32;
-        let outcome = rewrite(&context, a..a + 1, 2362, "The left-hand side ...");
-        assert_eq!(outcome.added.len(), 1);
-        assert!(outcome.added[0].message.contains("'-'"));
-
-        let b = source.rfind('b').unwrap() as u32;
-        let outcome = rewrite(&context, b..b + 1, 2363, "The right-hand side ...");
-        assert_eq!(outcome.added.len(), 1);
-        assert!(outcome.added[0].message.contains("'*='"));
-
-        // Unrelated errors stay as they are.
-        let outcome = rewrite(
-            &context,
-            10..15,
-            2322,
-            "Type 'string' is not assignable to type 'number'.",
-        );
-        assert!(outcome.added.is_empty());
-    }
-
-    #[test]
     fn nothing_that_names_the_scaffolding_is_reported_as_it_is() {
         let source = "'use tsover';\nconst c = a + b;\nlet t = 1;\nconst d = t;";
         let transformed = transform(source, "file.ts", Mode::Check).unwrap();
-        let context = FileContext::new("file.ts", source, Some(&transformed), false);
+        let context = FileContext::new(source, Some(&transformed));
         let t = transformed.text.rfind('t').unwrap() as u32;
         for (code, message) in [
             (2741, "Property '__tsover_report' is missing in type 'Add<number | undefined, 1, number, [\"nullish\", \"left\", \"undefined\"], \"builtin\", number, false>' but required in type 'Report<[\"nullish\", \"left\", \"undefined\"]>'."),
@@ -1701,7 +1555,7 @@ mod tests {
         // A name the user wrote is theirs, even one the rewrite also uses.
         let source = "'use tsover';\nconst __tsover = {};\nconst __tsover_wx = a + b;";
         let transformed = transform(source, "file.ts", Mode::Check).unwrap();
-        let context = FileContext::new("file.ts", source, Some(&transformed), false);
+        let context = FileContext::new(source, Some(&transformed));
         for name in ["__tsover", "__tsover_wx"] {
             let start = source.find(&format!("{name} ")).unwrap() as u32;
             let virtual_start = transformed.text.find(&format!("{name} ")).unwrap() as u32;
@@ -1719,82 +1573,6 @@ mod tests {
     }
 
     #[test]
-    fn probes_report_what_the_patched_checker_warned_about() {
-        use crate::transform::{transform_with, Options};
-        let source =
-            "const c = v + w;\nconst d = (v * 2, 1);\nfunction f() { 'use tsover'; return v * 2; }";
-        let options = Options {
-            outside: true,
-            ..Options::default()
-        };
-        let transformed = transform_with(source, "file.ts", Mode::Check, &options).unwrap();
-        let context = FileContext::new("file.ts", source, Some(&transformed), false);
-        let probes: Vec<&Rewrite> = transformed
-            .rewrites
-            .iter()
-            .filter(|rewrite| rewrite.outside)
-            .collect();
-        assert_eq!(probes.len(), 2);
-        // The inside of a scope is rewritten as ever.
-        assert_eq!(transformed.rewrites.len(), 3);
-
-        // The compiler complains about the probe's receiver.
-        let receiver = |rewrite: &Rewrite| rewrite.callee.start..rewrite.helper.end;
-        let outcome = rewrite(
-            &context,
-            receiver(probes[0]),
-            2741,
-            "Property '__tsover_report' is missing in type 'Probe<[\"outside\"]>' but required in type 'Report<[\"outside\"]>'.",
-        );
-        assert_eq!(outcome.keep, None);
-        assert_eq!(outcome.added.len(), 1);
-        let warning = &outcome.added[0];
-        assert_eq!(warning.code, WARNING_OUT_OF_SCOPE);
-        assert_eq!(warning.severity, Severity::Warning);
-        assert_eq!(
-            &source[warning.range.start as usize..warning.range.end as usize],
-            "+"
-        );
-        assert_eq!(warning.message, out_of_scope_message("+"));
-
-        // What the stock checker says about the syntax comes along.
-        let outcome = rewrite(
-            &context,
-            receiver(probes[1]),
-            2741,
-            "Property '__tsover_report' is missing in type 'Probe<[\"disabled\"]>' but required in type 'Report<[\"forced\"] | [\"disabled\"]>'.",
-        );
-        let codes: Vec<i64> = outcome.added.iter().map(|added| added.code).collect();
-        assert_eq!(codes, [WARNING_EXPLICITLY_DISABLED, 2695]);
-
-        // The operators stay as they are, and so does what the compiler says
-        // about them, without the guess of the heuristic.
-        let plus = transformed.text.find("v + w").unwrap() as u32;
-        let outcome = rewrite(
-            &context,
-            plus..plus + 5,
-            2365,
-            "Operator '+' cannot be applied to types 'V' and 'V'.",
-        );
-        assert_eq!(outcome.keep, Some(10..15));
-        assert!(outcome.added.is_empty());
-    }
-
-    #[test]
-    fn guesses_nothing_in_a_program_with_probes() {
-        let source = "const c = a + b;";
-        let context = FileContext::new("file.ts", source, None, false).probed(true);
-        let outcome = rewrite(
-            &context,
-            10..15,
-            2365,
-            "Operator '+' cannot be applied to types 'V' and 'V'.",
-        );
-        assert_eq!(outcome.keep, Some(10..15));
-        assert!(outcome.added.is_empty());
-    }
-
-    #[test]
     fn elaborates_on_an_intersection_like_the_compiler() {
         assert_eq!(
             intersection_elaboration("bigint", "bigint & { tag: 1; }"),
@@ -1809,7 +1587,7 @@ mod tests {
     #[test]
     fn stays_quiet_about_operators_inside_a_scope() {
         let source = "function f() { 'use tsover'; return a + b; }";
-        let context = FileContext::new("file.ts", source, None, false);
+        let context = FileContext::new(source, None);
         let start = source.find("a + b").unwrap() as u32;
         let outcome = rewrite(
             &context,
