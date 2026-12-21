@@ -146,6 +146,19 @@ try {
 
   const patchErrors: unknown[] = [];
 
+  // Both incremental programs and solution builds use the compiler version
+  // to decide whether they can reuse diagnostics from .tsbuildinfo.
+  const versionPath = resolve(typescriptTargetDir, 'src/compiler/corePublic.ts');
+  const versionSource = await readFile(versionPath, 'utf8');
+  const upstreamVersion = `export const version = "${tag.slice(1)}"`;
+  if (!versionSource.includes(upstreamVersion))
+    throw new Error(`Unexpected version in ${versionPath}`);
+  await writeFile(
+    versionPath,
+    SWM_CHANGE_NOTICE +
+      versionSource.replace(upstreamVersion, `export const version = "${tag.slice(1)}+tsover"`),
+  );
+
   try {
     typesContent = SWM_CHANGE_NOTICE + typesContent;
 
@@ -508,10 +521,19 @@ try {
             return undefined;
         }
 
+        const propertyName = getPropertyNameForKnownSymbolName(knownSymbolName);
         let combinations: [Type, Type][] = [];
         {
             const leftType = __tsover__getOverloadOperandType(left, _leftType);
             const rightType = __tsover__getOverloadOperandType(right, _rightType);
+
+            // Distributing ordinary arithmetic over a union can change its type
+            // and even hide errors. Let TypeScript check it as written.
+            if (((leftType.flags | rightType.flags) & TypeFlags.Union) &&
+                !someType(leftType, t => !!getTypeOfPropertyOfType(t, propertyName)) &&
+                !someType(rightType, t => !!getTypeOfPropertyOfType(t, propertyName))) {
+                return undefined;
+            }
 
             // _leftType is a constrained type (a generic), and _rightType is of the same type.
             // If they're unions, we only need to consider the combinations where lhs and rhs match.
@@ -541,7 +563,6 @@ try {
         }
 
         const deferOperationType = __tsover__getDeferOperationSymbolType();
-        const propertyName = getPropertyNameForKnownSymbolName(knownSymbolName);
         let resultMembers: Type[] = [];
         for (const [leftType, rightType] of combinations) {
             const lhsOverload = getTypeOfPropertyOfType(leftType, propertyName);
@@ -751,6 +772,10 @@ declare var __tsover__enabled: true;
   await writeFile(tsoverDtsPath, tsoverDtsContent);
   console.log('  ✓ Created tsover.d.ts');
 
+  if (patchErrors.length > 0) {
+    throw new AggregateError(patchErrors, 'Failed to patch TypeScript');
+  }
+
   // Rebuild after patching
   console.log('Rebuilding TypeScript with patches...');
   await $`npx --yes hereby@latest`;
@@ -761,13 +786,6 @@ declare var __tsover__enabled: true;
   console.log('\nChanges applied:');
   console.log('================');
   await $`git diff -w`.cwd(typescriptTargetDir);
-
-  // Show errors
-  if (patchErrors.length > 0) {
-    console.error('\nErrors:');
-    console.error('========');
-    console.error(patchErrors.join('\n'));
-  }
 } finally {
   // Restore original working directory
   process.chdir(originalCwd);
