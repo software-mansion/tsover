@@ -508,10 +508,8 @@ fn a_flag_given_as_false_is_not_asked_for() {
     }
 }
 
-/// Inspecting a config with the legacy `"tsover"` lib entry, which tsover
-/// accepts, answers as the stock compiler does for the config without it.
 #[test]
-fn inspecting_a_config_takes_the_legacy_lib_entry() {
+fn config_inspection_goes_directly_to_stock_even_with_legacy_lib() {
     let config =
         |lib: &str| options_with("").replace(r#""lib": ["ES2022"]"#, &format!(r#""lib": [{lib}]"#));
     const SOURCE: &str = "'use tsover';\nconst one: any = 1;\nexport const x = one + 2;\n";
@@ -522,23 +520,12 @@ fn inspecting_a_config_takes_the_legacy_lib_entry() {
             ("a.ts", SOURCE),
         ],
     );
-    let plain = project(
-        "inspect-legacy-lib-plain",
-        &[("tsconfig.json", &config(r#""ES2022""#)), ("a.ts", SOURCE)],
-    );
     for args in [&["--showConfig"][..], &["-p", ".", "--listFilesOnly"]] {
         let output = tsover(args, &directory);
-        let stock = run(&stock_tsc(), args, &plain);
+        let stock = run(&stock_tsc(), args, &directory);
         assert_eq!(
-            output.code, 0,
-            "{args:?}: {}{}",
-            output.stdout, output.stderr
-        );
-        assert_eq!(
-            output
-                .stdout
-                .replace("inspect-legacy-lib", "inspect-legacy-lib-plain"),
-            stock.stdout,
+            (output.code, output.stdout, output.stderr),
+            (stock.code, stock.stdout, stock.stderr),
             "{args:?}"
         );
     }

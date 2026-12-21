@@ -166,7 +166,7 @@ fn response_files_name_projects_and_flags() {
     let output = tsover(&["-b", "@rewrite", "--verbose"], &directory);
     assert_eq!(output.code, 0, "{}", output.stdout);
     assert!(
-        output.stdout.contains("Building project 'tsconfig.json'"),
+        output.stdout.contains("  tsconfig.json"),
         "{}",
         output.stdout
     );
@@ -229,11 +229,7 @@ fn a_compilation_outside_build_mode_invalidates_build_info() {
         .unwrap()
         .contains("__tsover_add"));
     let output = tsover(&["-b", "--verbose"], &directory);
-    assert!(
-        output.stdout.contains("Building project"),
-        "{}",
-        output.stdout
-    );
+    assert!(output.stdout.contains("tsover build"), "{}", output.stdout);
     let text = fs::read_to_string(&javascript).unwrap();
     assert!(!text.contains("__tsover_add"), "{text}");
 }
@@ -295,42 +291,50 @@ fn command_line_options_reach_rewritten_javascript() {
 }
 
 #[test]
-fn dry_and_verbose_builds_know_the_mode_that_built() {
-    if !can_link() {
-        // Status queries then run on the live tree, which they never change,
-        // and call tsover's build info out of date.
-        return;
-    }
+fn dry_and_verbose_list_the_project_graph_without_predicting_freshness() {
     let directory = copy_fixture("build", "build-dry");
-    assert_eq!(tsover(&["-b", "--rewriteOperators"], &directory).code, 0);
-    let dry = tsover(&["-b", "--dry", "--rewriteOperators"], &directory);
-    assert_eq!(dry.code, 0, "{}", dry.stdout);
-    assert!(dry.stdout.contains("is up to date"), "{}", dry.stdout);
-    assert!(!dry.stdout.contains("would build"), "{}", dry.stdout);
-    let verbose = tsover(&["-b", "--verbose", "--rewriteOperators"], &directory);
+    let expected = ["vec/tsconfig.json", "app/tsconfig.json", "tsconfig.json"];
+    for args in [
+        &["-b", "--dry", "--rewriteOperators"][..],
+        &["-b", "--verbose", "--rewriteOperators"],
+        &["-b", "--dry"],
+    ] {
+        let run = tsover(args, &directory);
+        assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+        let mut lines = run.stdout.lines();
+        let heading = lines.next().unwrap();
+        assert_eq!(heading.contains("dry run"), args.contains(&"--dry"));
+        assert_eq!(lines.map(str::trim).collect::<Vec<_>>(), expected);
+        if args.contains(&"--rewriteOperators") && args.contains(&"--dry") {
+            assert!(!directory.join("out").exists());
+        } else {
+            assert!(fs::read_to_string(directory.join("out/vec/index.js"))
+                .unwrap()
+                .contains("__tsover_add"));
+        }
+    }
+}
+
+#[test]
+fn scoped_dry_runs_do_not_build_invalid_or_quiet_projects() {
+    let directory = copy_fixture("build", "build-dry-quiet");
+    let quiet = tsover(&["-b", "-d", "--quiet"], &directory);
+    assert_eq!((quiet.code, quiet.stdout.as_str()), (0, ""));
+    assert!(!directory.join("out").exists());
+
+    let config = directory.join("vec/tsconfig.json");
+    let original = fs::read_to_string(&config).unwrap();
+    let cyclic = original.replacen('{', r#"{"references": [{"path":"../app"}],"#, 1);
+    fs::write(&config, cyclic).unwrap();
+    let run = tsover(&["-b", "--dry"], &directory);
+    assert_ne!(run.code, 0);
     assert!(
-        verbose
-            .stdout
-            .contains("Project 'app/tsconfig.json' is up to date"),
-        "{}",
-        verbose.stdout
+        run.stderr.contains("circular"),
+        "{}{}",
+        run.stdout,
+        run.stderr
     );
-    // Without rewriting, everything is out of date.
-    let dry = tsover(&["-b", "--dry"], &directory);
-    assert!(
-        dry.stdout.contains("A non-dry build would build project"),
-        "{}",
-        dry.stdout
-    );
-    // And the dry run left the build info as it was.
-    let verbose = tsover(&["-b", "--verbose", "--rewriteOperators"], &directory);
-    assert!(
-        verbose
-            .stdout
-            .contains("Project 'vec/tsconfig.json' is up to date"),
-        "{}",
-        verbose.stdout
-    );
+    assert!(!directory.join("out").exists());
 }
 
 #[test]
@@ -344,9 +348,7 @@ fn an_unchanged_build_does_no_work() {
     assert_eq!((again.code, again.stdout.as_str()), (0, ""));
     let verbose = tsover(&["-b", "--verbose"], &directory);
     assert!(
-        verbose
-            .stdout
-            .contains("Project 'app/tsconfig.json' is up to date"),
+        verbose.stdout.contains("  app/tsconfig.json"),
         "{}",
         verbose.stdout
     );
@@ -370,7 +372,7 @@ fn errors_stop_downstream_projects_like_the_stock_compiler() {
     );
     assert!(
         text.contains(
-            "Project 'app/tsconfig.json' can't be built because its dependency 'vec' has errors"
+            "Skipping app/tsconfig.json because vec/tsconfig.json did not build successfully"
         ),
         "{text}"
     );
@@ -498,8 +500,7 @@ fn snapshot(path: &std::path::Path) -> (Vec<u8>, std::time::SystemTime, bool) {
     )
 }
 
-/// Whether this system lets tsover link files, which its status queries
-/// need to read build info the way tsover does (Windows can forbid it).
+/// Whether this system allows links (Windows can forbid them).
 fn can_link() -> bool {
     let directory = scratch("build-link-probe");
     fs::write(directory.join("target"), "").unwrap();
@@ -548,13 +549,11 @@ fn status_queries_never_touch_build_info() {
     ] {
         let output = tsover(args, &directory);
         assert_eq!(output.code, 0, "{args:?}: {}", output.stdout);
-        if can_link() && args.contains(&"--rewriteOperators") {
-            assert!(
-                output.stdout.contains("is up to date"),
-                "{args:?}: {}",
-                output.stdout
-            );
-        }
+        assert!(
+            output.stdout.contains("tsconfig.json"),
+            "{args:?}: {}",
+            output.stdout
+        );
     }
     done.store(true, std::sync::atomic::Ordering::SeqCst);
     watching.join().unwrap();
@@ -608,11 +607,7 @@ fn a_compilation_outside_build_mode_invalidates_build_info_of_any_project() {
     let output = tsover(&["-p", ".", "--rewriteOperators"], &directory);
     assert_eq!(output.code, 0, "{}", output.stdout);
     let output = tsover(&["-b", "--verbose"], &directory);
-    assert!(
-        output.stdout.contains("Building project"),
-        "{}",
-        output.stdout
-    );
+    assert!(output.stdout.contains("tsover build"), "{}", output.stdout);
     let text = fs::read_to_string(directory.join("out/a.js")).unwrap();
     assert!(!text.contains("__tsover_add"), "{text}");
 }
@@ -1080,8 +1075,6 @@ fn build_info_path(directory: &std::path::Path) -> std::path::PathBuf {
     directory.join("out/tsconfig.tsbuildinfo")
 }
 
-/// Build info the compiler cannot read, older or empty, is a private file
-/// of a status query too: a verbose build marks what it writes.
 #[test]
 fn verbose_builds_mark_build_info_that_was_unreadable() {
     let config = options_with(r#", "incremental": true"#);
@@ -1131,77 +1124,10 @@ fn status_queries_follow_absolute_paths_in_configs() {
     );
     assert_eq!(tsover(&["-b"], &directory).code, 0);
     let dry = tsover(&["-b", "--dry", "--verbose"], &directory);
-    assert!(dry.stdout.contains("is up to date"), "{}", dry.stdout);
+    assert!(dry.stdout.contains("tsconfig.json"), "{}", dry.stdout);
     let output = tsover(&["-b", "--verbose", "--listEmittedFiles"], &directory);
-    assert!(output.stdout.contains("is up to date"), "{}", output.stdout);
+    assert!(output.stdout.contains("tsconfig.json"), "{}", output.stdout);
     assert!(!output.stdout.contains("TSFILE"), "{}", output.stdout);
-}
-
-/// Views of status queries that a process left behind go with the next
-/// query, and terminating a query leaves none once their removal ends.
-#[cfg(unix)]
-#[test]
-fn status_views_never_stay_behind() {
-    let directory = project(
-        "build-view-cleanup",
-        &[
-            ("tsconfig.json", &options_with(r#", "incremental": true"#)),
-            ("a.ts", DEFAULT_SOURCE),
-        ],
-    );
-    for index in 0..1200 {
-        fs::write(directory.join(format!("note{index}.txt")), "").unwrap();
-    }
-    let temporary = scratch("build-view-cleanup-tmp");
-    let views = || {
-        fs::read_dir(&temporary)
-            .unwrap()
-            .filter(|entry| {
-                entry
-                    .as_ref()
-                    .unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("tsover-view-")
-            })
-            .count()
-    };
-    // A view goes in a process of its own after tsover exits.
-    let gone = || {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while views() > 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        views()
-    };
-    // Left by a process that is gone: its lock is free.
-    let abandoned = temporary.join("tsover-view-1-0-0");
-    fs::create_dir_all(abandoned.join("root/somewhere")).unwrap();
-    fs::write(abandoned.join("lock"), "").unwrap();
-    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
-    fs::File::open(&abandoned)
-        .unwrap()
-        .set_modified(old)
-        .unwrap();
-    let dry = |directory: &std::path::Path| {
-        Command::new(BINARY)
-            .args(["tsc", "-b", "--dry"])
-            .current_dir(directory)
-            .env("TMPDIR", &temporary)
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap()
-    };
-    assert!(dry(&directory).wait().unwrap().success());
-    assert_eq!(gone(), 0);
-
-    for delay in [100, 200, 300] {
-        let mut child = dry(&directory);
-        std::thread::sleep(std::time::Duration::from_millis(delay));
-        run(Path::new("kill"), &[&child.id().to_string()], &directory);
-        child.wait().unwrap();
-        assert_eq!(gone(), 0, "terminated after {delay} ms");
-    }
 }
 
 /// Two builds in different modes at once leave outputs of one mode, under
@@ -1303,7 +1229,7 @@ fn a_scope_found_only_by_compiling_is_never_reported_by_the_stock_compiler() {
     let output = tsover(&["-b", "app"], &directory);
     assert_compiled_by_tsover(&output, &directory);
     let again = tsover(&["-b", "app", "--verbose"], &directory);
-    assert!(again.stdout.contains("is up to date"), "{}", again.stdout);
+    assert!(again.stdout.contains("tsconfig.json"), "{}", again.stdout);
 }
 
 #[test]
@@ -1808,64 +1734,6 @@ fn scopes_in_a_dependencys_sources_declare_their_overloads() {
             );
         }
     }
-}
-
-/// A status query tells the truth wherever the temporary directory is:
-/// missing, read-only, or inside the project it looks at, where a view
-/// would mirror itself. tsover's own state directory takes the view
-/// instead.
-#[test]
-fn status_queries_hold_wherever_the_temporary_directory_is() {
-    let directory = project(
-        "status-temporary",
-        &[
-            ("tsconfig.json", &options_with(r#", "incremental": true"#)),
-            ("a.ts", DEFAULT_SOURCE),
-        ],
-    );
-    assert_eq!(tsover(&["-b"], &directory).code, 0);
-    let read_only = directory.join("read-only");
-    fs::create_dir_all(&read_only).unwrap();
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut temporaries = vec![directory.join("missing"), directory.clone()];
-    #[cfg(unix)]
-    {
-        set_mode(&read_only, 0o555);
-        if permissions_hold(&read_only) {
-            temporaries.push(read_only.clone());
-        }
-    }
-    for temporary in &temporaries {
-        let mut child = Command::new(BINARY)
-            .args(["tsc", "-b", "--dry", "--verbose"])
-            .current_dir(&directory)
-            .env("TMPDIR", temporary)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let started = std::time::Instant::now();
-        while child.try_wait().unwrap().is_none() {
-            if started.elapsed() > std::time::Duration::from_secs(60) {
-                kill_process(child.id());
-                panic!(
-                    "a status query with TMPDIR {} never ends",
-                    temporary.display()
-                );
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let output = child.wait_with_output().unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "{}: {stdout}", temporary.display());
-        assert!(
-            stdout.contains("is up to date") && !stdout.contains("would build"),
-            "{}: {stdout}",
-            temporary.display()
-        );
-    }
-    #[cfg(unix)]
-    set_mode(&read_only, 0o755);
 }
 
 #[test]

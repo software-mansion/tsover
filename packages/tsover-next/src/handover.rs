@@ -21,11 +21,8 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use serde_json::Value;
-
 use crate::api::Lookup;
 use crate::cli::{self, CommandLine};
-use crate::report;
 use crate::upstream;
 
 /// The stock compiler, found without preparing tsover's overlay, which a
@@ -50,138 +47,6 @@ pub enum Handover {
 }
 
 // --- Configs, read without the compiler --------------------------------------
-
-/// A config file named by a project argument: a directory means its
-/// `tsconfig.json`.
-pub fn config_file(project: &Path) -> PathBuf {
-    if project.is_dir() {
-        project.join("tsconfig.json")
-    } else {
-        project.to_path_buf()
-    }
-}
-
-/// The config an `extends` entry names: a path, or a config in a package
-/// found in `node_modules` from `directory` up. Packages that map their
-/// configs through `exports` are not followed.
-pub fn resolve_extends(directory: &Path, reference: &str) -> Option<PathBuf> {
-    if reference.starts_with('.') || Path::new(reference).is_absolute() {
-        let path = directory.join(reference);
-        if path.is_file()
-            || path
-                .extension()
-                .is_some_and(|extension| extension == "json")
-        {
-            return Some(path);
-        }
-        let mut with_extension = path.into_os_string();
-        with_extension.push(".json");
-        return Some(PathBuf::from(with_extension));
-    }
-    directory.ancestors().find_map(|ancestor| {
-        let base = ancestor.join("node_modules").join(reference);
-        let mut with_extension = base.clone().into_os_string();
-        with_extension.push(".json");
-        let named = fs::read_to_string(base.join("package.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .and_then(|package| Some(base.join(package.get("tsconfig")?.as_str()?)));
-        [
-            Some(base.clone()),
-            Some(PathBuf::from(with_extension)),
-            named,
-            Some(base.join("tsconfig.json")),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|candidate| candidate.is_file())
-    })
-}
-
-/// `config` and the configs it extends, directly or not, as far as they can
-/// be found.
-pub fn config_chain(config: &Path) -> Vec<PathBuf> {
-    let mut chain = vec![config.to_path_buf()];
-    let mut index = 0;
-    while let Some(path) = chain.get(index).cloned() {
-        index += 1;
-        let (Some(value), Some(directory)) = (read_jsonc(&path), path.parent()) else {
-            continue;
-        };
-        let extends = match value.get("extends") {
-            Some(Value::String(single)) => vec![single.as_str()],
-            Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect(),
-            _ => Vec::new(),
-        };
-        for reference in extends {
-            match resolve_extends(directory, reference) {
-                Some(base) if !chain.contains(&base) => chain.push(base),
-                _ => {}
-            }
-        }
-    }
-    chain
-}
-
-/// A JSON file with comments and trailing commas, as configs are written.
-fn read_jsonc(path: &Path) -> Option<Value> {
-    let text = report::read_source(&path.to_string_lossy()).ok()?;
-    serde_json::from_str(&without_comments(&text)).ok()
-}
-
-/// `text` without comments and trailing commas, which plain JSON does not
-/// take. Strings are kept as they are.
-fn without_comments(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    // Where the last comma went, while only blanks followed it.
-    let mut pending_comma: Option<usize> = None;
-    let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        match byte {
-            b'"' => {
-                pending_comma = None;
-                let start = index;
-                index += 1;
-                while index < bytes.len() && bytes[index] != b'"' {
-                    index += if bytes[index] == b'\\' { 2 } else { 1 };
-                }
-                index = (index + 1).min(bytes.len());
-                out.extend_from_slice(&bytes[start..index]);
-                continue;
-            }
-            b'/' if bytes.get(index + 1) == Some(&b'/') => {
-                while index < bytes.len() && bytes[index] != b'\n' {
-                    index += 1;
-                }
-                continue;
-            }
-            b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                index += 2;
-                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
-                {
-                    index += 1;
-                }
-                index += 2;
-                continue;
-            }
-            b'}' | b']' => {
-                if let Some(comma) = pending_comma.take() {
-                    out[comma] = b' ';
-                }
-            }
-            b',' => pending_comma = Some(out.len()),
-            _ if byte.is_ascii_whitespace() => {}
-            _ => pending_comma = None,
-        }
-        out.push(byte);
-        index += 1;
-    }
-    String::from_utf8(out).unwrap_or_default()
-}
-
-// --- Programs known not to need tsover ----------------------------------------
 
 /// The kinds of command line, each remembered on its own.
 #[derive(Clone, Copy)]
@@ -540,30 +405,6 @@ pub fn answer(stock: &Stock, line: &CommandLine, kind: Kind) -> Handover {
     match plain.and_then(|plain| cli::exec_plain(&stock.compiler, &line.stock, &plain)) {
         Some(code) => Handover::Answered(code),
         None => Handover::Takeover,
-    }
-}
-
-/// The config a compilation reads: the project it names, or the
-/// `tsconfig.json` the compiler finds from the working directory. `None`
-/// when files are named on the command line, told by a word that does not
-/// follow a flag (one that does is taken for its value).
-pub fn compile_config(args: &[String]) -> Option<PathBuf> {
-    let mut project = None;
-    let mut after_flag = false;
-    for (index, argument) in args.iter().enumerate() {
-        let flag = cli::normalized_flag(argument);
-        match flag.as_str() {
-            "-p" | "--project" => project = Some(PathBuf::from(args.get(index + 1)?)),
-            "--ignoreconfig" => return None,
-            _ if flag.starts_with('-') => {}
-            _ if after_flag => {}
-            _ => return None,
-        }
-        after_flag = flag.starts_with('-');
-    }
-    match project {
-        Some(project) => Some(config_file(&project)),
-        None => cli::find_config(&std::env::current_dir().ok()?),
     }
 }
 

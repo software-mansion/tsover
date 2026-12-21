@@ -4,9 +4,9 @@ A proof of concept of tsover as **middleware around the unmodified TypeScript 7 
 
 Today tsover is a fork: `scripts/patch.ts` clones `microsoft/TypeScript`, injects code into `checker.ts` and rebuilds the compiler. That worked for the JavaScript codebase, but TypeScript 7 is a native binary, and patching and rebuilding a Go compiler for every platform and every upstream release is a much heavier commitment.
 
-This package gets the same result without touching the compiler:
+The middleware handles the parts of TypeScript that need to understand overloaded operators.
 
-- `tsc` type-checks operator overloads, reports the fork's errors and warnings, and emits. `-p`, `-b`, `--watch` and incremental builds work.
+- `tsc` checks operator overloads, reports errors at the original expressions, and emits JavaScript and declarations. `-p`, `-b`, `--watch` and incremental builds work.
 - The language server answers in the editor as the stock one does, with working operators.
 - The programmatic API (`tsc --api`, what the `typescript` package's API clients talk to) sees the files as written.
 - The stock compiler binary runs unmodified, straight from `typescript@7.1` on npm.
@@ -106,7 +106,7 @@ Operators outside a scope are passed through to TypeScript. They never dispatch 
 
 `__tsover_add` and friends are plain declarations (`src/globals.d.ts`, conditional types with signature lookup generated at build time). They follow the same steps as the checker patch: use whole operands for builtin checks and distribute unions for overload resolution, try the left operand's `[Symbol.operatorPlus]` signatures in order, fall back to the right operand's if there are none or the match returns `Symbol.deferOperation`, and otherwise type the operator exactly as the stock checker types the builtin one. `typeof globalThis extends { __tsover__disabled: true }` turns it all off, so `tsover-runtime/disable` keeps working.
 
-For `tsc` and the language server the declarations are appended to `lib.es5.d.ts`. The native compiler looks for its lib files next to its own executable, so tsover keeps a private directory with a link to the stock executable and the patched lib (`src/upstream.rs`), built on first use in the user's cache directory. That makes the declarations part of every program with no `"lib": ["tsover"]` in the tsconfig; an existing entry is tolerated. The API middleware runs the stock compiler with its libs untouched instead, and keeps the declarations in a virtual file of their own that each rewritten file references.
+For `tsc` and the language server the declarations are appended to `lib.es5.d.ts`. The native compiler looks for its lib files next to its own executable, so tsover keeps a private directory with a link to the stock executable and the patched lib (`src/upstream.rs`), built on first use in the user's cache directory. Compilation no longer requires `"lib": ["tsover"]` in the tsconfig and still accepts an existing entry. The API middleware runs the stock compiler with its libs untouched instead, and keeps the declarations in a virtual file of their own that each rewritten file references.
 
 ### 3. Speaking the compiler's protocols
 
@@ -138,27 +138,26 @@ errors.ts(5,10): error TS2365: Cannot apply '+' to 'Vec2f | Vec3f' and 'Vec3f'.
 
 TypeScript 7.1 also ships _content mappers_: a tsconfig entry names an external program that turns a custom file type into TypeScript and returns a span map. That would have made tsover a plugin with nothing to swap. It cannot be used here, because the compiler refuses to register a mapper for an extension that ends in a built-in one such as `.ts`.
 
-## Parity with the fork
+## Compatibility with the fork
 
 The tests run against the real compiler, language server and API on Linux, macOS and Windows (`.github/workflows/native.yml`), and against the fork's own compiler where `TSOVER_FORK_TSC` points at it (`tests/parity.rs`).
 
-| Behaviour                                                                                                           | Status                                                                 |
-| ------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| `+ - * / ** %` and their compound assignments                                                                       | ✅                                                                     |
-| `'use tsover'` and `'use gpu'` scopes, file level and function level                                                | ✅                                                                     |
-| Left operand first, then right, `Symbol.deferOperation`                                                             | ✅                                                                     |
-| Union operands, narrowing, type parameters with union and non-union constraints                                     | ✅                                                                     |
-| Branded numerics (`F32Class & number`)                                                                              | ✅                                                                     |
-| Builtin semantics for operands without overloads, with stock's own diagnostics                                      | ✅                                                                     |
-| One operator error per invalid overloaded union expression (`TS2365`) | ✅ |
-| `tsover-runtime/disable`, with its warning                                                                          | ✅                                                                     |
-| Warning for explicitly disabled overloads inside a scope (`TS95199`) | ✅ |
-| Declarations (`.d.ts`) typed through overloads                                                                      | ✅                                                                     |
-| JavaScript files with `checkJs`                                                                                     | ✅                                                                     |
-| `tsc -p`, `tsc -b` with references, `--watch`, `--incremental`                                                      | ✅                                                                     |
-| Source maps with `--rewriteOperators`, columns included                                                             | ✅                                                                     |
-| Editor: diagnostics, hover, definitions, references, rename, completions, code actions, formatting, semantic tokens | ✅                                                                     |
-| Programmatic API                                                                                                    | ✅                                                                     |
+| Behaviour                                                                                                           | Status |
+| ------------------------------------------------------------------------------------------------------------------- | ------ |
+| `+ - * / ** %` and their compound assignments                                                                       | ✅     |
+| `'use tsover'` and `'use gpu'` scopes, file level and function level                                                | ✅     |
+| Left operand first, then right, `Symbol.deferOperation`                                                             | ✅     |
+| Union operands, narrowing, type parameters with union and non-union constraints                                     | ✅     |
+| Branded numerics (`F32Class & number`)                                                                              | ✅     |
+| Builtin semantics for operands without overloads, with stock's own diagnostics                                      | ✅     |
+| One operator error per invalid overloaded union expression (`TS2365`)                                               | ✅     |
+| `tsover-runtime/disable` and its warning inside a scope (`TS95199`)                                                 | ✅     |
+| Declarations (`.d.ts`) typed through overloads                                                                      | ✅     |
+| JavaScript files with `checkJs`                                                                                     | ✅     |
+| `tsc -p`, `tsc -b` with references, `--watch`, `--incremental`                                                      | ✅     |
+| Source maps with `--rewriteOperators`, columns included                                                             | ✅     |
+| Editor: diagnostics, hover, definitions, references, rename, completions, code actions, formatting, semantic tokens | ✅     |
+| Programmatic API                                                                                                    | ✅     |
 
 A generated corpus checks the builtin path against the stock compiler (`tests/builtins.rs`): every pair from a broad set of operand types, all six operators, plain and compound, strict and not, 55,608 cases. 378 differ across three categories. Enum members account for 208 differences, union-constrained type parameters for 146 and identically printed operand types for 24.
 
@@ -169,7 +168,8 @@ A generated corpus checks the builtin path against the stock compiler (`tests/bu
 - **A watcher checks the whole program on every edit.** The API has no way to check or emit only the files an edit affects, as the stock watcher's builder does. From an edit to the report, on files of one line each, `tsc -p -w` takes about 30 ms against stock's 20 ms at 300 files and about 90 ms (115 ms with scopes) against 27–40 ms at 3,000. With `incremental`, and under `--build --watch`, a watcher goes through the build orchestrator, which cannot be told what changed and is renewed on every build: about 105 ms against 22 ms at 300 files and 515 ms against 52 ms at 3,000 with `incremental`, 115 ms against 57 ms and 680 ms against 400 ms under `-b -w`. A change to an imported file outside a project's root files rebuilds that project in full.
 - **What a watcher publishes.** A compilation whose sources changed while it ran is neither written nor reported, and the watcher compiles again; a save that lands in the middle therefore costs the discarded compilation as well. In build mode the orchestrator writes outputs as it goes, so such a build's outputs can be on disk until the rebuild replaces them; each still comes from one version of its source, and the build is neither reported nor trusted by later ones. A `-p -w` watcher with `emitBOM` writes as it compiles and is not checked against later saves. A file written within 50 ms before a compilation starts may cost one extra compilation. The configs a build used (its own, those it extends, those of its references) are judged the same way, and a watcher reads a config only once it has held still for 30 ms, or for 250 ms while it is empty, waiting at most a second, so that one saved in place is not read before its text is back (an editor that leaves it empty for longer than that still gets a build with no options, whose outputs land beside the sources); a config save therefore reaches the report some 15–30 ms later than a source edit (about 92 ms against stock's 43 ms under `-p -w`). Started without a config, `tsc -p . -w` reports `TS5081` and keeps watching for one, where the stock watcher exits. On Windows a file replaced by an older one while the first compilation is still running, or edited with a future modification time put back, can be missed.
 - **Directives in a build.** `@ts-expect-error` and `@ts-ignore` apply to the text as written, and an error a directive hid from the compiler only stops the emit as it should. In the other direction, where the directives explain away every error the compiler saw in the rewritten text, `tsc -b` and an incremental `tsc -p` print nothing, as they should, but still exit 1 and emit nothing.
-- **`tsc -b` is stricter about what is up to date.** A project whose source was replaced by a file with an older modification time, or whose outputs another writer replaced, is built again, where stock goes by the times and skips it. `tsc -b --verbose` on a hundred projects takes about three times as long as the fork's (1.1 s against 0.37 s cold), because tsover builds project by project to print the status lines between them.
+- **Build status.** For projects handled by tsover, `tsc -b --verbose` prints the project order before building. `--dry` lists the same projects without writing outputs. Neither predicts which projects are up to date. A build also checks for outputs replaced by another writer and sources replaced with older files.
+- **Config inspection.** `--showConfig` and `--listFilesOnly` go directly to TypeScript. Remove the obsolete `"tsover"` entry from `compilerOptions.lib` to use them. Compilation still accepts it.
 - **Build info.** An incremental `tsc -p` with options on the command line that `tsc -b` refuses (`--strict`, `--target`) gets no build info, because only build mode writes it and the API does not.
 - **Type-level limits.** More than 24 generic signatures of one operator in front of a concrete one are not followed. A write in the right operand does not change the overload chosen for the left one (`x + (x = y, 1)`). A boxed primitive that carries an overload is treated as its primitive, as in the fork. A compound assignment whose target contains another compound assignment (`(v + (i += 2)).n += 1`) is checked on the target as written, without the overload inside it. On a receiver that is a `yield`, a property with a getter and a setter of different types is checked against the getter's. A union operand of which some pair fails gets stock's one message about the union, not the fork's message per pair. A variable declared `1 | V` that is assigned an overloaded result is `number | V` afterwards.
 - **`--rewriteOperators`** leaves an operator native only where the checker resolved it to the builtin one and each operand's declared type is primitive. Operands narrowed to a primitive by control flow, and element accesses, go through the runtime, which gives the same value.
@@ -192,7 +192,6 @@ Measured on an M-series Mac under load from parallel builds, median of 7 runs, s
 | 300 files with scopes, `tsc -p`, first run / unchanged                        |           38 / 22 ms |           128 / 50 ms |
 | 300 files with scopes, `tsc -b`, first run / unchanged                        |           37 / 11 ms |            95 / 28 ms |
 | 100 projects, one with a scope, `tsc -b`, first run / unchanged               |           68 / 21 ms |           534 / 71 ms |
-| The same with `--verbose` (the fork: 363 / 131 ms)                            |           66 / 21 ms |         1087 / 205 ms |
 | Watcher, `tsc -p -w`, edit to report, 300 / 3,000 plain files                 |           20 / 27 ms |            32 / 87 ms |
 | API, one request                                                              |             20–50 µs |             +14–52 µs |
 | Editor, 5,000 operators in a scope: diagnostics / hover / completion / rename | 3 / 0.05 / 4 / 18 ms | 28 / 0.1 / 37 / 49 ms |
