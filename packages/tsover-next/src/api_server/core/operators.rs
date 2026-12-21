@@ -422,7 +422,7 @@ impl Core {
                 Self::to_checked(snap, &mut request);
                 let value = json_result(up.call(method, &request)?);
                 let fix = Fix::Walk(snap.clone(), project.cloned());
-                Ok(Some(self.finish(up, method, &request, &fix, value)?))
+                Ok(Some(self.finish(up, method, &fix, value)?))
             }
             "getContextualType" => match pair.contextual(handle.index) {
                 Contextual::Same => Ok(None),

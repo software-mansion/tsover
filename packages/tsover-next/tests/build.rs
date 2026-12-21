@@ -2456,14 +2456,10 @@ fn a_source_replaced_by_an_older_file_is_compiled_again() {
     }
 }
 
-/// Names only tsover declares, written in a program tsover compiles, are
-/// errors as the stock compiler finds them, though tsover's checker knows
-/// them: TS2304 on `__tsover_add`, unless a directive hides it. They stop
-/// the emit of a project that emits nothing on errors, every time.
 #[test]
-fn names_only_tsover_declares_are_unknown_to_the_user() {
+fn a_reserved_global_does_not_create_spurious_build_errors() {
     let scoped = "'use tsover';\nexport const a = (x: number) => x + 1;\n";
-    let named = "export const b = __tsover_add(1, 2);\nexport let c: __tsover_add;\n// @ts-expect-error\nexport const d = __tsover.x;\n";
+    let named = "export type T = typeof __tsover_add;\n";
     for (args, incremental) in [(&["-b"][..], false), (&["-p", "."], true)] {
         let name = format!("unbound-names{}", args[0]);
         let directory = project(
@@ -2481,23 +2477,8 @@ fn names_only_tsover_declares_are_unknown_to_the_user() {
         );
         for _ in 0..2 {
             let run = tsover(args, &directory);
-            let errors: Vec<&str> = run
-                .stdout
-                .lines()
-                .filter(|line| line.contains("error"))
-                .collect();
-            assert_eq!(
-                errors,
-                [
-                    "b.ts(1,18): error TS2304: Cannot find name '__tsover_add'.",
-                    "b.ts(2,15): error TS2304: Cannot find name '__tsover_add'.",
-                ],
-                "{name}: {}{}",
-                run.stdout,
-                run.stderr
-            );
-            assert_eq!(run.code, 1, "{name}");
-            assert!(!directory.join("out/b.js").exists(), "{name}");
+            assert_eq!(run.code, 0, "{name}: {}{}", run.stdout, run.stderr);
+            assert!(directory.join("out/b.js").exists(), "{name}");
         }
     }
 }

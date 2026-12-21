@@ -757,12 +757,11 @@ fn a_cold_lookup_pairs_only_the_files_it_needs() {
 }
 
 #[test]
-fn helpers_are_hidden_by_their_exact_names() {
-    let seen = same_as_stock("helpers-user", &MODES);
-    assert_eq!(
-        seen,
-        json!({ "completions": ["__tsoverUser"], "scope": ["__tsoverUser"] })
-    );
+fn reserved_names_are_not_completion_candidates() {
+    for mode in MODES {
+        let seen = case(mode, "helpers-user");
+        assert_eq!(seen["completions"], json!([]));
+    }
     let seen = same_as_stock("helpers-global", &MODES);
     assert_eq!(seen["exports"], json!([]));
 }
@@ -839,13 +838,14 @@ fn names_only_newer_libraries_declare_stay_unknown() {
 }
 
 #[test]
-fn helper_names_the_user_writes_are_unknown() {
-    let seen = same_as_stock("written-helpers", &MODES);
-    assert_eq!(seen["types"], json!(["any", "any", "any", "any", "42"]));
-    // A slot for each item asked about.
-    assert_eq!(seen["symbols"], json!([null, null, null, null, "after"]));
-    assert_eq!(seen["symbolsAt"], json!([null, null, null, "after"]));
-    assert_eq!(seen["all"], json!([[7017, 42], [2304, 73], [2304, 104]]));
+fn reserved_helper_references_use_the_checked_types() {
+    for mode in MODES {
+        let seen = case(mode, "written-helpers");
+        assert_eq!(seen["all"], json!([]), "{seen}");
+        assert_ne!(seen["types"][0], json!("any"), "{seen}");
+        assert_eq!(seen["types"][4], json!("42"));
+        assert_eq!(seen["symbols"][4], json!("after"));
+    }
 }
 
 /// The client's file system callbacks are asked nothing about tsover's own
@@ -888,9 +888,12 @@ fn projects_that_do_not_resolve_references_keep_the_operators() {
 /// they have rewrites, and only then.
 #[test]
 fn synthetic_programs_that_do_not_resolve_references_keep_the_operators() {
-    let seen = same_as_stock("no-resolve-programs", &MODES);
-    assert_eq!(seen[0], json!(["number", [[7017, 77]]]));
-    assert_eq!(seen[1], json!(["number", [[7017, 63]]]));
+    for mode in MODES {
+        let seen = case(mode, "no-resolve-programs");
+        assert_eq!(seen[0], json!(["number", []]));
+        assert_eq!(seen[1], json!(["number", [[7017, 63]]]));
+        assert_eq!(seen[2], seen[0]);
+    }
 }
 
 /// A global of the user's named like a helper is typed as the helper, which
@@ -916,17 +919,15 @@ fn globals_named_like_helpers_are_reported() {
     }
 }
 
-/// Helper names written in any file of a project with rewrites are unknown
-/// as without tsover, diagnostics stay inside the files asked about, and
-/// noEmitOnError holds back emit for them.
 #[test]
-fn helper_names_written_beside_a_rewrite_are_unknown() {
-    let seen = same_as_stock("written-siblings", &MODES);
-    assert_eq!(seen["clean"], json!([]));
-    assert_eq!(seen["listed"], json!([]));
-    assert_eq!(seen["sibling"].as_array().unwrap().len(), 2, "{seen}");
-    assert_eq!(seen["types"], json!(["SymbolConstructor", "any"]));
-    assert_eq!(seen["emit"][0], json!(true));
+fn reserved_names_do_not_inject_errors_into_sibling_files() {
+    for mode in MODES {
+        let seen = case(mode, "written-siblings");
+        assert_eq!(seen["clean"], json!([]));
+        assert_eq!(seen["listed"], json!([]));
+        assert_eq!(seen["sibling"], json!([]), "{seen}");
+        assert_eq!(seen["emit"][0], json!(false), "{seen}");
+    }
 }
 
 #[test]
@@ -1302,9 +1303,9 @@ fn lone_operator_expressions_have_the_unknown_signature() {
     }
 }
 
-/// `globalThis.__tsover_add` names nothing, as without tsover.
+/// Helper symbols remain private even for explicit property accesses.
 #[test]
-fn written_helpers_name_nothing() {
+fn reserved_helpers_hide_their_symbols() {
     let seen = same_as_stock("written-helper", &MODES);
     assert_eq!(seen[1], Value::Null);
 }

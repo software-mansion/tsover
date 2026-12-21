@@ -24,7 +24,7 @@ use crate::report::{self, Diagnostic, Files, Printer};
 use crate::sourcemap::{self, TextMapping};
 use crate::transform::{self, Mode};
 use crate::upstream::{self, Upstream};
-use crate::{build, unbound, watch};
+use crate::{build, watch};
 
 #[path = "handover.rs"]
 pub mod handover;
@@ -1221,63 +1221,6 @@ pub fn directed_diagnostics(
     directed
 }
 
-/// Puts what the stock compiler reports on the names only tsover declares
-/// that `original`, the text of user source `path`, mentions ([`unbound`])
-/// in place of what the checker, which tsover gives them, reports on them:
-/// TS2304 for `__tsover_add`, where tsover's checker finds nothing wrong.
-/// Directives in the text apply to them as to the stock compiler's.
-/// Returns whether an error was added.
-pub fn unbound_names(
-    path: &str,
-    original: &str,
-    checking: Checking,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> bool {
-    let names = unbound::Names::find(original, path, None, None);
-    if names.unbound.is_empty() || !directives::is_checked(original, path, checking) {
-        return false;
-    }
-    let at = |diagnostic: &Diagnostic| {
-        let location = diagnostic.location.as_ref()?;
-        (location.file == path).then_some(location.start..location.end)
-    };
-    diagnostics.retain(|diagnostic| {
-        at(diagnostic).is_none_or(|range| !names.replace(diagnostic.code, &range))
-    });
-    let mut directives = Directives::of(original, path);
-    let unused: Vec<_> = directives.iter().flat_map(Directives::unused).collect();
-    let mut added = false;
-    for name in names.unbound {
-        if directives
-            .as_mut()
-            .is_some_and(|directives| directives.hides(name.range.start))
-        {
-            continue;
-        }
-        added = true;
-        diagnostics.push(Diagnostic {
-            location: Some(report::Location {
-                file: path.to_string(),
-                start: name.range.start,
-                end: name.range.end,
-            }),
-            severity: crate::diagnostics::Severity::Error,
-            code: name.code,
-            message: name.message,
-            chain: Vec::new(),
-            related: Vec::new(),
-        });
-    }
-    // An `@ts-expect-error` the checker found unused hides one of them.
-    let still_unused: Vec<_> = directives.iter().flat_map(Directives::unused).collect();
-    diagnostics.retain(|diagnostic| {
-        diagnostic.code != directives::UNUSED
-            || at(diagnostic)
-                .is_none_or(|range| !unused.contains(&range) || still_unused.contains(&range))
-    });
-    added
-}
-
 /// Whether `diagnostic` is about one of `files`.
 pub fn is_in<'a>(diagnostic: &Diagnostic, files: impl IntoIterator<Item = &'a String>) -> bool {
     let Some(location) = &diagnostic.location else {
@@ -1420,31 +1363,13 @@ pub type Natives = HashMap<String, HashSet<u32>>;
 /// Rewritten sources, keyed by file name, for remapping source maps.
 pub struct Rewritten {
     files: HashMap<String, (String, transform::Transformed)>,
-    /// The user sources read, rewritten or not, that mention a name only
-    /// tsover declares, with their text ([`unbound_names`]).
-    mentions: HashMap<String, String>,
 }
 
 impl Rewritten {
     pub fn new() -> Self {
         Self {
             files: HashMap::new(),
-            mentions: HashMap::new(),
         }
-    }
-
-    /// Notes the text of a user source, `original`, if it mentions a name
-    /// only tsover declares.
-    pub fn note_mentions(&mut self, file: &str, original: &str) {
-        if original.contains(transform::SCAFFOLDING_PREFIX) {
-            self.mentions.insert(file.to_string(), original.to_string());
-        }
-    }
-
-    /// The user sources read that mention a name only tsover declares,
-    /// with their text.
-    pub fn mentions(&self) -> impl Iterator<Item = (&String, &String)> {
-        self.mentions.iter()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1491,7 +1416,6 @@ impl Rewritten {
             let Some(file) = files.get(name) else {
                 continue;
             };
-            rewritten.note_mentions(name, &file.original);
             if let Some(output) = &file.transformed {
                 layer.insert(name.clone(), Value::String(output.text.clone()));
                 rewritten.insert(name, file.original.clone(), output.clone());
@@ -2801,10 +2725,6 @@ pub fn compile(
                     checking: checking_of(&options),
                 };
                 neutral.apply(session, &mut semantic)?;
-                let checking = checking_of(&options);
-                for (name, original) in checked_files.mentions() {
-                    unbound_names(name, original, checking, &mut semantic);
-                }
                 // Otherwise emitting reports them, unless errors stop
                 // emitting.
                 if semantic.is_empty() && (no_emit || no_emit_on_error) && declarations {

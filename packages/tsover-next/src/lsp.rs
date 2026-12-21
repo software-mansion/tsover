@@ -38,8 +38,7 @@ use crate::mapping::{
     self, EditKind, Encoding, Inverse, Inverter, LineIndex, Position, SpanMap, TextEdit,
 };
 use crate::rpc;
-use crate::transform::{self, Mode, Outcome, Rewrite, Transformed, SCAFFOLDING_PREFIX};
-use crate::unbound;
+use crate::transform::{self, Mode, Outcome, Rewrite, Transformed};
 use crate::upstream::{self, Upstream};
 
 /// Directories that never hold a project's own sources.
@@ -111,11 +110,6 @@ fn is_a_directive_at(text: &str, file_name: &str, offset: usize) -> bool {
     })
 }
 
-/// What the names only tsover declares start with in the server's text
-/// where the user wrote them ([`respelled`]): as long as `__tsover`, and far
-/// enough from it that the server suggests nothing of tsover's instead.
-const RESPELLED: &str = "__zqjxkw";
-
 /// How many document states have a server text of their own, whose
 /// spellings are restored on the way to the editor while there are any.
 static ALTERED: AtomicUsize = AtomicUsize::new(0);
@@ -142,50 +136,22 @@ impl Drop for Altered {
     }
 }
 
-/// Where the names only tsover declares that the server would take for its
-/// own start in the text it is given for `text`, rewritten as
-/// `transformed`: the user's, and the rewrite's copies of them. Spelled
-/// otherwise there, the server reports on them what the stock compiler
-/// does, which has no such names, under the project's options.
-fn respelled(text: &str, file_name: &str, transformed: Option<&Transformed>) -> Vec<u32> {
-    let written = unbound::spellings(text, file_name);
-    let Some(output) = transformed else {
-        return written.into_iter().map(|range| range.start).collect();
-    };
-    let mut found = Vec::new();
-    for range in written {
-        let name = &text[range.start as usize..range.end as usize];
-        for (at, _) in output.text.match_indices(name) {
-            let (start, end) = (at as u32, (at + name.len()) as u32);
-            if !output.map.is_synthesized(start, end)
-                && output.map.to_original_range(start, end) == (range.start, range.end)
-            {
-                found.push(start);
-            }
-        }
-    }
-    found
-}
-
 /// Gives back what the server's text spells otherwise than the user's
 /// ([`Document::server_text`]) in what is on its way to the editor: a
-/// directive's documentation, a name in a message.
-fn restore_spellings(value: &mut Value) {
+/// directive's documentation, for example.
+fn restore_directives(value: &mut Value) {
     match value {
         Value::String(text) => {
-            if text.contains(RESPELLED) {
-                *text = text.replace(RESPELLED, SCAFFOLDING_PREFIX);
-            }
             if let Some(rearmed) = shared_directives::rearmed(text) {
                 *text = rearmed;
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(restore_spellings),
+        Value::Array(items) => items.iter_mut().for_each(restore_directives),
         Value::Object(members) => {
             for (key, member) in members.iter_mut() {
                 // What the server is handed back as it gave it.
                 if key != "data" {
-                    restore_spellings(member);
+                    restore_directives(member);
                 }
             }
         }
@@ -209,9 +175,7 @@ struct Document {
     /// server reports by the lines the user wrote rather than by the server.
     directives: Option<Arc<Moved>>,
     /// The text the server is given, where it is not the rewrite's or the
-    /// user's: with the directives applied here disarmed, the names only
-    /// tsover declares spelled otherwise ([`respelled`]), and the sentinel
-    /// that says whether the server checks the file ([`CHECKED`]).
+    /// user's: directives are disarmed and a sentinel indicates whether the server checks the file.
     server_text: Option<String>,
     /// The line of that sentinel in the server's text.
     sentinel: Option<u32>,
@@ -225,7 +189,7 @@ struct Document {
     /// say ([`Document::is_checked`]).
     heard: Arc<AtomicU8>,
     /// Counts the server text among those whose spellings are restored
-    /// on the way to the editor ([`restore_spellings`]).
+    /// on the way to the editor ([`restore_directives`]).
     altered: Option<Altered>,
     /// Open in the editor, as opposed to opened by the proxy alone.
     client_open: bool,
@@ -419,14 +383,6 @@ impl Document {
     ) {
         let written = transformed.map_or(text, |output| output.text.as_str());
         let mut server_text = self.directives.as_ref().map(|moved| moved.disarm(written));
-        let respelled = respelled(text, file_name, transformed);
-        if !respelled.is_empty() {
-            let server_text = server_text.get_or_insert_with(|| written.to_string());
-            for at in respelled {
-                let at = at as usize;
-                server_text.replace_range(at..at + RESPELLED.len(), RESPELLED);
-            }
-        }
         self.sentinel = None;
         self.sentinel_joined = false;
         // A line break after a backslash would carry on what it ends, as
@@ -830,13 +786,11 @@ fn touches_a_directive(text: &str, edits: &[(std::ops::Range<u32>, String)]) -> 
 struct DocumentInverter<'a> {
     document: &'a Document,
     file_name: String,
-    /// A name the user chose, which is theirs wherever it appears.
-    new_name: Option<&'a str>,
 }
 
 impl Inverter for DocumentInverter<'_> {
     fn scaffolding(&self, text: &str) -> usize {
-        scaffolding_in(text, self.new_name)
+        transform::scaffolding(text)
     }
 
     fn invert(
@@ -996,9 +950,6 @@ struct View<'a> {
     documents: &'a Documents,
     scratch: Option<&'a str>,
     encoding: Encoding,
-    /// The new name of a rename: the user's own text wherever the server
-    /// writes it, even when it is spelled like one of the helpers.
-    new_name: Option<&'a str>,
     /// The numbers of semantic tokens read apart from the answer they are
     /// in ([`token_answer`]), whose `data` is then empty.
     token_data: Option<Vec<u32>>,
@@ -1018,7 +969,6 @@ impl State {
                 _ => None,
             },
             encoding: self.encoding,
-            new_name: None,
             token_data: None,
         }
     }
@@ -1437,22 +1387,18 @@ fn map_to_client(value: &mut Value, context: Option<&str>, view: &View) -> bool 
 
 /// What wrote a set of edits, which says how they may be mapped.
 #[derive(Clone, Copy)]
-enum Writer<'a> {
+enum Writer {
     /// A completion or an inlay hint: names, members and annotations, which
     /// bind the same next to any operator.
     Names,
     /// A workspace edit, which may put any expression in place of an
-    /// operand: a code action, or a rename to the given name.
-    Workspace(Option<&'a str>),
+    /// operand: a code action, or a rename.
+    Workspace,
 }
 
 /// Carries LSP text edits the server made to a document over to the text the
 /// user sees. `None` if they cannot be expressed there.
 fn map_text_edits(document: &Document, edits: &[Value], writer: Writer) -> Option<Vec<Value>> {
-    let new_name = match writer {
-        Writer::Workspace(new_name) => new_name,
-        Writer::Names => None,
-    };
     let mut plain = Vec::with_capacity(edits.len());
     for edit in edits {
         let (start, end) = as_range(edit.get("range")?)?;
@@ -1467,7 +1413,7 @@ fn map_text_edits(document: &Document, edits: &[Value], writer: Writer) -> Optio
     if document.transformed.is_none()
         && plain
             .iter()
-            .all(|edit| scaffolding_in(&edit.text, new_name) == 0)
+            .all(|edit| transform::scaffolding(&edit.text) == 0)
     {
         return Some(edits.to_vec());
     }
@@ -1487,7 +1433,7 @@ fn map_text_edits(document: &Document, edits: &[Value], writer: Writer) -> Optio
         .transformed
         .iter()
         .flat_map(|output| &output.rewrites)
-        .filter(|_| matches!(writer, Writer::Workspace(_)))
+        .filter(|_| matches!(writer, Writer::Workspace))
     {
         let site = &rewrite.site;
         let targets = [
@@ -1513,7 +1459,6 @@ fn map_text_edits(document: &Document, edits: &[Value], writer: Writer) -> Optio
     let inverter = DocumentInverter {
         document,
         file_name: document.file_name(),
-        new_name,
     };
     let mapped = mapping::map_edits(
         &document.text,
@@ -1548,20 +1493,11 @@ fn map_text_edits_one_to_one(document: &Document, edits: &[Value]) -> Option<Vec
     (mapped.len() == edits.len()).then_some(mapped)
 }
 
-/// How much of the rewrite's scaffolding a text contains, leaving out a
-/// name the user chose.
-fn scaffolding_in(text: &str, new_name: Option<&str>) -> usize {
-    let own = new_name
-        .filter(|name| transform::is_scaffolding_name(name))
-        .map_or(0, |name| words(text).filter(|word| *word == name).count());
-    transform::scaffolding(text).saturating_sub(own)
-}
-
-fn has_scaffolding(edits: &[Value], new_name: Option<&str>) -> bool {
+fn has_scaffolding(edits: &[Value]) -> bool {
     edits.iter().any(|edit| {
         edit.get("newText")
             .and_then(Value::as_str)
-            .is_some_and(|text| scaffolding_in(text, new_name) > 0)
+            .is_some_and(|text| transform::scaffolding(text) > 0)
     })
 }
 
@@ -1572,7 +1508,7 @@ fn map_document_edits(uri: &str, edits: &mut Value, view: &View) -> bool {
     };
     let key = document_key(uri);
     match view.source(&key, uri) {
-        Some(document) => match map_text_edits(&document, list, Writer::Workspace(view.new_name)) {
+        Some(document) => match map_text_edits(&document, list, Writer::Workspace) {
             Some(mapped) => {
                 *edits = Value::Array(mapped);
                 true
@@ -1580,7 +1516,7 @@ fn map_document_edits(uri: &str, edits: &mut Value, view: &View) -> bool {
             None => false,
         },
         // Nothing to compare with; only edits without scaffolding are safe.
-        None => !has_scaffolding(list, view.new_name),
+        None => !has_scaffolding(list),
     }
 }
 
@@ -1649,7 +1585,7 @@ fn map_item_edits(item: &mut Map<String, Value>, key: Option<&str>, view: &View)
             main.and_then(|edit| edit.get("newText").cloned())
                 .map(|text| json!({ "newText": text })),
         );
-        return !has_scaffolding(&all, None);
+        return !has_scaffolding(&all);
     };
     let count = additional.len();
     let split = |mut mapped: Vec<Value>| {
@@ -1748,7 +1684,7 @@ fn map_result_edits(value: &mut Value, key: Option<&str>, view: &View) -> bool {
                             object.remove("textEdits");
                         }
                     },
-                    None if has_scaffolding(&edits, None) => {
+                    None if has_scaffolding(&edits) => {
                         object.remove("textEdits");
                     }
                     None => {}
@@ -1922,7 +1858,7 @@ fn unbind_suggestion(diagnostic: &mut Value) {
     };
     if suggested
         .strip_suffix("'?")
-        .is_some_and(unbound::is_declared_by_tsover)
+        .is_some_and(transform::is_scaffolding_name)
     {
         diagnostic["message"] = json!(name);
         diagnostic["code"] = json!(2304);
@@ -2307,26 +2243,6 @@ fn remap_folding_ranges(result: &mut Value, document: &Document) {
     });
 }
 
-/// Globals `globals.d.ts` declares besides the helpers and the `__tsover`
-/// namespace. No program has them without tsover.
-const MARKERS: &[&str] = &["__tsover__enabled"];
-
-/// Whether a name is one of the declarations tsover adds to every program.
-/// `__tsover_test` is the user's own.
-fn is_tsover_name(name: &str) -> bool {
-    transform::is_scaffolding_name(name) || MARKERS.contains(&name)
-}
-
-/// Whether a completion item may be one of tsover's own declarations: the
-/// helpers and markers are variables, `__tsover` a namespace, and the
-/// runtime exports functions of the helpers' names to be imported.
-fn may_be_tsovers_own(item: &Value) -> bool {
-    const VARIABLE: u64 = 6;
-    const MODULE: u64 = 9;
-    let kind = item.get("kind").and_then(Value::as_u64);
-    matches!(kind, Some(VARIABLE | MODULE)) || item.pointer("/data/autoImport").is_some()
-}
-
 /// The identifiers in a text.
 fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$'))
@@ -2335,7 +2251,7 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 
 /// Whether a label, a signature say, names one of tsover's declarations.
 fn is_helper_label(label: &str) -> bool {
-    words(label).any(is_tsover_name)
+    words(label).any(transform::is_scaffolding_name)
 }
 
 /// Signature help inside an operator expression would show the helper.
@@ -4230,26 +4146,11 @@ fn map_result(
             return None;
         }
         "textDocument/completion" => {
-            // The helpers and markers are an implementation detail. A name of
-            // the user's own that merely starts with `__tsover` stays, and so
-            // does one spelled like them that the user wrote.
             if let Some(items) = completion_items(result) {
-                let mut written: Option<HashSet<&str>> = None;
                 items.retain(|item| {
-                    let Some(label) = item.get("label").and_then(Value::as_str) else {
-                        return true;
-                    };
-                    if !is_tsover_name(label) {
-                        return true;
-                    }
-                    if may_be_tsovers_own(item) {
-                        return false;
-                    }
-                    let written = written.get_or_insert_with(|| {
-                        document
-                            .map_or_else(HashSet::new, |document| words(&document.text).collect())
-                    });
-                    written.contains(label)
+                    !item["label"]
+                        .as_str()
+                        .is_some_and(transform::is_scaffolding_name)
                 });
             }
         }
@@ -4485,7 +4386,7 @@ fn null_result(id: &Value) -> Value {
 fn from_server(state: &mut State, message: Value) -> Routed {
     let mut routed = route_server_message(state, message);
     if ALTERED.load(Ordering::Relaxed) > 0 {
-        routed.client.iter_mut().for_each(restore_spellings);
+        routed.client.iter_mut().for_each(restore_directives);
     }
     routed
 }
@@ -4714,13 +4615,6 @@ fn route_server_message(state: &mut State, mut message: Value) -> Routed {
     let token_data = state.token_data.take();
     let mut view = state.view_of(&pending.documents);
     view.token_data = token_data;
-    if pending.method == "textDocument/rename" {
-        view.new_name = pending
-            .params
-            .as_ref()
-            .and_then(|params| params.get("newName"))
-            .and_then(Value::as_str);
-    }
     let problem = map_result(result, &pending, &view, !state.lens_command_injected);
     if pending.method == "textDocument/codeAction" {
         let rewritten = view
@@ -5783,10 +5677,7 @@ mod tests {
         )
         .client
         .remove(0);
-        assert_eq!(
-            reply["result"]["items"],
-            json!([{ "label": "x" }, { "label": "__tsover_x" }])
-        );
+        assert_eq!(reply["result"]["items"], json!([{ "label": "x" }]));
     }
 
     #[test]
@@ -6502,7 +6393,7 @@ mod tests {
             (
                 "// __tsover\na + b;",
                 "a + b",
-                "globalThis.__tsover_add(a … .__tsover_add()",
+                "__tsover_add(a … .__tsover_add()",
             ),
             (
                 "a += b;",
@@ -7329,29 +7220,8 @@ mod tests {
             .unwrap(),
             "'use tsover';\nlet z = 1;\nconst y = z satisfies unknown;\nz *= z satisfies unknown;"
         );
-        // A name that merely starts like the scaffolding is the user's own.
-        assert_eq!(
-            renamed(SOURCE, "c", "__tsover_test").unwrap(),
-            SOURCE
-                .replace("c ", "__tsover_test ")
-                .replace("c.x", "__tsover_test.x")
-        );
-        assert_eq!(
-            renamed("let c = 1;\nc++;", "c", "__tsover_test").unwrap(),
-            "let __tsover_test = 1;\n__tsover_test++;"
-        );
-        // So is a helper's own name, when the user chooses it: the rewrite
-        // then calls the helpers through `globalThis`.
-        assert_eq!(
-            renamed(SOURCE, "c", "__tsover_add").unwrap(),
-            SOURCE
-                .replace("c ", "__tsover_add ")
-                .replace("c.x", "__tsover_add.x")
-        );
-        assert_eq!(
-            renamed("let c = 1;\nc++;", "c", "__tsover_add").unwrap(),
-            "let __tsover_add = 1;\n__tsover_add++;"
-        );
+        assert!(renamed(SOURCE, "c", "__tsover_test").is_err());
+        assert!(renamed(SOURCE, "c", "__tsover_add").is_err());
     }
 
     #[test]

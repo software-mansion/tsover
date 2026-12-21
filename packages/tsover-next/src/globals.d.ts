@@ -39,13 +39,6 @@
 // oxlint-disable-next-line no-var -- only `var` declarations show up on `typeof globalThis`
 declare var __tsover__enabled: true;
 
-/**
- * Declared in `lib.es2015.symbol.d.ts`. This empty declaration merges with it,
- * and stands in for it in a program whose `lib` stops at ES5.
- */
-// oxlint-disable-next-line no-empty-interface
-interface SymbolConstructor {}
-
 declare namespace __tsover {
   /** `true` when `tsover-runtime/disable` is part of the program. */
   type Disabled = typeof globalThis extends { __tsover__disabled: true } ? true : false;
@@ -54,7 +47,7 @@ declare namespace __tsover {
    * Looks up a well-known symbol without declaring it, so that this file never
    * conflicts with the `SymbolConstructor` augmentation in `tsover-runtime`.
    */
-  type Sym<K extends string> = SymbolConstructor extends { readonly [P in K]: infer S } ? S : never;
+  type Sym<K extends string> = typeof globalThis extends { Symbol: { readonly [P in K]: infer S } } ? S : never;
   type Defer = Sym<'deferOperation'>;
 
   interface Operators {

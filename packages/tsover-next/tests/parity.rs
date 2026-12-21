@@ -216,14 +216,13 @@ fn compound_targets_keep_their_reads_apart() {
 }
 
 #[test]
-fn bindings_the_rewrite_reads_through_may_be_shadowed() {
-    // `__tsover` and `globalThis` of the user's own, both unused.
+fn global_this_may_be_shadowed() {
     same_as_stock(
         "parity-shadowed",
         &declaring(r#", "noUnusedLocals": true, "noUnusedParameters": true"#),
         &[Case {
             name: "both",
-            source: "const __tsover = {};\nexport function f(globalThis: {}, n: number) { return n + 1; }",
+            source: "export function f(globalThis: {}, n: number) { return n + 1; }",
         }],
     );
 }
@@ -382,10 +381,9 @@ fn messages_name_what_the_user_wrote() {
                 name: "comments",
                 source: "declare const v: { x?: number };\nexport const x = v /* c */.x + 1;",
             },
-            // A parameter may be called like a helper.
             Case {
                 name: "shadow",
-                source: "export function f(__tsover_add: number, y: number) { return y + 2 + __tsover_add; }",
+                source: "export function f(my__tsover_add: number, y: number) { return y + 2 + my__tsover_add; }",
             },
             Case {
                 name: "generic",

@@ -1469,7 +1469,7 @@ fn renames_reach_every_kind_of_assignment() {
     let text =
         "'use tsover';\nlet x = 1, y = 2;\nx = x + y; x += y;\nconst w = y satisfies unknown;\n";
     let mut pair = Pair::open(&fixture("editor"), "unsaved-renames.ts", text, json!({}));
-    for (line, character, name) in [(1, 4, "z"), (1, 11, "__tsover_test"), (3, 6, "v")] {
+    for (line, character, name) in [(1, 4, "z"), (1, 11, "other"), (3, 6, "v")] {
         let mut params = pair.at(line, character);
         params["newName"] = json!(name);
         let (edit, stock) = pair.ask("textDocument/rename", params);
@@ -1616,46 +1616,21 @@ fn operator_hovers_show_the_operator_in_the_format_the_editor_reads() {
 }
 
 #[test]
-fn names_that_only_start_like_the_helpers_are_the_users() {
-    let text = "export function __tsover_test(n: number) { return n; }\n__tsover_test(1);\nexport let x = 1;\nx++;\ndeclare const __tsover__user: number;\n__tsover\n";
+fn completion_skips_the_reserved_prefix() {
+    let text =
+        "'use tsover';\nexport const __tsover_test = 1;\nexport const ordinary = 2;\n__tsover\n";
     let mut pair = Pair::open(&fixture("editor"), "unsaved-names.ts", text, json!({}));
-    // The runtime declares the helpers too, which the stock server lists.
-    let symbols = pair.same("workspace/symbol", json!({ "query": "__tsover" }));
-    for name in ["__tsover_test", "__tsover__user"] {
-        assert!(symbols.to_string().contains(name), "{symbols}");
-    }
-    let help = pair.same("textDocument/signatureHelp", pair.at(1, 14));
-    assert!(!help.is_null());
-    let items = pair.same("textDocument/prepareCallHierarchy", pair.at(0, 18));
-    assert_eq!(items.as_array().unwrap().len(), 1, "{items}");
     let completions = pair
         .tsover
-        .request("textDocument/completion", pair.at(5, 8));
-    let labels: Vec<&str> = completions["items"]
+        .request("textDocument/completion", pair.at(3, 8));
+    let labels: Vec<_> = completions["items"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(|item| item["label"].as_str())
         .collect();
-    for label in ["__tsover_test", "__tsover__user"] {
-        assert!(labels.contains(&label), "{label}: {labels:?}");
-    }
-    for label in ["__tsover_add", "__tsover", "__tsover__enabled"] {
-        assert!(!labels.contains(&label), "{label}: {labels:?}");
-    }
-
-    // Renamed to exactly a helper's name, with and without an operator scope.
-    let scoped = "'use tsover';\nlet x = 1, y = 2;\nx + y;\nx += y;\n";
-    for (text, line, character) in [(text, 2, 11), (scoped, 1, 4)] {
-        let mut pair = Pair::open(&fixture("editor"), "unsaved-names.ts", text, json!({}));
-        let mut params = pair.at(line, character);
-        params["newName"] = json!("__tsover_add");
-        let (edit, stock) = pair.ask("textDocument/rename", params);
-        let path = pair.path.clone();
-        let renamed = apply(text, &edits_for(&edit, &path));
-        assert_eq!(renamed, apply(text, &edits_for(&stock, &path)));
-        assert!(renamed.contains("__tsover_add"), "{renamed}");
-    }
+    assert!(labels.contains(&"ordinary"));
+    assert!(!labels.iter().any(|label| label.starts_with("__tsover")));
 }
 
 #[test]
@@ -1998,51 +1973,16 @@ fn nothing_is_found_in_what_tsover_adds_to_the_lib() {
 }
 
 #[test]
-fn names_only_tsover_declares_are_reported_like_the_stock_compiler() {
-    // What the stock compiler reports, without tsover's globals in its lib.
-    let text = "'use tsover';\nlet z = 1;\nz = z + z;\n\
-        export const a = __tsover_add;\n\
-        export const b = globalThis.__tsover_sub;\n\
-        export const c = globalThis['__tsover'];\n\
-        export let d: __tsover.Skip;\n\
-        export let e: __tsover_mul;\n\
-        export let f: __tsover;\n\
-        export const g = __tsover_w;\n\
-        // @ts-ignore\n\
-        export const h = __tsover_add;\n\
-        // @ts-expect-error\n\
-        export const i = __tsover__enabled;\n\
-        export function j(__tsover_add: number) { return __tsover_add; }\n";
-    let expected = [
-        (3, 17, 29, 2304, "Cannot find name '__tsover_add'."),
-        (4, 28, 40, 7017, "Element implicitly has an 'any' type because type 'typeof globalThis' has no index signature."),
-        (5, 17, 39, 7053, "Element implicitly has an 'any' type because expression of type '\"__tsover\"' can't be used to index type 'typeof globalThis'.\n  Property '__tsover' does not exist on type 'typeof globalThis'."),
-        (6, 14, 22, 2503, "Cannot find namespace '__tsover'."),
-        (7, 14, 26, 2304, "Cannot find name '__tsover_mul'."),
-        (8, 14, 22, 2304, "Cannot find name '__tsover'."),
-        (9, 17, 27, 2304, "Cannot find name '__tsover_w'."),
-    ];
+fn reserved_globals_are_not_respelled_in_the_editor() {
+    let text =
+        "'use tsover';\nexport const z = Math.PI + 1;\nvoid __tsover_add;\nvoid __zqjxkw_add;";
     let mut pair = Pair::open(&fixture("editor"), "unsaved-names.ts", text, json!({}));
     let report = pair.tsover.request(
         "textDocument/diagnostic",
         json!({ "textDocument": text_document(&pair.path) }),
     );
-    let found: Vec<_> = report["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|item| {
-            let range = &item["range"];
-            (
-                range["start"]["line"].as_u64().unwrap(),
-                range["start"]["character"].as_u64().unwrap(),
-                range["end"]["character"].as_u64().unwrap(),
-                item["code"].as_i64().unwrap(),
-                item["message"].as_str().unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(found, expected, "{report}");
+    assert_eq!(placed_codes(&report), [(3, 5, 3, 17, 2304)], "{report}");
+    assert!(report.to_string().contains("__zqjxkw_add"));
 }
 
 /// A pair with `text` open as `name`, written to a project of its own with
@@ -2124,67 +2064,6 @@ fn directives_reach_the_editor_as_written() {
         let hover = pair.same("textDocument/hover", pair.at(call, 0));
         assert!(hover.to_string().contains("@ts-"), "{hover}");
         pair.same("textDocument/signatureHelp", pair.at(call, 2));
-    }
-}
-
-#[test]
-fn names_only_tsover_declares_are_reported_by_the_projects_options() {
-    // What the stock compiler reports, without tsover's globals in its lib.
-    let text = "\
-        export const a = window.__tsover_add;\n\
-        export const b = self['__tsover_sub'];\n\
-        export const c = globalThis.__tsover_mul;\n\
-        export const d = globalThis['__tsover'];\n\
-        export class T implements __tsover.Skip {}\n\
-        export const e = __tsover_div;\n";
-    let window = "Property '__tsover_add' does not exist on type 'Window & typeof globalThis'.";
-    let namespace = "Cannot find namespace '__tsover'.";
-    let name = "Cannot find name '__tsover_div'.";
-    let cases = [
-        (
-            json!({ "lib": ["ES2022", "DOM"] }),
-            vec![
-                (0, 24, 2339, window),
-                (1, 22, 7015, "Element implicitly has an 'any' type because index expression is not of type 'number'."),
-                (2, 28, 7017, "Element implicitly has an 'any' type because type 'typeof globalThis' has no index signature."),
-                (3, 17, 7053, "Element implicitly has an 'any' type because expression of type '\"__tsover\"' can't be used to index type 'typeof globalThis'.\n  Property '__tsover' does not exist on type 'typeof globalThis'."),
-                (4, 26, 2503, namespace),
-                (5, 17, 2304, name),
-            ],
-        ),
-        (
-            json!({ "lib": ["ES2022", "DOM"], "noImplicitAny": false }),
-            vec![(0, 24, 2339, window), (4, 26, 2503, namespace), (5, 17, 2304, name)],
-        ),
-    ];
-    for (options, expected) in cases {
-        let mut pair = project_pair("names-options", "names.ts", text, options.clone());
-        let report = pair.tsover.request(
-            "textDocument/diagnostic",
-            json!({ "textDocument": text_document(&pair.path) }),
-        );
-        let found: Vec<_> = report["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|item| {
-                let start = &item["range"]["start"];
-                (
-                    start["line"].as_u64().unwrap(),
-                    start["character"].as_u64().unwrap(),
-                    item["code"].as_i64().unwrap(),
-                    item["message"].as_str().unwrap(),
-                )
-            })
-            .collect();
-        assert_eq!(found, expected, "{options}: {report}");
-        // Nothing of tsover's own is found for them.
-        let hover = pair.tsover.request("textDocument/hover", pair.at(5, 20));
-        assert!(!hover.to_string().contains("zqjxkw"), "{hover}");
-        let definition = pair
-            .tsover
-            .request("textDocument/definition", pair.at(5, 20));
-        assert_eq!(definition, json!([]), "{definition}");
     }
 }
 
@@ -2822,7 +2701,7 @@ fn a_missing_import_is_offered_as_often_as_by_the_stock_server() {
 }
 
 #[test]
-fn names_spelled_like_the_helpers_that_the_user_declares_are_found() {
+fn completion_skips_reserved_properties_and_functions() {
     let text = "export const o = { __tsover_add: 1 };\no.__tsover_add;\nexport function __tsover_sub(n: number) { return n; }\n__tsover_sub(1);\n";
     let mut pair = Pair::open(
         &fixture("editor"),
@@ -2840,13 +2719,11 @@ fn names_spelled_like_the_helpers_that_the_user_declares_are_found() {
             .map(str::to_string)
             .collect()
     };
-    // The server compared with has tsover's globals as well; the user's
-    // names are what both offer.
-    for (line, character, own) in [(1, 2, "__tsover_add"), (3, 0, "__tsover_sub")] {
+    for (line, character) in [(1, 2), (3, 0)] {
         let completions = pair
             .tsover
             .request("textDocument/completion", pair.at(line, character));
-        assert_eq!(labels(&completions), [own], "{line}:{character}");
+        assert!(labels(&completions).is_empty(), "{line}:{character}");
     }
     let items = pair.same("textDocument/prepareCallHierarchy", pair.at(2, 17));
     assert_eq!(items.as_array().map(Vec::len), Some(1), "{items}");
@@ -3198,92 +3075,4 @@ fn placed_codes(report: &Value) -> Vec<(u64, u64, u64, u64, i64)> {
             )
         })
         .collect()
-}
-
-#[test]
-fn names_only_tsover_declares_reached_indirectly_are_reported_like_the_stock_compiler() {
-    // What the stock compiler gives, without tsover's globals in its lib.
-    let indirect = "\nexport const q=g.__tsover_add;\nexport type A=typeof globalThis.__tsover_add;\nexport const k=globalThis[`__tsover_add`];";
-    typed_and_afresh(
-        "unsaved-indirect.ts",
-        "'use tsover';\nconst g=globalThis;",
-        (1, 19),
-        indirect,
-        |pair| {
-            let report = pair.tsover.request(
-                "textDocument/diagnostic",
-                json!({ "textDocument": text_document(&pair.path) }),
-            );
-            assert_eq!(
-                placed_codes(&report),
-                [
-                    (2, 17, 2, 29, 7017),
-                    (3, 32, 3, 44, 7017),
-                    (4, 15, 4, 41, 7053)
-                ],
-                "{report}"
-            );
-            let hover = pair.tsover.request("textDocument/hover", pair.at(2, 13));
-            assert!(hover.to_string().contains("const q: any"), "{hover}");
-        },
-    );
-    // Before the file parses again.
-    typed_and_afresh(
-        "unsaved-incomplete.ts",
-        "'use tsover';\nexport const q=__tsover_add;",
-        (1, 28),
-        "\nconst b =",
-        |pair| {
-            let report = pair.tsover.request(
-                "textDocument/diagnostic",
-                json!({ "textDocument": text_document(&pair.path) }),
-            );
-            assert_eq!(
-                placed_codes(&report),
-                [(2, 9, 2, 9, 1109), (1, 15, 1, 27, 2304)],
-                "{report}"
-            );
-        },
-    );
-}
-
-#[test]
-fn a_shorthand_property_named_like_a_helper_is_one_property() {
-    typed_and_afresh(
-        "unsaved-shorthand.ts",
-        "'use tsover';\nconst o = {__tsover_add};",
-        (1, 25),
-        "\no.__tsover_add;",
-        |pair| {
-            let report = pair.tsover.request(
-                "textDocument/diagnostic",
-                json!({ "textDocument": text_document(&pair.path) }),
-            );
-            assert_eq!(placed_codes(&report), [(1, 11, 1, 23, 18004)], "{report}");
-            let hover = pair.tsover.request("textDocument/hover", pair.at(2, 2));
-            assert!(
-                hover.to_string().contains("(property) __tsover_add: any"),
-                "{hover}"
-            );
-            let mut references = pair.at(2, 2);
-            references["context"] = json!({ "includeDeclaration": true });
-            let found = pair.tsover.request("textDocument/references", references);
-            assert_eq!(found.as_array().map(Vec::len), Some(2), "{found}");
-            let mut rename = pair.at(2, 2);
-            rename["newName"] = json!("renamed");
-            let edits = pair.tsover.request("textDocument/rename", rename);
-            let texts: Vec<&str> = edits["changes"]
-                .as_object()
-                .and_then(|changes| changes.values().next())
-                .and_then(Value::as_array)
-                .map(|edits| {
-                    edits
-                        .iter()
-                        .filter_map(|edit| edit["newText"].as_str())
-                        .collect()
-                })
-                .unwrap_or_default();
-            assert_eq!(texts, ["renamed: __tsover_add", "renamed"], "{edits}");
-        },
-    );
 }

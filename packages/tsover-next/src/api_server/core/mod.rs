@@ -36,7 +36,6 @@ mod orchestrator;
 mod output;
 mod paths;
 mod snapshots;
-mod written;
 use crate::diagnostics::{self, FileContext, Severity};
 use crate::transform::{self, Mode, Rewrite, Transformed};
 use helper_file::HelperFile;
@@ -325,21 +324,12 @@ struct ProjectInfo {
     id: Value,
     handle: Value,
     dirty: bool,
-    /// The compiler options of its config (`parsedCommandLine.options`).
-    options: Value,
     /// Its config file, if it has one.
     config: Option<String>,
     /// Its root files (`parsedCommandLine.fileNames`), when it does not
     /// follow references (`noResolve`): the checked program lists the helper
     /// file with them.
     unresolved_roots: Option<Vec<String>>,
-}
-
-impl ProjectInfo {
-    /// Whether a boolean compiler option is set.
-    fn option(&self, name: &str) -> bool {
-        self.options.get(name).and_then(Value::as_bool) == Some(true)
-    }
 }
 
 /// One file the checked snapshot sees rewritten: its text and the rewrite,
@@ -498,9 +488,6 @@ struct Snap {
     /// signature, once asked (see [`Core::unknown_signature_stand_in`]), by
     /// the project's handle key.
     stand_ins: Mutex<HashMap<String, String>>,
-    /// The user's files that have names of the helper file, once asked (see
-    /// [`written::Written`]).
-    written: Mutex<written::Written>,
     /// The client's entry (of `createPrograms` or `reconfigurePrograms`) for
     /// each synthetic program, by its ID.
     programs: Arc<HashMap<String, Value>>,
@@ -512,13 +499,6 @@ struct Snap {
 impl Snap {
     fn is_paired(&self) -> bool {
         self.files.values().any(|files| !files.is_empty())
-    }
-
-    /// The project the client names by `handle`.
-    fn project(&self, handle: &Value) -> Option<&ProjectInfo> {
-        self.projects
-            .iter()
-            .find(|project| project.handle == *handle)
     }
 
     /// The rewritten file at a path key, as `project` sees it, or as any
@@ -905,8 +885,7 @@ impl Core {
         }
         let state = lock(&self.state);
         if DIAGNOSTIC_METHODS.contains(&method) {
-            // Even without rewritten files, operators used outside a scope get
-            // the same hint as from `tsover tsc`.
+            // Config diagnostics can mention the legacy lib even without rewrites.
             let known = snapshot_id(params.get("snapshot"))
                 .is_some_and(|id| state.snapshots.contains_key(&id));
             if known {
@@ -1000,9 +979,9 @@ impl Core {
                 params,
                 fix,
             } => match up.call(&method, &params)? {
-                Payload::Json(value) if !fix.is_none() => Ok(Payload::Json(
-                    self.finish(up, &method, &params, &fix, value)?,
-                )),
+                Payload::Json(value) if !fix.is_none() => {
+                    Ok(Payload::Json(self.finish(up, &method, &fix, value)?))
+                }
                 result => Ok(result),
             },
             Plan::Custom {
@@ -1038,7 +1017,7 @@ impl Core {
                 .map(|(method, params, _)| json!({ "method": method, "params": params }))
                 .collect();
             let results = batch_call(up, requests)?;
-            for ((method, params, fix), mut result) in run.drain(..).zip(results) {
+            for ((method, _, fix), mut result) in run.drain(..).zip(results) {
                 let failed = result
                     .get("error")
                     .and_then(Value::as_str)
@@ -1048,7 +1027,7 @@ impl Core {
                         .get_mut("result")
                         .map(Value::take)
                         .unwrap_or(Value::Null);
-                    match self.finish(up, &method, &params, &fix, value) {
+                    match self.finish(up, &method, &fix, value) {
                         Ok(value) => result["result"] = value,
                         Err(error) => result = error_response(&method, error),
                     }
@@ -1293,16 +1272,6 @@ impl Core {
                 fix: Fix::None,
             });
         };
-        let answered = match self.hidden_property(up, &snap, method, &params)? {
-            Some(value) => Some(value),
-            None => self.written_helper_types(up, &snap, method, &params)?,
-        };
-        if let Some(value) = answered {
-            return Ok(Plan::Answer {
-                method: method.to_string(),
-                value,
-            });
-        }
         self.plan_paired(up, &snap, method, params)
     }
 
@@ -1448,13 +1417,11 @@ impl Core {
         }
     }
 
-    /// The answer to `request`, a request to `method` as it was forwarded,
-    /// as the client sees it.
+    /// The answer to the forwarded request as the client sees it.
     fn finish(
         &self,
         up: &dyn Upstream,
         method: &str,
-        request: &Value,
         fix: &Fix,
         value: Value,
     ) -> Result<Value, RpcError> {
@@ -1469,16 +1436,7 @@ impl Core {
             }
             Fix::Diagnostics(snap, project) => match value {
                 Value::Array(items) => {
-                    let mut items = self.rewrite_diagnostics(snap, project.as_ref(), items);
-                    if method == "getSemanticDiagnostics" && snap.is_paired() {
-                        self.add_written_helper_diagnostics(
-                            up,
-                            snap,
-                            project.as_ref(),
-                            request,
-                            &mut items,
-                        )?;
-                    }
+                    let items = self.rewrite_diagnostics(snap, project.as_ref(), items);
                     let mut value = Value::Array(items);
                     if mentions_files(&value, HandleKeys::response(method)) {
                         self.translate_response(up, snap, project.as_ref(), method, &mut value)?;
@@ -1514,7 +1472,7 @@ impl Core {
         };
         if let Some(snap) = fix.snap().filter(|snap| snap.is_paired()) {
             Self::from_checked(snap, &mut value);
-            self.hide_helpers(up, method, request, &mut value)?;
+            self.hide_helpers(method, &mut value);
             self.hide_helper_file(method, &mut value);
         }
         Ok(value)
@@ -1640,19 +1598,16 @@ mod tests {
         // Helpers are told by where they are declared: a symbol of the
         // user's named like one stays.
         let core = Core::new("/lib".into(), "/tsover", "/w".into(), true, Writer::Disk);
-        let (_, upstream) = scripted();
         let user = "3.262.#9./w/a.ts";
         let mut symbols = json!([
             { "name": "___tsover_add", "declarations": [user] },
             { "name": "y", "declarations": [] },
         ]);
         let before = symbols.clone();
-        core.hide_helpers(&upstream, "getExportsOfSymbol", &Value::Null, &mut symbols)
-            .unwrap();
+        core.hide_helpers("getExportsOfSymbol", &mut symbols);
         assert_eq!(symbols, before);
         let mut single = json!({ "name": "___tsover_mod", "declarations": [user] });
-        core.hide_helpers(&upstream, "resolveName", &Value::Null, &mut single)
-            .unwrap();
+        core.hide_helpers("resolveName", &mut single);
         assert_eq!(single["name"], "___tsover_mod");
     }
 

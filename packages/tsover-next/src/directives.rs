@@ -16,26 +16,10 @@ use std::ops::Range;
 use crate::diagnostics::directives::{self as shared, Placed};
 use crate::transform::{Rewrite, Transformed};
 
-/// A directive as the compiler finds it in a comment.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Directive {
-    /// From the start of the comment's last line to its end: what the
-    /// compiler reports an unused `@ts-expect-error` on.
-    pub range: Range<u32>,
-    /// `@ts-expect-error`, rather than `@ts-ignore`.
-    pub expects_error: bool,
-    line: usize,
-}
-
 /// The directives of a text, the last on a line standing for it.
 pub struct Directives {
     all: shared::Directives,
     placed: Vec<Placed>,
-    #[allow(
-        dead_code,
-        reason = "for `unbound::Names`, which the command line calls"
-    )]
-    list: Vec<Directive>,
 }
 
 impl Directives {
@@ -43,25 +27,7 @@ impl Directives {
     pub fn of(text: &str, file_name: &str) -> Option<Self> {
         let all = shared::Directives::of(text, file_name)?;
         let placed = all.placed();
-        let list = placed
-            .iter()
-            .map(|directive| Directive {
-                range: directive.range.clone(),
-                expects_error: directive.expects_error,
-                line: directive.line,
-            })
-            .collect();
-        Some(Self { all, placed, list })
-    }
-
-    /// The directive that covers what starts at `offset`, if any.
-    #[allow(
-        dead_code,
-        reason = "for `unbound::Names`, which the command line calls"
-    )]
-    pub fn covering(&self, offset: u32) -> Option<&Directive> {
-        let line = self.all.hiding(offset)?;
-        self.list.iter().find(|directive| directive.line == line)
+        Some(Self { all, placed })
     }
 }
 
@@ -92,12 +58,6 @@ fn with_those_beside(mut at: Vec<u32>, text: &str, file_name: &str) -> Vec<u32> 
 pub struct Moved {
     /// Those of the original text that are, the others taken out.
     applied: shared::Directives,
-    /// Their ranges in the original text.
-    #[allow(
-        dead_code,
-        reason = "for `unbound::Names`, which the command line calls"
-    )]
-    ranges: Vec<Range<u32>>,
     /// Where the `@` of each of their copies in the virtual text is.
     disarmed: Vec<u32>,
 }
@@ -189,18 +149,8 @@ impl Moved {
             .collect();
         Some(Self {
             applied,
-            ranges,
             disarmed: with_those_beside(disarmed, &output.text, file_name),
         })
-    }
-
-    /// Whether `directive` is one of these.
-    #[allow(
-        dead_code,
-        reason = "for `unbound::Names`, which the command line calls"
-    )]
-    pub fn moves(&self, directive: &Directive) -> bool {
-        self.ranges.contains(&directive.range)
     }
 
     /// Whether one of these is a `@ts-expect-error`, which is reported when
@@ -313,9 +263,10 @@ mod tests {
         );
         assert!(server_text.contains("// @ts-ignore\nlet s"));
         let ranges: Vec<_> = moved
-            .ranges
+            .applied
+            .placed()
             .iter()
-            .map(|range| slice(text, range))
+            .map(|directive| slice(text, &directive.range))
             .collect();
         assert_eq!(
             ranges,
@@ -335,7 +286,7 @@ mod tests {
         let unused: Vec<_> = unused.iter().map(|range| slice(text, range)).collect();
         assert_eq!(unused, ["// @ts-expect-error"]);
         assert_eq!(
-            &text[..moved.ranges[1].start as usize],
+            &text[..moved.applied.placed()[1].range.start as usize],
             "'use tsover';\nlet a = 1;\n// @ts-expect-error\na +=\n  "
         );
     }
