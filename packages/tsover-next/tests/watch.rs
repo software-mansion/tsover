@@ -208,7 +208,8 @@ fn watch_reports_edits_and_stops_when_stdin_closes() {
         &directory.join("vec/extra.ts"),
         "export const n: number = 'one';\n",
     );
-    let lines = watcher.wait_for("Watching for file changes.");
+    let lines = watcher
+        .wait_for_compilation(|lines| lines.iter().any(|line| line.contains("vec/extra.ts")));
     assert!(
         lines
             .iter()
@@ -709,10 +710,8 @@ fn a_new_file_that_fails_under_tsover_writes_nothing() {
     }
 }
 
-/// With `noEmitOnError`, a warning stops a watcher's emit as an error does,
-/// though the watcher counts no error, as the fork's watchers do.
 #[test]
-fn warnings_stop_a_watchers_emit() {
+fn unused_expect_error_blocks_watch_emit_until_removed() {
     let runs = [
         (
             "watch-mixed-stop",
@@ -734,10 +733,14 @@ fn warnings_stop_a_watchers_emit() {
         let lines =
             watcher.wait_for_compilation(|lines| !lines.iter().any(|line| line.contains("TS2365")));
         assert!(
-            lines.iter().any(|line| line.contains("Found 0 errors")),
+            lines.iter().any(|line| line.contains("TS2578")),
             "{name}: {lines:?}"
         );
         assert!(!directory.join("out/main.js").exists(), "{name}");
+        edit(&directory.join("main.ts"), "// @ts-expect-error", "");
+        watcher
+            .wait_for_compilation(|lines| lines.iter().any(|line| line.contains("Found 0 errors")));
+        assert!(directory.join("out/main.js").exists(), "{name}");
     }
 }
 
