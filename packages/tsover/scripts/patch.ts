@@ -4,7 +4,8 @@ import { existsSync } from 'fs';
 import { rm, mkdir, readFile, writeFile } from 'fs/promises';
 import { resolve } from 'path';
 
-const tag = process.argv[2];
+// The same override applies to the initial bootstrap and subsequent test builds.
+const tag = process.env.TSOVER_TYPESCRIPT_TAG ?? process.argv[2];
 
 const SWM_LICENSE = `\
 /*
@@ -135,7 +136,7 @@ process.chdir(typescriptTargetDir);
 try {
   // Install dependencies
   console.log('Installing dependencies ...');
-  await $`npm install`;
+  await $`npm ci --no-fund --no-audit`;
 
   // Apply patches
   console.log('Applying tsover patches...');
@@ -584,7 +585,7 @@ declare var __tsover__enabled: true;
 
   // Rebuild after patching
   console.log('Rebuilding TypeScript with patches...');
-  await $`npx --yes hereby@latest`;
+  await $`npm run build:compiler`;
 
   console.log(`✓ Successfully patched TypeScript ${tag}`);
 
