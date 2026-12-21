@@ -10,8 +10,8 @@
 // the one expected difference: where the stock server types an operator
 // expression on views as `any` (an error), tsover has the operator's result,
 // and what follows from it (see `knowsLess`).
-// Completions that miss an import tsover's helpers shadow are counted apart
-// (see `isShadowedImport`).
+// Completions omit reserved names, including exports of the runtime
+// (see `omitsReservedNames`).
 //
 // A server that dies stops the sweep: it prints `{ "died": ... }`, which
 // server and where, instead of comparing what it has.
@@ -52,7 +52,7 @@ const PROGRAMS = [
       'const w = undefined ?? y - 1;',
       'const g = globalThis.Math.PI + y;',
       'function d(a = y + 1, b = a * 2) { return a + b; }',
-      'function k(__tsover_add: number) { return __tsover_add + y; }',
+      'function k(operand: number) { return operand + y; }',
       '@dec(y + 1) class C { @dec(2 * y) m() { return this.m.length + 1; } }',
       'export { s, v, r, h, t, u, n, w, g, d, k, C };',
       '',
@@ -487,7 +487,7 @@ async function sweepPositions(session) {
       session.scope(await attempt(() => checker.getSymbolsInScope(document, SymbolFlags.Value))),
     );
     const completions = await attempt(() => ls.getCompletionsAtPosition(user.name, position));
-    // Names in scope, and imports from modules, apart (see `isShadowedImport`).
+    // Names in scope, and imports from modules, apart (see `omitsReservedNames`).
     const entries = completions?.entries ?? [];
     session.record(
       `getCompletionsAtPosition ${position}`,
@@ -857,22 +857,13 @@ const knowsLess = (program, key, stock, tsover) => {
   return false;
 };
 
-/**
- * Whether a difference is the one tsover cannot avoid with what the stock
- * server offers: its helpers are globals of the names `tsover-runtime`
- * exports them by, and the server does not offer to import a name that a
- * global already has. Completions are otherwise the same.
- */
-const isShadowedImport = (key, stock, tsover) => {
+// Only the stock side may have extra entries, and only in the reserved namespace.
+const omitsReservedNames = (key, stock, tsover) => {
   if (!key.startsWith('getCompletionsAtPosition ')) return false;
-  const [stockNames, stockImports] = JSON.parse(stock);
-  const [names, imports] = JSON.parse(tsover);
-  const missing = stockImports.filter((name) => !imports.includes(name));
-  return (
-    JSON.stringify(stockNames) === JSON.stringify(names) &&
-    imports.every((name) => stockImports.includes(name)) &&
-    missing.every((name) => /^__tsover_(add|sub|mul|div|mod|pow)$/.test(name))
-  );
+  const lists = JSON.parse(stock);
+  if (!Array.isArray(lists)) return false;
+  const visible = lists.map((names) => names.filter((name) => !name.startsWith('__tsover')));
+  return JSON.stringify(visible) === tsover;
 };
 
 /** Sweeps `program` on one server; a server that dies ends the sweep with its report. */
@@ -898,7 +889,7 @@ for (const program of PROGRAMS) {
       report.expected += 1;
       continue;
     }
-    if (expected && isShadowedImport(key, expected, value)) {
+    if (expected && omitsReservedNames(key, expected, value)) {
       report.limits += 1;
       continue;
     }

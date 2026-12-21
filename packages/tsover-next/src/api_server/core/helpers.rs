@@ -1,7 +1,7 @@
 //! tsover's helpers (`__tsover_add`, the `__tsover` namespace, ...) are
 //! globals of the checked programs, declared in the helper file (see
-//! [`super::helper_file`]). No answer about global names shows them: the user
-//! never wrote them.
+//! [`super::helper_file`]). Hide their symbols and omit the reserved prefix
+//! from completion lists. Explicit references use the checker's types.
 
 use super::*;
 
