@@ -4,6 +4,8 @@ import { useEffect, useRef } from 'react';
 import { Shape } from '@/components/guide/shapes';
 import type { Chapter } from '@/lib/chapters';
 
+type Renderer = typeof import('@/glass/renderer');
+
 export function ChapterArt({ chapter }: { chapter: Chapter }) {
   const container = useRef<HTMLDivElement>(null);
   const [lhs, rhs] = chapter.operands;
@@ -17,37 +19,13 @@ export function ChapterArt({ chapter }: { chapter: Chapter }) {
     let visible = false;
     let disposed = false;
     let device: GPUDevice | undefined;
-    let frame = 0;
-    let time = 0;
-    let previous = 0;
-    let draws: ((seconds: number) => void)[] = [];
-
-    function stop() {
-      cancelAnimationFrame(frame);
-      previous = 0;
-      art.removeAttribute('data-live');
-    }
+    let animation: Awaited<ReturnType<Renderer['createAnimation']>> | undefined;
 
     function fallback() {
       if (disposed) return;
-      draws = [];
-      stop();
+      disposed = true;
+      animation?.destroy();
       device?.destroy();
-    }
-
-    function animate(now: number) {
-      if (!previous || now - previous >= 1000 / 30) {
-        if (previous) time += Math.min(now - previous, 100) / 1000;
-        try {
-          for (const draw of draws) draw(time);
-        } catch {
-          fallback();
-          return;
-        }
-        if (!previous) art.setAttribute('data-live', '');
-        previous = now;
-      }
-      frame = requestAnimationFrame(animate);
     }
 
     async function start() {
@@ -60,27 +38,24 @@ export function ChapterArt({ chapter }: { chapter: Chapter }) {
       }
       device = gpu;
       void gpu.lost.then(fallback);
-      const [{ createRenderer }, response] = await Promise.all([
-        import('@/glass/renderer'),
-        fetch(`${process.env.NEXT_PUBLIC_BASE_PATH}/glass/shader.wgsl`),
-      ]);
-      if (!response.ok || disposed) return fallback();
-      const render = await createRenderer(gpu, await response.text());
+      gpu.addEventListener('uncapturederror', fallback);
+      // The exact same TypeGPU bundle is exercised by SwiftShader at build time.
+      const url = `${process.env.NEXT_PUBLIC_BASE_PATH}/glass/renderer.js`;
+      const { createAnimation }: Renderer = await import(/* turbopackIgnore: true */ url);
       if (disposed) return;
-      const names = [lhs, operator, rhs] as const;
-      const speed = [0.85, 1, -0.75];
-      draws = Array.from(art.querySelectorAll('canvas'), (canvas, index) => {
-        const draw = render(canvas, names[index]!);
-        return (seconds) => draw(seconds * speed[index]!);
-      });
+      const result = await createAnimation(gpu, art, [lhs, operator, rhs], fallback);
+      if (disposed) return result.destroy();
+      animation = result;
       update();
     }
 
     let started = false;
     function update() {
-      stop();
-      if (!visible || motion.matches || document.hidden || disposed) return;
-      if (draws.length) frame = requestAnimationFrame(animate);
+      if (!visible || motion.matches || document.hidden || disposed) {
+        animation?.pause();
+        return;
+      }
+      if (animation) animation.play();
       else if (!started) {
         started = true;
         // The build-time images stay visible if adapter or pipeline creation fails.
@@ -96,12 +71,10 @@ export function ChapterArt({ chapter }: { chapter: Chapter }) {
     motion.addEventListener('change', update);
     document.addEventListener('visibilitychange', update);
     return () => {
-      disposed = true;
       observer.disconnect();
       motion.removeEventListener('change', update);
       document.removeEventListener('visibilitychange', update);
-      stop();
-      device?.destroy();
+      fallback();
     };
   }, [lhs, operator, rhs]);
 

@@ -32,6 +32,12 @@ importers:
       '@orama/orama':
         specifier: ^3.1.18
         version: 3.1.18
+      '@typegpu/color':
+        specifier: 0.12.2
+        version: 0.12.2(typegpu@0.12.11)
+      '@typegpu/kit':
+        specifier: 0.2.0
+        version: 0.2.0(@typegpu/color@0.12.2(typegpu@0.12.11))(@typegpu/noise@0.12.1(typegpu@0.12.11))(react@19.2.4)(typegpu@0.12.11)
       fumadocs-core:
         specifier: 16.6.2
         version: 16.6.2(@mdx-js/mdx@3.1.1)(@tanstack/react-router@1.159.5(react-dom@19.2.4(react@19.2.4))(react@19.2.4))(@types/estree-jsx@1.0.5)(@types/hast@3.0.4)(@types/mdast@4.0.4)(@types/react@19.2.14)(lucide-react@0.563.0(react@19.2.4))(next@16.1.6(react-dom@19.2.4(react@19.2.4))(react@19.2.4))(react-dom@19.2.4(react@19.2.4))(react@19.2.4)(zod@4.3.6)
@@ -76,11 +82,11 @@ importers:
         specifier: ^4.1.18
         version: 4.1.18
       '@typegpu/noise':
-        specifier: 0.12.0
-        version: 0.12.0(typegpu@0.12.5)
+        specifier: 0.12.1
+        version: 0.12.1(typegpu@0.12.11)
       '@typegpu/sdf':
         specifier: 0.12.0
-        version: 0.12.0(typegpu@0.12.5)
+        version: 0.12.0(typegpu@0.12.11)
       '@types/mdx':
         specifier: ^2.0.13
         version: 2.0.13
@@ -112,14 +118,14 @@ importers:
         specifier: ^4.1.18
         version: 4.1.18
       typegpu:
-        specifier: 0.12.5
-        version: 0.12.5
+        specifier: 0.12.11
+        version: 0.12.11
       typescript:
         specifier: workspace:tsover@*
         version: link:../../packages/tsover
       unplugin-typegpu:
         specifier: 0.12.3
-        version: 0.12.3(acorn@8.15.0)(esbuild@0.27.3)(rollup@4.57.1)(typegpu@0.12.5)(vite@7.3.1(@types/node@25.2.3)(jiti@2.6.1)(lightningcss@1.31.1)(tsx@4.21.0))
+        version: 0.12.3(acorn@8.15.0)(esbuild@0.27.3)(rollup@4.57.1)(typegpu@0.12.11)(vite@7.3.1(@types/node@25.2.3)(jiti@2.6.1)(lightningcss@1.31.1)(tsx@4.21.0))
 
   examples/vite-app:
     dependencies:
@@ -1857,10 +1863,45 @@ packages:
   '@tybys/wasm-util@0.10.1':
     resolution: {integrity: sha512-9tTaPJLSiejZKx+Bmog4uSubteqTvFrVrURwkmHixBo0G4seD0zUxp98E1DzUBJxLQ3NPwXrGKDiVjwx/DpPsg==}
 
-  '@typegpu/noise@0.12.0':
-    resolution: {integrity: sha512-JuBKXz8nkwC+1jMjJS5C6SZD+xzsF1yb8+Pcl3L5uhjqdEGraksXH20v0vOvjmio8dsRZWhmZ5S27DTdqhSpCA==}
+  '@typegpu/color@0.12.2':
+    resolution: {integrity: sha512-wE3pZnKARS3yKIJqDpmGG3Gj8mGb8qe2TNtwicx5ERf1ksEVwUE4vN3xnJhpS4WmCjHrsPE9OzPSQk+79v0M8A==}
     peerDependencies:
-      typegpu: ^0.12.0
+      typegpu: ^0.12.10
+
+  '@typegpu/kit@0.2.0':
+    resolution: {integrity: sha512-9dSHpIVoMsP38EEYL/MVPDdG/2KsZB3X4mkpJo+bZDJxVqv1TZqxAMf4F00ozoBVAfdX2iUn6Z6af46aBiAMeA==}
+    hasBin: true
+    peerDependencies:
+      '@pmndrs/glyph': ^0.1.0
+      '@typegpu/color': ^0.12.2
+      '@typegpu/noise': ^0.12.1
+      react: '*'
+      react-native: '>=0.88.1'
+      react-native-webgpu: '>=0.21.1'
+      react-native-worklets: '>=0.13.1'
+      typegpu: ^0.12.11
+      vitest: ^5.1.1
+      webgpu: ^0.6.2
+    peerDependenciesMeta:
+      '@pmndrs/glyph':
+        optional: true
+      react:
+        optional: true
+      react-native:
+        optional: true
+      react-native-webgpu:
+        optional: true
+      react-native-worklets:
+        optional: true
+      vitest:
+        optional: true
+      webgpu:
+        optional: true
+
+  '@typegpu/noise@0.12.1':
+    resolution: {integrity: sha512-0WAQ/UwrOboCe9JsNbxxf19hht6XwESjPajHswRp6MD3j6CGHwZNFy8rbGCRfoOGDYop6iDDXCdfcRsNNc05Nw==}
+    peerDependencies:
+      typegpu: ^0.12.7
 
   '@typegpu/sdf@0.12.0':
     resolution: {integrity: sha512-DpJUf3oau3+OEcFozoAbFV2m3o5stZgZ76RUGSN8p6WCUdPCqMcGzPJYhLgOBLldZc5Je8OdCtwvegTyBmSrvg==}
@@ -3564,8 +3605,8 @@ packages:
   typed-binary@4.3.5:
     resolution: {integrity: sha512-irziT9zxcyZs8TawuZBab1kQTACM3Q6wGWDh/a5IB2iWbueu+jbkN5ofoSvp28Em1w4ZEa7y44Jx7pHmgBGZdw==}
 
-  typegpu@0.12.5:
-    resolution: {integrity: sha512-BNrMbUIuCy2R5ne5J2gFgk6wp7t/fhlCPEJLC1/TIUOzezCi0AUCsR08NjLYzEcx2Sxz5yMerd4ZHigFWSYPJw==}
+  typegpu@0.12.11:
+    resolution: {integrity: sha512-C2ytNE3KrJddfapKHS0uhLEtEHE7hmujHYMF8+5ZNs14X4DNXar/SoSVLCE6rru+rqRZz5HuCVZHugP8l02OPw==}
     engines: {node: '>=12.20.0'}
     hasBin: true
 
@@ -5092,13 +5133,26 @@ snapshots:
       tslib: 2.8.1
     optional: true
 
-  '@typegpu/noise@0.12.0(typegpu@0.12.5)':
+  '@typegpu/color@0.12.2(typegpu@0.12.11)':
     dependencies:
-      typegpu: 0.12.5
+      typegpu: 0.12.11
 
-  '@typegpu/sdf@0.12.0(typegpu@0.12.5)':
+  '@typegpu/kit@0.2.0(@typegpu/color@0.12.2(typegpu@0.12.11))(@typegpu/noise@0.12.1(typegpu@0.12.11))(react@19.2.4)(typegpu@0.12.11)':
     dependencies:
-      typegpu: 0.12.5
+      '@typegpu/color': 0.12.2(typegpu@0.12.11)
+      '@typegpu/noise': 0.12.1(typegpu@0.12.11)
+      typegpu: 0.12.11
+      wgpu-matrix: 3.4.2
+    optionalDependencies:
+      react: 19.2.4
+
+  '@typegpu/noise@0.12.1(typegpu@0.12.11)':
+    dependencies:
+      typegpu: 0.12.11
+
+  '@typegpu/sdf@0.12.0(typegpu@0.12.11)':
+    dependencies:
+      typegpu: 0.12.11
 
   '@types/bun@1.3.8':
     dependencies:
@@ -7178,7 +7232,7 @@ snapshots:
 
   typed-binary@4.3.5: {}
 
-  typegpu@0.12.5:
+  typegpu@0.12.11:
     dependencies:
       tinyest: 0.3.4
       tsover-runtime: 0.0.7
@@ -7244,7 +7298,7 @@ snapshots:
       unist-util-is: 6.0.1
       unist-util-visit-parents: 6.0.2
 
-  unplugin-typegpu@0.12.3(acorn@8.15.0)(esbuild@0.27.3)(rollup@4.57.1)(typegpu@0.12.5)(vite@7.3.1(@types/node@25.2.3)(jiti@2.6.1)(lightningcss@1.31.1)(tsx@4.21.0)):
+  unplugin-typegpu@0.12.3(acorn@8.15.0)(esbuild@0.27.3)(rollup@4.57.1)(typegpu@0.12.11)(vite@7.3.1(@types/node@25.2.3)(jiti@2.6.1)(lightningcss@1.31.1)(tsx@4.21.0)):
     dependencies:
       '@babel/parser': 7.29.21
       '@babel/traverse': 7.29.20
@@ -7256,7 +7310,7 @@ snapshots:
       picomatch: 4.0.7
       tinyest: 0.3.4
       tinyest-for-wgsl: 0.4.4(@babel/types@7.29.20)(acorn@8.15.0)
-      typegpu: 0.12.5
+      typegpu: 0.12.11
       unplugin: 3.8.0(esbuild@0.27.3)(rollup@4.57.1)(vite@7.3.1(@types/node@25.2.3)(jiti@2.6.1)(lightningcss@1.31.1)(tsx@4.21.0))
     transitivePeerDependencies:
       - '@farmfe/core'
