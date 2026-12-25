@@ -67,7 +67,7 @@ await edit('checker/checker.go', (s) => {
   s = insert(
     s,
     'type Checker struct {\n',
-    '\ttsoverExplicitlyDisabled core.Tristate\n\ttsoverProbe *bool\n',
+    '\ttsoverExplicitlyDisabled core.Tristate\n\ttsoverProbe *tsoverProbe\n',
   );
   // The diagnostics collection owns a mutex. Intercept speculative errors
   // instead of copying it. 7.1 also returns the diagnostic to its caller.
@@ -78,7 +78,7 @@ await edit('checker/checker.go', (s) => {
   s = insert(
     s,
     hook[0],
-    `\n\tif c.tsoverProbe != nil { *c.tsoverProbe = true; return${hook[1] ? ' diagnostic' : ''} }`,
+    `\n\tif c.tsoverProbe.capture(diagnostic) { return${hook[1] ? ' diagnostic' : ''} }`,
   );
   return insert(
     s,
@@ -138,6 +138,18 @@ for (const file of ['checker/tsover.go', 'diagnostics/tsover.go', 'lib.tsover.d.
     contents.replaceAll('github.com/microsoft/TypeScript/tsc/', moduleName + '/'),
   );
 }
+// A cached compiler is a build input. Refuse unrelated edits instead of
+// silently including them in the binary or cleaning someone else's files.
+if (!override) {
+  const status = await $`git status --porcelain=v1 -z --no-renames --untracked-files=all`
+    .cwd(checkout)
+    .text();
+  for (const entry of status.split('\0')) {
+    if (!entry) continue;
+    const file = resolve(checkout, entry.slice(3));
+    if (!changes.has(file)) throw new Error(`Unexpected change in cached checkout: ${file}`);
+  }
+}
 for (const [path, contents] of changes) await writeFile(path, contents);
 console.log(`Patched TypeScript ${version} in ${go}`);
 if (!values['patch-only']) {
@@ -147,6 +159,7 @@ if (!values['patch-only']) {
     version,
     release.cmd,
     release.commit,
+    release.integrity,
     moduleName,
     values.targets,
   );

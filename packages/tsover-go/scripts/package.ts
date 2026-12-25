@@ -1,4 +1,5 @@
 import { $ } from 'bun';
+import { createHash } from 'node:crypto';
 import { copyFile, cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { repository } from '../package.json';
@@ -25,6 +26,7 @@ export async function buildPackages(
   version: string,
   cmd: string,
   commit: string,
+  integrity: string,
   moduleName: string,
   targets = `${process.platform}-${process.arch}`,
 ) {
@@ -38,6 +40,10 @@ export async function buildPackages(
   ).trim();
   if (archive !== `typescript-${version}.tgz`)
     throw new Error(`Unexpected npm archive: ${archive}`);
+  const digest = createHash('sha512')
+    .update(await readFile(join(out, archive)))
+    .digest('base64');
+  if ('sha512-' + digest !== integrity) throw new Error(`Integrity mismatch for ${archive}`);
   await $`tar -xzf ${archive} --strip-components=1 -C ${main}`.cwd(out);
   await rm(join(out, archive));
   const pkg = await Bun.file(join(main, 'package.json')).json();

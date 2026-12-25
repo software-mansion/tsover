@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "scripts": {
-    "test": "pnpm run check && pnpm -r test",
+    "test": "pnpm run check && pnpm --filter \"!tsover-go\" --filter \"!tsover-mono\" -r test",
     "check": "oxlint . && oxfmt packages apps scripts --check",
     "fix": "oxlint . --fix && oxfmt packages apps scripts"
   },

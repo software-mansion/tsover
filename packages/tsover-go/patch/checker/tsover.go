@@ -112,6 +112,22 @@ func (c *Checker) tsoverGetOverloadOperandType(reference *ast.Node, t *Type) *Ty
 	return t
 }
 
+// A probe can trigger lazy checking of unrelated declarations. Only
+// intercept diagnostics on this expression, preserving the others.
+type tsoverProbe struct {
+	file       *ast.SourceFile
+	start, end int
+	failed     bool
+}
+
+func (p *tsoverProbe) capture(d *ast.Diagnostic) bool {
+	if p == nil || d.File() != p.file || d.Pos() < p.start || d.End() > p.end {
+		return false
+	}
+	p.failed = true
+	return true
+}
+
 func (c *Checker) tsoverCheckOperator(left, token, right *ast.Node, lhs, rhs *Type, mode CheckMode, location *ast.Node) *Type {
 	base := tsoverBaseOperator(token.Kind)
 	name, ok := tsoverOverloadedOperators[base]
@@ -206,6 +222,14 @@ func (c *Checker) tsoverCheckOperator(left, token, right *ast.Node, lhs, rhs *Ty
 		}
 		return []*Type{t}
 	}
+	probeBuiltin := func(a, b *Type) (*Type, bool) {
+		probe := tsoverProbe{file: ast.GetSourceFileOfNode(left), start: left.Pos(), end: right.End()}
+		saved := c.tsoverProbe
+		c.tsoverProbe = &probe
+		defer func() { c.tsoverProbe = saved }()
+		result := c.checkBuiltinBinaryExpression(left, token, right, a, b, mode, location, base)
+		return result, probe.failed
+	}
 	var results []*Type
 	seen := make(map[*Type]bool)
 	rights := members(rt)
@@ -219,10 +243,7 @@ func (c *Checker) tsoverCheckOperator(left, token, right *ast.Node, lhs, rhs *Ty
 				// Builtins can recover with any or number after an error.
 				// Probe the base operator and check assignment once on the final union.
 				var failed bool
-				saved := c.tsoverProbe
-				c.tsoverProbe = &failed
-				result = c.checkBuiltinBinaryExpression(left, token, right, a, b, mode, location, base)
-				c.tsoverProbe = saved
+				result, failed = probeBuiltin(a, b)
 				if failed {
 					return invalid(a, b)
 				}

@@ -102,3 +102,25 @@ test('all adapter entrypoints load without a TypeScript compiler API', async () 
     assert.ok(create());
   }
 });
+
+test('supports automatic accessors, deferred imports and both decorator syntaxes', () => {
+  for (const source of [
+    'class Item { accessor value = x + 1 }',
+    'export @dec class Item { value = x + 1 }',
+    'export @dec class Item { constructor(@param x: any) { x + 1; } }',
+    '@dec export class Item { value = x + 1 }',
+    'class Item { constructor(@dec x: any) { x + 1; } }',
+    'import defer * as ns from "dep"; ns.x + 1;',
+  ]) {
+    assert.match(transform(`'use tsover'; ${source}`, 'case.ts').code, /__tsover_add/);
+    assert.equal(transform(`// use tsover\n${source}`, 'case.ts'), null);
+  }
+});
+
+test('uses decoded directives just like the native checker', () => {
+  assert.match(transform(String.raw`'use\x20tsover'; x + 1`, 'case.ts').code, /__tsover_add/);
+  assert.equal(
+    transform(String.raw`'use tsover'; function f() { 'use\u0020gpu'; return x + 1; }`, 'case.ts'),
+    null,
+  );
+});

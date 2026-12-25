@@ -97,3 +97,66 @@ test('a fully optimized bundle still initializes symbols and global helpers', ()
   );
   assert.deepEqual([...result], [5, 'symbol', 'function']);
 });
+
+function execute(source) {
+  const bundle = buildSync({
+    stdin: { contents: emit(source), loader: 'ts', resolveDir: process.cwd() },
+    bundle: true,
+    minify: true,
+    format: 'iife',
+    globalName: 'result',
+    write: false,
+    target: 'es2022',
+  });
+  return runInNewContext(bundle.outputFiles[0].text + ';result.value');
+}
+
+test('parameter properties and rest defaults cannot see body locals', () => {
+  const result = execute(`
+    const scale = { [Symbol.operatorStar](a,b) { return 2 * b; } };
+    let y: any = 1;
+    class K {
+      constructor(public a = scale * 3, public b = (y = {
+        [Symbol.operatorPlus](a,b) { return 5 + b; }
+      })) { const scale = 1; let y = 0; }
+    }
+    function f(...[a = scale * 4]) { const scale = 1; return a; }
+    const factor = 1;
+    class Shadow {
+      constructor(public factor: any, public doubled = factor * 2) {
+        this.doubled = this.doubled + (factor * 3);
+      }
+    }
+    export const value = [new K().a, f(), y + 1, new Shadow(scale).doubled];
+  `);
+  assert.deepEqual([...result], [6, 8, 6, 10]);
+});
+
+test('auto-accessor compound targets are isolated across constructions', () => {
+  const result = execute(`
+    let nested;
+    function key() {
+      if (!nested) { nested = true; nested = new Item(); }
+      return 'slot';
+    }
+    class Item {
+      slot = 1;
+      accessor updated = (this[key()] += 2);
+    }
+    const item = new Item();
+    export const value = [item.slot, item.updated, nested.slot];
+  `);
+  assert.deepEqual([...result], [3, 3, 3]);
+});
+
+test('a pure operand does not make overload side effects removable', () => {
+  assert.match(emit('/* @__PURE__ */ make() + v;'), /_tsover_add\(\/\* @__PURE__ \*\/\s*make\(\)/);
+  const result = execute(`
+    let hits = 0;
+    function make() { return { [Symbol.operatorPlus]() { hits++; } }; }
+    const unused = /* @__PURE__ */ make() + 1;
+    /* #__PURE__ */ make() + 2;
+    export const value = hits;
+  `);
+  assert.equal(result, 2);
+});

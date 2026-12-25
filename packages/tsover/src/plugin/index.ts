@@ -2,6 +2,8 @@
  * Unplugin for TypeScript operator overloading
  */
 
+import path from 'node:path';
+import { minimatch } from 'minimatch';
 import { createUnplugin, type UnpluginFactory } from 'unplugin';
 import { ProgramManager } from './type-checker.js';
 import { transformSourceFile } from './transform.js';
@@ -27,7 +29,7 @@ export interface TsOverPluginOptions {
  * Factory function for creating the tsover unplugin
  */
 export const unpluginFactory: UnpluginFactory<TsOverPluginOptions | undefined> = (options = {}) => {
-  const { tsconfigPath, include, exclude = 'node_modules/**' } = options;
+  const { tsconfigPath, include, exclude = '**/node_modules/**' } = options;
 
   // Initialize the TypeScript program manager (cached indefinitely)
   let programManager: ProgramManager;
@@ -39,11 +41,7 @@ export const unpluginFactory: UnpluginFactory<TsOverPluginOptions | undefined> =
       : [include]
     : ['**/*.ts', '**/*.tsx', '**/*.mts', '**/*.cts'];
 
-  const excludePatterns = exclude
-    ? Array.isArray(exclude)
-      ? exclude
-      : [exclude]
-    : ['node_modules/**'];
+  const excludePatterns = Array.isArray(exclude) ? exclude : [exclude];
 
   return {
     name: 'tsover',
@@ -155,21 +153,13 @@ export const rspackPlugin = unplugin.rspack;
  * Check if a file should be transformed based on include/exclude patterns
  */
 function shouldTransform(id: string, include: string[], exclude: string[]): boolean {
-  const { minimatch } = require('minimatch');
+  // Sibling workspaces can sit under hidden ancestors and have a relative
+  // path starting with "..", which a globstar never matches.
+  const absolute = path.resolve(id).split(path.sep).join('/');
+  const relative = path.relative(process.cwd(), absolute).split(path.sep).join('/');
+  const matches = (pattern: string) =>
+    minimatch(absolute, pattern, { matchBase: true, dot: true }) ||
+    minimatch(relative, pattern, { matchBase: true });
 
-  // Check exclude patterns first
-  for (const pattern of exclude) {
-    if (minimatch(id, pattern) || minimatch(id, pattern, { matchBase: true })) {
-      return false;
-    }
-  }
-
-  // Check include patterns
-  for (const pattern of include) {
-    if (minimatch(id, pattern) || minimatch(id, pattern, { matchBase: true })) {
-      return true;
-    }
-  }
-
-  return false;
+  return !exclude.some(matches) && include.some(matches);
 }

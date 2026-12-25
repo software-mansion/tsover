@@ -22,16 +22,22 @@ bun scripts/patch.ts 7.0.2 --targets all
 bun run test                        # build, pack, install and test both releases
 ```
 
+From the repository root, `pnpm test` runs the JavaScript packages. Run
+`pnpm --filter tsover-go test` separately to test the native compilers.
+
 The first build fetches the pinned checkout, Go dependencies and matching
 published TypeScript JS package. Each checkout lives under
 `typescript-go/<version>/`. Rebuilding reads the original files from Git and
-overwrites the patch targets. To patch a disposable clean source tree in place,
-set `TSOVER_GO_SOURCE_DIR` to its repository root for a single-version invocation.
+overwrites the patch targets. Unrelated Git changes in a cached checkout
+stop the build so local edits cannot silently enter the compiler. To patch a
+disposable clean source tree in place, set `TSOVER_GO_SOURCE_DIR` to its
+repository root for a single-version invocation.
 
 Each build writes one launcher tarball and one binary tarball per selected
 target to `typescript-go/<version>/built/npm/`. The default target is the host.
 Use npm platform names for `--targets`. The launcher keeps the complete upstream
 optional dependency list, so use `--targets all` for a complete set. The build
+verifies the npm tarball against its pinned SHA-512 digest before extraction,
 checks the npm revision against the source pin and verifies the Go target in
 each executable. The native version includes
 `+tsover` so switching between stock and patched compilers invalidates incremental
@@ -53,9 +59,9 @@ incremental builds, CLI flags, API diagnostics and language-server hover.
 
 ## Updating TypeScript
 
-1. Add the source tag, npm `gitHead`, module directory, command and library layout
-   in [releases.ts](scripts/releases.ts). Set the workspace version to the desired
-   default. Update the version matrix in `.github/workflows/native.yml` to match.
+1. Add the source tag, npm `gitHead` and `dist.integrity`, module directory,
+   command and library layout in [releases.ts](scripts/releases.ts). Set the
+   workspace version to the desired default. Update the version matrix in `.github/workflows/native.yml` to match.
 2. Run `bun run test`. Inspect the checkout diff and new files. The patcher checks
    anchor counts, and Go compilation catches changed checker signatures. Review
    the binary expression path even when those checks pass. An upstream change in

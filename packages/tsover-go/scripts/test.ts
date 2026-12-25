@@ -1,5 +1,7 @@
 import { $ } from 'bun';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { tmpdir } from 'node:os';
@@ -41,13 +43,33 @@ async function test(version: string, dir: string) {
   assert.equal(aliased.trim(), 'Version ' + version + '+tsover');
 
   const bin = join(dir, 'node_modules/tsover/bin/tsc');
-  function run(args: string[], success = true) {
-    const proc = Bun.spawnSync(['node', bin, ...args], { cwd: dir, timeout: 30000 });
-    const output = proc.stdout.toString() + proc.stderr.toString();
-    assert.equal(proc.exitCode === 0, success, `tsc ${args.join(' ')}\n${output}`);
+  // Drain both streams while Node waits for the native executable. Bun's
+  // synchronous spawn can time out on Windows without reporting any output.
+  async function run(args: string[], success = true, launcher = bin) {
+    const proc = spawn('node', [launcher, ...args], {
+      cwd: dir,
+      timeout: 90000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '',
+      stderr = '';
+    proc.stdout.setEncoding('utf8').on('data', (chunk) => {
+      stdout += chunk;
+    });
+    proc.stderr.setEncoding('utf8').on('data', (chunk) => {
+      stderr += chunk;
+    });
+    const [exit, signal] = await once(proc, 'close');
+    const output = stdout + stderr;
+    assert(
+      exit !== null && !signal && (exit === 0) === success,
+      `${launcher} ${args.join(' ')} (exit ${exit}, signal ${signal})\n${output}`,
+    );
     return output;
   }
-  assert.equal(run(['--version']).trim(), 'Version ' + version + '+tsover');
+  const stock = join(dir, 'stock/node_modules/typescript/bin/tsc');
+  assert.equal((await run(['--version'], true, stock)).trim(), 'Version ' + version);
+  assert.equal((await run(['--version'])).trim(), 'Version ' + version + '+tsover');
   await copyFile(join(runtime, 'index.ts'), join(dir, 'runtime.ts'));
   const config = {
     compilerOptions: {
@@ -65,10 +87,10 @@ async function test(version: string, dir: string) {
   const file = join(dir, 'index.ts');
   const source = await readFile(join(root, 'tests/operators.ts'), 'utf8');
   await writeFile(file, source);
-  run(['-b']);
+  await run(['-b']);
   const info = JSON.parse(await readFile(join(dir, 'out/tsconfig.tsbuildinfo'), 'utf8'));
   assert.equal(info.version, version + '+tsover');
-  assert.doesNotMatch(run(['-b', '--listEmittedFiles']), /TSFILE:/);
+  assert.doesNotMatch(await run(['-b', '--listEmittedFiles']), /TSFILE:/);
   const dts = await readFile(join(dir, 'out/index.d.ts'), 'utf8');
   for (const key of ['result', 'right', 'chain'])
     assert.match(dts, new RegExp(`const ${key}: Vector;`));
@@ -79,24 +101,24 @@ async function test(version: string, dir: string) {
   assert.match(dts, /function unbox<T>.*: T;/);
   assert.match(dts, /const tupleResult: ["']ok["'];/);
   assert.match(await readFile(join(dir, 'out/index.js'), 'utf8'), /result = v \+ v/);
-  assert.match(run(['--explainFiles', '--noEmit']), /lib\.tsover\.d\.ts/);
+  assert.match(await run(['--explainFiles', '--noEmit']), /lib\.tsover\.d\.ts/);
   assert.equal(
-    run(['--listFilesOnly', '--lib', 'es2022,tsover']).match(/lib\.tsover\.d\.ts/g)?.length,
+    (await run(['--listFilesOnly', '--lib', 'es2022,tsover'])).match(/lib\.tsover\.d\.ts/g)?.length,
     1,
   );
   assert.doesNotMatch(
-    run(['--ignoreConfig', '--listFilesOnly', '--noLib', 'index.ts']),
+    await run(['--ignoreConfig', '--listFilesOnly', '--noLib', 'index.ts']),
     /lib\.tsover\.d\.ts/,
   );
-  assert.match(run(['--extendedDiagnostics', '--noEmit']), /Files:/);
-  if (version === '7.1.2') run(['--disableDynamicImportExtensionRewriting', '--noEmit']);
+  assert.match(await run(['--extendedDiagnostics', '--noEmit']), /Files:/);
+  if (version === '7.1.2') await run(['--disableDynamicImportExtensionRewriting', '--noEmit']);
   await checkDeclarations();
   await checkHover(dir, bin, source);
   await copyFile(join(root, 'tests/api.mjs'), join(dir, 'api.mjs'));
   await $`node api.mjs ${version}`.cwd(dir);
 
   await copyFile(join(root, 'tests/invalid.ts'), file);
-  const errors = run(['--pretty', 'false'], false);
+  const errors = await run(['--pretty', 'false'], false);
   assert.deepEqual(
     errors.match(/TS\d+/g),
     [
@@ -127,16 +149,18 @@ declare const a: V;\n`;
     file,
     `'use tsover';\n${prelude}declare const x: V | ${members}, y: V | ${members}; x + y; x + x;`,
   );
-  assert.deepEqual(run(['--noEmit', '--pretty', 'false'], false).match(/TS\d+/g), ['TS2590']);
+  assert.deepEqual((await run(['--noEmit', '--pretty', 'false'], false)).match(/TS\d+/g), [
+    'TS2590',
+  ]);
   await writeFile(
     file,
     prelude +
       `function gpu() { 'use gpu'; return a + a; }
 function local() { 'use tsover'; return a + a; }\n`,
   );
-  run(['-b']);
+  await run(['-b']);
   await writeFile(file, prelude + 'export const outside = a + a;');
-  const diagnostics = run(['-b', '--pretty', 'false'], false);
+  const diagnostics = await run(['-b', '--pretty', 'false'], false);
   assert.doesNotMatch(diagnostics, /TS19000/);
   assert.match(diagnostics, /TS2365/);
   await writeFile(
@@ -144,13 +168,13 @@ function local() { 'use tsover'; return a + a; }\n`,
     `'use tsover';\n${prelude}interface W { [Symbol.operatorPlus](a: W, b: W): string }
 declare let w: W; w += w;`,
   );
-  assert.match(run(['--noEmit'], false), /TS2322/);
+  assert.match(await run(['--noEmit'], false), /TS2322/);
   await copyFile(join(runtime, 'disable.d.ts'), join(dir, 'disable.d.ts'));
   await writeFile(
     file,
     `'use tsover';\n${prelude}const off: import('./runtime').TsoverEnabled = false; export const disabled = a + a;`,
   );
-  const disabled = run(['--noEmit'], false);
+  const disabled = await run(['--noEmit'], false);
   assert.doesNotMatch(disabled, /TS19001/);
   assert.match(disabled, /TS2365/);
   assert.doesNotMatch(disabled, /TS2322/);

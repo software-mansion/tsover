@@ -1,4 +1,5 @@
 import { types as t, type NodePath } from '@babel/core';
+import { directiveText } from './directives.js';
 
 type Binding = NonNullable<ReturnType<NodePath['scope']['getBinding']>>;
 const MAX_PASSES = 8;
@@ -35,12 +36,33 @@ export function provePrimitives(
   let dynamic = false;
   let gpuDepth = 0;
 
+  // Babel can resolve defaults nested under a TS parameter property or rest
+  // pattern to a body declaration. That binding isn't visible until the body.
+  // Resolve both reads and writes in the enclosing scope in that case.
+  function resolve(scope: NodePath['scope'], node: t.Identifier) {
+    let binding = scope.getBinding(node.name);
+    while (binding) {
+      const owner = binding.scope.path.node;
+      if (
+        !t.isFunction(owner) ||
+        typeof node.start !== 'number' ||
+        typeof owner.body.start !== 'number' ||
+        node.start >= owner.body.start ||
+        typeof binding.identifier.start !== 'number' ||
+        binding.identifier.start < owner.body.start
+      )
+        break;
+      binding = binding.scope.parent?.getBinding(node.name);
+    }
+    return binding;
+  }
+
   // Collect on the original tree, including writes in closures and disabled
   // scopes. Babel's constantViolations can miss TS-wrapped assignment targets.
   function write(path: NodePath, target: t.Node, value?: t.Node) {
     const node = unwrap(target);
     if (t.isIdentifier(node)) {
-      const binding = path.scope.getBinding(node.name);
+      const binding = resolve(path.scope, node);
       if (!binding) return;
       if (!value || gpuDepth) invalid.add(binding);
       else {
@@ -60,16 +82,16 @@ export function provePrimitives(
   program.traverse({
     BlockStatement: {
       enter({ node }) {
-        if (node.directives.some((d) => d.value.value === 'use gpu')) gpuDepth++;
+        if (node.directives.some((d) => directiveText(d) === 'use gpu')) gpuDepth++;
       },
       exit({ node }) {
-        if (node.directives.some((d) => d.value.value === 'use gpu')) gpuDepth--;
+        if (node.directives.some((d) => directiveText(d) === 'use gpu')) gpuDepth--;
       },
     },
     Identifier({ node, scope }) {
       // Also catches direct eval through erased TS instantiation expressions.
       if (node.name === 'eval') dynamic = true;
-      const binding = scope.getBinding(node.name);
+      const binding = resolve(scope, node);
       if (binding) refs.set(node, binding);
     },
     WithStatement() {
@@ -78,6 +100,11 @@ export function provePrimitives(
     // Merged namespaces can resolve a bare name to another block's export.
     TSModuleDeclaration(path) {
       if (!path.node.declare) dynamic = true;
+    },
+    TSParameterProperty(path) {
+      // Babel may omit the parameter binding entirely. Don't prove a value
+      // from an outer variable that the parameter shadows.
+      write(path, path.node.parameter);
     },
     VariableDeclarator(path) {
       const { id, init } = path.node;
