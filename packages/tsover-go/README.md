@@ -11,19 +11,22 @@ with the workspace runtime. TypeGPU handles its own `use gpu` scopes.
 
 Run from `packages/tsover-go` with Git, Bun, Node, npm, tar and Go installed.
 The upstream modules require Go 1.26 and 1.27 respectively. Go can fetch the
-appropriate toolchain when automatic toolchain selection is enabled.
+appropriate toolchain when automatic toolchain selection is enabled. CI builds
+each release with the Go minor used upstream. A newer local Go also works, but
+set `GOTOOLCHAIN` (for example `go1.26.4` for 7.0.2) to match upstream.
 
 ```sh
-bun run build                       # 7.1.2 by default
+bun run build:native                # 7.1.2 by default
 bun scripts/patch.ts 7.0.2           # also accepts typescript/v7.0.2
 bun scripts/patch.ts v7.1.2 --patch-only
 bun scripts/patch.ts 7.1.2 --targets linux-x64,win32-arm64
 bun scripts/patch.ts 7.0.2 --targets all
-bun run test                        # build, pack, install and test both releases
+bun run test:native                 # build, pack, install and test both releases
+bun run test:harness                # test timeouts and artifact cleanup, no compiler needed
 ```
 
 From the repository root, `pnpm test` runs the JavaScript packages. Run
-`pnpm --filter tsover-go test` separately to test the native compilers.
+`pnpm --filter tsover-go test:native` separately to test the native compilers.
 
 The first build fetches the pinned checkout, Go dependencies and matching
 published TypeScript JS package. Each checkout lives under
@@ -36,13 +39,14 @@ repository root for a single-version invocation.
 Each build writes one launcher tarball and one binary tarball per selected
 target to `typescript-go/<version>/built/npm/`. The default target is the host.
 Use npm platform names for `--targets`. The launcher keeps the complete upstream
-optional dependency list, so use `--targets all` for a complete set. The build
-verifies the npm tarball against its pinned SHA-512 digest before extraction,
+optional dependency list, so use `--targets all` for a complete set. Each build
+first removes this version's earlier tarballs for every platform, so archives
+from different builds never mix. The build verifies the npm tarball against
+its pinned SHA-512 digest before extraction,
 checks the npm revision against the source pin and verifies the Go target in
 each executable. The native version includes
 `+tsover` so switching between stock and patched compilers invalidates incremental
-builds. Before publishing, build and test each advertised platform package and
-publish them before the launcher. These scripts never publish.
+builds. These scripts never publish.
 
 Native CI builds Linux, macOS and Windows packages for x64 and arm64 on
 Linux. The manual workflow can cross-compile every upstream target. The
@@ -57,12 +61,30 @@ cover the six binary operators, compound assignments, union and generic operands
 right-hand and deferred dispatch, directives, disabling, declaration and JS emit,
 incremental builds, CLI flags, API diagnostics and language-server hover.
 
+## Migrating from tsover 5 or 6
+
+Version 7 is a breaking change for anything beyond the `tsc` command. Like
+TypeScript 7, it has no `tsserver` command and no classic compiler API. Editors
+use `tsc --lsp --stdio`. The `tsover/plugin/*` exports are gone too. Use the
+[standalone plugin](../unplugin-tsover/README.md) to transform operators.
+
+## Before a release
+
+- Run the Native compiler workflow manually with `all-platforms` enabled.
+  Regular CI builds six targets and never compiles the others.
+- Run the packages CI cannot execute, including Windows arm64, or decide to
+  ship them untested.
+- Confirm that Software Mansion controls the `@tsover` npm scope. The launcher
+  runs executables from it.
+- Publish every platform package before the launcher.
+
 ## Updating TypeScript
 
 1. Add the source tag, npm `gitHead` and `dist.integrity`, module directory,
    command and library layout in [releases.ts](scripts/releases.ts). Set the
-   workspace version to the desired default. Update the version matrix in `.github/workflows/native.yml` to match.
-2. Run `bun run test`. Inspect the checkout diff and new files. The patcher checks
+   workspace version to the desired default. Update the TypeScript and Go versions
+   in `.github/workflows/native.yml` to match.
+2. Run `bun run test:native`. Inspect the checkout diff and new files. The patcher checks
    anchor counts, and Go compilation catches changed checker signatures. Review
    the binary expression path even when those checks pass. An upstream change in
    evaluation order or narrowing can compile cleanly.
@@ -72,7 +94,7 @@ incremental builds, CLI flags, API diagnostics and language-server hover.
 
 ```sh
 # typescript-go/7.0.2 or typescript-go/7.1.2/tsc
-GOWORK=off go test -count=1 ./internal/bundled ./internal/checker ./internal/compiler ./internal/tsoptions
+GOWORK=off go test -count=1 ./internal/bundled ./internal/checker ./internal/compiler ./internal/diagnostics ./internal/tsoptions
 ```
 
 ### What changed from 7.0.2 to 7.1.2
@@ -87,8 +109,9 @@ directly. Both versions support `getGlobalSymbol`, so the checker now uses that
 method. The patch caches scope and disable flags and runs after TypeScript checks
 both operands. A diagnostic hook catches builtin errors during union probes so
 the checker can explain the first incompatible pair without reporting every
-combination. Six existing production files change, plus two upstream
-test expectations. The checker, diagnostic messages and marker library are
+combination. Incremental builds look up tsover diagnostics by the message keys
+stored in `.tsbuildinfo`. The patch changes seven existing production files and
+two upstream test expectations. The checker, diagnostic messages and marker library are
 separate added files. No CLI, watch, build, API or language-server code is patched.
 
 ### Comparison with the Rust middleware

@@ -13,13 +13,17 @@ pnpm --filter unplugin-tsover... run build
 pnpm --filter unplugin-tsover test
 ```
 
-For Vite, add the plugin once.
+For Vite, add the plugin to the main configuration. If you use module workers,
+also register it in `worker.plugins` for production builds.
 
 ```ts
 import { defineConfig } from 'vite';
 import tsover from 'unplugin-tsover/vite';
 
-export default defineConfig({ plugins: [tsover()] });
+export default defineConfig({
+  plugins: [tsover()],
+  worker: { plugins: () => [tsover()] },
+});
 ```
 
 Use the equivalent `/rollup`, `/rolldown`, `/esbuild`, `/webpack` or `/rspack`
@@ -41,7 +45,9 @@ entry point for other bundlers. Use `transform(source, filename)` from
   the runtime for its symbol and global helper installation.
 - `root` defaults to the current directory. `include` and `exclude` accept a
   glob or an array of globs. Defaults cover TS, TSX, MTS and CTS files outside
-  `node_modules`. Declaration files, virtual IDs and query requests are skipped.
+  `node_modules`. Declaration files, virtual IDs and query requests are skipped,
+  except for Vite's `worker_file` requests. In Vite dev, workers need
+  `{ type: 'module' }` because classic workers cannot import the runtime.
 
 ## Benchmarks
 

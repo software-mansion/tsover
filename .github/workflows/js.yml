@@ -1,0 +1,42 @@
+name: Runtime and plugin
+
+on:
+  push:
+    branches: [main, release, feat/go-port]
+    paths:
+      - 'packages/tsover-runtime/**'
+      - 'packages/unplugin-tsover/**'
+      - '.github/workflows/js.yml'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+  pull_request:
+    paths:
+      - 'packages/tsover-runtime/**'
+      - 'packages/unplugin-tsover/**'
+      - '.github/workflows/js.yml'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --filter tsover-mono --filter tsover-runtime --filter unplugin-tsover
+      # The plugin tests import the built runtime. Each test script builds first.
+      - run: pnpm --filter tsover-runtime run test
+      - run: pnpm --filter unplugin-tsover run test

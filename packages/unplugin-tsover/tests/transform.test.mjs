@@ -1,23 +1,44 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { build as bundle } from 'esbuild';
-import { build as viteBuild } from 'vite';
+import { build as viteBuild, createServer } from 'vite';
 import plugin, { transform } from 'unplugin-tsover';
 import esbuild from 'unplugin-tsover/esbuild';
 import vite from 'unplugin-tsover/vite';
 
+const runtime = fileURLToPath(import.meta.resolve('tsover-runtime'));
 const entry = fileURLToPath(new URL('./fixtures/operators.ts', import.meta.url));
 
 test('matches project and sibling paths, skipping dependencies, declarations and virtual modules', () => {
   const match = plugin.raw({}, { framework: 'vite' }).transformInclude;
-  for (const id of ['../.t3/lib/a.ts', 'file.tsx', 'src/file.mts', 'src/file.cts'])
+  for (const id of [
+    '../.t3/lib/a.ts',
+    'file.tsx',
+    'src/file.mts',
+    'src/file.cts',
+    'file.tsx?worker_file&type=module',
+    'file.ts?worker_file&type=ignore',
+  ])
     assert.ok(match(id));
   for (const id of [
     '../node_modules/lib/a.ts',
     'app/node_modules/lib/a.ts',
     'file.ts?raw',
+    'file.ts?url',
+    'file.ts?worker',
+    'file.ts?worker_file&type=classic',
+    'file.ts?worker_file&type=module&raw',
+    'App.vue?vue&type=script&lang.ts',
+    'App.vue?worker_file&type=module',
+    'file.d.ts?worker_file&type=module',
+    'node_modules/lib/a.ts?worker_file&type=module',
     '\0virtual.ts',
+    '\0virtual.ts?worker_file&type=module',
     'file.d.ts',
     'file.d.mts',
   ])
@@ -93,6 +114,68 @@ test('Vite transforms before TypeScript erasure', async () => {
   });
   const result = Array.isArray(output) ? output[0] : output;
   await exercise(result.output[0].code);
+});
+
+test('Vite transforms module worker entries in development and production', async () => {
+  // Vite only serves files under the resolved root, and macOS links /var.
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'tsover-worker-')));
+  let server;
+  try {
+    const overload = "{ [Symbol.for('Symbol.operatorPlus')]: () => 42 } as any";
+    await writeFile(path.join(root, 'plain.ts'), `'use tsover'; export default (${overload}) + 1;`);
+    await writeFile(
+      path.join(root, 'view.tsx'),
+      `'use tsover'; const h = (_: any, p: any) => p.sum; postMessage(<i sum={(${overload}) + 1} />);`,
+    );
+    await writeFile(
+      path.join(root, 'main.ts'),
+      "new Worker(new URL('./view.tsx', import.meta.url), { type: 'module' });",
+    );
+    const config = {
+      root,
+      configFile: false,
+      logLevel: 'silent',
+      resolve: { alias: { 'tsover-runtime': runtime } },
+      esbuild: { jsxFactory: 'h' },
+    };
+    server = await createServer({
+      ...config,
+      plugins: [vite()],
+      server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+      optimizeDeps: { noDiscovery: true },
+    });
+    const main = await server.transformRequest('/main.ts');
+    const [url] = main.code.match(/\/view\.tsx\?worker_file&type=module/);
+    for (const request of [url, '/plain.ts?worker_file&type=module', '/plain.ts'])
+      assert.match((await server.transformRequest(request)).code, /_tsover_add\(/, request);
+    assert.doesNotMatch((await server.transformRequest('/plain.ts?raw')).code, /_tsover_add/);
+
+    const { output } = await viteBuild({
+      ...config,
+      plugins: [vite()],
+      worker: { plugins: () => [vite()] },
+      build: { write: false, rollupOptions: { input: path.join(root, 'main.ts') } },
+    });
+    const worker = output.find((file) => file.type === 'asset' && file.fileName.endsWith('.js'));
+    const messages = [];
+    runInNewContext(String(worker.source), { postMessage: (value) => messages.push(value) });
+    assert.deepEqual(messages, [42]);
+  } finally {
+    await server?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('parameters with a type and default keep their decorators', () => {
+  for (const [parameter, expected] of [
+    ['@dec(x + 1) y: number = 1', /@dec\(_tsover_add\(x, 1\)\)\s*y: number = 1/],
+    ['@dec(x + 1) { y }: any = {}', /@dec\(_tsover_add\(x, 1\)\)\s*\{\s*y\s*\}: any = \{\}/],
+    ['@dec(x + 1) public y: number = 1', /@dec\(_tsover_add\(x, 1\)\)\s*public y: number = 1/],
+  ])
+    for (const prefix of ['', 'export @outer ']) {
+      const source = `'use tsover'; ${prefix}class Item { constructor(${parameter}) {} }`;
+      assert.match(transform(source, 'case.ts').code, expected);
+    }
 });
 
 test('all adapter entrypoints load without a TypeScript compiler API', async () => {

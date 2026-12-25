@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { withDeadline } from './process';
 
 // Exercise the installed language server, including its workspace and document
 // setup. The position is on a variable whose type comes from an overload.
@@ -17,7 +18,6 @@ export async function checkHover(dir: string, bin: string, text: string) {
   server.stderr.on('data', (chunk) => {
     errors += chunk;
   });
-  const timer = setTimeout(() => server.kill(), 20000);
   function write(message: object) {
     const body = JSON.stringify({ jsonrpc: '2.0', ...message });
     server.stdin.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
@@ -26,7 +26,7 @@ export async function checkHover(dir: string, bin: string, text: string) {
     write({ id, method, params });
   }
   let stopped = false;
-  try {
+  await withDeadline(server, 20000, async () => {
     send(
       'initialize',
       { processId: process.pid, rootUri: pathToFileURL(dir).href, capabilities: {} },
@@ -76,11 +76,8 @@ export async function checkHover(dir: string, bin: string, text: string) {
       }
     }
     assert(stopped, 'Language server exited before completing hover and shutdown');
-  } catch (error) {
+  }).catch((error) => {
     console.error(errors);
     throw error;
-  } finally {
-    clearTimeout(timer);
-    if (!stopped) server.kill();
-  }
+  });
 }

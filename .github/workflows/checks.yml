@@ -32,10 +32,8 @@ jobs:
           pnpm --filter tsover run patch
           pnpm install --frozen-lockfile
 
-      - name: Build JS packages
-        run: pnpm --filter '!tsover-go' --filter '!tsover-mono' -r run build
+      - name: Build everything
+        run: pnpm run -r build
 
       - name: Test
-        run: |
-          pnpm run check
-          pnpm --filter '!tsover-go' --filter '!tsover-mono' -r run test
+        run: pnpm run test

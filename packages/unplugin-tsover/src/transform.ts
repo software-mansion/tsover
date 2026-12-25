@@ -28,27 +28,42 @@ function enabled(path: Operation) {
   return active;
 }
 
-// Babel attaches a leading purity annotation to the whole binary expression
-// (or its statement). Keep it on the original call, never on the new dispatch.
+const PURE = /[@#]__PURE__/;
+const PURE_ALL = /[@#]__PURE__/g;
+// Babel shares one comment object between neighboring nodes. Marking its value
+// hides every reference to it when printing.
+const REMOVED = '\0removed';
+
+// Babel attaches a leading purity annotation to the outermost node or statement
+// that starts at the binary expression. Keep it on the original call, never on
+// the new dispatch.
 function preservePurity(path: NodePath<t.BinaryExpression>) {
-  const owner = path.parentPath.isExpressionStatement() ? path.parentPath : path;
-  const comments = owner.node.leadingComments;
-  if (!comments?.length || !helpers.has(path.node.operator) || !enabled(path)) return;
-  const pure = comments.filter((c) => /^\s*[@#]__PURE__\s*$/.test(c.value));
-  if (!pure.length) return;
-  owner.node.leadingComments = comments.filter((c) => !pure.includes(c));
-  // Babel may attach the same comment to the previous statement as well.
-  const previous =
-    owner.inList &&
-    (owner.getPrevSibling().node ??
-      ((t.isProgram(owner.parent) || t.isBlockStatement(owner.parent)) &&
-        owner.parent.directives.at(-1)));
-  if (previous && previous.trailingComments)
-    previous.trailingComments = previous.trailingComments.filter((c) => !pure.includes(c));
+  if (!helpers.has(path.node.operator) || !enabled(path)) return;
+  let owner: NodePath = path;
+  let parenthesized = false;
+  while (!owner.node.leadingComments?.some((c) => PURE.test(c.value))) {
+    const { parentPath: parent, node, key } = owner;
+    const parenStart = node.extra?.parenStart as number | undefined;
+    parenthesized ||= parenStart !== undefined;
+    if (
+      !parent ||
+      owner.isStatement() ||
+      (!parent.isExpressionStatement() && parent.node.start !== (parenStart ?? node.start)) ||
+      // Here the annotation already belongs to an enclosing call.
+      key === 'callee'
+    )
+      return;
+    owner = parent;
+  }
+  for (const comment of owner.node.leadingComments!) {
+    const rest = comment.value.replace(PURE_ALL, '');
+    if (rest !== comment.value) comment.value = rest.trim() ? rest : REMOVED;
+  }
+  if (parenthesized || owner.node.extra?.parenthesized) return;
   let target: t.Node = path.node;
   while (t.isBinaryExpression(target) && !target.extra?.parenthesized) target = unwrap(target.left);
   if (t.isCallExpression(target) || t.isNewExpression(target))
-    t.addComments(target, 'leading', pure);
+    t.addComment(target, 'leading', ' @__PURE__ ');
 }
 
 function compound(path: NodePath<t.AssignmentExpression>, helper: t.Identifier) {
@@ -147,6 +162,17 @@ export function transform(code: string, id: string) {
       for (const error of errors ?? []) {
         if (error.reasonCode !== 'UnsupportedParameterDecorator') throw error;
       }
+      // With a default value Babel puts the decorators on the inner pattern,
+      // but its printer then drops them if the parameter also has a type.
+      if (code.includes('@'))
+        t.traverseFast(ast, (node) => {
+          if (!t.isFunction(node)) return;
+          for (const param of node.params) {
+            if (!t.isAssignmentPattern(param) || !('decorators' in param.left)) continue;
+            param.decorators = param.left.decorators;
+            param.left.decorators = null;
+          }
+        });
     },
     visitor: {
       BinaryExpression: {
@@ -191,6 +217,7 @@ export function transform(code: string, id: string) {
       sourceMaps: true,
       configFile: false,
       babelrc: false,
+      shouldPrintComment: (value) => value !== REMOVED,
       parserOpts: {
         errorRecovery: decorators === 'decorators',
         plugins: [

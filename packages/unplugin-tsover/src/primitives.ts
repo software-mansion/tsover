@@ -38,18 +38,22 @@ export function provePrimitives(
 
   // Babel can resolve defaults nested under a TS parameter property or rest
   // pattern to a body declaration. That binding isn't visible until the body.
-  // Resolve both reads and writes in the enclosing scope in that case.
+  // Parameter decorators cannot see any binding of the function they decorate.
+  // Resolve both reads and writes in the enclosing scope in those cases.
   function resolve(scope: NodePath['scope'], node: t.Identifier) {
     let binding = scope.getBinding(node.name);
     while (binding) {
       const owner = binding.scope.path.node;
+      if (!t.isFunction(owner)) break;
+      const start = node.start!;
+      const body = owner.body.start!;
       if (
-        !t.isFunction(owner) ||
-        typeof node.start !== 'number' ||
-        typeof owner.body.start !== 'number' ||
-        node.start >= owner.body.start ||
-        typeof binding.identifier.start !== 'number' ||
-        binding.identifier.start < owner.body.start
+        start >= body ||
+        (binding.identifier.start! < body &&
+          !owner.params.some(
+            (p) =>
+              'decorators' in p && p.decorators?.some((d) => d.start! <= start && start < d.end!),
+          ))
       )
         break;
       binding = binding.scope.parent?.getBinding(node.name);
@@ -100,6 +104,11 @@ export function provePrimitives(
     // Merged namespaces can resolve a bare name to another block's export.
     TSModuleDeclaration(path) {
       if (!path.node.declare) dynamic = true;
+    },
+    TSEnumDeclaration(path) {
+      // Babel never registers enums. Reads in this block resolve to any outer
+      // variable of the same name, so that variable cannot be proven.
+      write(path, path.node.id);
     },
     TSParameterProperty(path) {
       // Babel may omit the parameter binding entirely. Don't prove a value

@@ -97,6 +97,14 @@ func (c *Checker) checkBuiltinBinaryExpression(left, operatorToken, right *ast.N
   );
 });
 
+await edit('diagnostics/diagnostics.go', (s) =>
+  insert(
+    s,
+    '\t\tmessage = keyToMessage(key)\n',
+    '\t\tif message == nil { message = tsoverKeyToMessage(key) }\n',
+  ),
+);
+
 await edit('compiler/fileloader.go', (s) =>
   insert(
     s,

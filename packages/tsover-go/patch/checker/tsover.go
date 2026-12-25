@@ -101,31 +101,81 @@ func (c *Checker) tsoverIsExplicitlyDisabled() bool {
 	return disabled
 }
 
-func (c *Checker) tsoverGetOverloadOperandType(reference *ast.Node, t *Type) *Type {
+// Expose the union behind a generic operand, narrowed by control flow.
+func (c *Checker) tsoverGetOverloadOperandType(reference *ast.Node, t *Type, hasMethod func(*Type) bool) *Type {
+	constraint := t
 	if t.flags&TypeFlagsTypeVariable != 0 {
-		constraint := c.getBaseConstraintOfType(t)
-		if constraint != nil {
-			target := c.getReferenceCandidate(ast.SkipParentheses(reference))
-			return c.getFlowTypeOfReferenceEx(target, constraint, constraint, nil, nil)
-		}
+		constraint = c.getBaseConstraintOfType(t)
+	} else {
+		constraint = c.mapType(t, func(member *Type) *Type { return c.tsoverExpandGenericMember(member, hasMethod) })
 	}
-	return t
+	if constraint == nil || constraint == t {
+		return t
+	}
+	target := c.getReferenceCandidate(ast.SkipOuterExpressions(reference, ast.OEKParentheses|ast.OEKNonNullAssertions))
+	return c.getFlowTypeOfReferenceEx(target, constraint, constraint, c.tsoverGetFlowContainer(target), nil)
 }
 
-// A probe can trigger lazy checking of unrelated declarations. Only
-// intercept diagnostics on this expression, preserving the others.
+// Property lookup misses an overload that only some members of a constraint
+// declare, as in T | 1 or NonNullable<T>.
+func (c *Checker) tsoverExpandGenericMember(t *Type, hasMethod func(*Type) bool) *Type {
+	if t.flags&(TypeFlagsInstantiableNonPrimitive|TypeFlagsIntersection) == 0 {
+		return t
+	}
+	if t.flags&TypeFlagsIntersection != 0 {
+		for _, part := range t.Types() {
+			// Narrowing to T & number or T & Vector already selected a branch.
+			// Expanding T would bring the others back as Vector & number.
+			if part.flags&TypeFlagsInstantiable == 0 && (part.flags&TypeFlagsPrimitive != 0 || hasMethod(part)) {
+				return t
+			}
+		}
+	}
+	constraint := c.getBaseConstraintOfType(t)
+	if constraint == nil || !someType(constraint, hasMethod) || constraint.flags&TypeFlagsUnion == 0 && hasMethod(t) {
+		return t
+	}
+	return constraint
+}
+
+// Mirrors checkIdentifier: outer narrowing applies inside a closure only when
+// the variable can no longer be reassigned. Walking past the declaration is
+// harmless because no reference to it exists there.
+func (c *Checker) tsoverGetFlowContainer(target *ast.Node) *ast.Node {
+	if !ast.IsIdentifier(target) {
+		return nil
+	}
+	container := c.getControlFlowContainer(target)
+	symbol := c.getExportSymbolOfValueSymbolIfExported(c.getResolvedSymbol(target))
+	if !c.isConstantVariable(symbol) && !(c.isParameterOrMutableLocalVariable(symbol) && c.isPastLastAssignment(symbol, target)) {
+		return container
+	}
+	for ast.IsFunctionExpressionOrArrowFunction(container) || ast.IsObjectLiteralOrClassExpressionMethodOrAccessor(container) {
+		container = c.getControlFlowContainer(container)
+	}
+	return container
+}
+
+// A probe can trigger lazy checking of declarations inside an operand. Only
+// intercept diagnostics that the operator itself reports on these nodes.
 type tsoverProbe struct {
-	file       *ast.SourceFile
-	start, end int
-	failed     bool
+	file   *ast.SourceFile
+	nodes  [4]*ast.Node
+	failed bool
 }
 
 func (p *tsoverProbe) capture(d *ast.Diagnostic) bool {
-	if p == nil || d.File() != p.file || d.Pos() < p.start || d.End() > p.end {
+	// Implicit any errors (70xx) on an anonymous function use its own range.
+	if p == nil || d.File() != p.file || d.Code()/100 == 70 {
 		return false
 	}
-	p.failed = true
-	return true
+	for _, node := range p.nodes {
+		if d.Loc() == scanner.GetErrorRangeForNode(p.file, node) {
+			p.failed = true
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Checker) tsoverCheckOperator(left, token, right *ast.Node, lhs, rhs *Type, mode CheckMode, location *ast.Node) *Type {
@@ -135,10 +185,10 @@ func (c *Checker) tsoverCheckOperator(left, token, right *ast.Node, lhs, rhs *Ty
 		return nil
 	}
 
-	lt := c.tsoverGetOverloadOperandType(left, lhs)
-	rt := c.tsoverGetOverloadOperandType(right, rhs)
 	property := c.getPropertyNameForKnownSymbolName(name)
 	hasMethod := func(t *Type) bool { return c.getTypeOfPropertyOfType(t, property) != nil }
+	lt := c.tsoverGetOverloadOperandType(left, lhs, hasMethod)
+	rt := c.tsoverGetOverloadOperandType(right, rhs, hasMethod)
 	// Builtins must see the original operands, including whole unions.
 	if !someType(lt, hasMethod) && !someType(rt, hasMethod) {
 		return nil
@@ -160,6 +210,11 @@ func (c *Checker) tsoverCheckOperator(left, token, right *ast.Node, lhs, rhs *Ty
 		return c.errorType
 	}
 	sentinel := c.tsoverGetDeferOperationSymbolType()
+	// An expanded constraint is not assignable to a parameter of type T, but
+	// the operand itself may be.
+	accepts := func(member, operand, parameter *Type) bool {
+		return c.isTypeAssignableTo(member, parameter) || c.isTypeAssignableTo(operand, parameter)
+	}
 	// Only absence or explicit deferral allows dispatch to continue.
 	dispatch := func(receiver, a, b *Type) *Type {
 		method := c.getTypeOfPropertyOfType(receiver, property)
@@ -179,7 +234,7 @@ func (c *Checker) tsoverCheckOperator(left, token, right *ast.Node, lhs, rhs *Ty
 			first, second := c.tryGetTypeAtPosition(sig, 0), c.tryGetTypeAtPosition(sig, 1)
 			self := c.getThisTypeOfSignature(sig)
 			if first == nil || second == nil || (self != nil && !c.isTypeAssignableTo(receiver, self)) ||
-				!c.isTypeAssignableTo(a, first) || !c.isTypeAssignableTo(b, second) {
+				!accepts(a, lhs, first) || !accepts(b, rhs, second) {
 				continue
 			}
 			result := c.getReturnTypeOfSignature(sig)
@@ -223,7 +278,7 @@ func (c *Checker) tsoverCheckOperator(left, token, right *ast.Node, lhs, rhs *Ty
 		return []*Type{t}
 	}
 	probeBuiltin := func(a, b *Type) (*Type, bool) {
-		probe := tsoverProbe{file: ast.GetSourceFileOfNode(left), start: left.Pos(), end: right.End()}
+		probe := tsoverProbe{file: ast.GetSourceFileOfNode(left), nodes: [4]*ast.Node{left, right, token, location}}
 		saved := c.tsoverProbe
 		c.tsoverProbe = &probe
 		defer func() { c.tsoverProbe = saved }()

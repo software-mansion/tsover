@@ -20,3 +20,14 @@ package diagnostics
 var TsoverGenericMethod = &Message{code: 19002, category: CategoryError, key: "Tsover_generic_method_19002", text: "Operator overloads cannot declare their own type parameters."}
 var TsoverMixedDeferral = &Message{code: 19003, category: CategoryError, key: "Tsover_mixed_deferral_19003", text: "An operator overload must return either a value or Symbol.deferOperation, not a union of both."}
 var TsoverInvalidPair = &Message{code: 19004, category: CategoryMessage, key: "Tsover_invalid_pair_19004", text: "Incompatible union members '{0}' and '{1}'."}
+
+// Incremental builds store only the message key. Upstream's generated lookup
+// does not know these messages.
+func tsoverKeyToMessage(key Key) *Message {
+	for _, message := range []*Message{TsoverGenericMethod, TsoverMixedDeferral, TsoverInvalidPair} {
+		if message.key == key {
+			return message
+		}
+	}
+	return nil
+}

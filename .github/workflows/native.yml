@@ -16,6 +16,14 @@ on:
 permissions:
   contents: read
 
+# A new push replaces the previous run of a development branch or PR. Runs on
+# main and release, and manual runs, get a group of their own and always finish.
+concurrency:
+  group: >-
+    native-${{ (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' ||
+    github.ref == 'refs/heads/release') && github.run_id || github.ref }}
+  cancel-in-progress: true
+
 defaults:
   run:
     working-directory: packages/tsover-go
@@ -23,10 +31,16 @@ defaults:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.all-platforms && 180 || 60 }}
     strategy:
       fail-fast: false
       matrix:
-        version: ['7.0.2', '7.1.2']
+        # Use the Go minor that built each upstream release.
+        include:
+          - version: '7.0.2'
+            go: '1.26.x'
+          - version: '7.1.2'
+            go: '1.27.x'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -37,7 +51,7 @@ jobs:
           bun-version: 1.3.13
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.27.x'
+          go-version: ${{ matrix.go }}
           cache: false
       - name: Cross-compile and pack
         env:
@@ -51,7 +65,7 @@ jobs:
           else
             git submodule update --init --depth 1 _submodules/TypeScript
           fi
-          GOWORK=off go test -count=1 ./internal/bundled ./internal/checker ./internal/compiler ./internal/tsoptions
+          GOWORK=off go test -count=1 ./internal/bundled ./internal/checker ./internal/compiler ./internal/diagnostics ./internal/tsoptions
       - uses: actions/upload-artifact@v4
         with:
           name: tsover-${{ matrix.version }}
@@ -67,6 +81,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -75,6 +90,8 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.13
+      - name: Test process and artifact cleanup
+        run: bun run test:harness
       - uses: actions/download-artifact@v4
         with:
           pattern: tsover-*

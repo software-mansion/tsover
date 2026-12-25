@@ -12,7 +12,8 @@
   "scripts": {
     "patch": "bun scripts/patch.ts",
     "patch:only": "bun scripts/patch.ts --patch-only",
-    "build": "bun scripts/patch.ts",
-    "test": "bun scripts/test.ts"
+    "build:native": "bun scripts/patch.ts",
+    "test:harness": "bun test ./scripts/harness.test.ts",
+    "test:native": "bun scripts/test.ts"
   }
 }

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { copyFile, cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { repository } from '../package.json';
+import { removeArtifacts } from './artifacts';
 
 // Match the npm and Go names used by TypeScript's release builds.
 function goTarget(os: string, arch: string) {
@@ -58,14 +59,13 @@ export async function buildPackages(
     }),
   );
   const prefix = '@tsover/tsover-';
-  const platforms =
-    targets === 'all'
-      ? Object.keys(deps).map((key) => key.slice(prefix.length))
-      : targets.split(',');
+  const supported = Object.keys(deps).map((key) => key.slice(prefix.length));
+  const platforms = targets === 'all' ? supported : targets.split(',');
   for (const platform of platforms) {
     if (!Object.hasOwn(deps, prefix + platform))
       throw new Error('Unsupported npm platform: ' + platform);
   }
+  await removeArtifacts(out, version, supported);
   const metadata = {
     version,
     repository,
@@ -116,8 +116,9 @@ The compiler checks overloads. Rewriting operators at runtime requires a separat
     const name = prefix + platform;
     const native = join(out, 'tsover-' + platform);
     const exe = join(native, 'lib', os === 'win32' ? 'tsc.exe' : 'tsc');
-    await rm(native, { recursive: true, force: true });
-    await mkdir(native, { recursive: true });
+    // removeArtifacts left any unrecognized or different-version directory
+    // intact. Fail on a collision rather than overwriting its contents.
+    await mkdir(native);
     await manifest(native, {
       name,
       os: [os],

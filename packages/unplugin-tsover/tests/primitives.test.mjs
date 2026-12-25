@@ -98,7 +98,7 @@ test('a fully optimized bundle still initializes symbols and global helpers', ()
   assert.deepEqual([...result], [5, 'symbol', 'function']);
 });
 
-function execute(source) {
+function execute(source, options) {
   const bundle = buildSync({
     stdin: { contents: emit(source), loader: 'ts', resolveDir: process.cwd() },
     bundle: true,
@@ -107,6 +107,7 @@ function execute(source) {
     globalName: 'result',
     write: false,
     target: 'es2022',
+    ...options,
   });
   return runInNewContext(bundle.outputFiles[0].text + ';result.value');
 }
@@ -159,4 +160,73 @@ test('a pure operand does not make overload side effects removable', () => {
     export const value = hits;
   `);
   assert.equal(result, 2);
+});
+
+test('enums shadow outer numbers without disabling unrelated proofs', () => {
+  const source = `
+    const x = 1, y = 2;
+    function f() {
+      enum x { Zero }
+      Object.assign(x, { [Symbol.operatorPlus]() { return 42; } });
+      { return (x as any) + 1; }
+    }
+    export const value = [f(), y * 3];
+  `;
+  assert.deepEqual([...execute(source)], [42, 6]);
+  assert.match(emit(source), /y \* 3/);
+});
+
+test('parameter decorators read and write outside the decorated function', () => {
+  const overload = "{ [Symbol.operatorStar]: () => 'overload' }";
+  for (const parameter of ['x: any', 'x: any = 1', '{ x }: any = {}', 'public x: any'])
+    for (const method of ['constructor', 'static method']) {
+      if (parameter.startsWith('public') && method !== 'constructor') continue;
+      const result = execute(
+        `
+          let x: any = 1;
+          const dec = (run: any) => (..._: any[]) => run();
+          class Item { ${method}(@dec(() => { x = ${overload}; }) ${parameter}) {} }
+          export const value = x * 2;
+        `,
+        { tsconfigRaw: { compilerOptions: { experimentalDecorators: true } } },
+      );
+      assert.equal(result, 'overload', `${method}(${parameter})`);
+    }
+  const code = emit('const x = 1; class Item { method(@dec(x * 2) x: any) { x * 3; } }');
+  assert.match(code, /@dec\(x \* 2\)/);
+  assert.match(code, /_tsover_mul\(x, 3\)/);
+});
+
+test('purity annotations never cover the dispatch from an enclosing expression', () => {
+  const statements = [
+    '/* @__PURE__ */ make() + 1 === 2;',
+    '/* @__PURE__ */ make() + 1 ? 1 : 2;',
+    '/* @__PURE__ */ make() + 1, 2;',
+    '/* @__PURE__ */ make() + 1 as any;',
+    '/* @__PURE__ */ (make() + 1) === 2;',
+    '/* @__PURE__ keep */ make() + 1;',
+    '// #__PURE__\nmake() + 1 || 2;',
+  ];
+  const result = execute(`
+    let hits = 0;
+    function make() { return { [Symbol.operatorPlus]() { hits++; } }; }
+    ${statements.join('\n')}
+    export const value = hits;
+  `);
+  assert.equal(result, statements.length);
+});
+
+test('moving purity annotations keeps other comments and annotated calls', () => {
+  const code = emit(`
+    before(); // trailing
+    /* note */ /* @__PURE__ reason */ make() + 1 === 2;
+    /* @__PURE__ */ (make() + 1).run();
+    /* @__PURE__ */ other() === 2;
+  `);
+  assert.match(code, /\/\/ trailing/);
+  assert.match(code, /\/\* note \*\//);
+  assert.match(code, /\/\* {2}reason \*\//);
+  assert.match(code, /_tsover_add\(\/\* @__PURE__ \*\/\s*make\(\), 1\) === 2/);
+  assert.match(code, /\/\* @__PURE__ \*\/\s*_tsover_add\(make\(\), 1\)\.run\(\)/);
+  assert.match(code, /\/\* @__PURE__ \*\/\s*other\(\) === 2/);
 });

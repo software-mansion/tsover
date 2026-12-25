@@ -6,7 +6,9 @@ import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { testChecker } from './checker-tests';
 import { checkHover } from './hover';
+import { withDeadline } from './process';
 import { releases } from './releases';
 
 const { values } = parseArgs({ options: { packed: { type: 'string' } } });
@@ -28,10 +30,6 @@ async function test(version: string, dir: string) {
   await $`npm install --prefix stock --prefer-offline --ignore-scripts --no-audit --no-fund --no-package-lock typescript@${version}`.cwd(
     dir,
   );
-  const checkDeclarations = () =>
-    $`node stock/node_modules/typescript/bin/tsc --ignoreConfig --noEmit --strict --target es2022 --module esnext out/index.d.ts`.cwd(
-      dir,
-    );
 
   // npm aliases install the launcher in a directory called "typescript".
   // It must still find @tsover's binary by its manifest name.
@@ -39,8 +37,6 @@ async function test(version: string, dir: string) {
   await $`npm install --prefix ${alias} --ignore-scripts --offline --no-audit --no-fund --no-package-lock typescript@file:${main} ${native}`.cwd(
     dir,
   );
-  const aliased = await $`node alias/node_modules/typescript/bin/tsc --version`.cwd(dir).text();
-  assert.equal(aliased.trim(), 'Version ' + version + '+tsover');
 
   const bin = join(dir, 'node_modules/tsover/bin/tsc');
   // Drain both streams while Node waits for the native executable. Bun's
@@ -48,7 +44,6 @@ async function test(version: string, dir: string) {
   async function run(args: string[], success = true, launcher = bin) {
     const proc = spawn('node', [launcher, ...args], {
       cwd: dir,
-      timeout: 90000,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '',
@@ -59,16 +54,29 @@ async function test(version: string, dir: string) {
     proc.stderr.setEncoding('utf8').on('data', (chunk) => {
       stderr += chunk;
     });
-    const [exit, signal] = await once(proc, 'close');
+    const command = `${launcher} ${args.join(' ')}`;
+    const [exit, signal] = await withDeadline(proc, 90000, () => once(proc, 'close')).catch(
+      (cause) => {
+        throw new Error(`${command}: ${cause.message}\n${stdout}${stderr}`, { cause });
+      },
+    );
     const output = stdout + stderr;
     assert(
       exit !== null && !signal && (exit === 0) === success,
-      `${launcher} ${args.join(' ')} (exit ${exit}, signal ${signal})\n${output}`,
+      `${command} (exit ${exit}, signal ${signal})\n${output}`,
     );
     return output;
   }
   const stock = join(dir, 'stock/node_modules/typescript/bin/tsc');
+  const aliased = join(alias, 'node_modules/typescript/bin/tsc');
+  const checkDeclarations = (file = 'out/index.d.ts') =>
+    run(
+      ['--ignoreConfig', '--noEmit', '--strict', '--target', 'es2022', '--module', 'esnext', file],
+      true,
+      stock,
+    );
   assert.equal((await run(['--version'], true, stock)).trim(), 'Version ' + version);
+  assert.equal((await run(['--version'], true, aliased)).trim(), 'Version ' + version + '+tsover');
   assert.equal((await run(['--version'])).trim(), 'Version ' + version + '+tsover');
   await copyFile(join(runtime, 'index.ts'), join(dir, 'runtime.ts'));
   const config = {
@@ -115,7 +123,7 @@ async function test(version: string, dir: string) {
   await checkDeclarations();
   await checkHover(dir, bin, source);
   await copyFile(join(root, 'tests/api.mjs'), join(dir, 'api.mjs'));
-  await $`node api.mjs ${version}`.cwd(dir);
+  await run([version], true, join(dir, 'api.mjs'));
 
   await copyFile(join(root, 'tests/invalid.ts'), file);
   const errors = await run(['--pretty', 'false'], false);
@@ -178,6 +186,8 @@ declare let w: W; w += w;`,
   assert.doesNotMatch(disabled, /TS19001/);
   assert.match(disabled, /TS2365/);
   assert.doesNotMatch(disabled, /TS2322/);
+  await testChecker(dir, run);
+  await checkDeclarations('checker-valid/out/index.d.ts');
   console.log(`Passed tsover ${version}`);
 }
 
@@ -187,6 +197,6 @@ for (const version of Object.keys(releases)) {
   try {
     await test(version, dir);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 }

@@ -11,6 +11,10 @@ export interface Options {
   exclude?: string | string[];
 }
 
+// Vite dev marks worker entries this way. Classic workers cannot load the
+// runtime import, so they stay skipped like every other query request.
+const VITE_WORKER = /\?worker_file&type=(?:module|ignore)$/;
+
 function patterns(value: string | string[]) {
   return [value].flat().map((glob) => new Minimatch(glob, { dot: true, matchBase: true }));
 }
@@ -23,6 +27,7 @@ const plugin = createUnplugin<Options | undefined, false>((options = {}) => {
     name: 'unplugin-tsover',
     enforce: 'pre',
     transformInclude(id) {
+      id = id.replace(VITE_WORKER, '');
       if (id.includes('\0') || /[?#]|\.d\.[cm]?ts$/.test(id)) return false;
       const file = path.resolve(root, id);
       const absolute = file.split(path.sep).join('/');
@@ -30,7 +35,7 @@ const plugin = createUnplugin<Options | undefined, false>((options = {}) => {
       const matches = (glob: Minimatch) => glob.match(absolute) || glob.match(relative);
       return !exclude.some(matches) && include.some(matches);
     },
-    transform,
+    transform: (code, id) => transform(code, id.replace(VITE_WORKER, '')),
   };
 });
 
