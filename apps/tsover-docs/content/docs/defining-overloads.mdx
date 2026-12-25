@@ -36,6 +36,10 @@ a signature returning exactly `typeof Operator.deferOperation`. An implementatio
 can return a union of values and the sentinel, as in the example below, but
 each public overload must make the choice explicit.
 
+String concatenation also goes through `Operator.plus`. If a vector only
+supports addition with other vectors, `'position: ' + v` is a type error.
+Use a template literal like `` `position: ${v}` `` to format it as text.
+
 Put type parameters on the containing type. For example, `Box<T>` can use
 `T` in its operator signatures. An operator method that declares its own
 `<T>` would require type argument inference at the operator site and is
@@ -49,8 +53,10 @@ interface Box<T> {
 
 For unions, every possible pair must work. Two parameters of the same type
 `T extends Vec2f | number` can still hold different values. Narrow them before
-adding them if the mixed pairs are invalid. Repeated reads of a stable local
-identifier, such as `v + v`, only need the matching pairs.
+adding them if the mixed pairs are invalid. In `v + v`, both reads see the
+same value, even if you reassigned `v` earlier. Only matching pairs need
+to work. In `obj.v + obj.v`, a getter can return a different value on each
+read, so all pairs must work.
 
 Outside a `'use tsover'` or `'use gpu'` scope, or with `tsover-runtime/disable`
 active, the compiler uses ordinary TypeScript checking without extra warnings.

@@ -49,6 +49,29 @@ test('compound assignment evaluates the receiver, key, read, RHS and write in or
   expect(value.value).toBe(10);
 });
 
+test('parameter defaults keep their own scope and run only for omitted values', () => {
+  const obj = { slot: new Box(1) };
+  function update(value = (obj.slot += 1), next = value) {
+    'use tsover';
+    // oxlint-disable-next-line no-shadow -- the initializer must see the outer obj
+    const obj = { slot: new Box(99) };
+    return [next.value, obj.slot.value];
+  }
+  expect(update(new Box(10))).toEqual([10, 99]);
+  expect(update()).toEqual([2, 99]);
+  expect(obj.slot.value).toBe(2);
+});
+
+test('destructured arrow defaults evaluate computed keys once in parameter scope', () => {
+  'use tsover';
+  const items = [new Box(2)];
+  let index = 0;
+  const update = ({ value = (items[index++]! *= 3) } = {}) => ({ value, index });
+  expect(update({ value: new Box(7) })).toEqual({ value: new Box(7), index: 0 });
+  expect(update()).toEqual({ value: items[0], index: 1 });
+  expect(items[0].value).toBe(6);
+});
+
 test('indexed updates preserve the reference across await and do not escape short circuits', async () => {
   'use tsover';
   const items = [new Box(2), new Box(9)];

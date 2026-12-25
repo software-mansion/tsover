@@ -85,6 +85,7 @@
     "tsover": "workspace:*",
     "tsover-runtime": "workspace:*",
     "typescript": "^5.0.0",
+    "typescript6": "npm:typescript@6.0.3",
     "vitest": "^4.0.18"
   }
 }

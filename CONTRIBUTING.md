@@ -26,7 +26,10 @@ on your PR.
 ## Testing both compiler versions
 
 The shared patch and tests live on `main`. CI builds the workspace and runs
-the same conformance tests against TypeScript 5.9.3 and 6.0.3. To run either
+the same conformance tests against TypeScript 5.9.3 and 6.0.3. Each run checks
+emitted declarations with the matching stock compiler. When updating a matrix
+version, update the corresponding `typescript` or `typescript6` dev dependency
+in `packages/tsover` and the lockfile as well. To run either
 configuration locally after installing dependencies and building `tsover-runtime`,
 use the corresponding command from the repo root.
 

@@ -1,10 +1,18 @@
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import ts from 'tsover';
-import stock from 'typescript';
 import { expect, test } from 'vitest';
+
+const stock: typeof import('typescript') = createRequire(import.meta.url)(
+  ts.versionMajorMinor.startsWith('6.') ? 'typescript6' : 'typescript',
+);
+
+test('declarations are checked with the matching stock TypeScript release', () => {
+  expect(ts.version).toBe(stock.version + '+tsover');
+});
 
 // Keep each case in a module, with the same runtime declarations consumers use.
 function compile(source: string) {
@@ -152,7 +160,33 @@ const vector = `
   interface V { [Symbol.operatorPlus](a: V, b: V): V }
 `;
 
-test('only repeated stable identifiers correlate, and each bad expression gets one error', () => {
+test('adjacent reads of the same identifier correlate even after reassignment', () => {
+  const { diagnostics, declaration } = compile(
+    vector +
+      `
+    export function local<T extends V | number>(p: T) {
+      let s = p;
+      s = p;
+      return s + s;
+    }
+    export function param(s: V | number, other: V | number) {
+      if (Math.random()) s = other;
+      return s + s;
+    }
+    export function compound(s: V | number) {
+      let t = s;
+      t += t;
+      return t;
+    }
+  `,
+  );
+  expect(diagnostics).toEqual([]);
+  for (const name of ['local', 'param', 'compound']) {
+    expect(declaration).toMatch(new RegExp(`function ${name}.*: (number \\| V|V \\| number);`));
+  }
+});
+
+test('independent reads get one error with the first incompatible pair', () => {
   const { diagnostics, declaration } = compile(
     vector +
       `
@@ -168,6 +202,11 @@ test('only repeated stable identifiers correlate, and each bad expression gets o
   );
   expect(diagnostics.map((d) => d.code)).toEqual([2365, 2365, 2365, 2365]);
   expect(new Set(diagnostics.map((d) => d.start)).size).toBe(4);
+  for (const diagnostic of diagnostics) {
+    expect(ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n')).toMatch(
+      /Incompatible union members ('number' and 'V'|'V' and 'number')/,
+    );
+  }
   expect(declaration).toMatch(/function self.*: (number \| V|V \| number);/);
   expect(declaration).toMatch(/function same.*: (number \| V|V \| number);/);
 });
@@ -182,6 +221,9 @@ test('builtin failures in mixed unions are grouped and later diagnostics survive
   `,
   );
   expect(diagnostics.map((d) => d.code)).toEqual([2365, 2322]);
+  expect(ts.flattenDiagnosticMessageText(diagnostics[0].messageText, '\n')).toMatch(
+    /Incompatible union members '(false|true)' and '(false|true)'/,
+  );
 });
 
 test('independent operands use the compiler union complexity limit', () => {
