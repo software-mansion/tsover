@@ -4,7 +4,8 @@ This private workspace builds `tsover` and the matching
 `@tsover/tsover-<platform>-<arch>` package. Both 7.0.2 and 7.1.2 use the same
 [Go checker](patch/checker/tsover.go). The compiler checks overloaded operators
 and infers their declaration types. JavaScript emit keeps the operators as
-written. Applications that need runtime dispatch still need a separate transform.
+written. For runtime dispatch use the [standalone plugin](../unplugin-tsover/README.md)
+with the workspace runtime. TypeGPU handles its own `use gpu` scopes.
 
 ## Build and test
 

@@ -229,3 +229,14 @@ export const Operator = /* @__PURE__ */ (() => {
     preMinus: Symbol.operatorPreMinus,
   } as const;
 })();
+
+// Named imports let the standalone transform avoid depending on global names.
+// Older transforms continue to use the globals installed above.
+export {
+  add as __tsover_add,
+  sub as __tsover_sub,
+  mul as __tsover_mul,
+  div as __tsover_div,
+  pow as __tsover_pow,
+  mod as __tsover_mod,
+};

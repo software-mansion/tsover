@@ -1,0 +1,42 @@
+{
+  "name": "unplugin-tsover",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Transform overloaded TypeScript operators at bundle time",
+  "license": "Apache-2.0",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "type": "module",
+  "exports": {
+    ".": "./dist/index.js",
+    "./vite": "./dist/vite.js",
+    "./esbuild": "./dist/esbuild.js",
+    "./rollup": "./dist/rollup.js",
+    "./rolldown": "./dist/rolldown.js",
+    "./webpack": "./dist/webpack.js",
+    "./rspack": "./dist/rspack.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "pnpm run build && node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@babel/core": "^7.28.0",
+    "minimatch": "^9.0.0",
+    "unplugin": "^2.3.11"
+  },
+  "devDependencies": {
+    "@types/babel__core": "^7.20.5",
+    "@types/node": "^20.0.0",
+    "esbuild": "^0.27.0",
+    "tsover-runtime": "workspace:*",
+    "typescript": "^5.9.3",
+    "vite": "7.3.1"
+  },
+  "peerDependencies": {
+    "tsover-runtime": "workspace:*"
+  }
+}
