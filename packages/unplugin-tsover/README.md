@@ -32,8 +32,21 @@ entry point for other bundlers. Use `transform(source, filename)` from
   scopes are left to TypeGPU. Enum initializers stay constant expressions.
 - The plugin reads the source supplied by the bundler. It has no project,
   compiler or tsconfig dependency. Omit the plugin when using
-  `tsover-runtime/disable`. It rewrites ordinary arithmetic in enabled scopes
-  too, so use narrow directives where runtime overhead matters.
+  `tsover-runtime/disable`.
+- Numeric literals, unary `+`, arithmetic on known numbers and simple numeric
+  loops stay native. Addition also accepts primitive strings. The plugin checks
+  local initializers and writes, including closures. It falls back to runtime
+  dispatch for uncertain operands, including parameters, property reads and
+  values known only from annotations. Even fully optimized modules import
+  the runtime for its symbol and global helper installation.
 - `root` defaults to the current directory. `include` and `exclude` accept a
   glob or an array of globs. Defaults cover TS, TSX, MTS and CTS files outside
   `node_modules`. Declaration files, virtual IDs and query requests are skipped.
+
+## Benchmarks
+
+After building both packages, run `pnpm --filter unplugin-tsover bench` for
+Node or `pnpm --filter unplugin-tsover exec bun scripts/bench.mjs` for Bun.
+The benchmark bundles the transformed module with esbuild and reports median
+time per iteration for scalars and vectors with one or eight distinct classes.
+Compare several fresh processes on the same machine and engine version.

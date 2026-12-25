@@ -1,4 +1,5 @@
 import { transformSync, types as t, type NodePath, type PluginObj } from '@babel/core';
+import { provePrimitives, unwrap } from './primitives.js';
 
 const helpers = new Map([
   ['+', 'add'],
@@ -27,15 +28,7 @@ function enabled(path: Operation) {
 }
 
 function compound(path: NodePath<t.AssignmentExpression>, helper: t.Identifier) {
-  let left: t.Node = path.node.left;
-  while (
-    t.isTSAsExpression(left) ||
-    t.isTSTypeAssertion(left) ||
-    t.isTSNonNullExpression(left) ||
-    t.isTSSatisfiesExpression(left)
-  ) {
-    left = left.expression;
-  }
+  const left = unwrap(path.node.left);
   const assign = (target: t.Identifier | t.MemberExpression) =>
     t.assignmentExpression(
       '=',
@@ -80,13 +73,41 @@ function compound(path: NodePath<t.AssignmentExpression>, helper: t.Identifier) 
   ]);
 }
 
+function hasRuntimeImport(program: NodePath<t.Program>) {
+  for (const statement of program.node.body) {
+    if (
+      !t.isImportDeclaration(statement) ||
+      statement.source.value !== 'tsover-runtime' ||
+      statement.importKind === 'type'
+    )
+      continue;
+    if (!statement.specifiers.length) return true;
+    // A previous pass can leave both native arithmetic and helper calls.
+    // Unused value imports alone can be erased by the TS transform.
+    for (const specifier of statement.specifiers) {
+      if (!t.isImportSpecifier(specifier) || specifier.importKind === 'type') continue;
+      const binding = program.scope.getBinding(specifier.local.name);
+      if (
+        binding?.referencePaths.some((p) => p.key === 'callee' && p.parentPath?.isCallExpression())
+      )
+        return true;
+    }
+  }
+  return false;
+}
+
 /** Transform the supplied module, including in-memory edits from other plugins. */
 export function transform(code: string, id: string) {
   if (!code.includes('use tsover')) return null;
   const imports = new Map<string, t.Identifier>();
+  let native: ReturnType<typeof provePrimitives>;
+  let used = false;
+  let changed = false;
   function helper(path: Operation, op: string) {
     const name = helpers.get(op);
     if (!name || !enabled(path)) return;
+    used = true;
+    if (native(op, path.node.left, path.node.right)) return;
     if (!imports.has(name))
       imports.set(name, path.scope.getProgramParent().generateUidIdentifier('tsover_' + name));
     return t.cloneNode(imports.get(name)!);
@@ -107,8 +128,15 @@ export function transform(code: string, id: string) {
         },
       },
       Program: {
+        enter(path) {
+          native = provePrimitives(path, helpers);
+        },
         exit(path) {
-          if (!imports.size) return;
+          if (!used) return;
+          // Even a fully optimized module still installs Symbol.operatorPlus
+          // and the legacy helpers. A bare import survives TS import elision.
+          if (!imports.size && hasRuntimeImport(path)) return;
+          changed = true;
           const specifiers = Array.from(imports, ([name, local]) =>
             t.importSpecifier(local, t.identifier('__tsover_' + name)),
           );
@@ -135,5 +163,5 @@ export function transform(code: string, id: string) {
     },
     plugins: [plugin],
   });
-  return imports.size && result?.code ? { code: result.code, map: result.map } : null;
+  return changed && result?.code ? { code: result.code, map: result.map } : null;
 }

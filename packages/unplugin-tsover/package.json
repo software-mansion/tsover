@@ -20,6 +20,7 @@
     "./rspack": "./dist/rspack.js"
   },
   "scripts": {
+    "bench": "node scripts/bench.mjs",
     "build": "tsc -p tsconfig.json",
     "test": "pnpm run build && node --test tests/*.test.mjs"
   },

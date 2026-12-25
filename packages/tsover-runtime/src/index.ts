@@ -52,143 +52,7 @@ function polyfillSymbol(name: string): void {
   }
 }
 
-type WithBinOp<T extends symbol> = {
-  [Key in T]: (a: unknown, b: unknown) => unknown;
-};
-
-/**
- * Checks if a value has the [T] property
- */
-function hasOperator<T extends symbol>(value: unknown, operator: T): value is WithBinOp<T> {
-  return typeof (value as Record<symbol, unknown>)?.[operator] === 'function';
-}
-
-function binOp<T extends symbol>(
-  a: unknown,
-  b: unknown,
-  opSymbol: T,
-  fallback: (a: never, b: never) => unknown,
-): unknown {
-  let result: unknown = Operator.deferOperation;
-  // Check if left operand has operator overloading
-  if (hasOperator(a, opSymbol)) {
-    result = a[opSymbol](a, b);
-  }
-
-  // Check if right operand has operator overloading
-  if (result === Operator.deferOperation && hasOperator(b, opSymbol)) {
-    result = b[opSymbol](a, b);
-  }
-
-  if (result === Operator.deferOperation) {
-    // Fall back to standard JavaScript + operator
-    return fallback(a as never, b as never);
-  }
-
-  return result;
-}
-
-const normalAdd = (a: number, b: number) => a + b;
-
-/**
- * Performs the + operation with support for operator overloading
- * If either operand has Symbol.operatorPlus, uses that operator
- * Otherwise falls back to standard JavaScript + behavior
- */
-function add(a: unknown, b: unknown): unknown {
-  // Fast paths for numerics or strings
-  if (
-    (typeof a === 'number' || typeof a === 'string') &&
-    (typeof b === 'number' || typeof b === 'string')
-  ) {
-    // The types here don't matter, we let JS handle it as it would
-    return (a as number) + (b as number);
-  }
-
-  return binOp(a, b, Operator.plus, normalAdd);
-}
-
-const normalSub = (a: number, b: number) => a - b;
-
-/**
- * Performs the - operation with support for operator overloading
- * If either operand has Symbol.operatorMinus, uses that operator
- * Otherwise falls back to standard JavaScript - behavior
- */
-function sub(a: unknown, b: unknown): unknown {
-  // Fast paths for numerics
-  if (typeof a === 'number' && typeof b === 'number') {
-    return a - b;
-  }
-
-  return binOp(a, b, Operator.minus, normalSub);
-}
-
-const normalMul = (a: number, b: number) => a * b;
-
-/**
- * Performs the * operation with support for operator overloading
- * If either operand has Symbol.operatorStar, uses that operator
- * Otherwise falls back to standard JavaScript * behavior
- */
-function mul(a: unknown, b: unknown): unknown {
-  // Fast paths for numerics
-  if (typeof a === 'number' && typeof b === 'number') {
-    return a * b;
-  }
-
-  return binOp(a, b, Operator.star, normalMul);
-}
-
-const normalDiv = (a: number, b: number) => a / b;
-
-/**
- * Performs the / operation with support for operator overloading
- * If either operand has Symbol.operatorSlash, uses that operator
- * Otherwise falls back to standard JavaScript / behavior
- */
-function div(a: unknown, b: unknown): unknown {
-  // Fast paths for numerics
-  if (typeof a === 'number' && typeof b === 'number') {
-    return a / b;
-  }
-
-  return binOp(a, b, Operator.slash, normalDiv);
-}
-
-const normalPow = (a: number, b: number) => a ** b;
-
-/**
- * Performs the ** operation with support for operator overloading
- * If either operand has Symbol.operatorStarStar, uses that operator
- * Otherwise falls back to standard JavaScript ** behavior
- */
-function pow(a: unknown, b: unknown): unknown {
-  // Fast paths for numerics
-  if (typeof a === 'number' && typeof b === 'number') {
-    return a ** b;
-  }
-
-  return binOp(a, b, Operator.starStar, normalPow);
-}
-
-const normalMod = (a: number, b: number) => a % b;
-
-/**
- * Performs the % operation with support for operator overloading
- * If either operand has Symbol.operatorPercent, uses that operator
- * Otherwise falls back to standard JavaScript % behavior
- */
-function mod(a: unknown, b: unknown): unknown {
-  // Fast paths for numerics
-  if (typeof a === 'number' && typeof b === 'number') {
-    return a % b;
-  }
-
-  return binOp(a, b, Operator.percent, normalMod);
-}
-
-export const Operator = /* @__PURE__ */ (() => {
+export const Operator = (() => {
   polyfillSymbol('deferOperation');
 
   polyfillSymbol('operatorPlus');
@@ -204,13 +68,6 @@ export const Operator = /* @__PURE__ */ (() => {
   polyfillSymbol('operatorPostPlusPlus');
   polyfillSymbol('operatorPostMinusMinus');
   polyfillSymbol('operatorPreMinus');
-
-  (globalThis as any).__tsover_add = add;
-  (globalThis as any).__tsover_sub = sub;
-  (globalThis as any).__tsover_mul = mul;
-  (globalThis as any).__tsover_div = div;
-  (globalThis as any).__tsover_pow = pow;
-  (globalThis as any).__tsover_mod = mod;
 
   return {
     deferOperation: Symbol.deferOperation,
@@ -230,8 +87,154 @@ export const Operator = /* @__PURE__ */ (() => {
   } as const;
 })();
 
-// Named imports let the standalone transform avoid depending on global names.
-// Older transforms continue to use the globals installed above.
+// Generated by scripts/generate.mjs
+// Keep observable reads of the defer sentinel and overload methods in order.
+type Operand = Record<symbol, (a: unknown, b: unknown) => unknown>;
+
+function add(a: unknown, b: unknown): unknown {
+  if (
+    (typeof a === 'number' || typeof a === 'string') &&
+    (typeof b === 'number' || typeof b === 'string')
+  )
+    return (a as number) + (b as number);
+  const key = Operator.plus;
+  const initial = Operator.deferOperation;
+  const left = a as Operand;
+  if (typeof left?.[key] === 'function') {
+    const result = left[key](a, b);
+    if (result !== Operator.deferOperation)
+      return result === Operator.deferOperation ? (a as number) + (b as number) : result;
+    return addRight(a, b, key, result);
+  }
+  if (initial !== Operator.deferOperation)
+    return initial === Operator.deferOperation ? (a as number) + (b as number) : initial;
+  return addRight(a, b, key, initial);
+}
+
+function addRight(a: unknown, b: unknown, key: symbol, result: unknown): unknown {
+  const right = b as Operand;
+  if (typeof right?.[key] === 'function') result = right[key](a, b);
+  return result === Operator.deferOperation ? (a as number) + (b as number) : result;
+}
+
+function sub(a: unknown, b: unknown): unknown {
+  if (typeof a === 'number' && typeof b === 'number') return (a as number) - (b as number);
+  const key = Operator.minus;
+  const initial = Operator.deferOperation;
+  const left = a as Operand;
+  if (typeof left?.[key] === 'function') {
+    const result = left[key](a, b);
+    if (result !== Operator.deferOperation)
+      return result === Operator.deferOperation ? (a as number) - (b as number) : result;
+    return subRight(a, b, key, result);
+  }
+  if (initial !== Operator.deferOperation)
+    return initial === Operator.deferOperation ? (a as number) - (b as number) : initial;
+  return subRight(a, b, key, initial);
+}
+
+function subRight(a: unknown, b: unknown, key: symbol, result: unknown): unknown {
+  const right = b as Operand;
+  if (typeof right?.[key] === 'function') result = right[key](a, b);
+  return result === Operator.deferOperation ? (a as number) - (b as number) : result;
+}
+
+function mul(a: unknown, b: unknown): unknown {
+  if (typeof a === 'number' && typeof b === 'number') return (a as number) * (b as number);
+  const key = Operator.star;
+  const initial = Operator.deferOperation;
+  const left = a as Operand;
+  if (typeof left?.[key] === 'function') {
+    const result = left[key](a, b);
+    if (result !== Operator.deferOperation)
+      return result === Operator.deferOperation ? (a as number) * (b as number) : result;
+    return mulRight(a, b, key, result);
+  }
+  if (initial !== Operator.deferOperation)
+    return initial === Operator.deferOperation ? (a as number) * (b as number) : initial;
+  return mulRight(a, b, key, initial);
+}
+
+function mulRight(a: unknown, b: unknown, key: symbol, result: unknown): unknown {
+  const right = b as Operand;
+  if (typeof right?.[key] === 'function') result = right[key](a, b);
+  return result === Operator.deferOperation ? (a as number) * (b as number) : result;
+}
+
+function div(a: unknown, b: unknown): unknown {
+  if (typeof a === 'number' && typeof b === 'number') return (a as number) / (b as number);
+  const key = Operator.slash;
+  const initial = Operator.deferOperation;
+  const left = a as Operand;
+  if (typeof left?.[key] === 'function') {
+    const result = left[key](a, b);
+    if (result !== Operator.deferOperation)
+      return result === Operator.deferOperation ? (a as number) / (b as number) : result;
+    return divRight(a, b, key, result);
+  }
+  if (initial !== Operator.deferOperation)
+    return initial === Operator.deferOperation ? (a as number) / (b as number) : initial;
+  return divRight(a, b, key, initial);
+}
+
+function divRight(a: unknown, b: unknown, key: symbol, result: unknown): unknown {
+  const right = b as Operand;
+  if (typeof right?.[key] === 'function') result = right[key](a, b);
+  return result === Operator.deferOperation ? (a as number) / (b as number) : result;
+}
+
+function pow(a: unknown, b: unknown): unknown {
+  if (typeof a === 'number' && typeof b === 'number') return (a as number) ** (b as number);
+  const key = Operator.starStar;
+  const initial = Operator.deferOperation;
+  const left = a as Operand;
+  if (typeof left?.[key] === 'function') {
+    const result = left[key](a, b);
+    if (result !== Operator.deferOperation)
+      return result === Operator.deferOperation ? (a as number) ** (b as number) : result;
+    return powRight(a, b, key, result);
+  }
+  if (initial !== Operator.deferOperation)
+    return initial === Operator.deferOperation ? (a as number) ** (b as number) : initial;
+  return powRight(a, b, key, initial);
+}
+
+function powRight(a: unknown, b: unknown, key: symbol, result: unknown): unknown {
+  const right = b as Operand;
+  if (typeof right?.[key] === 'function') result = right[key](a, b);
+  return result === Operator.deferOperation ? (a as number) ** (b as number) : result;
+}
+
+function mod(a: unknown, b: unknown): unknown {
+  if (typeof a === 'number' && typeof b === 'number') return (a as number) % (b as number);
+  const key = Operator.percent;
+  const initial = Operator.deferOperation;
+  const left = a as Operand;
+  if (typeof left?.[key] === 'function') {
+    const result = left[key](a, b);
+    if (result !== Operator.deferOperation)
+      return result === Operator.deferOperation ? (a as number) % (b as number) : result;
+    return modRight(a, b, key, result);
+  }
+  if (initial !== Operator.deferOperation)
+    return initial === Operator.deferOperation ? (a as number) % (b as number) : initial;
+  return modRight(a, b, key, initial);
+}
+
+function modRight(a: unknown, b: unknown, key: symbol, result: unknown): unknown {
+  const right = b as Operand;
+  if (typeof right?.[key] === 'function') result = right[key](a, b);
+  return result === Operator.deferOperation ? (a as number) % (b as number) : result;
+}
+
+// Older transforms use globals. The standalone plugin uses named imports.
+(globalThis as any).__tsover_add = add;
+(globalThis as any).__tsover_sub = sub;
+(globalThis as any).__tsover_mul = mul;
+(globalThis as any).__tsover_div = div;
+(globalThis as any).__tsover_pow = pow;
+(globalThis as any).__tsover_mod = mod;
+
 export {
   add as __tsover_add,
   sub as __tsover_sub,
