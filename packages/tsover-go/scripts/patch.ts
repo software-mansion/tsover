@@ -1,4 +1,5 @@
 import { $ } from 'bun';
+import { parseArgs } from 'node:util';
 import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -6,16 +7,15 @@ import { version as defaultVersion } from '../package.json';
 import { buildPackages } from './package';
 import { releases } from './releases';
 
-const args = process.argv.slice(2);
-if (
-  args.some((arg) => arg.startsWith('--') && arg !== '--patch-only') ||
-  args.filter((arg) => !arg.startsWith('--')).length > 1
-)
-  throw new Error('Usage: bun scripts/patch.ts [version] [--patch-only]');
-const version = (args.find((arg) => !arg.startsWith('--')) ?? defaultVersion).replace(
-  /^(typescript\/)?v/,
-  '',
-);
+const { values, positionals } = parseArgs({
+  allowPositionals: true,
+  options: { 'patch-only': { type: 'boolean' }, targets: { type: 'string' } },
+});
+if (positionals.length > 1 || (values['patch-only'] && values.targets !== undefined))
+  throw new Error(
+    'Usage: bun scripts/patch.ts [version] [--patch-only | --targets all|os-arch,...]',
+  );
+const version = (positionals[0] ?? defaultVersion).replace(/^(typescript\/)?v/, '');
 if (!Object.hasOwn(releases, version))
   throw new Error(`Unsupported TypeScript release ${version}. Expected ${Object.keys(releases)}`);
 const release = releases[version as keyof typeof releases];
@@ -140,7 +140,7 @@ for (const file of ['checker/tsover.go', 'diagnostics/tsover.go', 'lib.tsover.d.
 }
 for (const [path, contents] of changes) await writeFile(path, contents);
 console.log(`Patched TypeScript ${version} in ${go}`);
-if (!args.includes('--patch-only')) {
+if (!values['patch-only']) {
   await buildPackages(
     go,
     resolve(checkout, 'built/npm'),
@@ -148,5 +148,6 @@ if (!args.includes('--patch-only')) {
     release.cmd,
     release.commit,
     moduleName,
+    values.targets,
   );
 }

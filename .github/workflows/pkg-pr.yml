@@ -36,8 +36,8 @@ jobs:
           pnpm --filter tsover run patch
           pnpm install --frozen-lockfile
 
-      - name: Build everything
-        run: pnpm run -r build
+      - name: Build JS packages
+        run: pnpm --filter '!tsover-go' --filter '!tsover-mono' -r run build
 
       - name: Publish (pkg.pr.new)
         run: pnpm exec pkg-pr-new publish './packages/tsover' --pnpm --no-compact --commentWithSha

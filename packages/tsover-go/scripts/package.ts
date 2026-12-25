@@ -3,6 +3,20 @@ import { copyFile, cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { repository } from '../package.json';
 
+// Match the npm and Go names used by TypeScript's release builds.
+function goTarget(os: string, arch: string) {
+  const GOOS = os === 'win32' ? 'windows' : os === 'sunos' ? 'illumos' : os;
+  const GOARCH =
+    arch === 'x64'
+      ? 'amd64'
+      : arch === 'mips64el'
+        ? 'mips64le'
+        : arch === 'ppc64' && os !== 'aix'
+          ? 'ppc64le'
+          : arch;
+  return { GOOS, GOARCH, GOARM: '6', CGO_ENABLED: '0', GOWORK: 'off' };
+}
+
 // Use the matching released JS API instead of patching two unrelated Hereby
 // pipelines. The only native executable in the output is built from source.
 export async function buildPackages(
@@ -12,16 +26,11 @@ export async function buildPackages(
   cmd: string,
   commit: string,
   moduleName: string,
+  targets = `${process.platform}-${process.arch}`,
 ) {
-  const platform = `${process.platform}-${process.arch}`;
   const main = join(out, 'tsover');
-  const native = join(out, 'tsover-' + platform);
-  const name = '@tsover/tsover-' + platform;
-  const exe = join(native, 'lib', process.platform === 'win32' ? 'tsc.exe' : 'tsc');
-  for (const dir of [main, native]) {
-    await rm(dir, { recursive: true, force: true });
-    await mkdir(dir, { recursive: true });
-  }
+  await rm(main, { recursive: true, force: true });
+  await mkdir(main, { recursive: true });
   const archive = (
     await $`npm pack --ignore-scripts --silent --prefer-offline typescript@${version}`
       .cwd(out)
@@ -42,7 +51,15 @@ export async function buildPackages(
       return [key.replace('@typescript/typescript-', '@tsover/tsover-'), value];
     }),
   );
-  if (!deps[name]) throw new Error('Unsupported npm platform: ' + platform);
+  const prefix = '@tsover/tsover-';
+  const platforms =
+    targets === 'all'
+      ? Object.keys(deps).map((key) => key.slice(prefix.length))
+      : targets.split(',');
+  for (const platform of platforms) {
+    if (!Object.hasOwn(deps, prefix + platform))
+      throw new Error('Unsupported npm platform: ' + platform);
+  }
   const metadata = {
     version,
     repository,
@@ -60,14 +77,6 @@ export async function buildPackages(
   const manifest = (dir: string, data: object) =>
     writeFile(join(dir, 'package.json'), JSON.stringify({ ...data, ...metadata }, null, 2) + '\n');
   await manifest(main, { ...pkg, name: 'tsover', optionalDependencies: deps });
-  await manifest(native, {
-    name,
-    os: [process.platform],
-    cpu: [process.arch],
-    files: ['lib', 'NOTICE.txt'],
-    exports: { './package.json': './package.json' },
-  });
-
   const resolver = join(main, 'lib/getExePath.js');
   const source = await readFile(resolver, 'utf8');
   if (source.split('@typescript').length !== 2) throw new Error('Unexpected launcher scope');
@@ -79,30 +88,51 @@ export async function buildPackages(
     '// Modified by Software Mansion S.A. to resolve the tsover binary.\n' + adapted,
   );
   const notice = await readFile(join(main, 'NOTICE.txt'), 'utf8');
-  await copyFile(join(main, 'LICENSE'), join(native, 'LICENSE'));
-  for (const dir of [main, native]) {
+  async function pack(dir: string, name: string) {
     await writeFile(
       join(dir, 'NOTICE.txt'),
       notice + '\n\ntsover modifications Copyright 2026 Software Mansion S.A.\n',
     );
     await writeFile(
       join(dir, 'README.md'),
-      `# ${dir === main ? 'tsover' : name}
+      `# ${name}
 
 Native TypeScript ${version} with operator overloading. See [tsover](https://tsover.swmansion.com) for setup.
 The compiler checks overloads. Rewriting operators at runtime requires a separate transform.
 `,
     );
-  }
-
-  await cp(join(go, 'internal/bundled/libs'), join(native, 'lib'), { recursive: true });
-  // Stock tsc must invalidate build info that was checked with overloads.
-  const flags = `-s -w -X ${moduleName}/internal/core.version=${version}+tsover`;
-  await $`go build -tags=noembed -trimpath -ldflags=${flags} -o ${exe} ./cmd/${cmd}`
-    .cwd(go)
-    .env({ ...process.env, GOWORK: 'off' });
-  for (const dir of [native, main]) {
     await $`npm pack --silent --ignore-scripts --pack-destination ${out}`.cwd(dir);
   }
+
+  for (const platform of new Set(platforms)) {
+    const [os, arch] = platform.split('-');
+    const target = goTarget(os, arch);
+    const name = prefix + platform;
+    const native = join(out, 'tsover-' + platform);
+    const exe = join(native, 'lib', os === 'win32' ? 'tsc.exe' : 'tsc');
+    await rm(native, { recursive: true, force: true });
+    await mkdir(native, { recursive: true });
+    await manifest(native, {
+      name,
+      os: [os],
+      cpu: [arch],
+      files: ['lib', 'NOTICE.txt'],
+      exports: { './package.json': './package.json' },
+    });
+
+    await copyFile(join(main, 'LICENSE'), join(native, 'LICENSE'));
+    await cp(join(go, 'internal/bundled/libs'), join(native, 'lib'), { recursive: true });
+    const flags = `-s -w -X ${moduleName}/internal/core.version=${version}+tsover`;
+    await $`go build -tags=noembed -trimpath -ldflags=${flags} -o ${exe} ./cmd/${cmd}`
+      .cwd(go)
+      .env({ ...process.env, ...target });
+    const info = await $`go version -m ${exe}`.cwd(go).text();
+    for (const key of ['GOOS', 'GOARCH'] as const) {
+      if (!info.split(/\s+/).includes(`${key}=${target[key]}`))
+        throw new Error(`Invalid ${key} for ${name}`);
+    }
+    await pack(native, name);
+  }
+  await pack(main, 'tsover');
   console.log(`Built ${version} in ${out}`);
 }

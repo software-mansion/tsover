@@ -1,0 +1,84 @@
+name: Native compiler
+
+on:
+  push:
+    branches: [main, release, feat/go-port]
+    paths: ['packages/tsover-go/**', 'packages/tsover-runtime/**', '.github/workflows/native.yml']
+  pull_request:
+    paths: ['packages/tsover-go/**', 'packages/tsover-runtime/**', '.github/workflows/native.yml']
+  workflow_dispatch:
+    inputs:
+      all-platforms:
+        description: Build every platform in the upstream npm manifest
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: packages/tsover-go
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['7.0.2', '7.1.2']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.13
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: Cross-compile and pack
+        env:
+          TARGETS: ${{ inputs.all-platforms && 'all' || 'linux-x64,linux-arm64,darwin-arm64,darwin-x64,win32-x64,win32-arm64' }}
+        run: bun scripts/patch.ts ${{ matrix.version }} --targets "$TARGETS"
+      - name: Run upstream tests
+        working-directory: packages/tsover-go/typescript-go/${{ matrix.version }}
+        run: |
+          if [ -d tsc ]; then
+            cd tsc
+          else
+            git submodule update --init --depth 1 _submodules/TypeScript
+          fi
+          GOWORK=off go test -count=1 ./internal/bundled ./internal/checker ./internal/compiler ./internal/tsoptions
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tsover-${{ matrix.version }}
+          path: packages/tsover-go/typescript-go/${{ matrix.version }}/built/npm/*.tgz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  install:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.13
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tsover-*
+          merge-multiple: true
+          path: packages/tsover-go/artifacts
+      - name: Test the actual tarballs on the host
+        run: bun scripts/test.ts --packed artifacts

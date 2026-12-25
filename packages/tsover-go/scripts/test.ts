@@ -1,16 +1,20 @@
 import { $ } from 'bun';
 import assert from 'node:assert/strict';
 import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { parseArgs } from 'node:util';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { checkHover } from './hover';
 import { releases } from './releases';
 
+const { values } = parseArgs({ options: { packed: { type: 'string' } } });
 const root = resolve(import.meta.dir, '..');
 const runtime = resolve(root, '../tsover-runtime/src');
 
 async function test(version: string, dir: string) {
-  const out = join(root, 'typescript-go', version, 'built/npm');
+  const out = values.packed
+    ? resolve(values.packed)
+    : join(root, 'typescript-go', version, 'built/npm');
   const main = join(out, `tsover-${version}.tgz`);
   const native = join(out, `tsover-tsover-${process.platform}-${process.arch}-${version}.tgz`);
   await $`npm install --prefix . --ignore-scripts --offline --no-audit --no-fund --no-package-lock ${main} ${native}`.cwd(
@@ -26,6 +30,15 @@ async function test(version: string, dir: string) {
     $`node stock/node_modules/typescript/bin/tsc --ignoreConfig --noEmit --strict --target es2022 --module esnext out/index.d.ts`.cwd(
       dir,
     );
+
+  // npm aliases install the launcher in a directory called "typescript".
+  // It must still find @tsover's binary by its manifest name.
+  const alias = join(dir, 'alias');
+  await $`npm install --prefix ${alias} --ignore-scripts --offline --no-audit --no-fund --no-package-lock typescript@file:${main} ${native}`.cwd(
+    dir,
+  );
+  const aliased = await $`node alias/node_modules/typescript/bin/tsc --version`.cwd(dir).text();
+  assert.equal(aliased.trim(), 'Version ' + version + '+tsover');
 
   const bin = join(dir, 'node_modules/tsover/bin/tsc');
   function run(args: string[], success = true) {
@@ -145,7 +158,7 @@ declare let w: W; w += w;`,
 }
 
 for (const version of Object.keys(releases)) {
-  await $`bun scripts/patch.ts ${version}`.cwd(root);
+  if (!values.packed) await $`bun scripts/patch.ts ${version}`.cwd(root);
   const dir = await mkdtemp(join(tmpdir(), 'tsover-go-'));
   try {
     await test(version, dir);

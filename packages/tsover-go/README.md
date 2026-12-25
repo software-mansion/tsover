@@ -16,6 +16,8 @@ appropriate toolchain when automatic toolchain selection is enabled.
 bun run build                       # 7.1.2 by default
 bun scripts/patch.ts 7.0.2           # also accepts typescript/v7.0.2
 bun scripts/patch.ts v7.1.2 --patch-only
+bun scripts/patch.ts 7.1.2 --targets linux-x64,win32-arm64
+bun scripts/patch.ts 7.0.2 --targets all
 bun run test                        # build, pack, install and test both releases
 ```
 
@@ -25,12 +27,23 @@ published TypeScript JS package. Each checkout lives under
 overwrites the patch targets. To patch a disposable clean source tree in place,
 set `TSOVER_GO_SOURCE_DIR` to its repository root for a single-version invocation.
 
-The two tarballs in `typescript-go/<version>/built/npm/` contain the JS launcher
-and API, and the host platform's Go binary and libraries. The build verifies the
-upstream npm revision against the source pin. The native version includes
+Each build writes one launcher tarball and one binary tarball per selected
+target to `typescript-go/<version>/built/npm/`. The default target is the host.
+Use npm platform names for `--targets`. The launcher keeps the complete upstream
+optional dependency list, so use `--targets all` for a complete set. The build
+checks the npm revision against the source pin and verifies the Go target in
+each executable. The native version includes
 `+tsover` so switching between stock and patched compilers invalidates incremental
 builds. Before publishing, build and test each advertised platform package and
 publish them before the launcher. These scripts never publish.
+
+Native CI builds Linux, macOS and Windows packages for x64 and arm64 on
+Linux. The manual workflow can cross-compile every upstream target. The
+installation jobs download those archives and run both releases on Linux
+and macOS (x64 and arm64) and Windows (x64). To repeat locally, put the
+launcher and host archives for both versions in one directory and run
+`bun scripts/test.ts --packed <directory>`. This also tests installation
+under the `typescript` alias and checks declarations with stock TypeScript.
 
 The integration tests use the runtime declarations from this workspace. They
 cover the six binary operators, compound assignments, union and generic operands,
@@ -41,7 +54,7 @@ incremental builds, CLI flags, API diagnostics and language-server hover.
 
 1. Add the source tag, npm `gitHead`, module directory, command and library layout
    in [releases.ts](scripts/releases.ts). Set the workspace version to the desired
-   default. The matrix picks up every pinned release.
+   default. Update the version matrix in `.github/workflows/native.yml` to match.
 2. Run `bun run test`. Inspect the checkout diff and new files. The patcher checks
    anchor counts, and Go compilation catches changed checker signatures. Review
    the binary expression path even when those checks pass. An upstream change in

@@ -41,8 +41,8 @@ jobs:
           pnpm --filter tsover run patch
           pnpm install --frozen-lockfile
 
-      - name: Build everything
-        run: pnpm run -r build
+      - name: Build JS packages
+        run: pnpm --filter '!tsover-go' --filter '!tsover-mono' -r run build
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
