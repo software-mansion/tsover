@@ -64,15 +64,35 @@ await edit('checker/types.go', (s) =>
   insert(s, 'type NodeLinks struct {\n', '\tuseTsoverScope core.Tristate\n'),
 );
 await edit('checker/checker.go', (s) => {
-  s = insert(s, 'type Checker struct {\n', '\ttsoverExplicitlyDisabled core.Tristate\n');
+  s = insert(
+    s,
+    'type Checker struct {\n',
+    '\ttsoverExplicitlyDisabled core.Tristate\n\ttsoverProbe *bool\n',
+  );
+  // The diagnostics collection owns a mutex. Intercept speculative errors
+  // instead of copying it. 7.1 also returns the diagnostic to its caller.
+  const hook = s.match(
+    /func \(c \*Checker\) addDiagnostic\(diagnostic \*ast\.Diagnostic\)( \*ast\.Diagnostic)? \{/,
+  );
+  if (!hook) throw new Error('Missing diagnostic hook');
+  s = insert(
+    s,
+    hook[0],
+    `\n\tif c.tsoverProbe != nil { *c.tsoverProbe = true; return${hook[1] ? ' diagnostic' : ''} }`,
+  );
   return insert(
     s,
     '\trightType := c.checkExpressionEx(right, checkMode)\n',
-    `\treturn c.checkBinaryLikeExpressionWorker(left, operatorToken, right, leftType, rightType, checkMode, errorNode)
+    `\tif result := c.tsoverCheckOperator(left, operatorToken, right, leftType, rightType, checkMode, errorNode); result != nil {
+\t\tif result != c.errorType {
+\t\t\tc.checkAssignmentOperator(left, operator, right, leftType, result)
+\t\t}
+\t\treturn result
+\t}
+\treturn c.checkBuiltinBinaryExpression(left, operatorToken, right, leftType, rightType, checkMode, errorNode, operator)
 }
 
-func (c *Checker) checkBuiltinBinaryExpression(left, operatorToken, right *ast.Node, leftType, rightType *Type, checkMode CheckMode, errorNode *ast.Node) *Type {
-\toperator := operatorToken.Kind
+func (c *Checker) checkBuiltinBinaryExpression(left, operatorToken, right *ast.Node, leftType, rightType *Type, checkMode CheckMode, errorNode *ast.Node, operator ast.Kind) *Type {
 `,
   );
 });

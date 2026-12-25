@@ -23,34 +23,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/internal/scanner"
 )
 
-// Check each union pair using TypeScript's own binary operator rules when
-// overload resolution fails. Never re-check the original operand expressions.
-func (c *Checker) checkBinaryLikeExpressionWorker(left, operatorToken, right *ast.Node, leftType, rightType *Type, checkMode CheckMode, errorNode *ast.Node) *Type {
-	operator := operatorToken.Kind
-	overloadedType := c.tsoverGetOverloadReturnType(left, operator, right, leftType, rightType, func(deeperLeftType *Type, deeperRightType *Type) *Type {
-		return c.checkBinaryLikeExpressionWorker(left, operatorToken, right, deeperLeftType, deeperRightType, checkMode, errorNode)
-	})
-	if overloadedType != nil {
-		if _, compound := tsoverCompoundOperators[operator]; compound {
-			c.checkAssignmentOperator(left, operator, right, leftType, overloadedType)
-		}
-		return overloadedType
-	}
-
-	if knownSymbolName, ok := tsoverOverloadedOperators[tsoverBaseOperator(operator)]; ok &&
-		(c.tsoverIsExplicitlyDisabled() || !c.tsoverIsInOverloadingScope(left)) &&
-		!c.tsoverShouldSuppressDisabledWarning(operator, leftType, rightType) &&
-		c.tsoverHasOverloadProperty(left, right, leftType, rightType, knownSymbolName) {
-		if c.tsoverIsExplicitlyDisabled() {
-			c.errorOrSuggestion(true, operatorToken, diagnostics.TsoverDisabled, scanner.TokenToString(operator))
-		} else {
-			c.errorOrSuggestion(true, operatorToken, diagnostics.TsoverOutsideScope, scanner.TokenToString(operator))
-		}
-	}
-
-	return c.checkBuiltinBinaryExpression(left, operatorToken, right, leftType, rightType, checkMode, errorNode)
-}
-
 var tsoverOverloadedOperators = map[ast.Kind]string{
 	ast.KindPlusToken:             "operatorPlus",
 	ast.KindMinusToken:            "operatorMinus",
@@ -74,17 +46,6 @@ func tsoverBaseOperator(operator ast.Kind) ast.Kind {
 		return base
 	}
 	return operator
-}
-
-func (c *Checker) tsoverFindBinarySignature(signatures []*Signature, lhs *Type, rhs *Type) *Type {
-	for _, signature := range signatures {
-		parameter1 := c.getTypeAtPosition(signature, 0)
-		parameter2 := c.getTypeAtPosition(signature, 1)
-		if c.isTypeAssignableTo(lhs, parameter1) && c.isTypeAssignableTo(rhs, parameter2) {
-			return c.getReturnTypeOfSignature(signature)
-		}
-	}
-	return nil
 }
 
 func (c *Checker) tsoverGetDeferOperationSymbolType() *Type {
@@ -151,217 +112,129 @@ func (c *Checker) tsoverGetOverloadOperandType(reference *ast.Node, t *Type) *Ty
 	return t
 }
 
-func (c *Checker) tsoverPrimitiveStrippedIntersectionTypes(t *Type) []*Type {
-	if t.flags&TypeFlagsIntersection == 0 {
-		return nil
-	}
-	stripped := make([]*Type, 0, len(t.Types()))
-	for _, candidate := range t.Types() {
-		if !c.tsoverIsPrimitiveLike(c.getBaseConstraintOrType(candidate)) {
-			stripped = append(stripped, candidate)
-		}
-	}
-	if len(stripped) == 0 || len(stripped) == len(t.Types()) {
-		return nil
-	}
-	return stripped
-}
-
-func (c *Checker) tsoverCollectOverloadCandidateTypes(t *Type, expandTypeVariables bool) []*Type {
-	if t.flags&TypeFlagsUnion != 0 {
-		var result []*Type
-		for _, member := range t.Types() {
-			result = append(result, c.tsoverCollectOverloadCandidateTypes(member, expandTypeVariables)...)
-		}
-		return result
-	}
-
-	if stripped := c.tsoverPrimitiveStrippedIntersectionTypes(t); stripped != nil {
-		var result []*Type
-		for _, member := range stripped {
-			result = append(result, c.tsoverCollectOverloadCandidateTypes(member, false)...)
-		}
-		return result
-	}
-
-	if t.flags&TypeFlagsIntersection != 0 {
-		var result []*Type
-		for _, member := range t.Types() {
-			result = append(result, c.tsoverCollectOverloadCandidateTypes(member, expandTypeVariables)...)
-		}
-		return result
-	}
-
-	if expandTypeVariables && t.flags&TypeFlagsTypeVariable != 0 {
-		constraint := c.getBaseConstraintOfType(t)
-		if constraint != nil && constraint != t {
-			return c.tsoverCollectOverloadCandidateTypes(constraint, expandTypeVariables)
-		}
-	}
-
-	baseType := t
-	if expandTypeVariables {
-		baseType = c.getBaseConstraintOrType(t)
-	}
-	if baseType != t {
-		return c.tsoverCollectOverloadCandidateTypes(baseType, expandTypeVariables)
-	}
-	return []*Type{t}
-}
-
-func (c *Checker) tsoverHasOverloadProperty(left *ast.Node, right *ast.Node, leftType *Type, rightType *Type, knownSymbolName string) bool {
-	leftType = c.tsoverGetOverloadOperandType(left, leftType)
-	rightType = c.tsoverGetOverloadOperandType(right, rightType)
-	typesToCheck := append(
-		c.tsoverCollectOverloadCandidateTypes(leftType, true),
-		c.tsoverCollectOverloadCandidateTypes(rightType, true)...,
-	)
-	propertyName := c.getPropertyNameForKnownSymbolName(knownSymbolName)
-	for _, candidate := range typesToCheck {
-		if c.getTypeOfPropertyOfType(candidate, propertyName) != nil {
-			return true
-		}
-	}
-	return false
-}
-
-func (c *Checker) tsoverIsPrimitiveLike(t *Type) bool {
-	return c.isTypeAssignableToKindEx(t, TypeFlagsStringLike, true) ||
-		c.isTypeAssignableToKindEx(t, TypeFlagsNumberLike, true) ||
-		c.isTypeAssignableToKindEx(t, TypeFlagsBigIntLike, true) ||
-		c.isTypeAssignableToKindEx(t, TypeFlagsBooleanLike, true) ||
-		c.isTypeAssignableToKindEx(t, TypeFlagsESSymbolLike, true) ||
-		c.isTypeAssignableToKindEx(t, TypeFlagsNull, true) ||
-		c.isTypeAssignableToKindEx(t, TypeFlagsUndefined, true)
-}
-
-func (c *Checker) tsoverIsPrimitiveIntersection(t *Type) bool {
-	if t.flags&TypeFlagsIntersection == 0 {
-		return false
-	}
-	for _, member := range t.Types() {
-		if c.getBaseConstraintOrType(member).flags&TypeFlagsPrimitive != 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func (c *Checker) tsoverBuiltinSupportsPrimitiveOperator(operator ast.Kind, leftType *Type, rightType *Type) bool {
-	switch tsoverBaseOperator(operator) {
-	case ast.KindPlusToken:
-		return c.isTypeAssignableToKindEx(leftType, TypeFlagsNumberLike, true) && c.isTypeAssignableToKindEx(rightType, TypeFlagsNumberLike, true) ||
-			c.isTypeAssignableToKindEx(leftType, TypeFlagsBigIntLike, true) && c.isTypeAssignableToKindEx(rightType, TypeFlagsBigIntLike, true) ||
-			c.isTypeAssignableToKindEx(leftType, TypeFlagsStringLike, true) ||
-			c.isTypeAssignableToKindEx(rightType, TypeFlagsStringLike, true) ||
-			IsTypeAny(leftType) || IsTypeAny(rightType)
-	case ast.KindMinusToken, ast.KindAsteriskToken, ast.KindSlashToken, ast.KindAsteriskAsteriskToken, ast.KindPercentToken:
-		return c.isTypeAssignableToKindEx(leftType, TypeFlagsNumberLike, true) && c.isTypeAssignableToKindEx(rightType, TypeFlagsNumberLike, true) ||
-			c.isTypeAssignableToKindEx(leftType, TypeFlagsBigIntLike, true) && c.isTypeAssignableToKindEx(rightType, TypeFlagsBigIntLike, true) ||
-			IsTypeAny(leftType) || IsTypeAny(rightType)
-	}
-	return false
-}
-
-func (c *Checker) tsoverShouldSuppressDisabledWarning(operator ast.Kind, leftType *Type, rightType *Type) bool {
-	return (c.tsoverIsPrimitiveLike(leftType) || c.tsoverIsPrimitiveIntersection(leftType)) &&
-		(c.tsoverIsPrimitiveLike(rightType) || c.tsoverIsPrimitiveIntersection(rightType)) &&
-		c.tsoverBuiltinSupportsPrimitiveOperator(operator, leftType, rightType)
-}
-
-func (c *Checker) tsoverGetOverloadReturnType(
-	left *ast.Node,
-	operator ast.Kind,
-	right *ast.Node,
-	originalLeftType *Type,
-	originalRightType *Type,
-	checkDeeper func(*Type, *Type) *Type,
-) *Type {
-	knownSymbolName, ok := tsoverOverloadedOperators[tsoverBaseOperator(operator)]
+func (c *Checker) tsoverCheckOperator(left, token, right *ast.Node, lhs, rhs *Type, mode CheckMode, location *ast.Node) *Type {
+	base := tsoverBaseOperator(token.Kind)
+	name, ok := tsoverOverloadedOperators[base]
 	if !ok || c.tsoverIsExplicitlyDisabled() || !c.tsoverIsInOverloadingScope(left) {
 		return nil
 	}
 
-	leftType := c.tsoverGetOverloadOperandType(left, originalLeftType)
-	rightType := c.tsoverGetOverloadOperandType(right, originalRightType)
-	// Distributing a builtin operation over a union changes TypeScript's
-	// narrowing, diagnostics and result type. Only split actual overloads.
-	propertyName := c.getPropertyNameForKnownSymbolName(knownSymbolName)
-	if (leftType.flags|rightType.flags)&TypeFlagsUnion != 0 &&
-		!c.tsoverUnionHasProperty(leftType, propertyName) && !c.tsoverUnionHasProperty(rightType, propertyName) {
+	lt := c.tsoverGetOverloadOperandType(left, lhs)
+	rt := c.tsoverGetOverloadOperandType(right, rhs)
+	property := c.getPropertyNameForKnownSymbolName(name)
+	hasMethod := func(t *Type) bool { return c.getTypeOfPropertyOfType(t, property) != nil }
+	// Builtins must see the original operands, including whole unions.
+	if !someType(lt, hasMethod) && !someType(rt, hasMethod) {
 		return nil
 	}
-	var combinations [][2]*Type
-	if originalLeftType == originalRightType && originalLeftType != leftType {
-		if leftType.flags&TypeFlagsUnion != 0 {
-			for _, member := range leftType.Types() {
-				combinations = append(combinations, [2]*Type{member, member})
-			}
-		} else {
-			combinations = append(combinations, [2]*Type{leftType, leftType})
-		}
-	} else if leftType.flags&TypeFlagsUnion != 0 && rightType.flags&TypeFlagsUnion != 0 {
-		for _, leftMember := range leftType.Types() {
-			for _, rightMember := range rightType.Types() {
-				combinations = append(combinations, [2]*Type{leftMember, rightMember})
-			}
-		}
-	} else if leftType.flags&TypeFlagsUnion != 0 {
-		for _, member := range leftType.Types() {
-			combinations = append(combinations, [2]*Type{member, rightType})
-		}
-	} else if rightType.flags&TypeFlagsUnion != 0 {
-		for _, member := range rightType.Types() {
-			combinations = append(combinations, [2]*Type{leftType, member})
-		}
-	} else {
-		combinations = append(combinations, [2]*Type{leftType, rightType})
+
+	if location == nil {
+		location = token
 	}
-
-	deferOperationType := c.tsoverGetDeferOperationSymbolType()
-	resultMembers := make([]*Type, 0, len(combinations))
-	for _, combination := range combinations {
-		leftType, rightType := combination[0], combination[1]
-		leftOverload := c.getTypeOfPropertyOfType(leftType, propertyName)
-		rightOverload := c.getTypeOfPropertyOfType(rightType, propertyName)
-
-		var leftSignatures []*Signature
-		if leftOverload != nil {
-			leftSignatures = c.getSignaturesOfType(leftOverload, SignatureKindCall)
+	union := (lt.flags|rt.flags)&TypeFlagsUnion != 0
+	invalid := func(a, b *Type) *Type {
+		if !union {
+			c.reportOperatorError(lhs, token.Kind, rhs, location, nil)
+		} else {
+			x, y := c.getTypeNamesForErrorDisplay(a, b)
+			detail := NewDiagnosticForNode(location, diagnostics.TsoverInvalidPair, x, y)
+			l, r := c.getTypeNamesForErrorDisplay(lhs, rhs)
+			c.addDiagnostic(NewDiagnosticChainForNode(detail, location, diagnostics.Operator_0_cannot_be_applied_to_types_1_and_2, scanner.TokenToString(token.Kind), l, r))
 		}
-		resultType := c.tsoverFindBinarySignature(leftSignatures, leftType, rightType)
-		if len(leftSignatures) == 0 || resultType != nil && deferOperationType != nil && c.isTypeIdenticalTo(resultType, deferOperationType) {
-			var rightSignatures []*Signature
-			if rightOverload != nil {
-				rightSignatures = c.getSignaturesOfType(rightOverload, SignatureKindCall)
-			}
-			resultType = c.tsoverFindBinarySignature(rightSignatures, leftType, rightType)
-		}
-		if resultType != nil && deferOperationType != nil && c.isTypeIdenticalTo(resultType, deferOperationType) {
-			resultType = nil
-		}
-		if resultType == nil && len(combinations) > 1 {
-			resultType = checkDeeper(leftType, rightType)
-		}
-		if resultType == nil {
+		return c.errorType
+	}
+	sentinel := c.tsoverGetDeferOperationSymbolType()
+	// Only absence or explicit deferral allows dispatch to continue.
+	dispatch := func(receiver, a, b *Type) *Type {
+		method := c.getTypeOfPropertyOfType(receiver, property)
+		if method == nil {
 			return nil
 		}
-		resultMembers = append(resultMembers, resultType)
+		signatures := c.getSignaturesOfType(method, SignatureKindCall)
+		allGeneric := len(signatures) > 0
+		for _, sig := range signatures {
+			if len(sig.TypeParameters()) > 0 {
+				continue
+			}
+			allGeneric = false
+			if c.getMinArgumentCount(sig) > 2 {
+				continue
+			}
+			first, second := c.tryGetTypeAtPosition(sig, 0), c.tryGetTypeAtPosition(sig, 1)
+			self := c.getThisTypeOfSignature(sig)
+			if first == nil || second == nil || (self != nil && !c.isTypeAssignableTo(receiver, self)) ||
+				!c.isTypeAssignableTo(a, first) || !c.isTypeAssignableTo(b, second) {
+				continue
+			}
+			result := c.getReturnTypeOfSignature(sig)
+			if sentinel != nil {
+				if c.isTypeIdenticalTo(result, sentinel) {
+					return nil
+				}
+				if someType(result, func(t *Type) bool { return c.isTypeIdenticalTo(t, sentinel) }) {
+					c.error(token, diagnostics.TsoverMixedDeferral)
+					return c.errorType
+				}
+			}
+			return result
+		}
+		if allGeneric {
+			c.error(token, diagnostics.TsoverGenericMethod)
+			return c.errorType
+		}
+		return invalid(a, b)
 	}
-	if len(resultMembers) == 0 {
-		return nil
+	pair := func(a, b *Type) *Type {
+		if result := dispatch(a, a, b); result != nil {
+			return result
+		}
+		return dispatch(b, a, b)
 	}
-	return c.getUnionType(resultMembers)
-}
+	if !union {
+		return pair(lt, rt)
+	}
 
-func (c *Checker) tsoverUnionHasProperty(t *Type, name string) bool {
-	if t.flags&TypeFlagsUnion == 0 {
-		return c.getTypeOfPropertyOfType(t, name) != nil
+	// Adjacent identifier reads agree. Independent values of T need not.
+	l, r := ast.SkipParentheses(left), ast.SkipParentheses(right)
+	same := lt == rt && ast.IsIdentifier(l) && ast.IsIdentifier(r) && c.isMatchingReference(l, r)
+	if !same && !c.checkCrossProductUnion([]*Type{lt, rt}) {
+		return c.errorType
 	}
-	for _, member := range t.Types() {
-		if c.getTypeOfPropertyOfType(member, name) != nil {
-			return true
+	members := func(t *Type) []*Type {
+		if t.flags&TypeFlagsUnion != 0 {
+			return t.Types()
+		}
+		return []*Type{t}
+	}
+	var results []*Type
+	seen := make(map[*Type]bool)
+	rights := members(rt)
+	for _, a := range members(lt) {
+		if same {
+			rights = []*Type{a}
+		}
+		for _, b := range rights {
+			result := pair(a, b)
+			if result == nil {
+				// Builtins can recover with any or number after an error.
+				// Probe the base operator and check assignment once on the final union.
+				var failed bool
+				saved := c.tsoverProbe
+				c.tsoverProbe = &failed
+				result = c.checkBuiltinBinaryExpression(left, token, right, a, b, mode, location, base)
+				c.tsoverProbe = saved
+				if failed {
+					return invalid(a, b)
+				}
+			}
+			if result == c.errorType {
+				return result
+			}
+			if !seen[result] {
+				seen[result] = true
+				results = append(results, result)
+			}
 		}
 	}
-	return false
+	return c.getUnionType(results)
 }

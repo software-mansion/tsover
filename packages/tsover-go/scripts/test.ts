@@ -17,6 +17,16 @@ async function test(version: string, dir: string) {
     dir,
   );
 
+  // Check declarations as a downstream consumer with the matching stock
+  // compiler. Keep it in a separate prefix so the two tsc bins cannot collide.
+  await $`npm install --prefix stock --prefer-offline --ignore-scripts --no-audit --no-fund --no-package-lock typescript@${version}`.cwd(
+    dir,
+  );
+  const checkDeclarations = () =>
+    $`node stock/node_modules/typescript/bin/tsc --ignoreConfig --noEmit --strict --target es2022 --module esnext out/index.d.ts`.cwd(
+      dir,
+    );
+
   const bin = join(dir, 'node_modules/tsover/bin/tsc');
   function run(args: string[], success = true) {
     const proc = Bun.spawnSync(['node', bin, ...args], { cwd: dir, timeout: 30000 });
@@ -51,8 +61,10 @@ async function test(version: string, dir: string) {
     assert.match(dts, new RegExp(`const ${key}: Vector;`));
   assert.match(dts, /const deferred: ["']deferred["'];/);
   assert.match(dts, /function narrowed\(.*\): Vector;/);
-  for (const key of ['pair', 'mixed'])
+  for (const key of ['pair', 'mixed', 'reassigned'])
     assert.match(dts, new RegExp(`function ${key}.*: (number \\| Vector|Vector \\| number);`));
+  assert.match(dts, /function unbox<T>.*: T;/);
+  assert.match(dts, /const tupleResult: ["']ok["'];/);
   assert.match(await readFile(join(dir, 'out/index.js'), 'utf8'), /result = v \+ v/);
   assert.match(run(['--explainFiles', '--noEmit']), /lib\.tsover\.d\.ts/);
   assert.equal(
@@ -65,13 +77,44 @@ async function test(version: string, dir: string) {
   );
   assert.match(run(['--extendedDiagnostics', '--noEmit']), /Files:/);
   if (version === '7.1.2') run(['--disableDynamicImportExtensionRewriting', '--noEmit']);
+  await checkDeclarations();
   await checkHover(dir, bin, source);
   await copyFile(join(root, 'tests/api.mjs'), join(dir, 'api.mjs'));
   await $`node api.mjs ${version}`.cwd(dir);
 
+  await copyFile(join(root, 'tests/invalid.ts'), file);
+  const errors = run(['--pretty', 'false'], false);
+  assert.deepEqual(
+    errors.match(/TS\d+/g),
+    [
+      'TS19002',
+      'TS2365',
+      'TS2365',
+      'TS2365',
+      'TS19003',
+      'TS2365',
+      'TS2365',
+      'TS2365',
+      'TS2365',
+      'TS2365',
+      'TS2322',
+    ],
+    errors,
+  );
+  assert.equal(errors.match(/Incompatible union members/g)?.length, 4, errors);
+  assert.match(errors, /Incompatible union members ('V' and 'number'|'number' and 'V')/);
+  assert.doesNotMatch(await readFile(join(dir, 'out/index.d.ts'), 'utf8'), /escaped: T;/);
+  await checkDeclarations();
+
   const prelude = `import './runtime';
 interface V { [Symbol.operatorPlus](a: V, b: V): V }
 declare const a: V;\n`;
+  const members = Array.from({ length: 320 }, (_, i) => i).join(' | ');
+  await writeFile(
+    file,
+    `'use tsover';\n${prelude}declare const x: V | ${members}, y: V | ${members}; x + y; x + x;`,
+  );
+  assert.deepEqual(run(['--noEmit', '--pretty', 'false'], false).match(/TS\d+/g), ['TS2590']);
   await writeFile(
     file,
     prelude +
@@ -81,7 +124,7 @@ function local() { 'use tsover'; return a + a; }\n`,
   run(['-b']);
   await writeFile(file, prelude + 'export const outside = a + a;');
   const diagnostics = run(['-b', '--pretty', 'false'], false);
-  assert.match(diagnostics, /TS19000/);
+  assert.doesNotMatch(diagnostics, /TS19000/);
   assert.match(diagnostics, /TS2365/);
   await writeFile(
     file,
@@ -95,7 +138,7 @@ declare let w: W; w += w;`,
     `'use tsover';\n${prelude}const off: import('./runtime').TsoverEnabled = false; export const disabled = a + a;`,
   );
   const disabled = run(['--noEmit'], false);
-  assert.match(disabled, /TS19001/);
+  assert.doesNotMatch(disabled, /TS19001/);
   assert.match(disabled, /TS2365/);
   assert.doesNotMatch(disabled, /TS2322/);
   console.log(`Passed tsover ${version}`);

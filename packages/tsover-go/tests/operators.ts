@@ -32,8 +32,8 @@ interface Right {
 declare const left: Left, rhs: Right;
 export const deferred = left + rhs;
 
-export function pair<T extends Vector | number>(a: T, b: T) {
-  return a + b;
+export function pair<T extends Vector | number>(a: T) {
+  return a + a;
 }
 export function narrowed(a: Vector | number) {
   if (typeof a === 'number') return v * a;
@@ -47,3 +47,22 @@ export function mixed(a: Vector | number) {
 declare const builtin: string | number;
 // @ts-expect-error number + (string | number) is invalid
 export const invalid = 1 + builtin;
+
+export function reassigned(a: Vector | number, other: Vector | number) {
+  if (Math.random()) a = other;
+  let t = a;
+  t += t;
+  return t + t;
+}
+interface Box<T> {
+  [Symbol.operatorPlus](a: Box<T>, b: number): T;
+  [Symbol.operatorPlus]<U>(a: Box<T>, b: U): U;
+}
+export function unbox<T>(box: Box<T>) {
+  return box + 1;
+}
+interface Tuple {
+  [Symbol.operatorPlus](...args: [Tuple, number, boolean?]): 'ok';
+}
+declare const tuple: Tuple;
+export const tupleResult = tuple + 1;

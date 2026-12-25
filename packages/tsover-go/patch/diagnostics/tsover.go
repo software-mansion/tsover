@@ -16,6 +16,7 @@
 
 package diagnostics
 
-var TsoverOutsideScope = &Message{code: 19000, category: CategoryWarning, key: "Operator_overloading_for_0_is_disabled_outside_of_a_use_tsover_or_use_gpu_scope_19000", text: "Operator overloading for '{0}' is disabled outside of a 'use tsover' or 'use gpu' scope."}
-
-var TsoverDisabled = &Message{code: 19001, category: CategoryWarning, key: "Operator_overloading_for_0_is_disabled_because_tsover_runtime_Slashdisable_has_been_imported_in_the_program_19001", text: "Operator overloading for '{0}' is disabled because \"tsover-runtime/disable\" has been imported in the program."}
+// Keep 19000 and 19001 reserved for the former opt-in warnings.
+var TsoverGenericMethod = &Message{code: 19002, category: CategoryError, key: "Tsover_generic_method_19002", text: "Operator overloads cannot declare their own type parameters."}
+var TsoverMixedDeferral = &Message{code: 19003, category: CategoryError, key: "Tsover_mixed_deferral_19003", text: "An operator overload must return either a value or Symbol.deferOperation, not a union of both."}
+var TsoverInvalidPair = &Message{code: 19004, category: CategoryMessage, key: "Tsover_invalid_pair_19004", text: "Incompatible union members '{0}' and '{1}'."}

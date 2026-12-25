@@ -64,8 +64,10 @@ launcher and API to avoid patching either repository's release tasks.
 
 One checker access broke. The old patch indexed `globalThisSymbol.Exports`
 directly. Both versions support `getGlobalSymbol`, so the checker now uses that
-method. The patch inserts two cached flags and a worker call after TypeScript
-checks both operands. Six existing production files change, plus two upstream
+method. The patch caches scope and disable flags and runs after TypeScript checks
+both operands. A diagnostic hook catches builtin errors during union probes so
+the checker can explain the first incompatible pair without reporting every
+combination. Six existing production files change, plus two upstream
 test expectations. The checker, diagnostic messages and marker library are
 separate added files. No CLI, watch, build, API or language-server code is patched.
 
@@ -90,6 +92,17 @@ The Go approach inherits TypeScript's execution modes. Both implementations
 accepted 7.1's `--disableDynamicImportExtensionRewriting`. Go also handled
 `--extendedDiagnostics` on a scoped project where Rust rejected it. The tradeoff
 is maintaining the source patch and distributing a compiler per platform.
-Rust can use a stock binary and also implements runtime rewriting. Its diagnostic
-policy differs too. For example, Go retains the original out-of-scope warning
-and can report failed overloads per union pair.
+Rust can use a stock binary and also implements runtime rewriting.
+
+## Operator checking
+
+As on 5.9 and 6.0, signatures must accept the receiver and both arguments.
+Type parameters on the container are supported. Method-local generics are
+skipped because their type parameters would escape into declarations. Only
+a missing method or an explicit `typeof Symbol.deferOperation` return allows
+dispatch to continue. A union of the sentinel and a value is ambiguous.
+
+Independent operands of the same generic type can hold different union
+members. Only repeated identifier reads such as `v + v` are correlated.
+Outside a directive or with `tsover-runtime/disable`, only stock diagnostics
+apply.
