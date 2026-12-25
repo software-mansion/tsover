@@ -5,6 +5,10 @@ import { getMDXComponents } from '@/mdx-components';
 import type { Metadata } from 'next';
 import { createRelativeLink } from 'fumadocs-ui/mdx';
 import { LLMCopyButton, ViewOptions } from '@/components/ai/page-actions';
+import { ChapterArt } from '@/components/guide/chapter-art';
+import { GuideDock } from '@/components/guide/guide-dock';
+import { GuideFooter } from '@/components/guide/guide-footer';
+import { getChapter } from '@/lib/chapters';
 import { gitConfig } from '@/lib/layout.shared';
 
 export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
@@ -13,19 +17,35 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
   if (!page) notFound();
 
   const MDX = page.data.body;
-  const markdownUrl = `/llms.mdx/docs/${[...page.slugs, 'index.mdx'].join('/')}`;
+  const markdownUrl = `${process.env.NEXT_PUBLIC_BASE_PATH}/llms.mdx/docs/${[...page.slugs, 'index.mdx'].join('/')}`;
 
   return (
-    <DocsPage toc={page.data.toc} full={page.data.full}>
-      <DocsTitle>{page.data.title}</DocsTitle>
-      <DocsDescription className="mb-0">{page.data.description}</DocsDescription>
-      <div className="flex flex-row gap-2 items-center border-b pb-6">
-        <LLMCopyButton markdownUrl={markdownUrl} />
-        <ViewOptions
-          markdownUrl={markdownUrl}
-          githubUrl={`https://github.com/${gitConfig.user}/${gitConfig.repo}/blob/${gitConfig.branch}/apps/tsover-docs/content/docs/${page.path}`}
-        />
-      </div>
+    <DocsPage
+      toc={page.data.toc}
+      full={page.data.full}
+      footer={{
+        component: (
+          <>
+            <GuideFooter url={page.url} />
+            <GuideDock title={page.data.title} url={page.url} toc={page.data.toc} />
+          </>
+        ),
+      }}
+    >
+      <header className="chapter">
+        <div className="chapter-text">
+          <DocsTitle className="chapter-title">{page.data.title}</DocsTitle>
+          <DocsDescription className="chapter-description">{page.data.description}</DocsDescription>
+          <div className="chapter-actions">
+            <LLMCopyButton markdownUrl={markdownUrl} />
+            <ViewOptions
+              markdownUrl={markdownUrl}
+              githubUrl={`https://github.com/${gitConfig.user}/${gitConfig.repo}/blob/${gitConfig.branch}/apps/tsover-docs/content/docs/${page.path}`}
+            />
+          </div>
+        </div>
+        <ChapterArt chapter={getChapter(page.url)} />
+      </header>
       <DocsBody>
         <MDX
           components={getMDXComponents({

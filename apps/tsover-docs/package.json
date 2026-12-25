@@ -3,8 +3,9 @@
   "version": "0.0.0",
   "private": true,
   "scripts": {
-    "build": "next build",
-    "dev": "next dev",
+    "glass": "playwright install --only-shell chromium && node glass/build.mjs",
+    "build": "pnpm run glass && next build",
+    "dev": "pnpm run glass && next dev",
     "start": "serve out",
     "test:types": "fumadocs-mdx && next typegen && tsc --noEmit",
     "postinstall": "fumadocs-mdx"
@@ -17,21 +18,30 @@
     "fumadocs-ui": "16.6.2",
     "lucide-react": "^0.563.0",
     "next": "16.1.6",
+    "next-themes": "^0.4.6",
     "react": "^19.2.4",
     "react-dom": "^19.2.4",
     "tailwind-merge": "^3.4.0",
     "tsover-runtime": "workspace:*",
-    "twoslash": "^0.3.6"
+    "twoslash": "^0.3.6",
+    "wgpu-matrix": "3.4.2"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4.1.18",
+    "@typegpu/noise": "0.12.0",
+    "@typegpu/sdf": "0.12.0",
     "@types/mdx": "^2.0.13",
     "@types/node": "^25.2.3",
     "@types/react": "^19.2.14",
     "@types/react-dom": "^19.2.3",
+    "@webgpu/types": "0.1.72",
+    "esbuild": "^0.27.3",
+    "playwright": "^1.66.1",
     "postcss": "^8.5.6",
     "serve": "^14.2.5",
     "tailwindcss": "^4.1.18",
-    "typescript": "workspace:tsover@*"
+    "typegpu": "0.12.5",
+    "typescript": "workspace:tsover@*",
+    "unplugin-typegpu": "0.12.3"
   }
 }
