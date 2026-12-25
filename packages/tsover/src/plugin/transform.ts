@@ -18,7 +18,11 @@ export interface TransformOptions {
 
 // Evaluate the reference before reading its value or evaluating the RHS.
 // Keep the RHS in place so await, yield, and short-circuiting retain their scope.
-function compoundTarget(left: ts.Expression, context: ts.TransformationContext) {
+function compoundTarget(
+  node: ts.BinaryExpression,
+  left: ts.Expression,
+  context: ts.TransformationContext,
+) {
   const { factory } = context;
   const setup: ts.Expression[] = [];
   function capture(expr: ts.Expression) {
@@ -35,16 +39,25 @@ function compoundTarget(left: ts.Expression, context: ts.TransformationContext) 
   ) {
     left = left.expression;
   }
-  if (ts.isPropertyAccessExpression(left) || ts.isElementAccessExpression(left)) {
-    const receiver =
-      left.expression.kind === ts.SyntaxKind.SuperKeyword
-        ? left.expression
-        : capture(left.expression);
-    left = ts.isPropertyAccessExpression(left)
-      ? factory.updatePropertyAccessExpression(left, receiver, left.name)
-      : factory.updateElementAccessExpression(left, receiver, capture(left.argumentExpression));
+  if (!ts.isPropertyAccessExpression(left) && !ts.isElementAccessExpression(left)) {
+    return { target: left, setup };
   }
-  return { target: left, setup };
+
+  // Parameter defaults can't see body variables. Moving them into the body
+  // would also change which bindings they see when names shadow.
+  const inDefault = ts.findAncestor(node, (ancestor) =>
+    ts.isFunctionLike(ancestor) ? 'quit' : ts.isParameter(ancestor),
+  );
+  if (inDefault) context.startLexicalEnvironment();
+  const receiver =
+    left.expression.kind === ts.SyntaxKind.SuperKeyword
+      ? left.expression
+      : capture(left.expression);
+  const target = ts.isPropertyAccessExpression(left)
+    ? factory.updatePropertyAccessExpression(left, receiver, left.name)
+    : factory.updateElementAccessExpression(left, receiver, capture(left.argumentExpression));
+  const locals = inDefault && context.endLexicalEnvironment();
+  return { target, setup, locals };
 }
 
 export function transformSourceFile(options: TransformOptions): TransformResult {
@@ -63,7 +76,7 @@ export function transformSourceFile(options: TransformOptions): TransformResult 
             const left = ts.visitNode(node.left, visit) as ts.Expression;
             const right = ts.visitNode(node.right, visit) as ts.Expression;
             const compound = assignmentOps.includes(node.operatorToken.kind)
-              ? compoundTarget(left, context)
+              ? compoundTarget(node, left, context)
               : undefined;
             const callExpression = ts.factory.createCallExpression(
               ts.factory.createIdentifier(`__tsover_${runtimeFn}`),
@@ -72,11 +85,17 @@ export function transformSourceFile(options: TransformOptions): TransformResult 
             );
             if (!compound) return callExpression;
             const assignment = ts.factory.createAssignment(compound.target, callExpression);
-            return compound.setup.length
+            const result = compound.setup.length
               ? ts.factory.createParenthesizedExpression(
                   ts.factory.createCommaListExpression([...compound.setup, assignment]),
                 )
               : assignment;
+            return compound.locals
+              ? context.factory.createImmediatelyInvokedArrowFunction([
+                  ...compound.locals,
+                  context.factory.createReturnStatement(result),
+                ])
+              : result;
           }
         }
 

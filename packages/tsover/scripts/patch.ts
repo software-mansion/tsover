@@ -343,12 +343,13 @@ try {
         lhs: Type,
         rhs: Type,
         checkBuiltin: (lt: Type, rt: Type, baseOp: BinaryOperator) => Type,
-        reportInvalidPair: () => void,
+        reportInvalidPair: (a: Type, b: Type) => void,
     ): Type | undefined {
         const operands = __tsover__operands(left, operatorToken.kind, right, lhs, rhs);
         if (!operands) return undefined;
         const { leftType, rightType, property, baseOp } = operands;
         const defer = __tsover__getDeferOperationSymbolType();
+        const hasUnion = (leftType.flags | rightType.flags) & TypeFlags.Union;
 
         // Missing methods and explicit deferral are the only ways to continue
         // dispatch. A present method with incompatible parameters is an error.
@@ -379,21 +380,22 @@ try {
                 error(operatorToken, Diagnostics.Operator_overloads_cannot_declare_their_own_type_parameters);
             }
             else {
-                reportInvalidPair();
+                reportInvalidPair(hasUnion ? a : lhs, hasUnion ? b : rhs);
             }
             return errorType;
         }
 
-        if (!((leftType.flags | rightType.flags) & TypeFlags.Union)) {
+        if (!hasUnion) {
             return dispatch(leftType, leftType, rightType) ?? dispatch(rightType, leftType, rightType);
         }
 
         // Two independent values of the same T may be different members of T.
-        // Restrict correlation to repeated reads of a stable identifier.
+        // Adjacent reads of the same identifier agree even after reassignment.
+        // Property reads and calls can run user code between reads.
         const l = skipParentheses(left, true);
         const r = skipParentheses(right, true);
         const sameValue = leftType === rightType && isIdentifier(l) && isIdentifier(r) &&
-            isMatchingReference(l, r) && isConstantReference(l);
+            isMatchingReference(l, r);
         if (!sameValue && !checkCrossProductUnion([leftType, rightType])) return errorType;
 
         const leftMembers = leftType.flags & TypeFlags.Union ? (leftType as UnionType).types : [leftType];
@@ -435,12 +437,20 @@ try {
         const operator = builtinOperator ?? operatorToken.kind;
         if (builtinOperator === undefined) {
             const result = __tsover__getOverloadReturnType(
-                left, operatorToken, right, leftType, rightType, checkBuiltinPair, reportOperatorError,
+                left, operatorToken, right, leftType, rightType, checkBuiltinPair, reportInvalidPair,
             );
             if (result) {
                 if (result !== errorType) checkAssignmentOperator(result);
                 return result;
             }
+        }
+
+        function reportInvalidPair(a: Type, b: Type) {
+            if (a === leftType && b === rightType) return reportOperatorError();
+            const detail = chainDiagnosticMessages(undefined, Diagnostics.Incompatible_union_members_0_and_1, ...getTypeNamesForErrorDisplay(a, b));
+            const message = chainDiagnosticMessages(detail, Diagnostics.Operator_0_cannot_be_applied_to_types_1_and_2,
+                tokenToString(operatorToken.kind), ...getTypeNamesForErrorDisplay(leftType, rightType));
+            errorOrSuggestion(true, errorNode || operatorToken, message);
         }
 
         function checkBuiltinPair(a: Type, b: Type, baseOp: BinaryOperator): Type {
@@ -456,7 +466,7 @@ try {
             finally {
                 diagnostics = saved;
             }
-            reportOperatorError();
+            reportInvalidPair(a, b);
             return errorType;
         }
 `,
@@ -530,6 +540,10 @@ try {
           category: 'Error',
           code: baseCode + 1,
         },
+      "Incompatible union members '{0}' and '{1}'.": {
+        category: 'Message',
+        code: baseCode + 2,
+      },
     });
     await writeFile(diagnosticsJsonPath, jsonc.stringify(diagnosticsJsonContent, undefined, 4));
     console.log('  ✓ Patched diagnosticMessages.json');

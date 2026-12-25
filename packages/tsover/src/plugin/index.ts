@@ -29,7 +29,7 @@ export interface TsOverPluginOptions {
  * Factory function for creating the tsover unplugin
  */
 export const unpluginFactory: UnpluginFactory<TsOverPluginOptions | undefined> = (options = {}) => {
-  const { tsconfigPath, include, exclude = 'node_modules/**' } = options;
+  const { tsconfigPath, include, exclude = '**/node_modules/**' } = options;
 
   // Initialize the TypeScript program manager (cached indefinitely)
   let programManager: ProgramManager;
@@ -41,11 +41,7 @@ export const unpluginFactory: UnpluginFactory<TsOverPluginOptions | undefined> =
       : [include]
     : ['**/*.ts', '**/*.tsx', '**/*.mts', '**/*.cts'];
 
-  const excludePatterns = exclude
-    ? Array.isArray(exclude)
-      ? exclude
-      : [exclude]
-    : ['node_modules/**'];
+  const excludePatterns = Array.isArray(exclude) ? exclude : [exclude];
 
   return {
     name: 'tsover',
@@ -157,11 +153,12 @@ export const rspackPlugin = unplugin.rspack;
  * Check if a file should be transformed based on include/exclude patterns
  */
 function shouldTransform(id: string, include: string[], exclude: string[]): boolean {
-  // Absolute bundler IDs may include hidden directories above the project.
-  // Match project globs relative to the project as well as absolute globs.
-  const relative = path.relative(process.cwd(), id).split(path.sep).join('/');
+  // Sibling workspaces can sit under hidden ancestors and have a relative
+  // path starting with "..", which a globstar never matches.
+  const absolute = path.resolve(id).split(path.sep).join('/');
+  const relative = path.relative(process.cwd(), absolute).split(path.sep).join('/');
   const matches = (pattern: string) =>
-    minimatch(id, pattern, { matchBase: true }) ||
+    minimatch(absolute, pattern, { matchBase: true, dot: true }) ||
     minimatch(relative, pattern, { matchBase: true });
 
   return !exclude.some(matches) && include.some(matches);
