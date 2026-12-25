@@ -71,7 +71,8 @@
     "test:unit": "vitest run",
     "test:unit:watch": "vitest",
     "test:types": "node ./typescript/built/local/tsc.js",
-    "prepublishOnly": "pnpm run patch && pnpm run build && pnpm run test:types && vitest run"
+    "check:notice": "bun scripts/check-notice.ts",
+    "prepublishOnly": "pnpm run patch && pnpm run check:notice && pnpm run build && pnpm run test:types && vitest run"
   },
   "dependencies": {
     "minimatch": "^9.0.0",

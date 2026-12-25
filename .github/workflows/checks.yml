@@ -12,6 +12,12 @@ on:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        typescript: [v5.9.3, v6.0.3]
+    env:
+      TSOVER_TYPESCRIPT_TAG: ${{ matrix.typescript }}
     steps:
       - uses: actions/checkout@v4
 
@@ -28,12 +34,16 @@ jobs:
 
       - name: Install and build dependencies
         run: |
-          pnpm install --frozen-lockfile --filter tsover
+          pnpm install --frozen-lockfile --filter tsover --filter tsover-mono
           pnpm --filter tsover run patch
+          test "$(node packages/tsover/bin/tsc --version)" = "Version ${TSOVER_TYPESCRIPT_TAG#v}+tsover"
           pnpm install --frozen-lockfile
 
       - name: Build everything
         run: pnpm run -r build
 
-      - name: Test
-        run: pnpm run test
+      - name: Test the built compiler and plugin
+        run: |
+          pnpm run check
+          pnpm --filter tsover run test:unit
+          pnpm --filter tsover run test:types

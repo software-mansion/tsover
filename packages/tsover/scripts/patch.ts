@@ -4,7 +4,8 @@ import { existsSync } from 'fs';
 import { rm, mkdir, readFile, writeFile } from 'fs/promises';
 import { resolve } from 'path';
 
-const tag = process.argv[2];
+// The same override applies to the initial bootstrap and subsequent test builds.
+const tag = process.env.TSOVER_TYPESCRIPT_TAG ?? process.argv[2];
 
 const SWM_LICENSE = `\
 /*
@@ -25,7 +26,7 @@ const SWM_LICENSE = `\
 `;
 
 const SWM_CHANGE_NOTICE = `\
-/*! Modified by Software Mansion S.A. on [data] to implement operator overloading. */
+/*! Modified by Software Mansion S.A. in 2026 to implement operator overloading. */
 `;
 
 if (!tag) {
@@ -135,7 +136,7 @@ process.chdir(typescriptTargetDir);
 try {
   // Install dependencies
   console.log('Installing dependencies ...');
-  await $`npm install`;
+  await $`npm ci --no-fund --no-audit`;
 
   // Apply patches
   console.log('Applying tsover patches...');
@@ -145,6 +146,19 @@ try {
   let typesContent = await readFile(typesPath, 'utf-8');
 
   const patchErrors: unknown[] = [];
+
+  // Both incremental programs and solution builds use the compiler version
+  // to decide whether they can reuse diagnostics from .tsbuildinfo.
+  const versionPath = resolve(typescriptTargetDir, 'src/compiler/corePublic.ts');
+  const versionSource = await readFile(versionPath, 'utf8');
+  const upstreamVersion = `export const version = "${tag.slice(1)}"`;
+  if (!versionSource.includes(upstreamVersion))
+    throw new Error(`Unexpected version in ${versionPath}`);
+  await writeFile(
+    versionPath,
+    SWM_CHANGE_NOTICE +
+      versionSource.replace(upstreamVersion, `export const version = "${tag.slice(1)}+tsover"`),
+  );
 
   try {
     typesContent = SWM_CHANGE_NOTICE + typesContent;
@@ -219,18 +233,6 @@ try {
         [SyntaxKind.AsteriskAsteriskEqualsToken]: SyntaxKind.AsteriskAsteriskToken,
         [SyntaxKind.PercentEqualsToken]: SyntaxKind.PercentToken,
     } as Record<SyntaxKind, BinaryOperator | undefined>;
-
-    function __tsover__findBinarySignature(signatures: readonly Signature[], lhs: Type, rhs: Type): Type | undefined {
-        // Find a signature where the first parameter accepts lhs and second accepts rhs
-        for (const signature of signatures) {
-            const paramType1 = getTypeAtPosition(signature, 0);
-            const paramType2 = getTypeAtPosition(signature, 1);
-            if (isTypeAssignableTo(lhs, paramType1) && isTypeAssignableTo(rhs, paramType2)) {
-                return getReturnTypeOfSignature(signature);
-            }
-        }
-        return undefined;
-    }
 
     function __tsover__getDeferOperationSymbolType(): Type | undefined {
         const ctorType = getGlobalESSymbolConstructorSymbol(/*reportErrors*/ false);
@@ -310,276 +312,101 @@ try {
         return type;
     }
 
-    function __tsover__getPrimitiveStrippedIntersectionTypes(type: Type): Type[] | undefined {
-        if (!(type.flags & TypeFlags.Intersection)) {
-            return undefined;
-        }
-
-        // When a narrowed type looks like T & number, keep the branded/object side
-        // for overload lookup so we do not reintroduce the primitive branch too early.
-        const types = (type as IntersectionType).types;
-        const stripped: Type[] = [];
-        for (const candidate of types) {
-            if (!__tsover__isPrimitiveLike(getBaseConstraintOrType(candidate))) {
-                stripped.push(candidate);
-            }
-        }
-        return stripped.length > 0 && stripped.length < types.length ? stripped : undefined;
-    }
-
-    function __tsover__collectOverloadCandidateTypes(type: Type, expandTypeVariables = true): Type[] {
-        if (type.flags & TypeFlags.Union) {
-            // Unions are checked member-by-member so overload detection can mirror
-            // the same pair expansion used during result-type resolution.
-            const result: Type[] = [];
-            for (const member of (type as UnionType).types) {
-                result.push(...__tsover__collectOverloadCandidateTypes(member, expandTypeVariables));
-            }
-            return result;
-        }
-
-        const strippedIntersectionTypes = __tsover__getPrimitiveStrippedIntersectionTypes(type);
-        if (strippedIntersectionTypes) {
-            const result: Type[] = [];
-            for (const member of strippedIntersectionTypes) {
-                result.push(
-                    ...__tsover__collectOverloadCandidateTypes(member, /*expandTypeVariables*/ false),
-                );
-            }
-            return result;
-        }
-
-        if (type.flags & TypeFlags.Intersection) {
-            const result: Type[] = [];
-            for (const member of (type as IntersectionType).types) {
-                result.push(...__tsover__collectOverloadCandidateTypes(member, expandTypeVariables));
-            }
-            return result;
-        }
-
-        if (expandTypeVariables && type.flags & TypeFlags.TypeVariable) {
-            // Outside of flow-narrowed branches we still want plain type parameters
-            // to contribute their constraint members as overload candidates.
-            const constraint = getBaseConstraintOfType(type as TypeVariable);
-            if (constraint && constraint !== type) {
-                return __tsover__collectOverloadCandidateTypes(constraint, expandTypeVariables);
-            }
-        }
-
-        const baseType = expandTypeVariables ? getBaseConstraintOrType(type) : type;
-        if (baseType !== type) {
-            return __tsover__collectOverloadCandidateTypes(baseType, expandTypeVariables);
-        }
-
-        return [type];
-    }
-
-    function __tsover__hasOverloadProperty(
-      left: Expression,
-      right: Expression,
-      _leftType: Type,
-      _rightType: Type,
-      knownSymbolName: string,
-    ): boolean {
-        // The transform plugin uses this as a quick "is there any overload here?"
-        // check, so it should share the same operand normalization as the checker.
-        const leftType = __tsover__getOverloadOperandType(left, _leftType);
-        const rightType = __tsover__getOverloadOperandType(right, _rightType);
-        const typesToCheck = [
-            ...__tsover__collectOverloadCandidateTypes(leftType),
-            ...__tsover__collectOverloadCandidateTypes(rightType),
-        ];
-
-        const propertyName = getPropertyNameForKnownSymbolName(knownSymbolName);
-        return typesToCheck.some((aType) => !!getTypeOfPropertyOfType(aType, propertyName));
-    }
-
     function __tsover__isInOverloadingScope(node: Node): boolean {
         return __tsover__isInUseTsoverScope(node) || __tsover__isInUseGpuScope(node);
     }
 
-    function __tsover__isPrimitiveLike(type: Type): boolean {
-        return isTypeAssignableToKind(type, TypeFlags.StringLike, /*strict*/ true) ||
-            isTypeAssignableToKind(type, TypeFlags.NumberLike, /*strict*/ true) ||
-            isTypeAssignableToKind(type, TypeFlags.BigIntLike, /*strict*/ true) ||
-            isTypeAssignableToKind(type, TypeFlags.BooleanLike, /*strict*/ true) ||
-            isTypeAssignableToKind(type, TypeFlags.ESSymbolLike, /*strict*/ true) ||
-            isTypeAssignableToKind(type, TypeFlags.Null, /*strict*/ true) ||
-            isTypeAssignableToKind(type, TypeFlags.Undefined, /*strict*/ true);
-    }
-
-    function __tsover__isPrimitiveIntersection(type: Type): boolean {
-        return !!(type.flags & TypeFlags.Intersection) && some((type as IntersectionType).types, t => {
-            const baseType = getBaseConstraintOrType(t);
-            return !!(baseType.flags & TypeFlags.Primitive);
-        });
-    }
-
-    function __tsover__builtinSupportsPrimitiveOperator(
-      operator: BinaryOperator,
-      leftType: Type,
-      rightType: Type,
-    ): boolean {
-        // This mirrors the small subset of builtin binary behavior that we need
-        // when one union member should stay on the normal primitive operator path.
-        switch (__tsover__compoundOperators[operator] ?? operator) {
-            case SyntaxKind.PlusToken:
-                return !!(isTypeAssignableToKind(leftType, TypeFlags.NumberLike, /*strict*/ true) &&
-                    isTypeAssignableToKind(rightType, TypeFlags.NumberLike, /*strict*/ true) ||
-                    isTypeAssignableToKind(leftType, TypeFlags.BigIntLike, /*strict*/ true) &&
-                    isTypeAssignableToKind(rightType, TypeFlags.BigIntLike, /*strict*/ true) ||
-                    isTypeAssignableToKind(leftType, TypeFlags.StringLike, /*strict*/ true) ||
-                    isTypeAssignableToKind(rightType, TypeFlags.StringLike, /*strict*/ true) ||
-                    isTypeAny(leftType) ||
-                    isTypeAny(rightType));
-            case SyntaxKind.MinusToken:
-            case SyntaxKind.AsteriskToken:
-            case SyntaxKind.SlashToken:
-            case SyntaxKind.AsteriskAsteriskToken:
-            case SyntaxKind.PercentToken:
-                return !!(isTypeAssignableToKind(leftType, TypeFlags.NumberLike, /*strict*/ true) &&
-                    isTypeAssignableToKind(rightType, TypeFlags.NumberLike, /*strict*/ true) ||
-                    isTypeAssignableToKind(leftType, TypeFlags.BigIntLike, /*strict*/ true) &&
-                    isTypeAssignableToKind(rightType, TypeFlags.BigIntLike, /*strict*/ true) ||
-                    isTypeAny(leftType) ||
-                    isTypeAny(rightType));
-        }
-
-        return false;
-    }
-
-    function __tsover__shouldSuppressDisabledWarning(
-      operator: BinaryOperator,
-      leftType: Type,
-      rightType: Type,
-    ): boolean {
-        return (__tsover__isPrimitiveLike(leftType) || __tsover__isPrimitiveIntersection(leftType)) &&
-            (__tsover__isPrimitiveLike(rightType) || __tsover__isPrimitiveIntersection(rightType)) &&
-            __tsover__builtinSupportsPrimitiveOperator(operator, leftType, rightType);
-    }
-
-    function __tsover__couldHaveOverloadedOperators(
-      left: Expression,
-      operator: BinaryOperator,
-      right: Expression,
-      _leftType: Type,
-      _rightType: Type,
-    ): boolean {
+    // Use the same candidate check for the transformer and the type checker.
+    // In particular, do not distribute builtin arithmetic over unions.
+    function __tsover__operands(left: Expression, operator: BinaryOperator, right: Expression, lhs: Type, rhs: Type) {
         const baseOp = __tsover__compoundOperators[operator] ?? operator;
-        const knownSymbolName = __tsover__overloaded[baseOp as keyof typeof __tsover__overloaded];
-        if (!knownSymbolName) {
-            return false;
+        const name = __tsover__overloaded[baseOp as keyof typeof __tsover__overloaded];
+        if (!name || __tsover__isExplicitlyDisabled() || !__tsover__isInOverloadingScope(left)) return;
+
+        const leftType = __tsover__getOverloadOperandType(left, lhs);
+        const rightType = __tsover__getOverloadOperandType(right, rhs);
+        const property = getPropertyNameForKnownSymbolName(name);
+        const hasOperator = (t: Type) => !!getTypeOfPropertyOfType(t, property);
+        if (someType(leftType, hasOperator) || someType(rightType, hasOperator)) {
+            return { leftType, rightType, property, baseOp };
         }
-        if (__tsover__isExplicitlyDisabled()) {
-            return false;
-        }
-        if (!__tsover__isInOverloadingScope(left)) {
-            return false;
-        }
-        return __tsover__hasOverloadProperty(left, right, _leftType, _rightType, knownSymbolName);
     }
 
-    /**
-     * Resolve the type of an overloaded binary operator.
-     *
-     * The search order is:
-     * 1. Narrow generic operands using the current control-flow branch.
-     * 2. Expand unions into the operand pairs that could actually occur.
-     * 3. Try the left operand's overload signatures.
-     * 4. If the left side has no match, or it returns deferOperation, try the right side.
-     * 5. If a union branch still has no overload, ask normal TypeScript whether that
-     *    specific branch should use the builtin primitive operator instead.
-     *
-     * We keep the overloaded result only when every tested pair succeeds. That
-     * makes broad expressions like left + right stay conservative when one side
-     * is still wider than the branch-local narrowing on the other side.
-     */
+    function __tsover__couldHaveOverloadedOperators(left: Expression, operator: BinaryOperator, right: Expression, lhs: Type, rhs: Type): boolean {
+        return !!__tsover__operands(left, operator, right, lhs, rhs);
+    }
+
     function __tsover__getOverloadReturnType(
-      left: Expression,
-      operator: BinaryOperator,
-      right: Expression,
-      _leftType: Type,
-      _rightType: Type,
-      checkDeeper: (lt: Type, rt: Type) => Type | undefined,
+        left: Expression,
+        operatorToken: BinaryOperatorToken,
+        right: Expression,
+        lhs: Type,
+        rhs: Type,
+        checkBuiltin: (lt: Type, rt: Type, baseOp: BinaryOperator) => Type,
+        reportInvalidPair: () => void,
     ): Type | undefined {
-        const baseOp = __tsover__compoundOperators[operator] ?? operator;
-        const knownSymbolName = __tsover__overloaded[baseOp as keyof typeof __tsover__overloaded];
-        if (!knownSymbolName || __tsover__isExplicitlyDisabled() || !__tsover__isInOverloadingScope(left)) {
-            return undefined;
+        const operands = __tsover__operands(left, operatorToken.kind, right, lhs, rhs);
+        if (!operands) return undefined;
+        const { leftType, rightType, property, baseOp } = operands;
+        const defer = __tsover__getDeferOperationSymbolType();
+
+        // Missing methods and explicit deferral are the only ways to continue
+        // dispatch. A present method with incompatible parameters is an error.
+        function dispatch(receiver: Type, a: Type, b: Type): Type | undefined {
+            const method = getTypeOfPropertyOfType(receiver, property);
+            if (!method) return undefined;
+            const signatures = getSignaturesOfType(method, SignatureKind.Call);
+            for (const signature of signatures) {
+                // Type parameters on a containing vector or matrix are already
+                // substituted. Method-local parameters would require inference.
+                if (signature.typeParameters?.length || getMinArgumentCount(signature) > 2) continue;
+                const first = tryGetTypeAtPosition(signature, 0);
+                const second = tryGetTypeAtPosition(signature, 1);
+                const self = getThisTypeOfSignature(signature);
+                if (!first || !second || (self && !isTypeAssignableTo(receiver, self)) ||
+                    !isTypeAssignableTo(a, first) || !isTypeAssignableTo(b, second)) continue;
+
+                const result = getReturnTypeOfSignature(signature);
+                if (defer && isTypeIdenticalTo(result, defer)) return undefined;
+                if (defer && someType(result, t => isTypeIdenticalTo(t, defer))) {
+                    error(operatorToken, Diagnostics.An_operator_overload_must_return_either_a_value_or_Symbol_deferOperation_not_a_union_of_both);
+                    return errorType;
+                }
+                return result;
+            }
+
+            if (signatures.length && signatures.every(s => s.typeParameters?.length)) {
+                error(operatorToken, Diagnostics.Operator_overloads_cannot_declare_their_own_type_parameters);
+            }
+            else {
+                reportInvalidPair();
+            }
+            return errorType;
         }
 
-        let combinations: [Type, Type][] = [];
-        {
-            const leftType = __tsover__getOverloadOperandType(left, _leftType);
-            const rightType = __tsover__getOverloadOperandType(right, _rightType);
-
-            // _leftType is a constrained type (a generic), and _rightType is of the same type.
-            // If they're unions, we only need to consider the combinations where lhs and rhs match.
-            if (_leftType === _rightType && _leftType !== leftType) {
-                if (leftType.flags & TypeFlags.Union) {
-                    combinations = (leftType as UnionType).types.map(t => [t, t]);
-                } else {
-                    combinations = [[leftType, leftType]];
-                }
-            } else if (leftType.flags & TypeFlags.Union && rightType.flags & TypeFlags.Union) {
-                for (const leftMember of (leftType as UnionType).types) {
-                    for (const rightMember of (rightType as UnionType).types) {
-                        combinations.push([leftMember, rightMember]);
-                    }
-                }
-            } else if (leftType.flags & TypeFlags.Union) {
-                for (const leftMember of (leftType as UnionType).types) {
-                    combinations.push([leftMember, rightType]);
-                }
-            } else if (rightType.flags & TypeFlags.Union) {
-                for (const rightMember of (rightType as UnionType).types) {
-                    combinations.push([leftType, rightMember]);
-                }
-            } else {
-              combinations.push([leftType, rightType]);
-            }
+        if (!((leftType.flags | rightType.flags) & TypeFlags.Union)) {
+            return dispatch(leftType, leftType, rightType) ?? dispatch(rightType, leftType, rightType);
         }
 
-        const deferOperationType = __tsover__getDeferOperationSymbolType();
-        const propertyName = getPropertyNameForKnownSymbolName(knownSymbolName);
-        let resultMembers: Type[] = [];
-        for (const [leftType, rightType] of combinations) {
-            const lhsOverload = getTypeOfPropertyOfType(leftType, propertyName);
-            const rhsOverload = getTypeOfPropertyOfType(rightType, propertyName);
-            const lhsSignatures = lhsOverload ? getSignaturesOfType(lhsOverload, SignatureKind.Call) : [];
-            let resultType = __tsover__findBinarySignature(lhsSignatures, leftType, rightType);
+        // Two independent values of the same T may be different members of T.
+        // Restrict correlation to repeated reads of a stable identifier.
+        const l = skipParentheses(left, true);
+        const r = skipParentheses(right, true);
+        const sameValue = leftType === rightType && isIdentifier(l) && isIdentifier(r) &&
+            isMatchingReference(l, r) && isConstantReference(l);
+        if (!sameValue && !checkCrossProductUnion([leftType, rightType])) return errorType;
 
-            if (lhsSignatures.length === 0 || (resultType && deferOperationType && isTypeIdenticalTo(resultType, deferOperationType))) {
-                // Try rhs overloads if lhs has no overloads or if result has deferOperation symbol
-                const rhsSignatures = rhsOverload ? getSignaturesOfType(rhsOverload, SignatureKind.Call) : [];
-                resultType = __tsover__findBinarySignature(rhsSignatures, leftType, rightType);
+        const leftMembers = leftType.flags & TypeFlags.Union ? (leftType as UnionType).types : [leftType];
+        const rightMembers = rightType.flags & TypeFlags.Union ? (rightType as UnionType).types : [rightType];
+        const results = new Set<Type>();
+        for (const a of leftMembers) {
+            for (const b of sameValue ? [a] : rightMembers) {
+                const result = dispatch(a, a, b) ?? dispatch(b, a, b) ?? checkBuiltin(a, b, baseOp);
+                if (result === errorType) return errorType;
+                results.add(result);
             }
-            if (resultType && deferOperationType && isTypeIdenticalTo(resultType, deferOperationType)) {
-                resultType = undefined;
-            }
-
-            // Might be a valid primitive that can be part of this operation. If the number
-            // of combinations is 1, then we can just fallback to standard behavior, but if not,
-            // we need to check deeper and append the result to the union.
-            if (resultType === undefined && combinations.length > 1) {
-                resultType = checkDeeper(leftType, rightType);
-            }
-
-            // Both operands either have no overloads, or both have deferred.
-            if (resultType === undefined) {
-                // All union members must be valid operations
-                resultMembers = [];
-                break;
-            }
-            resultMembers.push(resultType);
         }
-
-        if (resultMembers.length === 0) {
-            // Fallback to normal TS behavior
-            return undefined;
-        }
-
-        return getUnionType(resultMembers);
+        return getUnionType([...results]);
     }
   `,
     );
@@ -595,43 +422,44 @@ try {
       `,
     );
 
-    checkerContent = injectAfter(
-      checkerContent,
-      /function checkBinaryLikeExpressionWorker\([\S\s]*const operator = operatorToken\.kind;/,
-      `
-      const overloadedType = __tsover__getOverloadReturnType(
-        left,
-        operator,
-        right,
-        leftType,
-        rightType,
-        (lt, rt) => checkBinaryLikeExpressionWorker(left, operatorToken, right, lt, rt, checkMode, errorNode),
-      );
-      if (overloadedType) {
-          if (operator in __tsover__compoundOperators) {
-            checkAssignmentOperator(overloadedType);
-          }
-          return overloadedType;
-      }
-      {
-          // Operator overloading is gated off but the operands carry an overload — surface a warning
-          // pointing at the disabling condition so the user can opt in.
-          const __tsover__baseOp = __tsover__compoundOperators[operator] ?? operator;
-          const __tsover__knownSymbolName = __tsover__overloaded[__tsover__baseOp as keyof typeof __tsover__overloaded];
-          if (
-              __tsover__knownSymbolName &&
-              !__tsover__shouldSuppressDisabledWarning(operator, leftType, rightType) &&
-              __tsover__hasOverloadProperty(left, right, leftType, rightType, __tsover__knownSymbolName)
-          ) {
-              if (__tsover__isExplicitlyDisabled()) {
-                  errorOrSuggestion(/*isError*/ true, operatorToken, Diagnostics.Operator_overloading_for_0_is_disabled_because_tsover_runtime_Slashdisable_has_been_imported_in_the_program, tokenToString(operator));
-              }
-              else if (!__tsover__isInOverloadingScope(left)) {
-                  errorOrSuggestion(/*isError*/ true, operatorToken, Diagnostics.Operator_overloading_for_0_is_disabled_outside_of_a_use_tsover_or_use_gpu_scope, tokenToString(operator));
-              }
-          }
-      }
-      `,
+    // Probe builtin union pairs with the original worker. Use the base
+    // operator so assignment is checked once, against the final result.
+    const worker =
+      /(function checkBinaryLikeExpressionWorker\([^)]*?errorNode\?: Node,)\s*\): Type \{\s*const operator = operatorToken\.kind;/;
+    if (!worker.test(checkerContent)) throw new Error('Missing binary expression worker');
+    checkerContent = checkerContent.replace(
+      worker,
+      `$1
+        builtinOperator?: BinaryOperator,
+    ): Type {
+        const operator = builtinOperator ?? operatorToken.kind;
+        if (builtinOperator === undefined) {
+            const result = __tsover__getOverloadReturnType(
+                left, operatorToken, right, leftType, rightType, checkBuiltinPair, reportOperatorError,
+            );
+            if (result) {
+                if (result !== errorType) checkAssignmentOperator(result);
+                return result;
+            }
+        }
+
+        function checkBuiltinPair(a: Type, b: Type, baseOp: BinaryOperator): Type {
+            // TypeScript recovers from invalid arithmetic with any or number.
+            // Collect the probe's diagnostics to detect that recovery and emit
+            // just one error with the full operand types at the original node.
+            const saved = diagnostics;
+            diagnostics = createDiagnosticCollection();
+            try {
+                const result = checkBinaryLikeExpressionWorker(left, operatorToken, right, a, b, checkMode, errorNode, baseOp);
+                if (!diagnostics.getDiagnostics().length) return result;
+            }
+            finally {
+                diagnostics = saved;
+            }
+            reportOperatorError();
+            return errorType;
+        }
+`,
     );
 
     await writeFile(checkerPath, checkerContent);
@@ -690,16 +518,16 @@ try {
     const diagnosticCodes = (Object.values(diagnosticsJsonContent) as jsonc.CommentObject[])
       .map((d) => d.code as number)
       .toSorted((a, b) => a - b);
-    // Choosing the last diagnostic code and incrementing it by 1
-    const baseCode = diagnosticCodes[diagnosticCodes.length - 1] + 1;
+    // Reserve the two former opt-in warning codes for existing tooling.
+    const baseCode = diagnosticCodes[diagnosticCodes.length - 1] + 3;
     jsonc.assign(diagnosticsJsonContent, {
-      "Operator overloading for '{0}' is disabled outside of a 'use tsover' or 'use gpu' scope.": {
-        category: 'Warning',
+      'Operator overloads cannot declare their own type parameters.': {
+        category: 'Error',
         code: baseCode,
       },
-      'Operator overloading for \'{0}\' is disabled because "tsover-runtime/disable" has been imported in the program.':
+      'An operator overload must return either a value or Symbol.deferOperation, not a union of both.':
         {
-          category: 'Warning',
+          category: 'Error',
           code: baseCode + 1,
         },
     });
@@ -751,9 +579,13 @@ declare var __tsover__enabled: true;
   await writeFile(tsoverDtsPath, tsoverDtsContent);
   console.log('  ✓ Created tsover.d.ts');
 
+  if (patchErrors.length > 0) {
+    throw new AggregateError(patchErrors, 'Failed to patch TypeScript');
+  }
+
   // Rebuild after patching
   console.log('Rebuilding TypeScript with patches...');
-  await $`npx --yes hereby@latest`;
+  await $`npm run build:compiler`;
 
   console.log(`✓ Successfully patched TypeScript ${tag}`);
 
@@ -761,13 +593,6 @@ declare var __tsover__enabled: true;
   console.log('\nChanges applied:');
   console.log('================');
   await $`git diff -w`.cwd(typescriptTargetDir);
-
-  // Show errors
-  if (patchErrors.length > 0) {
-    console.error('\nErrors:');
-    console.error('========');
-    console.error(patchErrors.join('\n'));
-  }
 } finally {
   // Restore original working directory
   process.chdir(originalCwd);

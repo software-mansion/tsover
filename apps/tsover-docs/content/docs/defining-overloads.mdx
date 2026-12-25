@@ -18,7 +18,42 @@ npm install tsover-runtime
 - `Operator.minus` - symbol used to define the `-` and `-=` operators
 - `Operator.star` - symbol used to define the `*` and `*=` operators
 - `Operator.slash` - symbol used to define the `/` and `/=` operators
+- `Operator.percent` - symbol used to define the `%` and `%=` operators
+- `Operator.starStar` - symbol used to define the `**` and `**=` operators
 - `Operator.deferOperation` - symbol used to defer the operation to the other operand
+
+## Choosing an overload
+
+The runtime calls the left operand's method with both operands, in order. If the
+method is missing or returns `Operator.deferOperation`, the runtime tries the
+right operand's method with the same arguments. If both sides defer, JavaScript
+handles the operation.
+
+Each public signature must accept those two arguments and, if it specifies
+`this`, the receiver. A method that exists but has no matching signature is a
+type error. To let the other operand handle a particular pair, give that pair
+a signature returning exactly `typeof Operator.deferOperation`. An implementation
+can return a union of values and the sentinel, as in the example below, but
+each public overload must make the choice explicit.
+
+Put type parameters on the containing type. For example, `Box<T>` can use
+`T` in its operator signatures. An operator method that declares its own
+`<T>` would require type argument inference at the operator site and is
+skipped during overload resolution.
+
+```ts
+interface Box<T> {
+  [Symbol.operatorPlus](left: Box<T>, right: number): Box<T>;
+}
+```
+
+For unions, every possible pair must work. Two parameters of the same type
+`T extends Vec2f | number` can still hold different values. Narrow them before
+adding them if the mixed pairs are invalid. Repeated reads of a stable local
+identifier, such as `v + v`, only need the matching pairs.
+
+Outside a `'use tsover'` or `'use gpu'` scope, or with `tsover-runtime/disable`
+active, the compiler uses ordinary TypeScript checking without extra warnings.
 
 ## Class Example
 

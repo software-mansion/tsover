@@ -23,6 +23,22 @@ We may suggest changes or request additional improvements, so please enable
 [Allow edits from maintainers](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/creating-a-pull-request-from-a-fork)
 on your PR.
 
+## Testing both compiler versions
+
+The shared patch and tests live on `main`. CI builds the workspace and runs
+the same conformance tests against TypeScript 5.9.3 and 6.0.3. To run either
+configuration locally after installing dependencies and building `tsover-runtime`,
+use the corresponding command from the repo root.
+
+```sh
+TSOVER_TYPESCRIPT_TAG=v5.9.3 pnpm --filter tsover test
+TSOVER_TYPESCRIPT_TAG=v6.0.3 pnpm --filter tsover test
+```
+
+Changing the tag replaces the generated checkout in `packages/tsover/typescript`.
+Keep edits in the patch script. Without the override, the package's patch
+command selects the default for the current release line.
+
 ## Release Checklist
 
 1. Create new branches for each patch you want to release, basing them off of the existing `major.minor.x` branches, update version string in package.json, run `pnpm install`
