@@ -1,4 +1,5 @@
 import {
+  clock,
   frames,
   history,
   memo,
@@ -78,11 +79,11 @@ async function createSymbol(root: TgpuRoot, target: HTMLCanvasElement | GPUTextu
   );
   await pipelines.compile([scene, colorAA, coverageAA, final]);
 
-  return (frame: Frame, name: SymbolName, time: number) => {
+  return (frame: Frame, name: SymbolName, time: number, turn: d.v3f) => {
     const [shape, absorption, tilt, yaw, roll] = symbols[name];
-    mat4.rotationX(tilt + 0.15 * Math.sin(time * 0.55), model);
-    mat4.rotateY(model, yaw + 0.25 * Math.sin(time * 0.43), model);
-    mat4.rotateZ(model, roll + 0.09 * Math.sin(time * 0.37), model);
+    mat4.rotationX(tilt + 0.15 * Math.sin(time * 0.55) + turn.x, model);
+    mat4.rotateY(model, yaw + 0.25 * Math.sin(time * 0.43) + turn.y, model);
+    mat4.rotateZ(model, roll + 0.09 * Math.sin(time * 0.37) + turn.z, model);
     pose.write({ model, absorption, shape });
     pose.record(frame);
 
@@ -112,6 +113,28 @@ async function createSymbol(root: TgpuRoot, target: HTMLCanvasElement | GPUTextu
   };
 }
 
+function createWiggle(canvas: HTMLCanvasElement, operator: boolean) {
+  const spring = clock.spring({ value: d.vec3f(), stiffness: operator ? 360 : 260, damping: 14 });
+  const goal = d.vec3f();
+
+  return (pointer: d.v2f | undefined, dt: number) => {
+    goal.x = goal.y = goal.z = 0;
+    if (pointer) {
+      const { left, top, width, height } = canvas.getBoundingClientRect();
+      if (width && height) {
+        // Measure in symbol widths so the same gesture works in a narrow header.
+        const x = (pointer.x - left) / width - 0.5;
+        const y = (pointer.y - top) / height - 0.5;
+        const weight = Math.exp(-2.2 * (x * x + y * y));
+        goal.x = 0.65 * y * weight;
+        goal.y = 0.8 * x * weight;
+        goal.z = (operator ? -0.14 : 0.1) * weight;
+      }
+    }
+    return spring.step(goal, dt);
+  };
+}
+
 export async function createAnimation(
   device: GPUDevice,
   art: HTMLElement,
@@ -119,12 +142,28 @@ export async function createAnimation(
   onError: () => void,
 ) {
   const root = tgpu.initFromDevice({ device });
-  const draws = await Promise.all(
-    Array.from(art.querySelectorAll('canvas'), (canvas) => createSymbol(root, canvas)),
-  );
+  let pointer: d.v2f | undefined;
+  function track(event: PointerEvent) {
+    if (event.pointerType !== 'mouse') return;
+    pointer ??= d.vec2f();
+    pointer.x = event.clientX;
+    pointer.y = event.clientY;
+  }
+  function release() {
+    pointer = undefined;
+  }
+
   const speed = [0.85, 1, -0.75];
+  const draws = await Promise.all(
+    Array.from(art.querySelectorAll('canvas'), async (canvas, index) => {
+      const draw = await createSymbol(root, canvas);
+      const wiggle = createWiggle(canvas, index === 1);
+      return (frame: Frame) =>
+        draw(frame, names[index]!, frame.time * speed[index]!, wiggle(pointer, frame.dt));
+    }),
+  );
   const loop = frames.create(root, (frame) => {
-    draws.forEach((draw, index) => draw(frame, names[index]!, frame.time * speed[index]!));
+    for (const draw of draws) draw(frame);
     if (frame.index >= 2 && !art.hasAttribute('data-live')) {
       frame.afterSubmit(() => art.setAttribute('data-live', ''));
     }
@@ -132,9 +171,16 @@ export async function createAnimation(
   let animation: frames.Animation | undefined;
   return {
     play() {
+      window.addEventListener('pointermove', track);
+      window.addEventListener('blur', release);
+      document.documentElement.addEventListener('pointerleave', release);
       animation ??= frames.animate(loop, { maxRate: () => 30, onError });
     },
     pause() {
+      window.removeEventListener('pointermove', track);
+      window.removeEventListener('blur', release);
+      document.documentElement.removeEventListener('pointerleave', release);
+      release();
       animation?.destroy();
       animation = undefined;
       art.removeAttribute('data-live');
@@ -151,7 +197,8 @@ export async function drawStill(device: GPUDevice, texture: GPUTexture, name: Sy
   const root = tgpu.initFromDevice({ device });
   try {
     const draw = await createSymbol(root, texture);
-    const loop = frames.create(root, (frame) => draw(frame, name, 0));
+    const still = d.vec3f();
+    const loop = frames.create(root, (frame) => draw(frame, name, 0, still));
     // Keep the pose fixed through an entire eight-phase Kit jitter cycle.
     for (let i = 0; i <= 8; i++) loop.run(0);
     loop.destroy();
