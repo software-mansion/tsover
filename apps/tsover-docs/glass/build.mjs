@@ -36,16 +36,41 @@ try {
     if (adapter?.info.architecture !== 'swiftshader')
       throw new Error(`Expected SwiftShader, got ${adapter?.info.architecture ?? 'no adapter'}`);
     const device = await adapter.requestDevice();
-    const render = await glass.createRenderer(device, glass.shader);
+    // Headless Chromium can present a blank WebGPU canvas on Linux. Read the
+    // render target directly, so encoding never depends on the compositor.
+    const size = 768;
+    const format = 'rgba8unorm';
+    const draw = await glass.createDraw(device, glass.shader, format);
+    const texture = device.createTexture({
+      size: [size, size],
+      format,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+    });
+    const view = texture.createView();
+    const readback = device.createBuffer({
+      size: size * size * 4,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    const canvas = new OffscreenCanvas(size, size);
+    const source = canvas.getContext('2d');
+    const frame = source.createImageData(size, size);
     const images = {};
     for (const name of Object.keys(glass.symbols)) {
-      const canvas = document.createElement('canvas');
-      canvas.width = canvas.height = 768;
-      render(canvas, name)(0);
+      draw(view, name, 0);
+      const encoder = device.createCommandEncoder();
+      encoder.copyTextureToBuffer({ texture }, { buffer: readback, bytesPerRow: size * 4 }, [
+        size,
+        size,
+      ]);
+      device.queue.submit([encoder.finish()]);
+      await readback.mapAsync(GPUMapMode.READ);
+      frame.data.set(new Uint8Array(readback.getMappedRange()));
+      readback.unmap();
+      source.putImageData(frame, 0, 0);
       // Downsample the premultiplied glass edges before encoding the transparent image.
       const image = document.createElement('canvas');
-      image.width = image.height = 384;
-      const ctx = image.getContext('2d');
+      image.width = image.height = size / 2;
+      const ctx = image.getContext('2d', { willReadFrequently: true });
       ctx.drawImage(canvas, 0, 0, image.width, image.height);
       const pixels = ctx.getImageData(0, 0, image.width, image.height).data;
       if (!pixels.some((value, i) => i % 4 === 3 && value > 0)) {

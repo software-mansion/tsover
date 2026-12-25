@@ -21,6 +21,16 @@ export const symbols = {
 
 export async function createRenderer(device: GPUDevice, shader: string) {
   const format = navigator.gpu.getPreferredCanvasFormat();
+  const draw = await createDraw(device, shader, format);
+  return (canvas: HTMLCanvasElement, name: keyof typeof symbols) => {
+    const context = canvas.getContext('webgpu');
+    if (!context) throw new Error('WebGPU canvas unavailable');
+    context.configure({ device, format, alphaMode: 'premultiplied' });
+    return (time: number) => draw(context.getCurrentTexture().createView(), name, time);
+  };
+}
+
+export async function createDraw(device: GPUDevice, shader: string, format: GPUTextureFormat) {
   const module = device.createShaderModule({ code: shader });
   const pipeline = await device.createRenderPipelineAsync({
     layout: 'auto',
@@ -40,35 +50,29 @@ export async function createRenderer(device: GPUDevice, shader: string) {
     entries: [{ binding: 0, resource: { buffer: uniform } }],
   });
 
-  return (canvas: HTMLCanvasElement, name: keyof typeof symbols) => {
-    const context = canvas.getContext('webgpu');
-    if (!context) throw new Error('WebGPU canvas unavailable');
-    context.configure({ device, format, alphaMode: 'premultiplied' });
+  return (view: GPUTextureView, name: keyof typeof symbols, time: number) => {
     const [kind, tint, tilt, yaw, roll] = symbols[name];
-
-    return (time: number) => {
-      mat4.rotationX(tilt + 0.15 * Math.sin(time * 0.55), data);
-      mat4.rotateY(data, yaw + 0.25 * Math.sin(time * 0.43), data);
-      mat4.rotateZ(data, roll + 0.09 * Math.sin(time * 0.37), data);
-      data.set(tint, 16);
-      shape[0] = kind;
-      device.queue.writeBuffer(uniform, 0, data);
-      const encoder = device.createCommandEncoder();
-      const pass = encoder.beginRenderPass({
-        colorAttachments: [
-          {
-            view: context.getCurrentTexture().createView(),
-            clearValue: [0, 0, 0, 0],
-            loadOp: 'clear',
-            storeOp: 'store',
-          },
-        ],
-      });
-      pass.setPipeline(pipeline);
-      pass.setBindGroup(0, group);
-      pass.draw(3);
-      pass.end();
-      device.queue.submit([encoder.finish()]);
-    };
+    mat4.rotationX(tilt + 0.15 * Math.sin(time * 0.55), data);
+    mat4.rotateY(data, yaw + 0.25 * Math.sin(time * 0.43), data);
+    mat4.rotateZ(data, roll + 0.09 * Math.sin(time * 0.37), data);
+    data.set(tint, 16);
+    shape[0] = kind;
+    device.queue.writeBuffer(uniform, 0, data);
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [
+        {
+          view,
+          clearValue: [0, 0, 0, 0],
+          loadOp: 'clear',
+          storeOp: 'store',
+        },
+      ],
+    });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, group);
+    pass.draw(3);
+    pass.end();
+    device.queue.submit([encoder.finish()]);
   };
 }
