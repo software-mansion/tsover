@@ -34,7 +34,8 @@ published TypeScript JS package. Each checkout lives under
 overwrites the patch targets. Unrelated Git changes in a cached checkout
 stop the build so local edits cannot silently enter the compiler. To patch a
 disposable clean source tree in place, set `TSOVER_GO_SOURCE_DIR` to its
-repository root for a single-version invocation.
+repository root for a single-version invocation. Older caches upgrade in place
+when their marker edits match the generated patch exactly.
 
 Each build writes one launcher tarball and one binary tarball per selected
 target to `typescript-go/<version>/built/npm/`. The default target is the host.
@@ -94,7 +95,7 @@ use `tsc --lsp --stdio`. The `tsover/plugin/*` exports are gone too. Use the
 
 ```sh
 # typescript-go/7.0.2 or typescript-go/7.1.2/tsc
-GOWORK=off go test -count=1 ./internal/bundled ./internal/checker ./internal/compiler ./internal/diagnostics ./internal/tsoptions
+GOWORK=off go test -count=1 ./internal/bundled ./internal/checker ./internal/compiler ./internal/diagnostics ./internal/tsoptions ./internal/execute/tsctests
 ```
 
 ### What changed from 7.0.2 to 7.1.2
@@ -110,9 +111,16 @@ method. The patch caches scope and disable flags and runs after TypeScript check
 both operands. A diagnostic hook catches builtin errors during union probes so
 the checker can explain the first incompatible pair without reporting every
 combination. Incremental builds look up tsover diagnostics by the message keys
-stored in `.tsbuildinfo`. The patch changes seven existing production files and
-two upstream test expectations. The checker, diagnostic messages and marker library are
-separate added files. No CLI, watch, build, API or language-server code is patched.
+stored in `.tsbuildinfo`. The patch changes six existing production files and
+updates the upstream snapshots that list valid libraries. The checker, diagnostic
+messages and optional marker library are separate added files. No CLI, watch,
+build, API or language-server code is patched.
+
+The checker provides the `__tsover__enabled: true` global that the runtime's
+`TsoverEnabled` type detects, unless `--noLib` is set. This keeps the default
+file list and incremental build inputs unchanged. Existing configs that explicitly
+list `tsover` in `lib` still load `lib.tsover.d.ts` once. The declaration in that
+file takes precedence over the built-in marker.
 
 ### Comparison with the Rust middleware
 

@@ -65,7 +65,7 @@ jobs:
           else
             git submodule update --init --depth 1 _submodules/TypeScript
           fi
-          GOWORK=off go test -count=1 ./internal/bundled ./internal/checker ./internal/compiler ./internal/diagnostics ./internal/tsoptions
+          GOWORK=off go test -count=1 ./internal/bundled ./internal/checker ./internal/compiler ./internal/diagnostics ./internal/tsoptions ./internal/execute/tsctests
       - uses: actions/upload-artifact@v4
         with:
           name: tsover-${{ matrix.version }}

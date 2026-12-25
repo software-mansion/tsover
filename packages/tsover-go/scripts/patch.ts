@@ -69,6 +69,7 @@ await edit('checker/checker.go', (s) => {
     'type Checker struct {\n',
     '\ttsoverExplicitlyDisabled core.Tristate\n\ttsoverProbe *tsoverProbe\n',
   );
+  s = insert(s, '\tc.addUndefinedToGlobalsOrErrorOnRedeclaration()\n', '\tc.tsoverAddMarker()\n');
   // The diagnostics collection owns a mutex. Intercept speculative errors
   // instead of copying it. 7.1 also returns the diagnostic to its caller.
   const hook = s.match(
@@ -105,16 +106,6 @@ await edit('diagnostics/diagnostics.go', (s) =>
   ),
 );
 
-await edit('compiler/fileloader.go', (s) =>
-  insert(
-    s,
-    '\tif len(rootFiles) > 0 && compilerOptions.NoLib.IsFalseOrUnknown() {\n',
-    `\t\ttsoverLib := loader.pathForLibFile("lib.tsover.d.ts")
-\t\tloader.addRootTask(tsoverLib.path, tsoverLib, &FileIncludeReason{kind: fileIncludeKindLibFile${release.defaultLib}})
-`,
-  ),
-);
-
 // Mirror an existing library's entries, including the embed directive and its
 // variable as a pair. 7.0 also has a fileInfo table which 7.1 removed.
 async function registerLib(file: string, entries = 1) {
@@ -125,15 +116,44 @@ async function registerLib(file: string, entries = 1) {
     return source.replace(pattern, (line) => line + '\n' + line.replaceAll('scripthost', 'tsover'));
   });
 }
-await registerLib(`tsoptions/${release.libMap}`);
-await registerLib('compiler/program_test.go');
 await registerLib('bundled/libs_generated.go');
 await registerLib('bundled/embed_generated.go', release.embedEntries);
 
-// The invalid-lib diagnostic lists every valid choice in the parser baseline.
-const libBaseline =
-  '../testdata/baselines/reference/tsoptions/commandLineParsing/parseCommandLine/Parse invalid option of library flags.js';
-await edit(libBaseline, (s) => insert(s, "'scripthost', ", "'tsover', "), '');
+// Keep --lib tsover for existing configs. Append it so even wrapped help
+// text needs only the new entry, without reflowing upstream's other choices.
+await edit(`tsoptions/${release.libMap}`, (s) =>
+  insert(
+    s,
+    '\t{Key: "decorators.legacy", Value: "lib.decorators.legacy.d.ts"},\n',
+    '\t{Key: "tsover", Value: "lib.tsover.d.ts"},\n',
+  ),
+);
+const baselines = '../testdata/baselines/reference';
+const choices = new Bun.Glob(
+  '{tsc,tscWatch,tsoptions}/{commandLine*,ignoreConfig,showConfig}/**/*.js',
+);
+const dir = resolve(go, 'internal', baselines);
+for await (const name of choices.scan({ cwd: dir })) {
+  const text = await readFile(resolve(dir, name), 'utf8');
+  if (!text.includes('decorators.legacy')) continue;
+  await edit(
+    `${baselines}/${name}`,
+    (s) => {
+      // The 7.0 test harness substitutes FakeTSVersion after padding the
+      // banner. The release version is four characters shorter than the dev
+      // version used for the upstream snapshot. 7.1 normalizes padding too.
+      if (
+        version === '7.0.2' &&
+        name.endsWith('show-help-with-ExitStatus.DiagnosticsPresent_OutputsSkipped.js')
+      )
+        s = insert(s, 'Version FakeTSVersion ', '    ');
+      return s.includes("'decorators.legacy'")
+        ? insert(s, "'decorators.legacy'", ", 'tsover'")
+        : insert(s, 'decorators.legacy', ', tsover');
+    },
+    '',
+  );
+}
 
 const moduleName = (await readFile(resolve(go, 'go.mod'), 'utf8'))
   .split('\n')[0]
@@ -146,6 +166,17 @@ for (const file of ['checker/tsover.go', 'diagnostics/tsover.go', 'lib.tsover.d.
     contents.replaceAll('github.com/microsoft/TypeScript/tsc/', moduleName + '/'),
   );
 }
+
+function oldMarkerEdit(file: string) {
+  if (file === resolve(go, 'internal/compiler/program_test.go')) return '\t"lib.tsover.d.ts",\n';
+  if (file === resolve(go, 'internal/compiler/fileloader.go')) {
+    const flag = version === '7.0.2' ? '' : ', isDefaultLib: true';
+    return `\t\ttsoverLib := loader.pathForLibFile("lib.tsover.d.ts")
+\t\tloader.addRootTask(tsoverLib.path, tsoverLib, &FileIncludeReason{kind: fileIncludeKindLibFile${flag}})
+`;
+  }
+}
+
 // A cached compiler is a build input. Refuse unrelated edits instead of
 // silently including them in the binary or cleaning someone else's files.
 if (!override) {
@@ -155,7 +186,21 @@ if (!override) {
   for (const entry of status.split('\0')) {
     if (!entry) continue;
     const file = resolve(checkout, entry.slice(3));
-    if (!changes.has(file)) throw new Error(`Unexpected change in cached checkout: ${file}`);
+    if (changes.has(file)) continue;
+    // Older builds injected a default library. Retire only the exact edits
+    // produced by that patch, leaving staged changes and local edits alone.
+    if (entry.startsWith(' M ')) {
+      const oldPatch = oldMarkerEdit(file);
+      if (oldPatch) {
+        const original = await $`git show HEAD:${entry.slice(3)}`.cwd(checkout).text();
+        const cached = await readFile(file, 'utf8');
+        if (cached.includes(oldPatch) && cached.replace(oldPatch, '') === notice + original) {
+          changes.set(file, original);
+          continue;
+        }
+      }
+    }
+    throw new Error(`Unexpected change in cached checkout: ${file}`);
   }
 }
 for (const [path, contents] of changes) await writeFile(path, contents);

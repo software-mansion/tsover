@@ -9,7 +9,6 @@ export const releases = {
     cmd: 'tsgo',
     embedEntries: 3,
     libMap: 'enummaps.go',
-    defaultLib: '',
   },
   '7.1.2': {
     repo: 'TypeScript',
@@ -21,6 +20,5 @@ export const releases = {
     cmd: 'tsc',
     embedEntries: 2,
     libMap: 'declarations_generated.go',
-    defaultLib: ', isDefaultLib: true',
   },
 };

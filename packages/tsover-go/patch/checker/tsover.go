@@ -92,6 +92,19 @@ func tsoverInScope(node *ast.Node) bool {
 	return false
 }
 
+// The runtime checks typeof globalThis for this literal property. Install it
+// like the built-in undefined symbol, without changing program inputs or
+// incremental builds. An explicit --lib tsover already declares the marker.
+func (c *Checker) tsoverAddMarker() {
+	const name = "__tsover__enabled"
+	if c.compilerOptions.NoLib.IsTrue() || c.getGlobalSymbol(name, ast.SymbolFlagsValue, nil) != nil {
+		return
+	}
+	marker := c.newSymbol(ast.SymbolFlagsProperty, name)
+	c.valueSymbolLinks.Get(marker).resolvedType = c.regularTrueType
+	c.mergeGlobalSymbol(marker)
+}
+
 func (c *Checker) tsoverIsExplicitlyDisabled() bool {
 	if !c.tsoverExplicitlyDisabled.IsUnknown() {
 		return c.tsoverExplicitlyDisabled.IsTrue()

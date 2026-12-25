@@ -109,7 +109,8 @@ async function test(version: string, dir: string) {
   assert.match(dts, /function unbox<T>.*: T;/);
   assert.match(dts, /const tupleResult: ["']ok["'];/);
   assert.match(await readFile(join(dir, 'out/index.js'), 'utf8'), /result = v \+ v/);
-  assert.match(await run(['--explainFiles', '--noEmit']), /lib\.tsover\.d\.ts/);
+  assert.doesNotMatch(await run(['--explainFiles', '--noEmit']), /lib\.tsover\.d\.ts/);
+  await run(['--lib', 'es2022,tsover', '--noEmit']);
   assert.equal(
     (await run(['--listFilesOnly', '--lib', 'es2022,tsover'])).match(/lib\.tsover\.d\.ts/g)?.length,
     1,
@@ -188,6 +189,13 @@ declare let w: W; w += w;`,
   assert.doesNotMatch(disabled, /TS2322/);
   await testChecker(dir, run);
   await checkDeclarations('checker-valid/out/index.d.ts');
+  // Supply just the core types ourselves so --noLib can check the marker.
+  await writeFile(
+    file,
+    'const off: typeof globalThis extends { __tsover__enabled: true } ? true : false = false;',
+  );
+  const lib = `node_modules/@tsover/tsover-${process.platform}-${process.arch}/lib/lib.es5.d.ts`;
+  await run(['--ignoreConfig', '--noLib', '--noEmit', 'index.ts', lib]);
   console.log(`Passed tsover ${version}`);
 }
 
