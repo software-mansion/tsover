@@ -1,6 +1,7 @@
 import { transformSync, types as t, type NodePath, type PluginObj } from '@babel/core';
 import { directiveText } from './directives.js';
 import { provePrimitives, unwrap } from './primitives.js';
+import { parseParameterDecorators } from './parameter-decorators.js';
 
 const helpers = new Map([
   ['+', 'add'],
@@ -154,7 +155,8 @@ export function transform(code: string, id: string) {
       imports.set(name, path.scope.getProgramParent().generateUidIdentifier('tsover_' + name));
     return t.cloneNode(imports.get(name)!);
   }
-  const plugin: PluginObj = {
+  const plugin: PluginObj & { parserOverride: typeof parseParameterDecorators } = {
+    parserOverride: parseParameterDecorators,
     pre({ ast }) {
       // The standard parser preserves the parameter decorator AST when
       // recovering from this specific error. Reject all other parse errors.
@@ -162,17 +164,6 @@ export function transform(code: string, id: string) {
       for (const error of errors ?? []) {
         if (error.reasonCode !== 'UnsupportedParameterDecorator') throw error;
       }
-      // With a default value Babel puts the decorators on the inner pattern,
-      // but its printer then drops them if the parameter also has a type.
-      if (code.includes('@'))
-        t.traverseFast(ast, (node) => {
-          if (!t.isFunction(node)) return;
-          for (const param of node.params) {
-            if (!t.isAssignmentPattern(param) || !('decorators' in param.left)) continue;
-            param.decorators = param.left.decorators;
-            param.left.decorators = null;
-          }
-        });
     },
     visitor: {
       BinaryExpression: {
