@@ -12,6 +12,7 @@ export function ChapterArt({ chapter }: { chapter: Chapter }) {
   const operator = chapter.operator;
 
   useEffect(() => {
+    if (new URLSearchParams(window.location.search).get('webgpu') === 'off') return;
     if (!container.current || !navigator.gpu) return;
     const art = container.current;
 
