@@ -238,3 +238,38 @@ test('independent operands use the compiler union complexity limit', () => {
   );
   expect(diagnostics.map((d) => d.code)).toEqual([2590]);
 });
+
+function compileEnabled(compiler: typeof ts, options: ts.CompilerOptions) {
+  const file = path.join(__dirname, 'fixtures', 'case.ts');
+  const compilerOptions: ts.CompilerOptions = {
+    target: compiler.ScriptTarget.ES2022,
+    module: compiler.ModuleKind.NodeNext,
+    moduleResolution: compiler.ModuleResolutionKind.NodeNext,
+    types: [],
+    strict: true,
+    noEmit: true,
+    ...options,
+  };
+  const host = compiler.createCompilerHost(compilerOptions);
+  const read = host.readFile;
+  host.readFile = (name) =>
+    path.resolve(name) === file
+      ? `
+    import type { TsoverEnabled } from 'tsover-runtime';
+    export const enabled: true = null! as TsoverEnabled;
+  `
+      : read(name);
+  const program = compiler.createProgram([file], compilerOptions, host);
+  const sourceFile = program.getSourceFile(file);
+  if (!sourceFile) throw new Error(`Could not load source file: ${file}`);
+  return program.getSemanticDiagnostics(sourceFile);
+}
+
+test('TsoverEnabled stays true without an explicit lib option', () => {
+  expect(compileEnabled(ts, {}).map((d) => d.code)).toEqual([]);
+  expect(compileEnabled(ts, { lib: ['es2022', 'dom'] }).map((d) => d.code)).toEqual([]);
+  expect(compileEnabled(ts, { types: ['tsover-runtime/disable'] }).map((d) => d.code)).toEqual([
+    2322,
+  ]);
+  expect(compileEnabled(stock as unknown as typeof ts, {}).map((d) => d.code)).toEqual([2322]);
+});
