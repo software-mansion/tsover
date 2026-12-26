@@ -30,10 +30,12 @@ the same conformance tests against TypeScript 5.9.3 and 6.0.3. Each run checks
 emitted declarations with the matching stock compiler. When updating a matrix
 version, update the corresponding `typescript` or `typescript6` dev dependency
 in `packages/tsover` and the lockfile as well. To run either
-configuration locally after installing dependencies and building `tsover-runtime`,
-use the corresponding command from the repo root.
+configuration locally, install the workspace dependencies and build the shared
+transform and runtime first. The legacy CommonJS adapters bundle the workspace
+plugin at build time.
 
 ```sh
+pnpm --filter unplugin-tsover... run build
 TSOVER_TYPESCRIPT_TAG=v5.9.3 pnpm --filter tsover test
 TSOVER_TYPESCRIPT_TAG=v6.0.3 pnpm --filter tsover test
 ```

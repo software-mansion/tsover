@@ -39,30 +39,34 @@
       "default": "./lib/typescript.js"
     },
     "./plugin": {
-      "types": "./dist/plugin.d.ts",
+      "types": "./dist/plugin.d.cts",
       "default": "./dist/plugin.cjs"
     },
     "./plugin/esbuild": {
-      "types": "./dist/plugin/esbuild.d.ts",
+      "types": "./dist/plugin/esbuild.d.cts",
       "default": "./dist/plugin/esbuild.cjs"
     },
     "./plugin/rollup": {
-      "types": "./dist/plugin/rollup.d.ts",
+      "types": "./dist/plugin/rollup.d.cts",
       "default": "./dist/plugin/rollup.cjs"
     },
     "./plugin/rspack": {
-      "types": "./dist/plugin/rspack.d.ts",
+      "types": "./dist/plugin/rspack.d.cts",
       "default": "./dist/plugin/rspack.cjs"
     },
     "./plugin/vite": {
-      "types": "./dist/plugin/vite.d.ts",
+      "types": "./dist/plugin/vite.d.cts",
       "default": "./dist/plugin/vite.cjs"
     },
     "./plugin/webpack": {
-      "types": "./dist/plugin/webpack.d.ts",
+      "types": "./dist/plugin/webpack.d.cts",
       "default": "./dist/plugin/webpack.cjs"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./plugin/rolldown": {
+      "types": "./dist/plugin/rolldown.d.cts",
+      "default": "./dist/plugin/rolldown.cjs"
+    }
   },
   "scripts": {
     "patch": "bun scripts/patch.ts v5.9.3 && rm -rf ./bin && rm -rf ./lib && cp -R typescript/bin ./ && cp -R typescript/built/local ./lib && cp typescript/LICENSE.txt ./lib && cp typescript/LICENSE.txt ./bin",
@@ -75,8 +79,9 @@
     "prepublishOnly": "pnpm run patch && pnpm run check:notice && pnpm run build && pnpm run test:types && vitest run"
   },
   "dependencies": {
+    "@babel/core": "^7.28.0",
     "minimatch": "^9.0.0",
-    "unplugin": "^2.0.0"
+    "unplugin": "^2.3.11"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
@@ -86,6 +91,7 @@
     "tsover-runtime": "workspace:*",
     "typescript": "^5.0.0",
     "typescript6": "npm:typescript@6.0.3",
+    "unplugin-tsover": "workspace:*",
     "vitest": "^4.0.18"
   }
 }

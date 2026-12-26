@@ -45,5 +45,8 @@ jobs:
       - name: Test the built compiler and plugin
         run: |
           pnpm run check
+          pnpm --filter tsover-runtime run test
+          pnpm --filter unplugin-tsover run test
+          node packages/tsover/bin/tsc --strict --skipLibCheck --noEmit --target es2022 --module esnext --moduleResolution bundler packages/unplugin-tsover/tests/fixtures/*.ts
           pnpm --filter tsover run test:unit
           pnpm --filter tsover run test:types

@@ -135,6 +135,12 @@ npm i -D typescript@npm:tsover@latest
 
 The same goes for overrides/resolutions, they need to be defined in the root `package.json` file.
 
+Install the runtime as an application dependency.
+
+```sh
+npm install tsover-runtime
+```
+
 ## Editor setup
 
 IDE support was one of the main driving forces behind the creation of `tsover`, and to enable it, you need to configure your editor to use `tsover` instead of `typescript`.
@@ -200,15 +206,29 @@ Unless you want overloaded operators to work outside of 'use gpu' marked functio
 
 </Callout>
 
-While `tsover` enables TypeScript to understand operator overloads, the target runtime must support them as well.
-A bundler plugin is shipped as part of the `tsover` package, which can be used to transform your code into a format that
-supports operator overloads.
+The compiler checks overloaded operators. A bundler plugin rewrites the expressions
+in `'use tsover'` scopes so they dispatch at runtime. Install `tsover-runtime`
+in the application and run the plugin on the original TypeScript source.
+
+The examples below use the `typescript` alias from the installation step on
+5.x and 6.x. If you installed the compiler as `tsover`, use `tsover/plugin/...`.
+
+<Callout type="info">
+
+The upcoming standalone plugin works with 5.x, 6.x and 7.x. In a workspace
+build, use `unplugin-tsover/vite`, `unplugin-tsover/rollup` or
+`unplugin-tsover/rolldown` with the matching workspace runtime.
+The 5.x and 6.x compatibility adapters include this same transform.
+Register only one adapter. Published `tsover-runtime@0.0.7` lacks the named
+helpers needed by the new transform.
+
+</Callout>
 
 ### Vite
 
 ```ts
 import { defineConfig } from 'vite';
-import tsover from 'tsover/plugin/vite';
+import tsover from 'typescript/plugin/vite';
 
 export default defineConfig({
   plugins: [tsover()],
@@ -219,18 +239,18 @@ export default defineConfig({
 
 ```ts
 import { defineConfig } from 'rollup';
-import tsover from 'tsover/plugin/rollup';
+import tsover from 'typescript/plugin/rollup';
 
 export default defineConfig({
   plugins: [tsover()],
 });
 ```
 
-### Rolldown
+### Rolldown (workspace build)
 
 ```ts
 import { defineConfig } from 'rolldown';
-import tsover from 'tsover/plugin/rolldown';
+import tsover from 'unplugin-tsover/rolldown';
 
 export default defineConfig({
   plugins: [tsover()],
