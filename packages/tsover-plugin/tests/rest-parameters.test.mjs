@@ -8,9 +8,9 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { build as bundle } from 'esbuild';
 import { build as viteBuild } from 'vite';
-import { transform } from 'unplugin-tsover';
-import esbuild from 'unplugin-tsover/esbuild';
-import vite from 'unplugin-tsover/vite';
+import { transform } from '@tsover/plugin';
+import esbuild from '@tsover/plugin/esbuild';
+import vite from '@tsover/plugin/vite';
 
 const runtime = fileURLToPath(import.meta.resolve('tsover-runtime'));
 const tsconfigRaw = { compilerOptions: { experimentalDecorators: true } };

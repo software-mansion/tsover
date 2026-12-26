@@ -84,6 +84,7 @@
     "unplugin": "^2.3.11"
   },
   "devDependencies": {
+    "@tsover/plugin": "workspace:*",
     "@types/node": "^20.0.0",
     "comment-json": "^4.5.1",
     "tsdown": "^0.20.3",
@@ -91,7 +92,6 @@
     "tsover-runtime": "workspace:*",
     "typescript": "^5.0.0",
     "typescript6": "npm:typescript@6.0.3",
-    "unplugin-tsover": "workspace:*",
     "vitest": "^4.0.18"
   }
 }

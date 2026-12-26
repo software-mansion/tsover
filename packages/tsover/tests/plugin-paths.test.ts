@@ -2,7 +2,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { expect, test } from 'vitest';
 import { unpluginFactory, type TsOverPluginOptions } from 'tsover/plugin';
-import { transform } from 'unplugin-tsover';
+import { transform } from '@tsover/plugin';
 
 function filter(options?: TsOverPluginOptions) {
   const plugin = unpluginFactory(options, { framework: 'vite' });

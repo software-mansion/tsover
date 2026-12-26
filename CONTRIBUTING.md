@@ -35,7 +35,7 @@ transform and runtime first. The legacy CommonJS adapters bundle the workspace
 plugin at build time.
 
 ```sh
-pnpm --filter unplugin-tsover... run build
+pnpm --filter @tsover/plugin... run build
 TSOVER_TYPESCRIPT_TAG=v5.9.3 pnpm --filter tsover test
 TSOVER_TYPESCRIPT_TAG=v6.0.3 pnpm --filter tsover test
 ```

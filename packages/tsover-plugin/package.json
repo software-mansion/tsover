@@ -1,5 +1,5 @@
 {
-  "name": "unplugin-tsover",
+  "name": "@tsover/plugin",
   "version": "0.0.0",
   "private": true,
   "description": "Transform overloaded TypeScript operators at bundle time",
@@ -7,7 +7,7 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/software-mansion/tsover.git",
-    "directory": "packages/unplugin-tsover"
+    "directory": "packages/tsover-plugin"
   },
   "files": [
     "dist",
@@ -23,6 +23,9 @@
     "./rolldown": "./dist/rolldown.js",
     "./webpack": "./dist/webpack.js",
     "./rspack": "./dist/rspack.js"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "bench": "node scripts/bench.mjs",

@@ -1,4 +1,4 @@
-import plugin, { type Options } from 'unplugin-tsover';
+import plugin, { type Options } from '@tsover/plugin';
 import type { UnpluginInstance } from 'unplugin';
 
 // Keep the CJS entry points for existing 5.x and 6.x configurations. The

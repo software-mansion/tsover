@@ -133,15 +133,15 @@ importers:
         specifier: workspace:*
         version: link:../../packages/tsover-runtime
     devDependencies:
+      '@tsover/plugin':
+        specifier: workspace:*
+        version: link:../../packages/tsover-plugin
       '@types/node':
         specifier: ^20.0.0
         version: 20.19.33
       tsover:
         specifier: workspace:*
         version: link:../../packages/tsover
-      unplugin-tsover:
-        specifier: workspace:*
-        version: link:../../packages/unplugin-tsover
       vite:
         specifier: 7.3.1
         version: 7.3.1(@types/node@20.19.33)(jiti@2.6.1)(lightningcss@1.31.1)(tsx@4.21.0)
@@ -158,6 +158,9 @@ importers:
         specifier: ^2.3.11
         version: 2.3.11
     devDependencies:
+      '@tsover/plugin':
+        specifier: workspace:*
+        version: link:../tsover-plugin
       '@types/node':
         specifier: ^20.0.0
         version: 20.19.33
@@ -179,32 +182,11 @@ importers:
       typescript6:
         specifier: npm:typescript@6.0.3
         version: typescript@6.0.3
-      unplugin-tsover:
-        specifier: workspace:*
-        version: link:../unplugin-tsover
       vitest:
         specifier: ^4.0.18
         version: 4.0.18(@types/node@20.19.33)(jiti@2.6.1)(lightningcss@1.31.1)(tsx@4.21.0)
 
-  packages/tsover-runtime:
-    devDependencies:
-      '@types/node':
-        specifier: ^20.0.0
-        version: 20.19.33
-      tinybench:
-        specifier: ^6.0.0
-        version: 6.0.0
-      tsdown:
-        specifier: ^0.21.0
-        version: 0.21.0(typescript@5.9.3)
-      tsover-runtime:
-        specifier: workspace:*
-        version: 'link:'
-      typescript:
-        specifier: ^5.0.0
-        version: 5.9.3
-
-  packages/unplugin-tsover:
+  packages/tsover-plugin:
     dependencies:
       '@babel/core':
         specifier: ^7.28.0
@@ -234,6 +216,24 @@ importers:
       vite:
         specifier: 7.3.1
         version: 7.3.1(@types/node@20.19.33)(jiti@2.6.1)(lightningcss@1.31.1)(tsx@4.21.0)
+
+  packages/tsover-runtime:
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.33
+      tinybench:
+        specifier: ^6.0.0
+        version: 6.0.0
+      tsdown:
+        specifier: ^0.21.0
+        version: 0.21.0(typescript@5.9.3)
+      tsover-runtime:
+        specifier: workspace:*
+        version: 'link:'
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
 
 packages:
 

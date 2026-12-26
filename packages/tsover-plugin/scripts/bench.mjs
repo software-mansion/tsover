@@ -3,7 +3,7 @@
 import { runInThisContext } from 'node:vm';
 import assert from 'node:assert/strict';
 import { buildSync } from 'esbuild';
-import { transform } from 'unplugin-tsover';
+import { transform } from '@tsover/plugin';
 
 const source = `
 import { Operator } from 'tsover-runtime';

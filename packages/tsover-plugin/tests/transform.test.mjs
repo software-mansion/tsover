@@ -7,9 +7,9 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { build as bundle } from 'esbuild';
 import { build as viteBuild, createServer } from 'vite';
-import plugin, { transform } from 'unplugin-tsover';
-import esbuild from 'unplugin-tsover/esbuild';
-import vite from 'unplugin-tsover/vite';
+import plugin, { transform } from '@tsover/plugin';
+import esbuild from '@tsover/plugin/esbuild';
+import vite from '@tsover/plugin/vite';
 
 const runtime = fileURLToPath(import.meta.resolve('tsover-runtime'));
 const entry = fileURLToPath(new URL('./fixtures/operators.ts', import.meta.url));
@@ -180,7 +180,7 @@ test('parameters with a type and default keep their decorators', () => {
 
 test('all adapter entrypoints load without a TypeScript compiler API', async () => {
   for (const adapter of ['esbuild', 'vite', 'rolldown', 'rollup', 'webpack', 'rspack']) {
-    const { default: create } = await import('unplugin-tsover/' + adapter);
+    const { default: create } = await import('@tsover/plugin/' + adapter);
     assert.equal(typeof create, 'function');
     assert.ok(create());
   }

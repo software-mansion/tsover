@@ -216,8 +216,8 @@ The examples below use the `typescript` alias from the installation step on
 <Callout type="info">
 
 The upcoming standalone plugin works with 5.x, 6.x and 7.x. In a workspace
-build, use `unplugin-tsover/vite`, `unplugin-tsover/rollup` or
-`unplugin-tsover/rolldown` with the matching workspace runtime.
+build, use `@tsover/plugin/vite`, `@tsover/plugin/rollup` or
+`@tsover/plugin/rolldown` with the matching workspace runtime.
 The 5.x and 6.x compatibility adapters include this same transform.
 Register only one adapter. Published `tsover-runtime@0.0.7` lacks the named
 helpers needed by the new transform.
@@ -250,7 +250,7 @@ export default defineConfig({
 
 ```ts
 import { defineConfig } from 'rolldown';
-import tsover from 'unplugin-tsover/rolldown';
+import tsover from '@tsover/plugin/rolldown';
 
 export default defineConfig({
   plugins: [tsover()],
