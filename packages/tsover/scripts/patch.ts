@@ -560,20 +560,22 @@ try {
     programContent = SWM_CHANGE_NOTICE + programContent;
 
     let injected = `
-                // tsover: always include lib.tsover.d.ts so the fork's TsoverEnabled
-                // defaults to true. Disable program-wide via "types": ["tsover-runtime/disable"].`;
+            // tsover: always include lib.tsover.d.ts so the fork's TsoverEnabled
+            // defaults to true. Disable program-wide via "types": ["tsover-runtime/disable"].`;
     // Some versions of program.ts require an additional parameter to `processRootFile`
     if (programContent.includes('/*ignoreNoDefaultLib*/')) {
       injected += `
-                processRootFile(pathForLibFile("lib.tsover.d.ts"), /*isDefaultLib*/ true, /*ignoreNoDefaultLib*/ false, { kind: FileIncludeKind.LibFile });`;
+            processRootFile(pathForLibFile("lib.tsover.d.ts"), /*isDefaultLib*/ true, /*ignoreNoDefaultLib*/ false, { kind: FileIncludeKind.LibFile });`;
     } else {
       injected += `
-                processRootFile(pathForLibFile("lib.tsover.d.ts"), /*isDefaultLib*/ true, { kind: FileIncludeKind.LibFile });`;
+            processRootFile(pathForLibFile("lib.tsover.d.ts"), /*isDefaultLib*/ true, { kind: FileIncludeKind.LibFile });`;
     }
 
+    // Inject after the default and `--lib` branches rejoin, so the tsover lib is also
+    // loaded without an explicit `lib` option while staying inside the `noLib` guard.
     programContent = injectAfter(
       programContent,
-      /forEach\(options\.lib, \(libFileName, index\) => \{[\s\S]*?\}\);\s*\}\s*\);/,
+      /if \(!options\.lib && defaultLibraryFileName\) \{[\s\S]*?forEach\(options\.lib, \(libFileName, index\) => \{[\s\S]*?\n\s*\}\);\s*\}/,
       injected,
     );
 
