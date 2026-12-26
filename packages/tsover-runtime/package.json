@@ -36,7 +36,9 @@
   "scripts": {
     "bench-fn-overhead:bun": "pnpm run build && bun scripts/bench-fn-overhead.ts",
     "bench-fn-overhead:node": "pnpm run build && node scripts/bench-fn-overhead.ts",
-    "build": "tsdown",
+    "test": "pnpm run build && node --test tests/*.test.mjs",
+    "generate": "node scripts/generate.mjs",
+    "build": "node scripts/generate.mjs --check && tsdown",
     "prepublishOnly": "pnpm run build"
   },
   "devDependencies": {

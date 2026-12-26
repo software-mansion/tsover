@@ -1,5 +1,5 @@
 import { Bench } from 'tinybench';
-import { Operator, add } from 'tsover-runtime';
+import { Operator, __tsover_add as add } from 'tsover-runtime';
 
 export class Vec2f {
   x: number;
