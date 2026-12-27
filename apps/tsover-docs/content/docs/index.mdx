@@ -71,29 +71,48 @@ If you're using TypeGPU, operator overloads will also work within `'use gpu'` ma
 
 ## Installation
 
-The `tsover` package is a drop-in replacement for TypeScript, and to install it, first change what `typescript` points to in your `package.json` file.
+If you use a bundler, install the same release under two names. The
+`typescript` alias lets tools that expect TypeScript load the patched compiler.
+The `tsover` dependency lets your bundler config import the bundled plugin from
+`tsover/plugin/vite`, `tsover/plugin/rollup` and the other adapter paths.
+
+Replace your existing `typescript` entry and add `tsover` in `devDependencies`.
+This example uses `tsover@6.0.2` for a TypeScript 6.0 project.
 
 ```json title="package.json"
 {
   "devDependencies": {
-    "typescript": "^5.9.3" // [!code --]
-    "typescript": "npm:tsover@latest" // [!code ++]
+    "tsover": "6.0.2",
+    "typescript": "npm:tsover@6.0.2"
   }
 }
 ```
 
-<Callout>
-Instead of `@latest`, consider pinning a version where `major.minor` matches between `tsover` and `typescript`, for example:
-- typescript@**5.9**.x => tsover@**5.9**.x
-- typescript@**6.0**.x => tsover@**6.0**.x
-</Callout>
+Choose a release that matches your TypeScript major and minor, then update
+both pins together. Run `npm install`, `pnpm install`, `yarn install` or
+`bun install`. With pnpm's default layout both names resolve to one package.
+Other package managers may load separate copies.
 
-There could be other packages that depend on `typescript`, so it is best to override them as well.
+**Already using the alias?** If you only need the checker, the `typescript`
+entry alone is enough. You can also keep that setup and use
+`typescript/plugin/vite` in place of `tsover/plugin/vite`.
+
+Install `tsover-runtime` as a regular dependency in the application that runs
+the overloaded operators.
+
+```sh
+npm install tsover-runtime
+```
+
+### Overriding transitive dependencies
+
+If a dependency needs to use the patched compiler too, add an override or
+resolution to the root `package.json`. Keep its version in sync with the alias.
 
 ```json title="package.json" tab="npm"
 {
   "overrides": {
-    "typescript": "npm:tsover@latest"
+    "typescript": "npm:tsover@6.0.2"
   }
 }
 ```
@@ -101,7 +120,7 @@ There could be other packages that depend on `typescript`, so it is best to over
 ```json title="package.json" tab="yarn"
 {
   "resolutions": {
-    "typescript": "npm:tsover@latest"
+    "typescript": "npm:tsover@6.0.2"
   }
 }
 ```
@@ -110,7 +129,7 @@ There could be other packages that depend on `typescript`, so it is best to over
 {
   "pnpm": {
     "overrides": {
-      "typescript": "npm:tsover@latest"
+      "typescript": "npm:tsover@6.0.2"
     }
   }
 }
@@ -119,27 +138,16 @@ There could be other packages that depend on `typescript`, so it is best to over
 ```json title="package.json" tab="bun"
 {
   "overrides": {
-    "typescript": "npm:tsover@latest"
+    "typescript": "npm:tsover@6.0.2"
   }
 }
 ```
 
 ### Monorepo
 
-In a monorepo, you might have `typescript` installed as a dev dependency of specific packages, but not the workspace, causing the IDE to use a built-in TypeScript server instead of `tsover`.
-
-```npm
-# might need to pass -w to install a workspace dependency
-npm i -D typescript@npm:tsover@latest
-```
-
-The same goes for overrides/resolutions, they need to be defined in the root `package.json` file.
-
-Install the runtime as an application dependency.
-
-```sh
-npm install tsover-runtime
-```
+Declare `tsover` in the workspace that owns the bundler config. If your editor
+looks for TypeScript at the repository root, declare the `typescript` alias
+there too. Keep overrides and resolutions at the root.
 
 ## Editor setup
 
@@ -206,28 +214,12 @@ Unless you want overloaded operators to work outside of 'use gpu' marked functio
 
 </Callout>
 
-The compiler checks overloaded operators. A bundler plugin rewrites the expressions
-in `'use tsover'` scopes so they dispatch at runtime. Install `tsover-runtime`
-in the application and run the plugin on the original TypeScript source.
+The compiler checks overloaded operators. Its bundled plugin rewrites expressions
+in `'use tsover'` scopes so they dispatch at runtime. Register the plugin once
+and run it on the original TypeScript source.
 
-The plugin ships with the compiler. If you followed the installation above,
-import it from `typescript/plugin/vite`. To use `tsover/plugin/vite` everywhere,
-keep `tsover` as a direct dev dependency alongside the `typescript` alias.
-For example, with `tsover@6.0.2`:
-
-```json title="package.json"
-{
-  "devDependencies": {
-    "tsover": "6.0.2",
-    "typescript": "npm:tsover@6.0.2"
-  }
-}
-```
-
-This works with npm, pnpm, Yarn and Bun. Pin both entries to the same release
-and update them together, including any overrides or resolutions. With pnpm's
-default layout both names point to the same package. Other package managers
-may load separate copies. Register the plugin only once.
+The examples use the [dual-name installation](#installation). If you installed
+only the alias, replace `tsover/plugin/` with `typescript/plugin/` in each import.
 
 <Callout type="info">
 

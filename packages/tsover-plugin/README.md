@@ -55,9 +55,11 @@ entry point for other bundlers. Use `transform(source, filename)` from
 
 ## Using the compiler package
 
-All three majors expose `tsover/plugin/vite` and the other adapters. If you
-installed the compiler only under the `typescript` alias, use
-`typescript/plugin/vite`. Register just one adapter per build.
+To keep `tsover/plugin/vite` in your config while replacing TypeScript, use
+the [dual-name installation](../../apps/tsover-docs/content/docs/index.mdx#installation).
+Pin `tsover` and the `typescript` alias to the same release. If you already
+use the alias alone, `typescript/plugin/vite` works too. Register the plugin
+only once.
 
 - `tsconfigPath` is ignored. Filter files with
   `root`, `include` and `exclude`. Run `tsc --noEmit` to check your project.
