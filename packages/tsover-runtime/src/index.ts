@@ -227,7 +227,7 @@ function modRight(a: unknown, b: unknown, key: symbol, result: unknown): unknown
   return result === Operator.deferOperation ? (a as number) % (b as number) : result;
 }
 
-// Older transforms use globals. The standalone plugin uses named imports.
+// Older transforms use globals. The bundled plugin uses named imports.
 (globalThis as any).__tsover_add = add;
 (globalThis as any).__tsover_sub = sub;
 (globalThis as any).__tsover_mul = mul;

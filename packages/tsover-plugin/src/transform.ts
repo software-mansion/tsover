@@ -166,6 +166,16 @@ export function transform(code: string, id: string) {
       }
     },
     visitor: {
+      // Printing a module can also touch expressions outside the directive.
+      // Babel otherwise emits invalid TS such as `x as number++` and `<<T>`.
+      UpdateExpression({ node }) {
+        if (t.isTSAsExpression(node.argument) || t.isTSSatisfiesExpression(node.argument))
+          node.argument = t.parenthesizedExpression(node.argument);
+      },
+      TSTypeAssertion({ node }) {
+        if (t.isTSFunctionType(node.typeAnnotation) && node.typeAnnotation.typeParameters)
+          node.typeAnnotation = t.tsParenthesizedType(node.typeAnnotation);
+      },
       BinaryExpression: {
         enter: preservePurity,
         exit(path) {

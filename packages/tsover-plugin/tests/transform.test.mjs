@@ -7,9 +7,9 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { build as bundle } from 'esbuild';
 import { build as viteBuild, createServer } from 'vite';
-import plugin, { transform } from 'unplugin-tsover';
-import esbuild from 'unplugin-tsover/esbuild';
-import vite from 'unplugin-tsover/vite';
+import plugin, { transform } from '@tsover/plugin';
+
+const { esbuild, vite } = plugin;
 
 const runtime = fileURLToPath(import.meta.resolve('tsover-runtime'));
 const entry = fileURLToPath(new URL('./fixtures/operators.ts', import.meta.url));
@@ -178,14 +178,6 @@ test('parameters with a type and default keep their decorators', () => {
     }
 });
 
-test('all adapter entrypoints load without a TypeScript compiler API', async () => {
-  for (const adapter of ['esbuild', 'vite', 'rolldown', 'rollup', 'webpack', 'rspack']) {
-    const { default: create } = await import('unplugin-tsover/' + adapter);
-    assert.equal(typeof create, 'function');
-    assert.ok(create());
-  }
-});
-
 test('supports automatic accessors, deferred imports and both decorator syntaxes', () => {
   for (const source of [
     'class Item { accessor value = x + 1 }',
@@ -200,10 +192,66 @@ test('supports automatic accessors, deferred imports and both decorator syntaxes
   }
 });
 
-test('uses decoded directives just like the native checker', () => {
+test('uses decoded directives just like the checker', () => {
   assert.match(transform(String.raw`'use\x20tsover'; x + 1`, 'case.ts').code, /__tsover_add/);
   assert.equal(
     transform(String.raw`'use tsover'; function f() { 'use\u0020gpu'; return x + 1; }`, 'case.ts'),
     null,
   );
+});
+
+test('printing a transformed file preserves casts in unrelated TS expressions', async () => {
+  const source = `
+    let x: unknown = 1;
+    const o = { n: 3 };
+    const previous = [(x as number)++, (o.n satisfies number)--];
+    const id = < <T>(x: T) => T>((x: unknown) => x);
+    export function run() {
+      'use tsover';
+      return [previous, x, o.n, id(o.n + 1)];
+    }
+  `;
+  const result = transform(source, 'case.ts');
+  const output = await bundle({
+    stdin: { contents: result.code, loader: 'ts', resolveDir: process.cwd() },
+    bundle: true,
+    format: 'esm',
+    write: false,
+  });
+  const mod = await import(
+    'data:text/javascript;base64,' + Buffer.from(output.outputFiles[0].text).toString('base64')
+  );
+  assert.deepEqual(mod.run(), [[1, 3], 2, 2, 3]);
+});
+
+test('a type-only runtime reference and shadowed helper names work in production', async () => {
+  const output = await bundle({
+    entryPoints: [fileURLToPath(new URL('./fixtures/type-only.ts', import.meta.url))],
+    bundle: true,
+    plugins: [esbuild()],
+    format: 'iife',
+    globalName: 'mod',
+    minify: true,
+    write: false,
+  });
+  const mod = runInNewContext(output.outputFiles[0].text + ';mod');
+  assert.equal(mod.result, 2);
+  assert.equal(mod.key, 'symbol');
+});
+
+test('tree shaking keeps the runtime registration for a bare import', async () => {
+  const output = await bundle({
+    stdin: {
+      contents: "import 'tsover-runtime'; export const key = typeof Symbol.operatorPlus;",
+      resolveDir: process.cwd(),
+    },
+    bundle: true,
+    minify: true,
+    write: false,
+    format: 'iife',
+    globalName: 'mod',
+  });
+  const context = {};
+  assert.equal(runInNewContext(output.outputFiles[0].text + ';mod.key', context), 'symbol');
+  assert.equal(typeof context.__tsover_add, 'function');
 });

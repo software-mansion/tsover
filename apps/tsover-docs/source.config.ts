@@ -25,6 +25,16 @@ export default defineConfig({
         light: 'github-light',
         dark: 'github-dark',
       },
+      colorReplacements: {
+        'github-dark': {
+          // The orange strings used by the code sample on tsover.swmansion.com
+          '#9ecbff': '#ffab70',
+          // Comments, brightened to stay readable on black
+          '#6a737d': '#a0a9b5',
+        },
+        // Parameters, darkened to stay readable on white
+        'github-light': { '#e36209': '#b34700' },
+      },
       transformers: [...(rehypeCodeDefaultOptions.transformers ?? []), transformerTwoslash()],
       // important: Shiki doesn't support lazy loading languages for codeblocks in Twoslash popups
       // make sure to define them first (e.g. the common ones)

@@ -8,11 +8,13 @@ export const gitConfig = {
   branch: 'main',
 };
 
+export const homeUrl = 'https://tsover.swmansion.com/';
+
 export function baseOptions(): BaseLayoutProps {
   return {
     nav: {
       title: <Logo className="h-6 w-auto" />,
-      url: 'https://tsover.swmansion.com/',
+      url: homeUrl,
     },
     githubUrl: `https://github.com/${gitConfig.user}/${gitConfig.repo}`,
   };

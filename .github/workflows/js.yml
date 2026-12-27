@@ -5,7 +5,7 @@ on:
     branches: [main, release, feat/go-port]
     paths:
       - 'packages/tsover-runtime/**'
-      - 'packages/unplugin-tsover/**'
+      - 'packages/tsover-plugin/**'
       - '.github/workflows/js.yml'
       - 'package.json'
       - 'pnpm-lock.yaml'
@@ -13,7 +13,7 @@ on:
   pull_request:
     paths:
       - 'packages/tsover-runtime/**'
-      - 'packages/unplugin-tsover/**'
+      - 'packages/tsover-plugin/**'
       - '.github/workflows/js.yml'
       - 'package.json'
       - 'pnpm-lock.yaml'
@@ -36,7 +36,7 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
-      - run: pnpm install --frozen-lockfile --filter tsover-mono --filter tsover-runtime --filter unplugin-tsover
+      - run: pnpm install --frozen-lockfile --filter tsover-mono --filter tsover-runtime --filter @tsover/plugin
       # The plugin tests import the built runtime. Each test script builds first.
       - run: pnpm --filter tsover-runtime run test
-      - run: pnpm --filter unplugin-tsover run test
+      - run: pnpm --filter @tsover/plugin run test

@@ -1,4 +1,5 @@
 import { Inter } from 'next/font/google';
+import type { Metadata } from 'next';
 import { Provider } from '@/components/provider';
 // oxlint-disable-next-line no-unassigned-import -- side effect
 import './global.css';
@@ -6,6 +7,13 @@ import './global.css';
 const inter = Inter({
   subsets: ['latin'],
 });
+
+export const metadata: Metadata = {
+  title: {
+    template: '%s | tsover',
+    default: 'tsover',
+  },
+};
 
 export default function Layout({ children }: LayoutProps<'/'>) {
   return (

@@ -21,7 +21,7 @@ async function test(version: string, dir: string) {
     : join(root, 'typescript-go', version, 'built/npm');
   const main = join(out, `tsover-${version}.tgz`);
   const native = join(out, `tsover-tsover-${process.platform}-${process.arch}-${version}.tgz`);
-  await $`npm install --prefix . --ignore-scripts --offline --no-audit --no-fund --no-package-lock ${main} ${native}`.cwd(
+  await $`npm install --prefix . --ignore-scripts --prefer-offline --no-audit --no-fund --no-package-lock ${main} ${native}`.cwd(
     dir,
   );
 
@@ -196,6 +196,26 @@ declare let w: W; w += w;`,
   );
   const lib = `node_modules/@tsover/tsover-${process.platform}-${process.arch}/lib/lib.es5.d.ts`;
   await run(['--ignoreConfig', '--noLib', '--noEmit', 'index.ts', lib]);
+  // Check resolution from each install, including the alias-only project.
+  for (const [prefix, name] of [
+    [dir, 'tsover'],
+    [alias, 'typescript'],
+  ]) {
+    const script = join(prefix, 'plugin.mjs');
+    await copyFile(join(root, 'tests/plugin.mjs'), script);
+    await run([name], true, script);
+    const viteConfig = join(prefix, 'vite.config.mts');
+    await writeFile(viteConfig, `import plugin from '${name}/plugin/vite'; plugin();`);
+    await run([
+      '--ignoreConfig',
+      '--noEmit',
+      '--strict',
+      '--skipLibCheck',
+      '--module',
+      'nodenext',
+      viteConfig,
+    ]);
+  }
   console.log(`Passed tsover ${version}`);
 }
 

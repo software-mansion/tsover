@@ -1,16 +1,19 @@
-# unplugin-tsover
+# Bundled operator transform
 
-A syntax-only bundler transform for `'use tsover'`. It runs before TypeScript
-syntax is stripped. The native checker checks your source and emits types.
-The plugin handles runtime dispatch. Running `tsc` alone leaves operators intact.
+The same bundler plugin handles `'use tsover'` on tsover 5.x, 6.x and 7.x.
+Run the checker separately for diagnostics and declarations. Run the plugin
+on the original TypeScript, before other tools erase types or lower operators
+such as `**` to `Math.pow`.
 
-This package is private while the Go port is in development. Use the workspace
-version of `tsover-runtime`, which provides named helper exports. Build and
-test both packages from the workspace root.
+## Trying the workspace build
+
+This private workspace package is bundled into `tsover`. Use the workspace build of
+`tsover-runtime` in the application. Published `0.0.7` lacks the named
+helpers the plugin imports.
 
 ```sh
-pnpm --filter unplugin-tsover... run build
-pnpm --filter unplugin-tsover test
+pnpm --filter tsover... run build
+pnpm --filter @tsover/plugin test
 ```
 
 For Vite, add the plugin to the main configuration. If you use module workers,
@@ -18,7 +21,7 @@ also register it in `worker.plugins` for production builds.
 
 ```ts
 import { defineConfig } from 'vite';
-import tsover from 'unplugin-tsover/vite';
+import tsover from 'tsover/plugin/vite';
 
 export default defineConfig({
   plugins: [tsover()],
@@ -28,12 +31,13 @@ export default defineConfig({
 
 Use the equivalent `/rollup`, `/rolldown`, `/esbuild`, `/webpack` or `/rspack`
 entry point for other bundlers. Use `transform(source, filename)` from
-`unplugin-tsover` for direct access to the code and source map. It returns
+`tsover/plugin` for direct access to the code and source map. It returns
 `null` for unchanged inputs.
 
 - File and function directives enable `+`, `-`, `*`, `/`, `%`, `**` and their
   compound assignments. Nested scopes inherit the directive. `'use gpu'`
-  scopes are left to TypeGPU. Enum initializers stay constant expressions.
+  scopes are left to TypeGPU. Enum initializers are skipped to
+  preserve constant expressions. Move overloaded arithmetic outside the enum.
 - The plugin reads the source supplied by the bundler. It has no project,
   compiler or tsconfig dependency. Omit the plugin when using
   `tsover-runtime/disable`.
@@ -49,10 +53,23 @@ entry point for other bundlers. Use `transform(source, filename)` from
   except for Vite's `worker_file` requests. In Vite dev, workers need
   `{ type: 'module' }` because classic workers cannot import the runtime.
 
+## Using the compiler package
+
+All three majors expose `tsover/plugin/vite` and the other adapters. If you
+installed the compiler only under the `typescript` alias, use
+`typescript/plugin/vite`. Register just one adapter per build.
+
+- `tsconfigPath` is ignored. Filter files with
+  `root`, `include` and `exclude`. Run `tsc --noEmit` to check your project.
+- A value typed as `unknown` or `any` can still have an operator at runtime.
+  Use template literals such as `` `value = ${x}` `` for formatting.
+  With `'value = ' + x`, an object's addition overload can run.
+- In CommonJS, `require('tsover/plugin/webpack')` returns a callable factory.
+
 ## Benchmarks
 
-After building both packages, run `pnpm --filter unplugin-tsover bench` for
-Node or `pnpm --filter unplugin-tsover exec bun scripts/bench.mjs` for Bun.
+After building both packages, run `pnpm --filter @tsover/plugin bench` for
+Node or `pnpm --filter @tsover/plugin exec bun scripts/bench.mjs` for Bun.
 The benchmark bundles the transformed module with esbuild and reports median
 time per iteration for scalars and vectors with one or eight distinct classes.
 Compare several fresh processes on the same machine and engine version.

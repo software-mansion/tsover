@@ -24,7 +24,7 @@ const plugin = createUnplugin<Options | undefined, false>((options = {}) => {
   const include = patterns(options.include ?? '**/*.{ts,tsx,mts,cts}');
   const exclude = patterns(options.exclude ?? '**/node_modules/**');
   return {
-    name: 'unplugin-tsover',
+    name: 'tsover',
     enforce: 'pre',
     transformInclude(id) {
       id = id.replace(VITE_WORKER, '');

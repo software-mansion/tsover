@@ -4,12 +4,15 @@ This private workspace builds `tsover` and the matching
 `@tsover/tsover-<platform>-<arch>` package. Both 7.0.2 and 7.1.2 use the same
 [Go checker](patch/checker/tsover.go). The compiler checks overloaded operators
 and infers their declaration types. JavaScript emit keeps the operators as
-written. For runtime dispatch use the [standalone plugin](../unplugin-tsover/README.md)
-with the workspace runtime. TypeGPU handles its own `use gpu` scopes.
+written. The launcher includes the [same bundler plugin](../tsover-plugin/README.md)
+as 5.x and 6.x. Use it with the matching workspace runtime for runtime dispatch.
+TypeGPU handles its own `use gpu` scopes.
 
 ## Build and test
 
-Run from `packages/tsover-go` with Git, Bun, Node, npm, tar and Go installed.
+With Git, Bun, Node, npm, pnpm, tar and Go installed, run
+`pnpm install --frozen-lockfile --filter tsover-mono --filter tsover...` from the
+repository root. Run the commands below from `packages/tsover-go`.
 The upstream modules require Go 1.26 and 1.27 respectively. Go can fetch the
 appropriate toolchain when automatic toolchain selection is enabled. CI builds
 each release with the Go minor used upstream. A newer local Go also works, but
@@ -47,7 +50,9 @@ its pinned SHA-512 digest before extraction,
 checks the npm revision against the source pin and verifies the Go target in
 each executable. The native version includes
 `+tsover` so switching between stock and patched compilers invalidates incremental
-builds. These scripts never publish.
+builds. The build compiles the shared plugin and copies its
+CommonJS adapters, declarations, exports and runtime dependencies into the
+launcher. It does not build the 5.x or 6.x checker. These scripts never publish.
 
 Native CI builds Linux, macOS and Windows packages for x64 and arm64 on
 Linux. The manual workflow can cross-compile every upstream target. The
@@ -56,6 +61,7 @@ and macOS (x64 and arm64) and Windows (x64). To repeat locally, put the
 launcher and host archives for both versions in one directory and run
 `bun scripts/test.ts --packed <directory>`. This also tests installation
 under the `typescript` alias and checks declarations with stock TypeScript.
+Both installs load the six bundled adapters and type-check a Vite config.
 
 The integration tests use the runtime declarations from this workspace. They
 cover the six binary operators, compound assignments, union and generic operands,
@@ -66,8 +72,11 @@ incremental builds, CLI flags, API diagnostics and language-server hover.
 
 Version 7 is a breaking change for anything beyond the `tsc` command. Like
 TypeScript 7, it has no `tsserver` command and no classic compiler API. Editors
-use `tsc --lsp --stdio`. The `tsover/plugin/*` exports are gone too. Use the
-[standalone plugin](../unplugin-tsover/README.md) to transform operators.
+use `tsc --lsp --stdio`. Keep importing the plugin from `tsover/plugin/vite`
+or `typescript/plugin/vite` if you installed only the alias. To keep both names,
+pin `tsover` and `typescript` to the same release as shown in the
+[installation guide](../../apps/tsover-docs/content/docs/index.mdx#installation).
+The plugin now ignores `tsconfigPath`. Run `tsc --noEmit` separately.
 
 ## Before a release
 

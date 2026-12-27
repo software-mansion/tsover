@@ -1,23 +1,17 @@
 {
-  "name": "unplugin-tsover",
+  "name": "@tsover/plugin",
   "version": "0.0.0",
   "private": true,
-  "description": "Transform overloaded TypeScript operators at bundle time",
+  "description": "Internal transform bundled into the tsover compiler packages",
   "license": "Apache-2.0",
-  "files": [
-    "dist",
-    "README.md",
-    "LICENSE"
-  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/software-mansion/tsover.git",
+    "directory": "packages/tsover-plugin"
+  },
   "type": "module",
   "exports": {
-    ".": "./dist/index.js",
-    "./vite": "./dist/vite.js",
-    "./esbuild": "./dist/esbuild.js",
-    "./rollup": "./dist/rollup.js",
-    "./rolldown": "./dist/rolldown.js",
-    "./webpack": "./dist/webpack.js",
-    "./rspack": "./dist/rspack.js"
+    ".": "./dist/index.js"
   },
   "scripts": {
     "bench": "node scripts/bench.mjs",
@@ -36,8 +30,5 @@
     "tsover-runtime": "workspace:*",
     "typescript": "^5.9.3",
     "vite": "7.3.1"
-  },
-  "peerDependencies": {
-    "tsover-runtime": "workspace:*"
   }
 }

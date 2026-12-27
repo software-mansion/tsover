@@ -135,6 +135,12 @@ npm i -D typescript@npm:tsover@latest
 
 The same goes for overrides/resolutions, they need to be defined in the root `package.json` file.
 
+Install the runtime as an application dependency.
+
+```sh
+npm install tsover-runtime
+```
+
 ## Editor setup
 
 IDE support was one of the main driving forces behind the creation of `tsover`, and to enable it, you need to configure your editor to use `tsover` instead of `typescript`.
@@ -200,9 +206,36 @@ Unless you want overloaded operators to work outside of 'use gpu' marked functio
 
 </Callout>
 
-While `tsover` enables TypeScript to understand operator overloads, the target runtime must support them as well.
-A bundler plugin is shipped as part of the `tsover` package, which can be used to transform your code into a format that
-supports operator overloads.
+The compiler checks overloaded operators. A bundler plugin rewrites the expressions
+in `'use tsover'` scopes so they dispatch at runtime. Install `tsover-runtime`
+in the application and run the plugin on the original TypeScript source.
+
+The plugin ships with the compiler. If you followed the installation above,
+import it from `typescript/plugin/vite`. To use `tsover/plugin/vite` everywhere,
+keep `tsover` as a direct dev dependency alongside the `typescript` alias.
+For example, with `tsover@6.0.2`:
+
+```json title="package.json"
+{
+  "devDependencies": {
+    "tsover": "6.0.2",
+    "typescript": "npm:tsover@6.0.2"
+  }
+}
+```
+
+This works with npm, pnpm, Yarn and Bun. Pin both entries to the same release
+and update them together, including any overrides or resolutions. With pnpm's
+default layout both names point to the same package. Other package managers
+may load separate copies. Register the plugin only once.
+
+<Callout type="info">
+
+The upcoming 5.x, 6.x and 7.x builds bundle the same transform. For workspace
+builds, use the matching workspace runtime. Published `tsover-runtime@0.0.7`
+lacks the named helpers that the new transform imports.
+
+</Callout>
 
 ### Vite
 
@@ -226,7 +259,7 @@ export default defineConfig({
 });
 ```
 
-### Rolldown
+### Rolldown (workspace build)
 
 ```ts
 import { defineConfig } from 'rolldown';

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { buildSync } from 'esbuild';
-import { transform } from 'unplugin-tsover';
+import { transform } from '@tsover/plugin';
 
 function emit(body) {
   const source = `'use tsover'; ${body}`;

@@ -2,6 +2,7 @@ import { $ } from 'bun';
 import { createHash } from 'node:crypto';
 import { copyFile, cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import compiler from '../../tsover/package.json';
 import { repository } from '../package.json';
 import { removeArtifacts } from './artifacts';
 
@@ -17,6 +18,23 @@ function goTarget(os: string, arch: string) {
           ? 'ppc64le'
           : arch;
   return { GOOS, GOARCH, GOARM: '6', CGO_ENABLED: '0', GOWORK: 'off' };
+}
+
+// Build the same CJS entry points as 5.x and 6.x without building either
+// compiler. Keep TypeScript's own API exports and dist files intact.
+async function bundlePlugin(main: string) {
+  const workspace = join(import.meta.dir, '../../..');
+  await $`pnpm --filter @tsover/plugin --filter tsover run build`.cwd(workspace);
+  await cp(join(workspace, 'packages/tsover/dist'), join(main, 'dist'), {
+    recursive: true,
+    force: false,
+    errorOnExist: true,
+  });
+  return Object.fromEntries(
+    Object.entries(compiler.exports).filter(
+      ([key]) => key === './plugin' || key.startsWith('./plugin/'),
+    ),
+  );
 }
 
 // Use the matching released JS API instead of patching two unrelated Hereby
@@ -82,7 +100,14 @@ export async function buildPackages(
   };
   const manifest = (dir: string, data: object) =>
     writeFile(join(dir, 'package.json'), JSON.stringify({ ...data, ...metadata }, null, 2) + '\n');
-  await manifest(main, { ...pkg, name: 'tsover', optionalDependencies: deps });
+  const plugin = await bundlePlugin(main);
+  await manifest(main, {
+    ...pkg,
+    name: 'tsover',
+    exports: { ...pkg.exports, ...plugin },
+    dependencies: { ...pkg.dependencies, ...compiler.dependencies },
+    optionalDependencies: deps,
+  });
   const resolver = join(main, 'lib/getExePath.js');
   const source = await readFile(resolver, 'utf8');
   if (source.split('@typescript').length !== 2) throw new Error('Unexpected launcher scope');
@@ -104,7 +129,9 @@ export async function buildPackages(
       `# ${name}
 
 Native TypeScript ${version} with operator overloading. See [tsover](https://tsover.swmansion.com) for setup.
-The compiler checks overloads. Rewriting operators at runtime requires a separate transform.
+The compiler checks overloads. For runtime dispatch use the bundled plugin
+(\`tsover/plugin/vite\` or \`typescript/plugin/vite\` under the TypeScript alias)
+and install \`tsover-runtime\` in your application.
 `,
     );
     await $`npm pack --silent --ignore-scripts --pack-destination ${out}`.cwd(dir);
