@@ -31,8 +31,8 @@ emitted declarations with the matching stock compiler. When updating a matrix
 version, update the corresponding `typescript` or `typescript6` dev dependency
 in `packages/tsover` and the lockfile as well. To run either
 configuration locally, install the workspace dependencies and build the shared
-transform and runtime first. The legacy CommonJS adapters bundle the workspace
-plugin at build time.
+transform and runtime first. The compiler ships the CommonJS adapters under
+`tsover/plugin/*`. The workspace package `@tsover/plugin` stays private.
 
 ```sh
 pnpm --filter @tsover/plugin... run build

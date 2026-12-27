@@ -210,17 +210,30 @@ The compiler checks overloaded operators. A bundler plugin rewrites the expressi
 in `'use tsover'` scopes so they dispatch at runtime. Install `tsover-runtime`
 in the application and run the plugin on the original TypeScript source.
 
-The examples below use the `typescript` alias from the installation step on
-5.x and 6.x. If you installed the compiler as `tsover`, use `tsover/plugin/...`.
+The plugin ships with the compiler. If you followed the installation above,
+import it from `typescript/plugin/vite`. To use `tsover/plugin/vite` everywhere,
+keep `tsover` as a direct dev dependency alongside the `typescript` alias.
+For example, with `tsover@6.0.2`:
+
+```json title="package.json"
+{
+  "devDependencies": {
+    "tsover": "6.0.2",
+    "typescript": "npm:tsover@6.0.2"
+  }
+}
+```
+
+This works with npm, pnpm, Yarn and Bun. Pin both entries to the same release
+and update them together, including any overrides or resolutions. With pnpm's
+default layout both names point to the same package. Other package managers
+may load separate copies. Register the plugin only once.
 
 <Callout type="info">
 
-The upcoming standalone plugin works with 5.x, 6.x and 7.x. In a workspace
-build, use `@tsover/plugin/vite`, `@tsover/plugin/rollup` or
-`@tsover/plugin/rolldown` with the matching workspace runtime.
-The 5.x and 6.x compatibility adapters include this same transform.
-Register only one adapter. Published `tsover-runtime@0.0.7` lacks the named
-helpers needed by the new transform.
+The upcoming 5.x, 6.x and 7.x builds bundle the same transform. For workspace
+builds, use the matching workspace runtime. Published `tsover-runtime@0.0.7`
+lacks the named helpers that the new transform imports.
 
 </Callout>
 
@@ -228,7 +241,7 @@ helpers needed by the new transform.
 
 ```ts
 import { defineConfig } from 'vite';
-import tsover from 'typescript/plugin/vite';
+import tsover from 'tsover/plugin/vite';
 
 export default defineConfig({
   plugins: [tsover()],
@@ -239,7 +252,7 @@ export default defineConfig({
 
 ```ts
 import { defineConfig } from 'rollup';
-import tsover from 'typescript/plugin/rollup';
+import tsover from 'tsover/plugin/rollup';
 
 export default defineConfig({
   plugins: [tsover()],
@@ -250,7 +263,7 @@ export default defineConfig({
 
 ```ts
 import { defineConfig } from 'rolldown';
-import tsover from '@tsover/plugin/rolldown';
+import tsover from 'tsover/plugin/rolldown';
 
 export default defineConfig({
   plugins: [tsover()],

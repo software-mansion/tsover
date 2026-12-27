@@ -12,6 +12,6 @@ export default defineConfig({
     'plugin/rspack': 'src/plugin/rspack.ts',
   },
   platform: 'node',
-  // Bundle the workspace plugin so the legacy CJS paths stay self-contained.
+  // All compiler packages ship these adapters. Keep their runtime dependencies external.
   external: ['@babel/core', 'minimatch', 'unplugin'],
 });

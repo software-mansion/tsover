@@ -1,8 +1,8 @@
 import plugin, { type Options } from '@tsover/plugin';
 import type { UnpluginInstance } from 'unplugin';
 
-// Keep the CJS entry points for existing 5.x and 6.x configurations. The
-// standalone transform runs on the input supplied by the bundler.
+export { transform } from '@tsover/plugin';
+
 export interface TsOverPluginOptions extends Options {
   /** @deprecated Ignored. The transform no longer reads a TypeScript project. */
   tsconfigPath?: string;

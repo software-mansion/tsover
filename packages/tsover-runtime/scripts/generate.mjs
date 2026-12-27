@@ -62,7 +62,7 @@ type Operand = Record<symbol, (a: unknown, b: unknown) => unknown>;
 ` +
   operations.map(dispatch).join('') +
   `
-// Older transforms use globals. The standalone plugin uses named imports.
+// Older transforms use globals. The bundled plugin uses named imports.
 ${operations.map(([name]) => `(globalThis as any).__tsover_${name} = ${name};`).join('\n')}
 
 export {

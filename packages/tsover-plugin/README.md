@@ -1,4 +1,4 @@
-# @tsover/plugin
+# Bundled operator transform
 
 The same bundler plugin handles `'use tsover'` on tsover 5.x, 6.x and 7.x.
 Run the checker separately for diagnostics and declarations. Run the plugin
@@ -7,12 +7,12 @@ such as `**` to `Math.pow`.
 
 ## Trying the workspace build
 
-The package is private pending release. Use the workspace build of
+This private workspace package is bundled into `tsover`. Use the workspace build of
 `tsover-runtime` in the application. Published `0.0.7` lacks the named
 helpers the plugin imports.
 
 ```sh
-pnpm --filter @tsover/plugin... run build
+pnpm --filter tsover... run build
 pnpm --filter @tsover/plugin test
 ```
 
@@ -21,7 +21,7 @@ also register it in `worker.plugins` for production builds.
 
 ```ts
 import { defineConfig } from 'vite';
-import tsover from '@tsover/plugin/vite';
+import tsover from 'tsover/plugin/vite';
 
 export default defineConfig({
   plugins: [tsover()],
@@ -31,7 +31,7 @@ export default defineConfig({
 
 Use the equivalent `/rollup`, `/rolldown`, `/esbuild`, `/webpack` or `/rspack`
 entry point for other bundlers. Use `transform(source, filename)` from
-`@tsover/plugin` for direct access to the code and source map. It returns
+`tsover/plugin` for direct access to the code and source map. It returns
 `null` for unchanged inputs.
 
 - File and function directives enable `+`, `-`, `*`, `/`, `%`, `**` and their
@@ -53,20 +53,18 @@ entry point for other bundlers. Use `transform(source, filename)` from
   except for Vite's `worker_file` requests. In Vite dev, workers need
   `{ type: 'module' }` because classic workers cannot import the runtime.
 
-## Migrating from the compiler plugin
+## Using the compiler package
 
-The 5.x and 6.x builds still expose `tsover/plugin/vite` and the other
-adapters. If you installed the compiler under the `typescript` alias, use
-`typescript/plugin/vite`. These paths bundle the same implementation.
-Use just one plugin per build. For 7.x use `@tsover/plugin/vite` directly.
+All three majors expose `tsover/plugin/vite` and the other adapters. If you
+installed the compiler only under the `typescript` alias, use
+`typescript/plugin/vite`. Register just one adapter per build.
 
-- `tsconfigPath` is ignored by compatibility adapters. Filter files with
+- `tsconfigPath` is ignored. Filter files with
   `root`, `include` and `exclude`. Run `tsc --noEmit` to check your project.
 - A value typed as `unknown` or `any` can still have an operator at runtime.
   Use template literals such as `` `value = ${x}` `` for formatting.
   With `'value = ' + x`, an object's addition overload can run.
-- In CommonJS on Node 24, use `require('@tsover/plugin/webpack').default`.
-  The compatibility adapters still return a callable factory from `require`.
+- In CommonJS, `require('tsover/plugin/webpack')` returns a callable factory.
 
 ## Benchmarks
 

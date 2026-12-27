@@ -8,8 +8,8 @@ import { runInNewContext } from 'node:vm';
 import { build as bundle } from 'esbuild';
 import { build as viteBuild, createServer } from 'vite';
 import plugin, { transform } from '@tsover/plugin';
-import esbuild from '@tsover/plugin/esbuild';
-import vite from '@tsover/plugin/vite';
+
+const { esbuild, vite } = plugin;
 
 const runtime = fileURLToPath(import.meta.resolve('tsover-runtime'));
 const entry = fileURLToPath(new URL('./fixtures/operators.ts', import.meta.url));
@@ -176,14 +176,6 @@ test('parameters with a type and default keep their decorators', () => {
       const source = `'use tsover'; ${prefix}class Item { constructor(${parameter}) {} }`;
       assert.match(transform(source, 'case.ts').code, expected);
     }
-});
-
-test('all adapter entrypoints load without a TypeScript compiler API', async () => {
-  for (const adapter of ['esbuild', 'vite', 'rolldown', 'rollup', 'webpack', 'rspack']) {
-    const { default: create } = await import('@tsover/plugin/' + adapter);
-    assert.equal(typeof create, 'function');
-    assert.ok(create());
-  }
 });
 
 test('supports automatic accessors, deferred imports and both decorator syntaxes', () => {

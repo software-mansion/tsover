@@ -133,14 +133,14 @@ importers:
         specifier: workspace:*
         version: link:../../packages/tsover-runtime
     devDependencies:
-      '@tsover/plugin':
-        specifier: workspace:*
-        version: link:../../packages/tsover-plugin
       '@types/node':
         specifier: ^20.0.0
         version: 20.19.33
       tsover:
         specifier: workspace:*
+        version: link:../../packages/tsover
+      typescript:
+        specifier: workspace:tsover@*
         version: link:../../packages/tsover
       vite:
         specifier: 7.3.1
