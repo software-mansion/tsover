@@ -172,22 +172,6 @@ try {
       `,
     );
 
-    typesContent = injectAfter(
-      typesContent,
-      /export interface TypeChecker \{/,
-      `
-      __tsover__isInUseTsoverScope(node: Node): boolean;
-      __tsover__isInUseGpuScope(node: Node): boolean;
-      __tsover__couldHaveOverloadedOperators(
-        left: Expression,
-        operator: BinaryOperator,
-        right: Expression,
-        leftType: Type,
-        rightType: Type,
-      ): boolean;
-      `,
-    );
-
     await writeFile(typesPath, typesContent);
 
     console.log('  ✓ Patched types.ts');
@@ -316,8 +300,7 @@ try {
         return __tsover__isInUseTsoverScope(node) || __tsover__isInUseGpuScope(node);
     }
 
-    // Use the same candidate check for the transformer and the type checker.
-    // In particular, do not distribute builtin arithmetic over unions.
+    // Do not distribute builtin arithmetic over unions.
     function __tsover__operands(left: Expression, operator: BinaryOperator, right: Expression, lhs: Type, rhs: Type) {
         const baseOp = __tsover__compoundOperators[operator] ?? operator;
         const name = __tsover__overloaded[baseOp as keyof typeof __tsover__overloaded];
@@ -330,10 +313,6 @@ try {
         if (someType(leftType, hasOperator) || someType(rightType, hasOperator)) {
             return { leftType, rightType, property, baseOp };
         }
-    }
-
-    function __tsover__couldHaveOverloadedOperators(left: Expression, operator: BinaryOperator, right: Expression, lhs: Type, rhs: Type): boolean {
-        return !!__tsover__operands(left, operator, right, lhs, rhs);
     }
 
     function __tsover__getOverloadReturnType(
@@ -411,17 +390,6 @@ try {
         return getUnionType([...results]);
     }
   `,
-    );
-
-    // Making some functions public for use outside of the type checker (by the plugin)
-    checkerContent = injectAfter(
-      checkerContent,
-      /const checker: TypeChecker = {/,
-      `
-      __tsover__isInUseTsoverScope,
-      __tsover__isInUseGpuScope,
-      __tsover__couldHaveOverloadedOperators,
-      `,
     );
 
     // Probe builtin union pairs with the original worker. Use the base

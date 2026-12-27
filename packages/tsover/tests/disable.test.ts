@@ -72,13 +72,4 @@ it.each([
     expect(type(binaryExpr.left)).toBe('T & number');
     if (fixture.endsWith('mixed')) expect(type(binaryExpr.right)).toBe('T');
   }
-  expect(
-    checker.__tsover__couldHaveOverloadedOperators(
-      binaryExpr.left,
-      binaryExpr.operatorToken.kind,
-      binaryExpr.right,
-      checker.getTypeAtLocation(binaryExpr.left),
-      checker.getTypeAtLocation(binaryExpr.right),
-    ),
-  ).toBe(fixture === 'disable-inactive');
 });

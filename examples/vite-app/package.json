@@ -12,7 +12,9 @@
     "tsover-runtime": "workspace:*"
   },
   "devDependencies": {
+    "@types/node": "^20.0.0",
     "tsover": "workspace:*",
+    "typescript": "workspace:tsover@*",
     "vite": "7.3.1"
   }
 }
