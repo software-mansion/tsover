@@ -1,4 +1,13 @@
-import { transformSync, types as t, type NodePath, type PluginObj } from '@babel/core';
+import {
+  parseSync,
+  transformFromAstSync,
+  transformSync,
+  types as t,
+  type NodePath,
+  type ParserOptions,
+  type PluginObj,
+} from '@babel/core';
+import { lowerDeepChains, mayHaveDeepChain } from './deep-chains.js';
 import { directiveText } from './directives.js';
 import { provePrimitives, unwrap } from './primitives.js';
 import { parseParameterDecorators } from './parameter-decorators.js';
@@ -211,35 +220,72 @@ export function transform(code: string, id: string) {
       },
     },
   };
-  const parse = (decorators: 'decorators-legacy' | 'decorators') =>
-    transformSync(code, {
-      filename: id,
-      sourceFileName: id,
-      sourceMaps: true,
-      configFile: false,
-      babelrc: false,
-      shouldPrintComment: (value) => value !== REMOVED,
-      parserOpts: {
-        errorRecovery: decorators === 'decorators',
-        plugins: [
-          'typescript',
-          decorators,
-          'decoratorAutoAccessors',
-          'deferredImportEvaluation',
-          ...(/\.[jt]sx$/.test(id) ? ['jsx' as const] : []),
-        ],
-      },
-      plugins: [plugin],
-    });
+  const options = (decorators: 'decorators-legacy' | 'decorators') => ({
+    filename: id,
+    sourceFileName: id,
+    sourceMaps: true,
+    configFile: false,
+    babelrc: false,
+    shouldPrintComment: (value: string) => value !== REMOVED,
+    parserOpts: {
+      errorRecovery: decorators === 'decorators',
+      plugins: [
+        'typescript',
+        decorators,
+        'decoratorAutoAccessors',
+        'deferredImportEvaluation',
+        ...(/\.[jt]sx$/.test(id) ? ['jsx' as const] : []),
+      ] as NonNullable<ParserOptions['plugins']>,
+    },
+  });
+  const parse = (decorators: 'decorators-legacy' | 'decorators') => {
+    const transformOptions = options(decorators);
+    if (mayHaveDeepChain(code)) {
+      let ast: t.File | null | undefined;
+      try {
+        ast = parseSync(code, {
+          filename: id,
+          configFile: false,
+          babelrc: false,
+          parserOpts: transformOptions.parserOpts,
+        });
+      } catch {
+        // The parameter-decorator override or the decorator fallback may
+        // handle syntax the plain parser rejects; use the upstream path.
+        ast = undefined;
+      }
+      if (ast) {
+        const { lowered, parameterDecorators } = lowerDeepChains(ast, code);
+        if (lowered && !parameterDecorators)
+          return transformFromAstSync(ast, code, { ...transformOptions, plugins: [plugin] });
+      }
+    }
+    return transformSync(code, { ...transformOptions, plugins: [plugin] });
+  };
+  // Babel's traversal, fast traversal and printer all recurse per operator.
+  // When a chain cannot be lowered (for example one holding await/yield), a
+  // stack overflow must still name the module and say how to avoid it.
+  const tooDeep = (error: RangeError) =>
+    new Error(
+      `[tsover] Cannot transform ${id}: the module nests expressions too deeply for Babel to traverse. Split the deeply nested expression (for example a long arithmetic chain) into smaller statements with intermediate bindings.`,
+      { cause: error },
+    );
   let result;
   try {
     // Parameter decorators require legacy parsing. Standard decorators can
     // also appear after export, which the legacy parser rejects.
     result = parse('decorators-legacy');
   } catch (error) {
+    if (error instanceof RangeError && /call stack/i.test(error.message)) throw tooDeep(error);
     if (!code.includes('@') || (error as { code?: string }).code !== 'BABEL_PARSE_ERROR')
       throw error;
-    result = parse('decorators');
+    try {
+      result = parse('decorators');
+    } catch (retryError) {
+      if (retryError instanceof RangeError && /call stack/i.test(retryError.message))
+        throw tooDeep(retryError);
+      throw retryError;
+    }
   }
   return changed && result?.code ? { code: result.code, map: result.map } : null;
 }

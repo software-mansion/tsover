@@ -10,6 +10,7 @@ import { build as viteBuild, createServer } from 'vite';
 import plugin, { transform } from '@tsover/plugin';
 
 const { esbuild, vite } = plugin;
+const deepChainTerms = 2499;
 
 const runtime = fileURLToPath(import.meta.resolve('tsover-runtime'));
 const entry = fileURLToPath(new URL('./fixtures/operators.ts', import.meta.url));
@@ -254,4 +255,49 @@ test('tree shaking keeps the runtime registration for a bare import', async () =
   const context = {};
   assert.equal(runInNewContext(output.outputFiles[0].text + ';mod.key', context), 'symbol');
   assert.equal(typeof context.__tsover_add, 'function');
+});
+
+const deepChainEntry = fileURLToPath(new URL('./fixtures/deep-chain.ts', import.meta.url));
+
+test('a generated deep arithmetic chain keeps its value and evaluation order', async () => {
+  const output = await bundle({
+    entryPoints: [deepChainEntry],
+    bundle: true,
+    format: 'esm',
+    write: false,
+    plugins: [esbuild()],
+  });
+  const mod = await import(
+    'data:text/javascript;base64,' + Buffer.from(output.outputFiles[0].text).toString('base64')
+  );
+  const { result, reads, log } = mod.run();
+  assert.equal(result, -deepChainTerms);
+  assert.equal(reads, deepChainTerms);
+  assert.equal(log.length, deepChainTerms * 2);
+  assert.deepEqual(log.slice(0, 6), ['r1', 'c0-1', 'r2', 'c-1-1', 'r3', 'c-2-1']);
+  assert.deepEqual(log.slice(-2), [`r${deepChainTerms}`, `c${1 - deepChainTerms}-1`]);
+});
+
+test('a generated deep arithmetic chain transforms without overflowing the stack', () => {
+  const source = "'use tsover'; export const s = " + Array(2500).fill('x').join(' + ');
+  const result = transform(source, 'generated.ts');
+  assert.ok(result);
+  assert.match(result.code, /__tsover_add/);
+  assert.equal(transform(source, 'generated.ts').map.sourcesContent[0], source);
+});
+
+test('a deep chain before traversal fails with the file name and a diagnostic', () => {
+  const terms = Array(3000).fill('await Promise.resolve(1)').join(' + ');
+  const source = `'use tsover'; export async function run() { return ${terms}; }`;
+  assert.throws(
+    () => transform(source, 'generated-await.ts'),
+    (error) => {
+      assert.ok(error instanceof Error);
+      assert.ok(!(error instanceof RangeError));
+      assert.match(error.message, /generated-await\.ts/);
+      assert.match(error.message, /nests expressions too deeply/);
+      assert.match(error.message, /intermediate bindings/);
+      return true;
+    },
+  );
 });
