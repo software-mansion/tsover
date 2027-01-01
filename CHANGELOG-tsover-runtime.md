@@ -1,3 +1,9 @@
+# 0.1.0
+
+- Export the operator helpers as `__tsover_add`, `__tsover_sub`, `__tsover_mul`, `__tsover_div`, `__tsover_pow` and `__tsover_mod`, so that code transformers can import them by name. The global helpers are still installed for existing transformers.
+- Importing `tsover-runtime` just for its side effects no longer gets tree-shaken in production builds
+- Specialize the helpers for each operator
+
 # 0.0.7
 
 - Importing or referencing `tsover-runtime/disable` acts as an explicit disable mechanism for new versions of `tsover`

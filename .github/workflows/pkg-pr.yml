@@ -39,5 +39,10 @@ jobs:
       - name: Build everything
         run: pnpm run -r build
 
+      # pkg-pr-new skips private packages, and `tsover` is private outside of release branches
+      - name: Allow publishing the preview
+        working-directory: packages/tsover
+        run: npm pkg delete private
+
       - name: Publish (pkg.pr.new)
         run: pnpm exec pkg-pr-new publish './packages/tsover' --pnpm --no-compact --commentWithSha
