@@ -57,6 +57,12 @@ async function main() {
 
       const { name, version } = pkg;
 
+      if (version === '0.0.0') {
+        // `tsover` only gets a real version on release branches
+        console.log(`  skip  ${name}@${version} (placeholder version)`);
+        return;
+      }
+
       if (await isPublished(name, version)) {
         console.log(`  skip  ${name}@${version} (already published)`);
         return;

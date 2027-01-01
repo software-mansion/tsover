@@ -44,7 +44,7 @@ command selects the default for the current release line.
 
 ## Release Checklist
 
-1. Create new branches for each patch you want to release, basing them off of the existing `major.minor.x` branches, update version string in package.json, run `pnpm install`
+1. Create new branches for each patch you want to release, basing them off of the existing `major.minor.x` branches, update the version string and remove `"private": true` in `packages/tsover/package.json`, run `pnpm install`
 2. Take the Continuous Release build and test the changes
    (optional)
 3. Release from CI
