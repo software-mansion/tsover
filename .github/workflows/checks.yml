@@ -45,5 +45,6 @@ jobs:
       - name: Test the built compiler and plugin
         run: |
           pnpm run check
+          pnpm --filter tsover-runtime run test
           pnpm --filter tsover run test:unit
           pnpm --filter tsover run test:types
